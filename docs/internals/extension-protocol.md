@@ -13,8 +13,7 @@ A managed extension may declare `"release_repository": "owner/repository"`
 in its manifest. The host obtains per-architecture assets from that GitHub
 repository's latest release when online checks are enabled. A package's
 executable and manifest must both be inside its verified archive. Its
-minimum host version is a field of signed release metadata. The transport,
-trust levels and file limits are described in [Extensions](../extensions.md).
+minimum host version is a field of signed release metadata. See [Publishing](#publishing) for the archive format and [Extensions](../extensions.md) for approval.
 
 The host discovers the active version of each managed release and looks for local manifests in the application's data directory
 under `extensions/`, then `$XDG_DATA_DIRS/muzaiten/extensions`, then directories
@@ -58,8 +57,8 @@ Identifiers match `[a-z0-9][a-z0-9.-]{0,63}`. Executable paths resolve relative
 to the manifest and must name an executable regular file that is not
 world-writable. Manifests are limited to 1 MiB, arguments to 64 strings of at
 most 4096 characters, and actions to 100 entries. Action identifiers must be
-unique. Labels are plain text, at most 80 characters; UI code must escape `&`
-when constructing a QAction. Action input is `none` or `text`.
+unique. Labels are plain text limited to 80 characters. Action input is
+`none` or `text`.
 
 ### Host compatibility
 
@@ -108,10 +107,19 @@ grants govern the pipe. The process has the user's operating-system permissions.
 The host supports `actions`, `media.resolve`, `playback.report`, `connections`,
 `work.status`, `auth.interaction`, `secrets`, `catalogue`, `resource.fetch`,
 `lease`, `library.read`, `library.command`, `playlists.write`, `radio` and
-optional-only `library.files`.
-`operations` and `ui.surface` remain reserved and are never advertised or
-granted. See the [service design](design/extension-v1-services.md) for the
-service boundaries.
+`library.files`. Both `secrets` and `library.files` are optional-only.
+`operations` and `ui.surface` are reserved.
+
+| Manifest | Supported and approved by host | Expected observable result |
+| --- | --- | --- |
+| Required `catalogue`, optional `resource.fetch` | Both | Hello grants both |
+| Required `catalogue`, optional `resource.fetch` | Catalogue only | Catalogue-only hello, native placeholder for missing artwork |
+| Required `catalogue`, optional `resource.fetch` | Resource fetch only | Helper process never starts |
+| Required `catalogue`, optional `library.files` | Catalogue plus unsupported or unapproved file access | No file grant in hello, host declines file access |
+| Required `catalogue` | Catalogue | A helper echoing an extra grant fails the handshake |
+
+Service references and metadata in protocol v1 use draft-4 conventions.
+The [portable document codec](music-data-codec.md) validates draft 6.
 
 ### Service declarations and routing
 
@@ -169,10 +177,9 @@ characters and 80 UTF-8 bytes, with no control characters, line/paragraph
 separators, or bidirectional formatting overrides. When declared, the host
 exposes it in extension status (`recommendation_label`) and Queue Autoplay
 status (`queue_autoplay_label`, `queue_autoplay_sources[].recommendation_label`)
-so clients label the Queue divider (`<recommendation_label> · <Source>`) and
-continuation button (`Add <recommendation_label>`) without hardcoding provider
-names. When omitted, clients use the defaults (`Autoplay · <Source>` and
-`Add recommended tracks`).
+so clients can combine the label with the source in the Queue divider and
+use `Add <recommendation_label>` for the continuation button. Defaults are
+`Autoplay` with the source and `Add recommended tracks`.
 
 The host publishes an immutable service routing table built from valid, enabled
 extensions granted `media.resolve`. Extensions without `media.resolve` never
@@ -198,15 +205,17 @@ Per-extension directories are exported as `MUZAITEN_EXTENSION_DATA_DIR`,
 `MUZAITEN_EXTENSION_STATE_DIR` and `MUZAITEN_EXTENSION_CACHE_DIR`, under the
 application's `data/extensions-data/<id>`, `state/extensions/<id>` and
 `cache/extensions/<id>`. The process working directory is its data directory.
-The inherited environment is restricted to `HOME`, `PATH`, `LANG`, `LC_*`,
-`XDG_*`, `DBUS_SESSION_BUS_ADDRESS`, `WAYLAND_DISPLAY` and `DISPLAY`.
+The helper inherits only `HOME`, `PATH`, `LANG`, `LC_*` and `XDG_*`. The host
+sets the three extension directories and can add `MUZAITEN_PLAYBACK_TIMING`.
 This environment filtering is not a sandbox.
 
 ## Framing and lifecycle
 
 Every message is one JSON object followed by LF. Its `v` field is `1`, and its
-`type` field selects the message. A complete line, including LF, is at most
-1 MiB. Invalid UTF-8, malformed JSON, unknown message types, truly unsolicited
+`type` field selects the message. The line limit including LF is 1 MiB.
+The host accepts inbound bulk replies up to 16 MiB for pending
+`actions.invoke` and `playlists.read` requests. Invalid UTF-8, malformed
+JSON, unknown message types, truly unsolicited
 reply identifiers and invalid acknowledgements terminate the process. Standard
 error and extension `log` payloads are drained without recording their content.
 Host diagnostics contain only host-owned codes, in a bounded 64 KiB
@@ -256,7 +265,9 @@ are independent.
 
 ## Requests
 
-```json
+The empty handle illustrates framing only. Playback requires a valid media handle.
+
+```jsonl
 {"v":1,"type":"request","id":17,"method":"media.resolve","params":{"item":"track-17","purpose":"play"},"deadline_ms":8000}
 {"v":1,"type":"reply","id":17,"result":{"handle":{}}}
 {"v":1,"type":"reply","id":18,"error":{"code":"unavailable","message":"Unavailable"}}
@@ -286,7 +297,7 @@ helper-wide readiness. Requests and successful replies carry the exact host
 
 An extension declaring `catalogue` may add `"destinations":[{"id":"new-releases",
 "label":"New releases"}]` to its v1 manifest. Supply one to sixteen unique
-IDs using the manifest ID grammar and labels of at most 80 UTF-16 units of
+IDs using the manifest ID grammar and labels of at most 80 Unicode code points of
 single-line plain text. Without declarations, the desktop offers
 `library` with the label **Catalogue**. Declarations are part of the
 approved fingerprint. The desktop starts a stopped helper when the user
@@ -418,7 +429,7 @@ idle lifetime.
 | Service, item, scope, form, codec, role, locale or decimal token | 64 UTF-8 bytes per string |
 | Date, country/language/script | 10 or 4 UTF-8 bytes per string, respectively |
 | Integer values and artwork dimensions | JSON-safe unsigned integers, dimensions at most 32768 pixels |
-| Projected result including cursor | 2 MiB accounted as typed object/array storage plus UTF-16 characters and allocation allowances |
+| Projected result including cursor | 2 MiB accounted as typed object/array storage plus twice the UTF-8 string byte count and allocation allowances |
 | Catalogue work per host | 8 pending results, 32 navigations including live cursors and artwork descriptors, 8-second wire deadlines |
 
 #### Admitting a selected observation
@@ -501,7 +512,7 @@ hyperlinks, scripts, URLs to fetch, input forms, or catalogue mutation
 verbs in this model.
 
 The layout permits four component levels, 64 total components, 16 action
-components and 16 KiB of accounted UTF-16 text per result. Text and action
+components and 16 KiB of text charged at twice the UTF-8 byte count per result. Text and action
 queries are at most 1024 UTF-8 bytes per string, and action labels are at
 most 160 UTF-8 bytes. The complete result remains subject to the wire,
 item, nesting and retained-byte limits above.
@@ -526,8 +537,8 @@ connection by `status` (`account_avatar`), `accounts.list` (per-account
 Each optional avatar descriptor uses the standard artwork descriptor shape
 (`{"ref": "<opaque-ref>", "sha256"?: "<64-hex>", "width"?: n, "height"?: n, "provisional"?: bool}`).
 Connection retirement, sign-out (`needs-sign-in`), switching to an avatarless
-account, or refreshing `accounts.list` retires any avatar descriptors no longer
-present and cancels outstanding fetches for them. Closing an owner, retiring its
+account, or refreshing `accounts.list` retires any avatar descriptors absent from
+the result and cancels outstanding fetches for them. Closing an owner, retiring its
 connection, disabling the grant, losing readiness or stopping the helper retires
 outstanding tickets.
 
@@ -1145,7 +1156,7 @@ and send like/dislike feedback to service-backed playlists over the pipe. When
 - **`playlists.read` (host -> helper):** takes `{connection?, generation?, playlist_id, cursor?}`
   and returns `{playlist_id, title, revision, editable, items: [{item, occurrence_key, title, artist?, album?, duration_ms?}], next}`.
   Each `occurrence_key` uniquely identifies one playlist entry instance (for example,
-  a service's per-entry `setVideoId`) so duplicate tracks can be moved or removed
+  a service's per-entry `setVideoId`) so duplicate tracks can be reordered or deleted
   unambiguously. An optional `added_at_ms` records the membership date.
   A helper can state `complete`, `collection_kind`, `ordering` and
   `available_orderings`. The ordering values are `manual`, `newest-first`,
@@ -1168,7 +1179,7 @@ and send like/dislike feedback to service-backed playlists over the pipe. When
   Ordering conversion is a separate request. Read the new sequence and
   prepare a fresh review before moving any entries. For an uncertain write,
   reconcile the observed result before proposing another operation.
-  When `expected_revision` is supplied and no longer matches the remote playlist,
+  When `expected_revision` is supplied and differs from the remote playlist,
   the helper must refuse the write with error code `revision_conflict` without
   mutating the remote playlist. On success it returns
   `{playlist_id, revision, occurrence_keys: [{item, occurrence_key}]}`.
@@ -1256,8 +1267,10 @@ The runtime handles these commands, with arguments in an `args` object:
 | `extensions-status` | optional `id` | same, filtered by id, with release trust, source, available version and hold |
 | `extensions-online-checks` | boolean `enabled` | saves the online-check preference |
 | `extensions-check-updates` | optional `id` | checks eligible managed releases and returns status |
-| `extensions-install` | absolute `archive`, optional `signature`, `confirm_key`, `confirm_unsigned` | verifies and installs a local archive |
-| `extensions-install-update` | `id`, optional `confirm_key` | explicitly downloads and installs a managed release |
+| `extensions-install` | absolute `archive`, optional `signature`, `confirm_key`, `confirm_unsigned`, `adopt_local`, `allow_offline_activation` | verifies and installs a local archive |
+| `extensions-install-update` | `id`, optional `confirm_key`, `allow_offline_activation` | downloads and installs a managed release |
+| `extensions-auto-update` | `id`, boolean `enabled` | sets automatic signed updates for this extension |
+| `extensions-log` | `id` | `id` and redacted diagnostic `lines` |
 | `extensions-enable` | `id`, optional `grants` array | `accepted: true` after approval is accepted |
 | `extensions-update` | `id`, optional `grants` array | `accepted: true` after the update preserves the account |
 | `extensions-reports` | `id`, `target` from `report_groups`, `action` (`hide`, `retry` or `discard`), `confirmed: true` for discard | rechecks the selected report group and connection |
@@ -1321,7 +1334,7 @@ Its `--fault` argument supports `hello-timeout`, `bad-version`, `bad-json`,
 arbitrary fixture environment variables are not passed through the host.
 The fixture durably accepts reports in its own SQLite store before sending ack.
 
-`tests/fixtures/extension_session_fixture.py` drives the Qt host's directional
+`tests/fixtures/extension_session_fixture.py` drives the native host's directional
 requests, connection lifecycle, readiness and work scheduling with synthetic
 references and a local subprocess.
 
@@ -1405,3 +1418,48 @@ equal to the declared outcome and a `binding` object echoing the action,
 route serial and subject from the request. A message outcome also returns `text`. A queue outcome
 uses the already checked subject. Invocation through the Extensions menu
 or `muzaiten extensions invoke` uses the v1 action contract.
+
+## Accounts and service lifecycle
+
+Both calls use the `connections` grant. Send `accounts.list` with an empty
+object. The result contains `accounts` entries with `id`, `label`, `handle`,
+`active`, `is_brand` and optional `avatar`. Each usable entry has an ID or
+label. The top-level `active_avatar` takes precedence over the active row.
+Send `accounts.switch` with `account_id` and optional `label` and `handle`.
+The result can supply `account_label`, `account_handle` and `account_avatar`.
+The host checks an echoed connection against the live binding before
+updating its display. The extension owner token is reserved.
+
+An extension publishes capability-specific `status` notifications with a state of `ready`, `needs-sign-in`, `degraded` or `unavailable`. Include the connection and its generation when the condition is account-specific. A host-owned reason code distinguishes a storage refusal from an upstream outage. Both leave the queue and existing durable obligations intact.
+
+| Grant | Message | Lifetime and effect |
+| --- | --- | --- |
+| `connections` | Helper requests `connections.open` with an opaque helper account reference and display name | The host resolves the private association within this installation and the approved extension, returning its connection and generation. Explicit removal retires the association. Reconnecting invalidates generation-scoped approvals. Replacing an account produces a fresh connection. |
+| `work.status` | Helper notifies `work.status` with connection, generation, active count, pending count and optional next-wake time | Active work keeps the process alive within its operation deadline. Queued work with a future wake may let it exit. The host durably schedules that wake when enabled. Disabling retains the backlog and suppresses wakes. |
+| `secrets` | Helper requests `secrets.get`, `secrets.put` or `secrets.delete` with connection, generation and a slot name | The approved extension fingerprint and exact connection identify the namespace. The host distinguishes missing, locked, denied and unavailable. Secret values may travel only in the dedicated interaction or secret message and are excluded from logs, captures, status and exports. |
+
+The OS keyring is the default. The Extensions dialog also offers a
+profile-bound passphrase vault and in-session memory. Credential storage
+selection and transfer are separate native actions. A transfer reads back each
+destination slot before it can remove an unchanged source copy. Secret Service
+offers no conditional removal, so keyring sources are retained. Sign-in and
+approval belong to the local installation. Portable connection facts can
+preserve their identity through restore. Reassociating them with an account
+requires a new user grant.
+
+The host sends a `connection.retired` notification naming the retired connection and generation. Its cursors, tickets, leases and pending requests become stale immediately. Binding a replacement account requires a fresh `connections.open`. Durable owed work keeps the original account context. On restart, `work.status` may report a positive `pending` count even after every local event was acknowledged. Its `unknown` count is the subset awaiting evidence of an upstream result. Neither count authorizes an attempt against a different account.
+
+
+### Catalogue identity and replay
+
+Each ordered credit supplies the source's displayed name, optional join text, and an artist reference. On the wire the artist reference is a scoped service object, for example `{"service":"example","item":"artist","key":"b"}`. The host resolves it to the held artist ID before emitting the portable credit. A name alone never authorizes that resolution. Two distinct artists called “North” remain distinct; a repeated artist key identifies the same source artist on subsequent pages. If a qualified mapping is ambiguous, retain the stated source credit and present the unresolved match. Never attach the first artist returned by a name lookup. For an account-scoped key the connection participates in lookup. Import the page's admissible facts atomically before publishing a persistent catalogue result.
+
+The read worker removes canceled queued work and holds its running slot until
+work exits. An ownership lookup error fails the page before a continuation can
+advance. An enqueue may affect the native queue even when publication of its
+receipt fails. A replay reconciles current occurrences and preserves native
+removals and ordering.
+
+Run `python3 tests/extension_service_exchange.py` for the offline request,
+prompt, paging and cancellation exchange. The native `test_extension_host`
+case `catalogueRoutePreventsIdleStop` exercises route lifetime.

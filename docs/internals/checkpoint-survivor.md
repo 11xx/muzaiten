@@ -16,8 +16,8 @@ checkpoint cut into a fresh pair while keeping the surviving store untouched.
 Before creating any temporary working copy, `inspectSurvivor` verifies:
 
 - The survivor path, checkpoint directory, and optional scratch directory are
-  absolute, canonical, private (`0700`/`0600` or read-only `0500`/`0400`,
-  owned by the caller, single link, no symbolic links) and do not overlap the
+  absolute, canonical and caller-owned, with no group or other permissions and no symbolic links.
+  Regular files require a single link. The paths must not overlap the
   ordinary profile or each other.
 - Explicit output caps (`maxReportedChanges <= 65536`,
   `maxPendingPairEvents <= 4096`, `maxPendingListensPerEvent <= 1024`) and
@@ -39,7 +39,8 @@ async-signal-safe child process:
   non-blocking `F_OFD_SETLK` (`F_RDLCK`) guard on SQLite's rollback lock region
   (`0x40000000`, length 512), plus on `-shm` bytes `120..122`
   (`WAL_WRITE_LOCK`, `WAL_CKPT_LOCK`, `WAL_RECOVER_LOCK`) whenever `-shm`
-  exists, falling back to `F_GETLK` only when the filesystem reports `EINVAL`.
+  exists. It retries `EINTR`, reports `Busy` for `EAGAIN` or `EACCES`, and
+  reports `IoError` for other failures, including unsupported locking.
   Because descriptor open, lock, copy, and `close()` happen inside the child,
   same-process raw SQLite writers are refused with `Busy` and same-process raw
   SQLite readers keep their POSIX locks intact.
@@ -50,7 +51,7 @@ async-signal-safe child process:
 - Only after these checks pass does it allocate a private `0700` directory
   inside `--scratch` (or a private `muzaiten-survivor-scratch` folder under
   `XDG_CACHE_HOME` / `~/.cache` for disk-backed scratch storage, falling back
-  to `QDir::tempPath()` only when cache storage is unavailable or overlaps).
+  to `std::filesystem::temp_directory_path()` only when cache storage is unavailable or overlaps).
   It copies the database, any retained `-wal`, any retained `-journal`, and any
   `.accepted` witness (omitting `-shm` so SQLite reconstructs WAL state cleanly
   inside the private copy), verifying matching device/inode numbers and that
@@ -170,8 +171,8 @@ reported identifiers with `checkpoint inspect` before choosing a restore
 target. Keep the original archive and any surviving databases intact.
 
 `muzaiten checkpoint advance /absolute/private-directory` captures the selected
-isolated Core and History generation. Use an existing owner-only folder and the
-same isolated environment used for offline library commands. The runtime and other profile owners
+Core and History pair. Use an existing owner-only folder and select the
+same profile as the player. The runtime and other profile owners
 must be closed to let the offline command acquire the generation lease.
 The command prints the published frontiers, generation digests and capture metrics
 as JSON. An unchanged cut reuses its existing manifest. Genre alias edits and
@@ -196,7 +197,7 @@ describes how to decode their original identities and source coordinates.
 
 `muzaiten checkpoint compact /absolute/private-directory` consolidates the
 published chain into a standalone root when the effective holdings can be
-represented in one draft-4 document. Some references to retired sections need
+represented in one draft-6 document. Some references to retired sections need
 the ancestor that defined their target. If standalone verification fails for
 that reason, the command reports the refusal and retains the verified chain.
 Further changes can be published until the chain reaches 16 segments. At that
@@ -333,7 +334,7 @@ on launch without setting `MUZAITEN_STATE_ROOT` or `MUZAITEN_STORE_GENERATION`.
 For an offline review, pass the recovery directory directly to `checkpoint
 discover`, then use the exact lineage, generation and digest with `checkpoint
 inspect`. `restore` targets a fresh isolated root. `preview` and `activate`
-address an existing closed installation. [Umber's checkpoint dialog](../data-safety.md#recovery-points-for-an-isolated-installation)
+address an existing closed installation. [Umber's checkpoint dialog](../data-safety.md#recovery-points)
 supports verification and restoration to a separate destination.
 
 To inspect a single surviving `core.sqlite` or `history.sqlite` file against a
@@ -358,5 +359,4 @@ totals independent of sample caps, and omits private write-acknowledgement
 tokens and raw commands. Pass `--accept-prefix` when the selected cut omits a
 later suffix. Exit status is `0` on completion, `1` on verification, path or
 argument refusal, `3` on a resource or output-cap limit, `4` when an active
-writer owns or mutates the surviving store, and `130` on cancellation. See
-[checkpoint-survivor.md](checkpoint-survivor.md) for the full comparison rules.
+writer owns or mutates the surviving store, and `130` on cancellation.

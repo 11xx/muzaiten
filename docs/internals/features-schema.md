@@ -3,7 +3,9 @@
 The `muzaiten features` command writes `features.sqlite`. Playback and
 library queries read this database through the runtime.
 
-Schema version: `5`
+Schema version 5. The SQL sketch shows columns and selected constraints.
+See [FeaturesMain.cpp](../../src/indexer/FeaturesMain.cpp) for generation
+uniqueness and the embedding and neighbor foreign keys.
 
 ```sql
 meta(key TEXT PRIMARY KEY, value TEXT);
@@ -90,9 +92,13 @@ track_neighbors(
 );
 ```
 
-The native orchestrator creates the complete schema. The optional provider
-writes only generation-scoped embeddings and neighbors while the native parent
-holds the feature-store lock.
+The native orchestrator creates the schema and holds the feature-store
+lock. The provider writes semantic generations, source evidence, vectors,
+neighbors and graph state. It can retire earlier generations.
+
+`muzaiten features query` accepts a selected pair. Refresh and diagnostic
+parsers request `DomainSelection::Unavailable`, so a selected generation can
+cause refusal before the feature path is used, even with an explicit path.
 
 ## Selected library source evidence
 
@@ -108,7 +114,7 @@ invalidate the corresponding evidence until the writer publishes it again.
 
 The selected library confirms the file against its current placement and the
 analyzer's evidence. A restored catalogue locator becomes eligible after a
-local scan verifies its placement. If the file moved, a bounded content read can locate the
+local scan verifies its placement. If the path changed, a bounded content read can locate the
 same source. For ordinary stereo PCM16 WAVE, the content key covers every
 interleaved left and right sample, the frame count and sample rate, so a valid
 retag can qualify. For other formats the key covers the entire file. A content
@@ -153,18 +159,19 @@ bliss-era `features` shape is dropped and recreated because no shipped database
 contains authoritative rows in that shape. Schema v3/v4 scalar rows are
 preserved. The v5 migration assigns a uniform known CLAP corpus to its current
 generation; mixed or unknown semantic rows become inactive and require refresh.
-`muzaiten features status` and `doctor` read only a store that already has
-schema 5 with every table above; they report an absent, older, newer,
-incompletely shaped or unreadable store as a data error (exit 4) and leave it
-unchanged. See [cli.md](../cli.md#feature-orchestration).
+`muzaiten features status` and `doctor` check schema 5 in `meta`, the
+seven tables in the sketch besides `meta`, the current `features` shape,
+the two `generation_id` columns and absence of v4 migration remnants.
+Provenance tables are optional. Absent, incompatible or unreadable stores
+yield exit 4 without changes. `status --semantic-only` skips store access.
 
 Indexes are not part of that check: a schema-5 store without
 `idx_files_content_group`, last written before the index shipped, is current,
 and `status` lists the index under `missing_indexes`. Such a store gains it
 from any `refresh`, from `muzaiten features indexes` (which adds missing
-indexes under the writer lock and changes nothing else), or from the app,
-which runs `indexes` in the background once per launch when its store lacks
-one. The app's own connection stays read-only throughout.
+indexes under the writer lock), or from legacy startup when the schema
+is current and an index is missing. The app reads through its own
+read-only connection.
 
 ## Identity Columns
 
@@ -249,12 +256,8 @@ matching rows remain readable and non-matching rows remain stale.
 The active scalar version is `muzaiten-dsp-v2`. It replaces the 2048-point
 complex-double STFT with Muzaiten's allocation-free fixed-size real-float FFT,
 while retaining double-precision power values and downstream reductions.
-Measured v1-to-v2 comparisons kept tempo, loudness, loudness spread, onset
-rate, zero-crossing rate, and energy exact on the deterministic oracle and an
-isolated 6.3-hour corpus containing DSD64/128/256 and 96/192 kHz 24-bit FLAC.
-Only spectral fields moved: at most `0.0001 Hz` under the committed centroid
-gate and `1e-9` under the flatness gate. Existing v1 rows are intentionally
-stale after upgrading and are refreshed through the normal resumable
+The centroid tolerance is `0.0001 Hz` and the flatness tolerance is
+`1e-9`. Scalar v1 rows refresh through the resumable
 **Writing features** phase; identity hashes, Chromaprint, and content groups
 do not change.
 
@@ -300,20 +303,12 @@ Known tempo caveats:
   BPM quantization floor; near 172 BPM the step is ~11 BPM. Never treat a small
   BPM difference as meaningful, and never compare tempo for exact equality.
 - The global estimate may fold to the half or double octave toward the edges
-  of the common range (a 180 BPM track can report 90) — the standard
+  of the common range (a 180 BPM track can report 90), the standard
   limitation of autocorrelation tempo estimation under a 120 BPM-centered
   prior; octave-equivalent values should be treated as matching.
-- Non-rhythmic but non-silent material (drones, noise, field recordings)
-  does NOT get NULL: the prior pulls the estimate toward ~120 BPM, so its
-  `tempo_bpm` is unreliable rather than absent.
-
-A salience gate forcing that last class to NULL is deliberately not
-implemented. Corpus measurement does not support it: the cohort sitting on the
-prior has a *higher* onset rate and *lower* spectral flatness than the rest of
-the library, so it is more rhythmic rather than less, and the population such a
-gate would target is a fraction of a percent of a library, about half of which
-does not sit on the prior at all. A gate tuned to fire there would mislabel
-roughly as much material as it corrected.
+- A short input or a window without positive onset energy can yield NULL
+  even for audible material. On eligible weakly rhythmic windows the prior
+  can pull the estimate toward 120 BPM.
 
 - `tempo_bpm`: global tempo estimate in beats per minute.
 - `loudness_lufs`: BS.1770-style integrated loudness in LUFS.
@@ -463,12 +458,12 @@ exactly 1.00; a bucket that rounds to zero is left out. Import accepts any
 finite in-range values within the sum tolerance and cannot attest source
 support without the private source records. Embeddings, content hashes,
 extractor identifiers, library identifiers, paths and per-record data are
-absent. Feature-pack import remains the exclusive analyzer write path; taste
+absent. Of the exchange formats, only feature packs write analysis rows; taste
 import never changes feature rows. Suppression and quantization limit disclosure
 and precision but do not guarantee anonymity.
 
-See [radio.md](../radio.md#aggregate-taste-seeds) for the bounded scoring term and
-[data-safety.md](../data-safety.md#aggregate-taste-profile-files) for consent and
+See [radio.md](../radio.md#taste-profiles) for the bounded scoring term and
+[data-safety.md](../data-safety.md#sharing) for consent and
 local seed storage.
 
 ## Embedding Rows

@@ -1,16 +1,8 @@
 # Distro provider packaging gate
 
-The supported provider is currently the pure-Python wheel/sdist installed from
-PyPI with uv. The Arch-native route is gated: do not publish a stub, embedded
-virtual environment, pip/uv-driven PKGBUILD, model-bearing package, or
-Muzaiten-only fork merely to make an optional-dependency link resolve.
-
-## What the gate measures
-
-The ONNX runtime provider serves with only NumPy, ONNX Runtime, and
-Tokenizers, so the retired NumPy/Numba/LAION-CLAP compatibility chain no
-longer gates distro packaging. A distro-native `muzaiten-features-clap`
-package becomes a candidate when all three hold:
+Recheck the Arch recipe for each provider release. Keep the package
+independent of virtual environments and model files. The release needs
+all three conditions below.
 
 - every runtime dependency is resolvable on Arch: `python-numpy` (official),
   `python-onnxruntime` (official, satisfied by the `-cpu`/`-cuda`/`-rocm`
@@ -28,10 +20,8 @@ The conversion stack stays confined to the PyPI `[convert]` extra and to
 maintainer machines; see "Hosting the converted artifact bundle" in
 `docs/internals/releasing.md`.
 
-`muzaiten-features-clap` is published on the AUR and restored as an optional
-dependency of the core Muzaiten packages. Native analysis remains
-Python-free, and an existing uv tool remains fully supported and
-discoverable.
+Both player recipes list the provider as an optional dependency.
+The [release guide](../../docs/internals/releasing.md) covers publication.
 
 ## Deterministic index check
 
@@ -50,17 +40,7 @@ packages, and reasons. Ordinary reporting exits zero even while blocked;
 result can only be `blocked` or `candidate`: `candidate` means run the
 runtime gates below, never that publication is already safe.
 
-## Reopening and publication
-
-When the gate reports `candidate`, publish in dependency order:
-
-1. a date-versioned PyPI provider release whose `[model]` extra is the ONNX
-   runtime and whose `MODEL_ARTIFACTS_URL` points at the hosted bundle;
-2. `muzaiten-features-clap` on the AUR, built from that PyPI sdist, depending
-   on `python-numpy` and `python-onnxruntime` (official; the backend variants
-   satisfy it through `provides`), `python-tokenizers` (AUR), and `ffmpeg`;
-   and
-3. the restored optdepends entries in `muzaiten-bin` and `muzaiten-git`.
+## Runtime checks
 
 The AUR package uses `python-build --wheel --no-isolation` and
 `python-installer` and installs ordinary files under `/usr`. Neither the

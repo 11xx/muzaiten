@@ -1,28 +1,24 @@
-# Playlist import — JSONL interchange format
+# Playlist import in JSON Lines
 
-This document specifies the JSON Lines (JSONL / NDJSON) format consumed by
-muzaiten's playlist import. It is the single intermediate format into which
-external playlist sources (YouTube Takeout, Soundiiz CSV exports, m3u/m3u8, and
-others) are normalized before import. Conversion and any network enrichment are
-performed externally; muzaiten only parses and matches the resulting file.
-
-The schema defined here is the only supported revision. There is no versioning
-and no backward-compatibility contract: a producer targets exactly this schema.
+Select **Playlists > Import playlist...** to read JSONL. The desktop also
+accepts other [playlist formats](../playlists.md#import-a-track-list).
+The runtime accepts up to 8 MiB and 10,000 parsed entries. Use **Exact only**
+to restrict matching. Check the result against the source list.
 
 ## File format
 
-- UTF-8 encoded text. One JSON object per line (JSON Lines / NDJSON). There is no
-  enclosing array.
-- Blank lines are ignored. A line whose first non-whitespace character is `#` is
-  treated as a comment and ignored.
-- Each line must be independently valid JSON. A malformed line is skipped and
-  counted; it does not abort the import. The import dialog reports the skip count.
+Write one UTF-8 JSON object per line, without an enclosing array. Blank
+lines and lines starting with `#` after trimming whitespace are ignored.
+Malformed and unusable lines are skipped without a skip count. An input
+with no usable entries yields **No playlist entries found**.
 
-## Optional first line — playlist header
+## Optional playlist header
 
-If the first content line is an object whose only key is `playlist`, it names (and
-creates, if absent) the target playlist instead of importing into a pre-selected
-one. When the import is started from an existing playlist, the header is ignored.
+Only the first content line can supply a header. Its sole key must be
+`playlist`, with an object value. The import creates a playlist in either
+store. The name entered in the dialog takes precedence over the header,
+then the source or filename and finally **Imported Playlist**. Reusing a
+name creates a separate list.
 
 ```json
 {"playlist":{"name":"Late Night 2019","comment":"from YouTube Takeout 2024-01"}}
@@ -30,7 +26,7 @@ one. When the import is started from an existing playlist, the header is ignored
 
 | key       | type   | required | meaning                       |
 |-----------|--------|----------|-------------------------------|
-| `name`    | string | yes      | playlist name (created if absent, appended if present) |
+| `name`    | string | no       | suggested name |
 | `comment` | string | no       | playlist-level note           |
 
 ## Item lines
@@ -54,7 +50,8 @@ neither `title` nor `directPath` is skipped.
 Additional rules:
 
 - Unknown keys are ignored.
-- A negative or non-integer `durationMs` is treated as `0`.
+- Use integer milliseconds. Finite positive numbers up to 365 days truncate
+  toward zero. Trimmed positive integer strings are also accepted.
 - `addedAt` accepts a JSON integer or numeric string. It must be a positive,
   integral Unix timestamp in seconds within the supported date range; missing,
   zero, negative, fractional, malformed, and out-of-range values are ignored.
@@ -62,8 +59,8 @@ Additional rules:
   imports it. JSONL line order remains the canonical playlist ordinal.
 - Leading and trailing whitespace in string values is trimmed.
 - `externalId` should be namespaced (`source:id`) so it remains unambiguous across
-  sources. It is used for source link-back and to make re-import idempotent
-  (an item whose `externalId` already exists in the target playlist is skipped).
+  sources. Within a batch only the first entry for each nonempty ID survives.
+  A new import starts with an empty set.
 
 ## Example
 
@@ -74,52 +71,5 @@ Additional rules:
 {"directPath":"/mnt/music/HOME/Odyssey/01 Resonance.flac"}
 ```
 
-## Source conversion guidance
-
-The following notes describe how each source is expected to be mapped onto this
-format by the external converter.
-
-### YouTube Takeout
-
-A Takeout playlist CSV provides a `Video ID` column (and a creation timestamp);
-it carries no title, artist, or duration. For each video id, metadata is obtained
-with `yt-dlp -J "https://www.youtube.com/watch?v=<ID>"`. When YouTube Music fields
-are present (`track`, `artist`, `album`, `duration`), they are used directly;
-otherwise the video `title` is split on `"Artist - Title"`. Each item carries
-`externalId: "youtube:<ID>"` and `durationMs = duration × 1000`. One Takeout
-playlist CSV maps to one JSONL file, with a `playlist` header derived from the CSV
-filename. Requests should be rate-limited; `yt-dlp` is the slow step.
-
-### Soundiiz CSV
-
-Columns map directly: `Title → title`, `Artist → artist`, `Album → album`,
-`Duration → durationMs` (parse `m:ss` or seconds), and `ISRC → externalId`
-(`"isrc:<ISRC>"`). A non-empty, valid ISO-8601 `addedDate` maps to `addedAt` in
-epoch seconds; empty or invalid dates are omitted. Converters should place
-human-readable provenance in the playlist header comment rather than creating
-synthetic item comments, for example:
-
-```text
-Source: Spotify via Soundiiz
-Exported: 2020-11-09 20:48:16 UTC (filename timestamp)
-File: Spotify - Forza - (484) playlistCSV1604954896.csv
-```
-
-If no plausible `playlistCSV<epoch>` suffix exists, use `File modified: … UTC
-(filesystem timestamp)` instead. Filesystem time is export provenance, not a
-playlist creation date. Import only fills a playlist comment when it is empty;
-an existing non-empty playlist comment is never overwritten.
-
-### Rdio export archive
-
-Rdio CSVs preserve the canonical source sequence. A converter may enrich an
-exactly order-matched Rdio XSPF sidecar with a valid ISRC and duration. XSPF
-defines `<duration>` in milliseconds, but it is only a hint; malformed values
-are omitted. A source-specific converter may repair an exact 1,000× outlier
-only when the corrected value is a plausible one-second-to-two-hour track
-duration. Sidecar provenance belongs in the playlist header comment.
-
-### m3u / m3u8
-
-`#EXTINF:<seconds>,Artist - Title` followed by a path line maps to `directPath`
-plus a split `title`/`artist`, with `durationMs = seconds × 1000`.
+See the [converter guide](../../tools/playlist-import/README.md) for source
+formats, dates and YouTube requests.

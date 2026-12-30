@@ -13,8 +13,8 @@ compile at `-O1 -g1` (honoring `MUZAITEN_FULL_DEBUG_INFO=ON`), and reuse a
 shared C++26 test precompiled header (`muzaiten_test_pch`) when
 `MUZAITEN_PCH=ON`. Product desktop checks exercise Umber through the launcher.
 
-Run `make test` from the source checkout. It builds the application, both CLIs
-and the native fixtures used by the landing witnesses, then runs the witnesses
+Run `make test` from the source checkout. It builds the multicall launcher
+(CLI, runtime and features), the Umber desktop and native fixtures, then runs the witnesses
 serially. The build embeds its Git version in one compiled object shared by the version-reporting binaries. Compilation is a preparation step. A failed build stops verification.
 Arc uses the checkout's incremental CMake build under a path-specific lease.
 The commands and budgets are in [the gate declaration](../../.arc/gates.toml).
@@ -43,7 +43,7 @@ times are recorded in the build directory in `landing-timings.tsv`.
 
 Run the specialist checks for the behavior a change affects. After `make
 build BUILD_TESTING=ON`, `tools/test-session build ctest --test-dir build -N` lists them,
-and `tools/test-session build ctest --test-dir build -R '^test_domain_counts$'
+and `tools/test-session build ctest --test-dir build --no-tests=error -R '^test_domain_counts$'
 --output-on-failure` exercises a named case. `make test-all` runs the entire
 retained CTest inventory. `make test-release` runs the publication-labelled
 checks, including installed CLI behavior, package notices, Last.fm build-input
@@ -135,7 +135,7 @@ Build the desktop and the audio fixtures with `make build BUILD_TESTING=ON`.
 The following checks use synthetic data and silent playback.
 
 ```sh
-tools/test-session build ctest --test-dir build --output-on-failure \
+tools/test-session build ctest --test-dir build --no-tests=error --output-on-failure \
   -R '^(test_playback_analysis|test_gstreamer_playback|test_runtime_ipc_v2)$'
 bash tests/check_umber_access.sh
 ```
@@ -151,7 +151,7 @@ Use a test-enabled build for the launcher, storage, desktop control and startup 
 
 ```sh
 make build BUILD_TESTING=ON
-tools/test-session build ctest --test-dir build -R '^test_(gui_launcher|storage_cli|umber_control|umber_boot)$' --output-on-failure
+tools/test-session build ctest --test-dir build --no-tests=error -R '^test_(gui_launcher|storage_cli|umber_control|umber_boot)$' --output-on-failure
 ```
 
 The [startup probe](diagnostics.md#time-a-desktop-launch) reports runtime readiness
@@ -214,7 +214,7 @@ hashing starts after queue restoration. The JSON results include every sample,
 both medians, and whether they met the 400 ms interactive target.
 
 ```sh
-tools/test-session build ctest --test-dir build -R '^test_startup_(long_queue|idle_helper)$' --output-on-failure
+tools/test-session build ctest --test-dir build --no-tests=error -R '^test_startup_(long_queue|idle_helper)$' --output-on-failure
 ```
 
 The standalone benchmark reports the 400 ms target with five samples.
@@ -228,16 +228,9 @@ tools/test-session build python3 -IB tests/startup/check.py build \
 ### Optional Mahaf exchange
 
 The [roundtrip specimen](../../tests/musicdata/fixtures/mahaf-roundtrip-v1/README.md)
-uses the Mahaf CLI, Muzaiten desktop and CLI, and pinned Music Data reference
-tools. It checks the portable playlist IDs and their source history across real
-store commits, a local reorder, and the default sharing projection.
-
-To exercise the generated Mahaf document through the native Playlists drop
-target, set `MUZAITEN_TEST_PEER_MZT` to the absolute path to the specimen's
-`outbound.mzt` after verifying its checksum. Run the native caller under
-`tools/test-session` with that environment variable set on the inner
-command. The `portableImportDesktop:mahaf-drop` case checks the accepted
-order, distinct occurrence IDs, existing playlist and player queue.
+records portable playlist identity, source history and sharing examples.
+The optional script starts a headless runtime. Its xdotool steps require
+a desktop client on the test display. Xvfb alone supplies only the display.
 
 A proposed landing witness should name a bad user-visible outcome and show
 that the check fails on that defect. Keep the setup small enough to run in the

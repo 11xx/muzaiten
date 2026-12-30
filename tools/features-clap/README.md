@@ -21,25 +21,20 @@ Artifact replacement retains a backup until installation succeeds. A failed
 installation restores the backup; if restoration also fails, the backup remains
 on disk for recovery.
 
-Model download is always explicit. `scan` and `query` never fetch weights; they
-return `model_missing` until the checkpoint has been converted into verified
-ONNX artifacts. The one-time conversion uses the reference LAION-CLAP package
-from the isolated `convert` extra:
+Use Python 3.11 or later and put `ffmpeg` on PATH for audio decoding.
+Check the provider, then choose one download.
 
 ```sh
-uv tool install --reinstall 'muzaiten-features-clap[model,convert]'
-muzaiten features model download
-uv tool install --reinstall 'muzaiten-features-clap[model]'
+muzaiten features status --semantic-only --json
+muzaiten features model download --components audio
+muzaiten features model download --components full
 ```
 
-The middle command downloads and SHA-256-verifies the pinned CC0 checkpoint,
-exports the audio and text towers, saves the exact RoBERTa tokenizer, verifies
-the artifact manifest, and keeps the checkpoint as provenance. Reinstalling the
-runtime-only extra removes the conversion stack without touching the model
-cache or `features.sqlite`. The cache uses about 2.35 GB for the checkpoint and
-790 MB for the fp32 ONNX artifacts. `status` reports source, license, cache
-paths, checksums, device availability, and artifact validity without loading a
-model session.
+Audio similarity needs about 285 MB. The full bundle adds text search and
+uses about 790 MB in total. The provider downloads preconverted ONNX files,
+checks their hashes and reuses valid components. Scan and query report
+`model_missing` when required files are absent. The `convert` extra is for
+maintainers building a bundle from the source checkpoint.
 
 `FEATURE_REVISION` describes the input, preprocessing, and output semantics of
 the stored vectors. It deliberately does not follow package or protocol

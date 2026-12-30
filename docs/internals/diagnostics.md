@@ -15,7 +15,7 @@ with persistent effects. Use the offline demo for automation experiments.
 
 ```sh
 dir=$(mktemp -d "$XDG_RUNTIME_DIR/muzaiten.XXXXXXXX")
-muzaiten-umber --demo-fixture --no-start-runtime --no-tray --view queue --protocol "$dir/gui.sock" &
+muzaiten gui --demo-fixture --no-start-runtime --no-tray --view queue --protocol "$dir/gui.sock" &
 ```
 
 Send one UTF-8 JSON request per line to the agent socket. In the demo,
@@ -48,16 +48,16 @@ advertised capabilities. The socket is removed on clean shutdown.
 Offscreen screenshot capture (`--capture`, `--offscreen-shot`, or `--capture-png`) dispatches encoding from the output file extension:
 
 - **`.jxl`**: mathematically lossless JPEG XL via `libjxl` (`uses_original_profile`, lossless frame flag, distance `0.0`, effort `5`, threaded via `libjxl_threads`). Spatial pins default to `.jxl` (`pin-NN-YYYYMMDD-HHMMSS.jxl`) for compact, bit-exact captures.
-- **`.png`** — lossless 8-bit RGBA PNG via `libpng`, useful for direct viewing in browsers and standard image viewers.
+- **`.png`**, lossless 8-bit RGBA PNG via `libpng`, useful for direct viewing in browsers and standard image viewers.
 
-Pass `--dump-umbf <path.umbf>` alongside or instead of an image path to export a self-contained Umber UMBF v4 scene archive (commands, layout geometry, font metrics, and embedded images). In `auto` backend mode, add `--wait-vulkan` to wait for asynchronous Vulkan initialization to complete before capturing the final frame.
+Only development builds with `MUZAITEN_UMBER_DEV_TOOLS=ON` support scene dumps. Pass `--dump-umbf <path.umbf>` alongside or instead of an image path to export a self-contained Umber UMBF v4 scene archive (commands, layout geometry, font metrics, and embedded images). In `auto` backend mode, add `--wait-vulkan` to wait for asynchronous Vulkan initialization to complete before capturing the final frame.
 
 ```sh
 # Capture a lossless JPEG XL frame of the Library view
-muzaiten-umber --demo-fixture --view library --capture library.jxl
+muzaiten gui --demo-fixture --view library --capture library.jxl
 
-# Capture a PNG frame after Vulkan handoff plus a UMBF v4 scene dump
-muzaiten-umber --demo-fixture --view queue --wait-vulkan --capture queue.png --dump-umbf queue.umbf
+# Development build only, PNG and UMBF after Vulkan handoff
+muzaiten gui --demo-fixture --view queue --wait-vulkan --capture queue.png --dump-umbf queue.umbf
 ```
 
 ## Time a desktop launch
@@ -80,7 +80,17 @@ The first frame can appear while the runtime is still loading content.
 JSON includes individual `samples`,
 the median `runtime_ready` time in `median_ms` and per-phase medians in
 `median_phases_ms` for phases successful across all samples.
-For detailed rendering timings see [Umber timing](../umber.md#interaction-and-desktop-controls).
+The launcher owns `--samples`. A direct build-tree `build/muzaiten-umber`
+probe accepts `--startup-probe` and `--input` for a single run.
+
+### Rendering and logging
+
+Use `muzaiten gui --open-dialog playback-profile` to start in a dialog.
+`--adaptive-glass` or `MUZAITEN_ADAPTIVE_GLASS=1` enables automatic quality
+adjustment. `--glass-mode full|reduced|fallback` sets the quality explicitly.
+`MUZAITEN_VK_PRESENT_MODE=fifo|mailbox` overrides `MUZAITEN_VK_VSYNC`.
+Use `--verbose` for diagnostics and `--debug-telemetry` for saved event
+logs. Review logs and captures for private information before sharing.
 
 ## Time playback from request to first sound
 
@@ -102,7 +112,7 @@ the runtime in the foreground.
 
 ```bash
 MUZAITEN_STATE_ROOT=/path/to/isolated-profile MUZAITEN_PLAYBACK_TIMING=1 \
-  muzaiten-runtime 2> >(grep '^playback ' > playback.log)
+  muzaiten runtime 2> >(grep '^playback ' > playback.log)
 ```
 
 In a second terminal, use the same profile with `muzaiten gui --attach-runtime`.

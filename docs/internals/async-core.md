@@ -1,10 +1,7 @@
 # Asynchronous core
 
-The desktop is a client of a headless runtime. The `muzaiten_runtime` target
-uses Qt Core, SQL, Network, DBus and Concurrent, with no Qt Gui, Widgets or
-Multimedia dependency. The runtime decodes artwork with native codecs.
-Umber owns the desktop integration. The optional Qt playback backend belongs
-to the test target.
+The headless runtime owns GStreamer playback and decodes artwork with
+native codecs. Umber owns desktop integration. Neither component links Qt.
 
 ## Ownership and commands
 
@@ -14,8 +11,6 @@ that thread. MPRIS, IPC, radio and extension orchestration belong to the same
 runtime, independently of the window's lifetime.
 
 Umber exchanges snapshots and commands over [IPC v2](runtime-ipc.md).
-The historical Widgets test fixture uses `CoreClient` facades and queues
-commands in both threaded and inline modes.
 Queue edits check the revision, row, and occurrence ID. Every repeat has a
 distinct occurrence ID, even when two rows use the same media.
 

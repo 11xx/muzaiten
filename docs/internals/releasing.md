@@ -24,15 +24,15 @@ full freedesktop integration into the prefix.
 
 ## Package naming (recommendation)
 
-Reserve all three names — `muzaiten`, `muzaiten-bin`, `muzaiten-git` — but
+Reserve all three names, `muzaiten`, `muzaiten-bin`, `muzaiten-git`, but
 **publish only `muzaiten-bin` and `muzaiten-git`** for now:
 
-- **`muzaiten-git`** — builds the latest commit from source. Best for people who
+- **`muzaiten-git`**, builds the latest commit from source. Best for people who
   want to build it themselves; it ships **no** embedded Last.fm key (users add
   their own in-app).
-- **`muzaiten-bin`** — the maintainer-built prebuilt binary, with the embedded
+- **`muzaiten-bin`**, the maintainer-built prebuilt binary, with the embedded
   Last.fm key.
-- **`muzaiten`** (no suffix) — by AUR convention this is a *versioned source
+- **`muzaiten`** (no suffix), by AUR convention this is a *versioned source
   release* (a build of a tagged source tarball). muzaiten now has date-tagged
   releases, but no separate source-release AUR package is maintained yet. Adopt
   this name only when you want a stable source package distinct from both the
@@ -50,7 +50,7 @@ out of the box. These are supplied **at configure time** through the
 `MUZAITEN_LASTFM_API_KEY` and `MUZAITEN_LASTFM_SHARED_SECRET` environment
 variables (either both populated or both unset/empty); they never live in the
 source tree, and a build with empty defaults leaves Last.fm inactive until the
-user supplies their own (`History > Scrobblers > Last.fm API settings…`, or the
+user supplies their own (`History > Manage scrobblers`, then `Last.fm API settings...`, or the
 `LASTFM_API_KEY` / `LASTFM_SHARED_SECRET` runtime env vars).
 
 `Makefile` and `packaging/build-release.sh` also load a local gitignored `.env`
@@ -95,7 +95,7 @@ artifacts and kept out of routine diagnostic surfaces:
   or `.env`.
 
 **Is it safe / obfuscated enough? Be honest with yourself: no client-side secret
-is truly secret.** This is a fundamental limitation, not a muzaiten bug — every
+is truly secret.** This is a fundamental limitation, not a muzaiten bug, every
 open-source desktop scrobbler (Rhythmbox, Quod Libet, …) ships an app key the
 same way. What muzaiten does and does not do:
 
@@ -109,12 +109,12 @@ same way. What muzaiten does and does not do:
 
 Practical guidance:
 
-1. Only put real keys in artifacts **you** build and control — the release
+1. Only put real keys in artifacts **you** build and control, the release
    tarball and `muzaiten-bin`. `muzaiten-git` (and any from-source build) ships
    with empty defaults on purpose.
 2. The Last.fm **API key** is sent on every request and is effectively public
    anyway. The **shared secret** is the sensitive half; rotate it from your
-   Last.fm API account if you ever see abuse — the embedded value being leaked
+   Last.fm API account if you ever see abuse, the embedded value being leaked
    only lets someone forge requests *as your application*, not access user
    accounts.
 3. If you would rather not embed anything, ship with empty defaults; users paste
@@ -140,7 +140,7 @@ group-write bits from the build directory.
 
 This produces, under `dist/`:
 
-- `muzaiten-<version>-<arch>.tar.zst` — a prefixed tree containing `muzaiten`,
+- `muzaiten-<version>-<arch>.tar.zst`, a prefixed tree containing `muzaiten`,
   `muzaiten-runtime`, `muzaiten-umber`, and the lightweight
   `muzaiten-import` helper, plus the desktop entry, icon, metainfo, and
   licenses/source notices; and
@@ -187,8 +187,8 @@ claim corpus compatibility or legal clearance.
 `tools/version.py` supplies the same PEP 440 version to CMake, native archives
 and the VCS package. Clean tagged releases use an unpadded UTC date such as
 `2026.9.11`, with `.1`, `.2`, etc. for additional releases on that date. The tag, binary version and release archive version match exactly. `muzaiten
---version`, `muzaiten features --version`, `muzaiten-runtime --version`, and
-`muzaiten-umber --version` all print that compiled-in version. Published
+--version`, `muzaiten features --version`, `muzaiten runtime --version`, and
+`muzaiten gui --version` all print that compiled-in version. Published
 historical tags and download URLs retain their original spelling.
 
 Untagged builds use the commit's UTC date and `a0.devN+g<sha>`. After a same-day
@@ -347,7 +347,7 @@ between those two runs and verify both `head_sha` values match. After production
 publication, PyPI retains the published files independently of all future
 repository work.
 
-It is normal for later native commits—and even later native releases—to move
+It is normal for later native commits, including later native releases, to move
 past the provider's published source snapshot. Installed users continue to get
 the latest published provider until a genuinely new provider version is
 released. This independent cadence is safe while the native orchestrator and
@@ -359,105 +359,12 @@ release.
 GitHub supports dispatch through the web UI, `gh workflow run`, or its REST API,
 so an agent can automate version edits, local gates, pushes, TestPyPI dispatch,
 run monitoring, isolated installation, metadata checks, and attestation
-verification. A future single-run promotion workflow could build once, publish
-to TestPyPI, pause for environment approval, and send the same stored artifacts
-to PyPI; that would remove the temporary `master` freeze between two dispatches.
-Keep the production `pypi` step behind explicit approval either way. Automation
-changes how the action is invoked, not the permanence or authority of
-publication.
-
-#### Preferred deterministic automation contract
-
-The two-dispatch release runbook above is the current runnable procedure. Keep
-using it until the `pypi` GitHub environment has a required reviewer and the
-workflow implements the state machine below. Branch restriction and disabled
-administrator bypass are valuable, but they do not create a pause by
-themselves; changing to automatic promotion before adding a reviewer would make
-publication less safe.
-
-The preferred future workflow is a single run whose complete release identity
-is the pair `(provider_version, source_sha)`. It should accept those two values
-as required inputs, plus a production-intent input that defaults to false, and
-enforce all of the following in CI rather than relying on an operator or agent
-to remember them:
-
-1. Assert `github.sha == source_sha`; require a clean full-length hexadecimal
-   SHA rather than a branch name or abbreviated revision.
-2. Assert `provider_version` matches `pyproject.toml`, runtime `__version__`, and
-   the root package entry in `uv.lock` exactly.
-3. Build once. Produce wheel, sdist, and a JSON manifest containing version,
-   source SHA, filenames, byte sizes, and SHA-256 digests. Expose the digests as
-   build-job outputs as well as storing the manifest with the distributions, so
-   a downloaded artifact cannot validate itself.
-4. Publish that artifact to TestPyPI from the minimal `testpypi` OIDC job.
-   TestPyPI retry may use skip-existing semantics, but only the following
-   verification job decides whether reuse is safe.
-5. Poll TestPyPI's version JSON to a fixed deadline. An absent version is an
-   indexing delay and may be retried. Once present, any unexpected filename,
-   size, or digest is a permanent mismatch and fails immediately. Download the
-   exact advertised wheel, verify its digest, install it with dependencies from
-   real PyPI—not TestPyPI—and run the isolated-cache provider status smoke.
-6. If production intent is false, stop successfully after TestPyPI verification.
-   If true, wait at the `pypi` environment for its required reviewer. The
-   environment approval in GitHub's UI is the irreversible-action boundary;
-   CLI dispatch confirmation is only defense in depth.
-7. After approval, download the same run artifact. Before requesting an OIDC
-   token upload, compare its files against the independent build-job digest
-   outputs. Then publish through the minimal `pypi` job.
-8. Poll real PyPI with the same absent-versus-mismatch rules, repeat the isolated
-   install/status smoke, and verify wheel and sdist attestations against
-   `https://github.com/11xx/muzaiten`.
-
-Use one global concurrency group for provider releases so candidates cannot
-interleave. Retain artifacts for seven days and require approval within six;
-after that, cancel and create a new provider version instead of approving a run
-whose artifact may expire. A transient verification failure may retry only when
-the already-published TestPyPI files match the manifest exactly. Never enable
-skip-existing behavior for production PyPI.
-
-For both a human and an agent, the preferred operator surface is deliberately
-small:
-
-```sh
-gh auth status
-gh workflow run publish-features-clap.yml \
-  --repo 11xx/muzaiten --ref master \
-  -f provider_version="$version" \
-  -f source_sha="$sha" \
-  -f publish_pypi=false
-gh run watch --repo 11xx/muzaiten --compact --exit-status <run-id>
-gh run view --repo 11xx/muzaiten <run-id> \
-  --json headSha,status,conclusion,url
-```
-
-Those inputs describe the target contract, not the current workflow CLI. Do not
-use them until the single-run workflow lands. At that point, an agent should run
-deterministic commands and consume the workflow's compact JSON summary; it
-should not scrape prose logs, reinterpret release policy, browse for package
-state that the index JSON APIs expose, or regenerate the checklist from model
-memory. Set `publish_pypi=true` only when intentionally starting a
-production-capable run. Production intent may be supplied through the CLI, but
-final approval must remain in the protected GitHub environment.
-
-Recovery is version-based, never mutation-based. If TestPyPI contains files
-whose hashes differ from the manifest, or a production upload partially
-succeeds, stop and diagnose before choosing the next same-day version
-iteration. Do not delete, overwrite, or reuse published filenames. These rules
-make the workflow deterministic enough for unattended verification while
-keeping the one irreversible decision visibly human.
-
-See GitHub's [manual workflow documentation](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)
-and PyPI's [Trusted Publishing security model](https://docs.pypi.org/trusted-publishers/security-model/).
-The core AUR packages list `muzaiten-features-clap` as an optional dependency.
-Its canonical recipe lives in `packaging/aur/muzaiten-features-clap/` and tracks
-the published PyPI sdist. The PyPI tool installed with uv remains supported.
-The deterministic distro gate and package validation requirements are recorded
-in `packaging/features-clap/README.md`.
+verification. The workflow accepts the `index` input with `testpypi` or `pypi`.
 
 ### Dry-running the prebuilt-dist packaging (dev)
 
 Before uploading an artifact and bumping the published `muzaiten-bin` PKGBUILD,
-you can rehearse the whole prebuilt-dist flow against the freshly built tarball —
+you can rehearse the whole prebuilt-dist flow against the freshly built tarball,
 no upload, no checksum bookkeeping:
 
 ```sh
@@ -482,7 +389,7 @@ the actual package locally:
 ( cd dist/aur-dev/muzaiten-dev && makepkg -f )   # then namcap / pacman -Qlp the result
 ```
 
-`dist/` is gitignored, so none of this is published — it only proves the
+`dist/` is gitignored, so none of this is published, it only proves the
 prebuilt-dist `package()` produces a correct `/usr` tree before you commit to the
 real release. The dev package mirrors the standard `/usr` tarball, so leave
 `PREFIX` at its default when generating it (the script warns otherwise).
@@ -491,8 +398,12 @@ real release. The dev package mirrors the standard `/usr` tarball, so leave
 
 The release tarball and `muzaiten-bin` link dynamically against system
 libraries. The Umber desktop uses SDL3 and the vendored rendering stack.
-The CLI and headless runtime retain Qt 6 dependencies. GStreamer loads
-plugins at runtime. Qt Widgets is confined to isolated historical tests.
+The launcher, runtime and desktop are Qt-free. GStreamer loads plugins
+at runtime. Check the [build library list](../distribution.md) against
+the packaged binaries in a clean chroot. Verify FFmpeg, libcurl, utf8proc
+and systemd even where a recipe relies on transitive dependencies. The
+VCS and local development recipes declare qt6-base. The binary recipe
+describes its pinned release, independently of the current build.
 The installed launcher has a single desktop target, `muzaiten-umber`.
 
 ## Publishing to the AUR

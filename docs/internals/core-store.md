@@ -1,10 +1,26 @@
 # Core store
 
-`muzaiten_domain` is the non-GUI C++26 library for the isolated Core store.
-Its entry point is `domain/CoreStore.h`. The app and command-line tools
-continue to use the legacy generation. A Core catalogue is independent of
-the development conformance adapter's database. A fresh paired installation
-is created through the [domain coordinator](domain-coordinator.md).
+`muzaiten_domain` provides the C++26 catalogue interface in
+[`CoreStore.h`](../../src/domain/CoreStore.h). The [domain coordinator](domain-coordinator.md)
+creates a paired installation. The conformance adapter has its own database.
+
+## Store selection
+
+Runtime and CLI choose once per process. With ordinary XDG paths and no
+explicit request, `<data>/generations/selected.cbor` selects a verified
+Core and History pair. An invalid selection fails startup. An absent
+selector means legacy storage, subject to the interrupted adoption check.
+With a combined root, the implicit choice is legacy even with a selector.
+Set `MUZAITEN_STORE_GENERATION` to `selected` or a valid generation ID to
+open a pair there. An explicit `legacy` request also checks for interruption.
+
+Legacy startup uses library, playlists and history databases under data,
+and state and extension databases under state. A selected pair stores its
+queue and playlists in Core. After adoption, runtime data and state live
+under `<data>/generations/<adoption-anchor>/bridge-runtime/{data,state}`.
+The anchor can differ from the active generation. Ordinary config, cache,
+desktop socket and the optional feature store keep their profile paths.
+See [StoreGeneration.cpp](../../src/app/StoreGeneration.cpp).
 
 Selected desktop generations use Core, History and Features for radio inputs.
 The local radio annotation command commits boolean flags and pins in one
@@ -25,7 +41,7 @@ again before seeding the file.
 
 Use `CoreStore::open` to pin a read-only Core snapshot. The generation
 coordinator opens the write owner. The file marker is `MZCO` and the
-current schema version is 15. Opening checks the physical SQLite header
+current schema version is 34. Opening checks the physical SQLite header
 before normal SQLite journal handling. The effective
 version, table definitions and installation identity are verified in one
 SQLite snapshot. A checkpointed header can still show schema 1 while a
@@ -35,8 +51,9 @@ compatible with the schema check.
 The owner upgrades older schemas in one transaction. It installs the
 applicable assertion tables, identifier indexes, command receipts, pair
 tables, observation mappings, accepted-source projection and private file
-placements and playlist documents. The upgrade preserves installation identity, trust bases, record bytes, claims, track
-ownership, frontiers and receipts. A read snapshot keeps its schema until close.
+placements and playlist documents. Upgrades can normalize headers, rewrite
+artwork evidence and retire incompatible similar-cover links. A read
+snapshot keeps its schema until close.
 Schema 1 supports catalogue holdings and installation reads. Schema 2 also
 supports original-key heads and canonical groups. Queries that require a
 newer schema return `MigrationRequired`.
@@ -58,7 +75,7 @@ They carry no verification of which principal produced a record.
 Pass a typed batch of canonical CBOR record bodies with their actual kind
 and source coordinates. The limit is 8,192 top-level records, 32 MiB of
 input and 1 MiB per record, including a joined body. Each record is checked
-against the pinned MDM 1 / MZT 1 draft 4 shapes and semantic rules. The
+against the pinned MDM 1 / MZT 1 draft 6 shapes and semantic rules. The
 Muzaiten value profile is the default. The caller selects the catalogue
 passage and its source provenance.
 
@@ -264,8 +281,9 @@ stays pending. The available policies are:
 | `org.muzaiten.recording-mbid-bucket/1` | The complete current bucket qualifies one independently supported recording component with compatible stored durations and no standing objection. |
 | `org.muzaiten.local-move/1` | The selected old root was completely enumerated, the prior locator is gone, and one current candidate has a checked content match with compatible descriptions. |
 | `org.muzaiten.restored-binding/1` | A private bundle carries the exact source assertions from a selected local generation. The selected destination root contains one verified byte-identical file at the affirmed locator. |
+| `org.muzaiten.local-content-match/1` | Local content evidence qualifies a recording match under the [binding policy](../../src/domain/binding/BindingWriter.cpp). |
 
-The isolated runtime reads `core.binding.<policy>/1` in library settings.
+The runtime reads `core.binding.<policy>/1` in library settings.
 Use the short policy name from the table, without the `org.muzaiten.`
 prefix. Each defaults to `true`. Use `false` to suspend new decisions
 from one policy. Set `core.binding.changeLimit` to bound the number of
@@ -365,6 +383,9 @@ queries and remain subject to the same bounds.
 
 ## Core tables
 
+The following table covers selected families. [CoreSchema.h](../../src/domain/CoreSchema.h)
+defines the complete schema, including playlists, queues, portable records,
+artwork, summaries, bindings, locators, retirements and rating intents.
 | Table | Columns and indexes |
 | --- | --- |
 | `core_meta` | Singleton key, `local_generation`, `listener_id`, `writer_origin`, nonnegative `frontier`. |
@@ -387,7 +408,7 @@ queries and remain subject to the same bounds.
 | `identifier_link`, `identifier_observation` | Reverse lookup by normalized link key or exact stated/resolution value. The original key and immutable evidence remain in their owner tables. |
 | `alias`, `alias_inert` | Membership by relation and member. Indexes identify the final canonical group and pre-dissolution component. Inert keys are indexed by pre-dissolution component. |
 | `ops_command` | Primary key `client_id`, command kind, act identity, accepted result and frontier. |
-| `ops_observation_identity` | Binary primary key across extension, local account, service, item, opaque key, subject kind and record kind, with a unique held TypeID. |
+| `ops_observation_identity` | Binary key on scope, extension, account, service, item, opaque_key and record_kind. Scope controls whether extension and account are empty. Different coordinates can share a public_id. |
 | `ops_file_root` | Local root ID, unique binary-collated absolute path and scan epoch. |
 | `ops_file_placement` | Primary key `(root, relative_path)`, reserved file identity, version, size, modification time, presence and pending state. Present pending rows have a partial path index. |
 
@@ -405,9 +426,9 @@ and leaves whole-document closure, cross-store
 coordination, activation, History, export, restoration,
 provider access and legacy conversion to their own entry points.
 
-## Isolated Library Explorer
+## Library directory reads
 
-The desktop opens its explicitly selected Core generation after the paired
+The desktop opens the selected Core generation after the paired
 runtime is ready. Source configuration supplies the scope. The reader uses
 one Core snapshot per directory request, and the window discards results
 superseded by another request or by closing the view. Directory and capture
@@ -688,7 +709,7 @@ for local recovery.
 ## Playlist documents
 
 The selected Core generation stores playlist headers, occurrence bodies and
-order revisions as canonical music-data draft-4 CBOR in `playlist`,
+order revisions as canonical music-data draft-6 CBOR in `playlist`,
 `occurrence` and `playlist_history`. Each occurrence has its own portable
 TypeID. Current occurrences have consecutive ordinals starting at zero.
 Removed occurrences retain their IDs and bodies as former occurrences with
@@ -713,7 +734,7 @@ occurrence stores a null recording and retains its display and notes.
 ## Queue documents
 
 An explicitly selected Core generation stores the current queue, named saves,
-and the automatic and radio rings as draft-4 documents with `kind=queue`.
+and the automatic and radio rings as draft-6 documents with `kind=queue`.
 They use the same occurrence and order-history tables as playlists. Queue
 documents have separate IDs and are absent from playlist results. Each
 saved copy has its own occurrence IDs. Editing the current queue preserves
@@ -737,11 +758,10 @@ live file witness, and can use an eligible local alternative within a pinned
 release. An unavailable occurrence keeps its display and binding. Playback
 skips it until a source is available.
 
-The isolated desktop reads and writes Core queue documents. Adding tracks to
-a playlist-sourced queue also appends to that Core playlist unless the
-operation is temporary. Detaching keeps the current rows and clears the
-playlist link. Default profiles use the legacy queue settings and playlist
-database.
+With Core selected, the desktop reads and writes queue documents. Playlist
+edits are staged by default. Live Mirror can also write the linked playlist.
+Detaching keeps the current rows and clears the link. Legacy selection uses
+queue settings and the playlist database.
 
 ## MPD catalogue
 
@@ -752,3 +772,22 @@ listing. Browse and search read only published batches and resolve relative
 URIs against the directory captured for that source. Later imports reclaim
 unpublished and superseded batches in bounded transactions. MPD metadata
 carries no scanner placement, portable recording binding or file authority.
+
+### Generated queue provenance
+
+Each generated Queue occurrence retains its own generation source (`via`, such
+as `autoplay`, `radio`, or an owned reverse-DNS token) and canonical `run_*`
+identifier across restarts, scoped strictly to live generated occurrences.
+Persisted provenance is validated on load against Music Data Draft 6 `entry/1`
+rules: malformed or dead entries are discarded without affecting valid sibling
+occurrences, manual rows and non-generated detours are never labeled as
+generated, and older single-run settings payloads remain readable on upgrade.
+
+Persisting the current queue or saving a named queue in a Core generation
+records `entry/1` evidence with `act: "generated"` (and any validated `via` and
+`run`) for generated queue occurrences while leaving manual rows unlabeled.
+Saving queue rows into a Core playlist mints fresh playlist occurrence IDs and
+records `entry/1` evidence with `act: "listener"`, carrying each generated
+row's individual `via` and `run` and omitting both for manual rows. Generated
+recommendations stay excluded from queue-to-playlist diffs unless explicitly
+included.

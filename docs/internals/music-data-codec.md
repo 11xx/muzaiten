@@ -1,7 +1,7 @@
 # Internal music-data codec
 
 The C++26 target `muzaiten_musicdata` uses libzstd for framing and GLib
-for SHA-256. Its contract is [MDM 1 and the draft 4 carriers](../../cmake/music-data.pin).
+for SHA-256. Its contract is [MDM 1 and the draft 6 carriers](../../cmake/music-data.pin).
 The CTest suite verifies the [pinned synthetic inputs](../../tests/musicdata/fixtures.md)
 and exercises TypeIDs, canonical records, diagnostic twins and frame streams.
 
@@ -66,7 +66,7 @@ vary while the canonical record sequence stays byte-identical.
 
 `checkDocumentStructure` takes an input stream at the carrier label and
 returns its carrier after reaching EOF. It accepts MZT 1, MHM 1 and Music
-Library Bundle 1 at draft 4. It checks the closed CDDL record shapes,
+Library Bundle 1 at draft 6. It checks the closed CDDL record shapes,
 TypeID spelling and typed prefixes, extension-map namespaces, required
 capabilities, kind order and bundle section order. Each bundle section starts
 its own order for occurrence and history records. The trailer must give the
@@ -97,7 +97,7 @@ This check establishes structural integrity.
 
 ## Strict reader
 
-`readDocument` validates the pinned MDM 1 draft 4 semantics while traversing
+`readDocument` validates the pinned MDM 1 draft 6 semantics while traversing
 the same original records. It resolves typed references and checks portable
 identity uniqueness, kind order and semantic sorts, occurrences and selected
 playlist history, evidence and assertion semantics, and sharing admission.
@@ -415,7 +415,7 @@ to a fresh Core and History generation.
 
 ## Private Muzaiten recovery extensions
 
-A selected-library checkpoint can carry these private draft-4 MLB extension
+A selected-library checkpoint can carry these private draft-6 MLB extension
 kinds alongside the standard records. An ordinary import treats them as
 inert. A recovery consumer reads them from a verified chain in segment order.
 
@@ -441,7 +441,7 @@ inert. A recovery consumer reads them from a verified chain in segment order.
   with no record ID. Its `value` contains `aliases`, an array of
   `[alias, canonical]` pairs, and `ignored`, an array of radio exclusions.
   Entries use the same whitespace and case folding as genre curation.
-  Each array is sorted by its key in UTF-16 code unit order. Keys are unique,
+  Each array is sorted by its key in lexicographic UTF-8 byte order. Keys are unique,
   each array holds at most 1,024 entries, and each term uses at most 256 UTF-8
   bytes. Each segment carries at most one complete payload. The last payload
   supplies the effective settings. Empty arrays explicitly clear the settings.

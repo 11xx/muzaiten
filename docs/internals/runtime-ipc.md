@@ -4,11 +4,15 @@
 
 On handshake, `hello` and `runtime-info` advertise `protocol_version: 2` and `v2_capabilities`:
 
-`library`, `search`, `artwork`, `playlists`, `files`, `history`, `history-local-scrobbles`, `scrobble`, `scrobble-threshold`, `ratings`, `extensions-catalogue`, `radio`, `timebase`.
+`library`, `search`, `artwork`, `artwork-sync`, `playlists`, `files`, `history`,
+`history-local-scrobbles`, `scrobble`, `scrobble-threshold`, `ratings`,
+`extensions-catalogue`, `extensions-signin`, `extensions-vault`,
+`extensions-settings`, `radio`, `timebase`, `playback-spectrum`, `audio-profile`,
+`curation`, `analysis`, `semantic-search`, `recovery`, `debug-telemetry`.
 
-Clients subscribe to push deltas across 11 domains via `subscribe`:
-
-`queue`, `playback`, `milestones`, `prompts`, `library`, `search`, `artwork`, `playlists`, `scrobble`, `extensions`, `radio`.
+The default subscription covers `queue`, `playback`, `milestones`, `prompts`
+and `telemetry`. Other domains available through `subscribe` include
+`library`, `search`, `artwork`, `playlists`, `scrobble`, `extensions` and `radio`.
 
 ### Protocol highlights
 
@@ -124,7 +128,7 @@ a `listing_key` that covers every row and its order, apart from the radio
 marks `is_radio_pick` and `is_generated`.
 
 - Send `basis` with the `listing_key` of an earlier page to read further pages
-  from the same snapshot. When the runtime no longer holds it, the reply comes
+  from the same snapshot. When the runtime lacks it, the reply comes
   from a fresh read with the current `listing_key`. Restart if the key differs.
 - Offset 0 without `basis` always reads the directory. Add `if_key` with a
   known `listing_key` to receive only `mode`, `directory`, `listing_key` and

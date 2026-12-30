@@ -2,7 +2,7 @@
 
 The non-GUI `muzaiten_domain` library provides `DomainCoordinator` for an
 explicit, private [Core](core-store.md) and [History](history-store.md) pair.
-The public app and CLI select the legacy generation.
+Runtime and CLI follow the [profile selection](core-store.md#store-selection).
 
 ## Ownership and reads
 
@@ -14,7 +14,7 @@ connection. Other generation IDs have independent leases. A state
 directory override does not change the lease identity.
 
 Call `close` and wait for its completion on the frontend event loop before
-tearing down Qt in a standalone process. Error exits have the same lifetime
+stopping the loop in a standalone process. Error exits have the same lifetime
 requirement as successful commands.
 
 Construct the coordinator on the frontend thread and wait for its
@@ -45,7 +45,7 @@ leaves the prior frontier and creates no receipt.
   canonical record bytes using a length-framed SHA-256 fingerprint.
   The extension host can prepare such a batch for an explicitly selected
   live result using caller-supplied assignments. See
-  [Preparing a selected observation](extension-protocol.md#preparing-a-selected-observation).
+  [Admitting a selected observation](extension-protocol.md#admitting-a-selected-observation).
   Trust changes compare the origin and decision.
 - A generic rating or preference uses the installation writer origin and trusted
   heads. Each original key in the acting groups that has a trusted head
@@ -187,10 +187,10 @@ assertion keys. `ops_pair_progress` binds the History writer origin and
 tracks the contiguous settled sequence, number of quarantines and first
 diagnostic. Fact frontiers can stay equal across different operations.
 
-Core schema 6 adds the binary-keyed `ops_observation_identity` table. Its
-primary key comprises the approved extension, retained local account,
-service, item token, opaque key, subject kind and record kind. The table
-resolves each coordinate to one held TypeID. It stays private to the
+Core schema 6 introduces `ops_observation_identity`. Schema 30 keys it by
+scope, extension, account, service, item, opaque key and record kind.
+Schema 34 tracks retired listing owners. Each coordinate resolves to a
+held TypeID. The mapping stays private to the
 generation. Documents use the registered account listing and
 `private-metadata/1` evidence records. The mapping and acceptance receipt
 are outside the document model. A schema 5 upgrade keeps the pair ledger,
@@ -408,8 +408,8 @@ counts fold the selected lineages' raw-witness and singleton aggregate
 rows once, with component adjustments and Core canonical identities at
 the same cut. Explicit trust and named-policy views visit assertion or
 qualification seeds across History, then evaluate the components in
-scope on the pinned snapshots. The application uses its legacy
-listening paths.
+scope on the pinned snapshots. Selected playback records listens in
+paired History. Legacy playback uses its own history path.
 
 The on-demand `tests/domain/measure_counts.py` exercise takes the paired,
 coordinator and Core test callers and a private evidence directory on disk.
@@ -519,7 +519,7 @@ quarantined paired work refuses publication. Its frontier describes the
 holdings present at the cut. Subsequent writer acknowledgements can advance
 the live stores beyond that point.
 
-The private draft-4 MLB carries Core and History records, including source
+The private draft-6 MLB carries Core and History records, including source
 observations and their causal claims, active sections and explicit retirement
 markers. A section preserves occurrence IDs, duplicate recordings, display
 and cue fields, current order, former places and revision controls. The
@@ -612,7 +612,7 @@ proposals retain their source independently of import receipts. History
 schema 8 retains validated legacy occurrence witnesses alongside immutable
 listen bodies. The native listen lookup resolves a concrete standard field
 first, then uses its validated sidecar. A withheld field and its private
-recovery witness can coexist. Draft-4 checkpoints preserve both forms.
+recovery witness can coexist. Draft-6 checkpoints preserve both forms.
 
 Core schema 20 holds genre aliases and ignored radio genres for the selected
 generation. A fresh restore adopts the last complete genre settings payload

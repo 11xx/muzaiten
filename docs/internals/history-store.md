@@ -1,9 +1,10 @@
 # History store
 
 `domain/HistoryStore.h` is the History entry point in the non-GUI
-`muzaiten_domain` library. Ordinary desktop and CLI startup selects the
-legacy generation. An explicit isolated desktop generation uses its paired
-Core and History stores.
+`muzaiten_domain` library. The [profile selection](core-store.md#store-selection)
+chooses paired History for an ordinary selected installation or an explicitly
+selected isolated pair. Paired History uses schema 9. Legacy History has
+a separate version sequence, also at 9.
 
 ## Installation and snapshots
 
@@ -46,7 +47,7 @@ two-store read barrier.
 Scoped admission takes History-owned record bodies from an admitted MHM or MLB
 passage. The ingress caller checks the whole document's closure and
 disclosure policy. History checks each record's canonical CBOR, pinned
-draft 4 shape and record semantics. The transaction limit is 8,192
+draft 6 shape and record semantics. The transaction limit is 8,192
 records, 32 MiB of input and 1 MiB per record. Batch failure or cancellation
 preserves the prior frontier and holdings.
 
@@ -61,7 +62,7 @@ and extension material awaiting document-level routing return
 The stored canonical bodies keep distinct IDs, exact time precision,
 original time text, and the distinction between withholding, omission
 and concrete values including false. Compatible disclosures join under
-the draft 4 immutable-record rules. References into Core retain public
+the draft 6 immutable-record rules. References into Core retain public
 IDs, and a scoped passage can carry a witness whose record is outside
 the passage. Locally held lineages must agree with their listens'
 witness kinds. Causal parents and citations can remain external.
@@ -152,7 +153,7 @@ by the legacy importer require a provider source to recover. Legacy radio
 affinity groups matching timestamp, artist and title per library path as one
 signal.
 
-The Listening History panel shows completed native listens and delivery counts.
+The History panel shows completed native listens and delivery counts.
 The panel can queue a selected listen for a destination, retry pending
 deliveries or clear pending rows. Forget listening behavior records a cutoff for
 recommendation history, with optional inclusion of imports. Completed listens

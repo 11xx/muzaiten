@@ -1,7 +1,9 @@
 # Synthetic legacy bridge binding
 
-`tests/bridge/check_bridge.py` (driven by `test_legacy_bridge_caller`) converts
-a generated legacy profile into one private MDM draft-4 root Music Library
+`tests/bridge/check_bridge.py` launches `legacy_bridge.py` with
+`test_legacy_bridge_caller` as the native helper, then invokes the caller
+to reopen the pair. The converter turns
+a generated legacy profile into one private MDM draft-6 root Music Library
 Bundle and opens a new isolated Core and History generation from that file;
 release publication gates exercise the live CLI migration and cutover flow via
 `test_legacy_source` and `test_legacy_migration_e2e`. The bridge target is part
@@ -9,6 +11,9 @@ of the test build. Its input contract covers synthetic stores and its output has
 no public compatibility lifetime.
 
 ## Capture and identity
+
+These versions describe the synthetic input. [Production preparation](#production-preparation)
+accepts Library 19 or 20, Playlists 4 or 5, History 8 or 9 and State 1.
 
 | Owner | Admitted schema | Specimen binding |
 | --- | --- | --- |
@@ -201,16 +206,16 @@ An occupied target is refused.
 Playlist and queue sections retain membership, occurrence order, source
 playlist, and the matching cursor or structure fallback in the verified
 carrier beside the restored stores. Extraction exercises the actual carrier.
-M3 owns projecting these sections into active playlist and queue stores.
+Production conversion checks the restored playlists, current queue and saved queues.
 The Core writer accepts the rating revisions and recording-scoped evidence.
 Evidence owned by an annotation revision, including exact event residue and
 rating context, remains in the carrier with its original subject.
 Playback evidence retains actual source fields where mapped. Duration,
 completion and shuffle for the synthetic playback row survive as original
 evidence, with completion represented by its round-trip decimal string in
-residue. Imported listens, aggregate histories, radio telemetry, legacy
-catalogue mirrors, unrelated settings, credentials and costly analysis are
-outside the specimen. Bundle coverage is partial.
+residue. Separate cases cover imported listens and aggregate counts.
+Radio telemetry, catalogue mirrors, unrelated settings, credentials and
+analysis fall outside this specimen.
 
 The presence of `scrobbler_session_routes` is determined from the library
 schema objects independently of revision 19. The private preview keys owed
