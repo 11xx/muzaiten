@@ -23,6 +23,7 @@ typedef struct mzt_tray {
     ush_tray *item;
     bool owns_runtime;
     bool showing;
+    double volume, volume_until_ms; /* Where the last scroll asked the volume to go. */
     bool status_set;
     bool status_active;
     bool tooltip_set;
@@ -35,6 +36,8 @@ mzt_tray mzt_tray_create(SDL_Window *window, bool enabled, bool owns_runtime);
 void mzt_tray_update(mzt_tray *tray, bool showing, bool always_visible, bool playing,
                      const char *artist, const char *title);
 void mzt_tray_set_owner(mzt_tray *tray, bool owns_runtime);
+/* The volume that DELTA percent asks for. Quick steps add up before the player has answered. */
+double mzt_tray_volume(mzt_tray *tray, double reported, int delta, double now_ms);
 mzt_tray_action mzt_tray_poll(mzt_tray *tray, int *volume_delta);
 
 #endif
