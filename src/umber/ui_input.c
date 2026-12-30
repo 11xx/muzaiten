@@ -1480,6 +1480,8 @@ static bool local_file_identity(const char *path, char *identity, size_t cap) {
     return true;
 }
 
+/* The bus itself says at once whether a file manager is running. The file
+ * manager can take its time, so its reply is not awaited. */
 static bool show_in_file_manager(const char *path) {
 #if MUZAITEN_HAVE_SDBUS
     static const char hex[] = "0123456789ABCDEF";
@@ -1498,15 +1500,21 @@ static bool show_in_file_manager(const char *path) {
     uri[n] = '\0';
     sd_bus *bus = NULL;
     sd_bus_message *msg = NULL;
+    sd_bus_message *owner = NULL;
     const char *service = "org.freedesktop.FileManager1";
     bool ok = sd_bus_open_user(&bus) >= 0 &&
+        sd_bus_set_method_call_timeout(bus, 350000) >= 0 &&
+        sd_bus_call_method(bus, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                           "GetNameOwner", NULL, &owner, "s", service) >= 0 &&
         sd_bus_message_new_method_call(bus, &msg, service, "/org/freedesktop/FileManager1",
                                        service, "ShowItems") >= 0 &&
         sd_bus_message_set_auto_start(msg, 0) >= 0 &&
+        sd_bus_message_set_expect_reply(msg, 0) >= 0 &&
         sd_bus_message_append(msg, "ass", 1, uri, "") >= 0 &&
-        sd_bus_call(bus, msg, 350000, NULL, NULL) >= 0;
+        sd_bus_send(bus, msg, NULL) >= 0;
+    sd_bus_message_unref(owner);
     sd_bus_message_unref(msg);
-    sd_bus_unref(bus);
+    sd_bus_flush_close_unref(bus);
     return ok;
 #else
     (void)path;
