@@ -698,6 +698,10 @@ void TasteProfileTest::genreLabels()
     source.genres.emplace("swing", 0.4);
     NT_VERIFY(TasteProfiles::withAliases(source, aliases).genres
               == (std::map<std::string, double>{{"jazz", 0.6}, {"swing", 0.4}}));
+    // 0.33 + 0.56 + 0.11 is slightly more than 1 in floating point.
+    source.genres = {{"bebop", 0.33}, {"hard bop", 0.56}, {"jazz", 0.11}};
+    NT_VERIFY(source.genres.at("bebop") + source.genres.at("hard bop") + source.genres.at("jazz") > 1.0);
+    NT_VERIFY2(TasteProfiles::encode(TasteProfiles::withAliases(source, aliases), &bytes, &error), error);
     source.genres = {{"noise", 1.0}};
     const TasteProfile featureOnly = TasteProfiles::withAliases(source, aliases);
     NT_VERIFY(featureOnly.genres.empty());
