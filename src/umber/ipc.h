@@ -2,6 +2,7 @@
 #define MUZAITEN_IPC_H
 
 #include "mzt_paths.h"
+#include "mzt_text.h"
 #include "json.h"
 
 #include <limits.h>
@@ -63,28 +64,40 @@ typedef struct mzt_track_navigation {
     int nav_artist_count;
 } mzt_track_navigation;
 
+/* A packed mzt_track_navigation. mzt_track_get_navigation() reads it. */
+typedef struct mzt_track_links mzt_track_links;
+
+enum {
+    /* Menus and dialogs hold a path in this many bytes, so an edit refuses longer ones. */
+    MZT_TRACK_ACTION_PATH_CAP = 512,
+    MZT_OCCURRENCE_ID_CAP = 128,
+};
+
+/* One song in a list. The text is never NULL and belongs to the pool of the
+ * connection or, in a row that the caller fills, to the caller. Rows from
+ * mzt_track_init() may be copied freely. */
 typedef struct mzt_track {
     int index;
     int track_number;
     int disc_number;
-    char title[256];
-    char artist[192];
-    char album[192];
-    char album_artist[192];
-    char date[32];
-    char codec[32];
-    char path[512];
-    char parent_dir[512];
-    char occurrence_id[128];
-    char artwork_key[96];
-    char ext_id[96];
-    char ext_connection_id[128];
-    char ext_artwork_ref[256];
-    char ext_artwork_sha256[96];
-    char recording_id[128];
-    char release_id[128];
-    char listing_id[128];
-    char preference[16];
+    const char *title;
+    const char *artist;
+    const char *album;
+    const char *album_artist;
+    const char *date;
+    const char *codec;
+    const char *path;
+    const char *parent_dir;
+    const char *occurrence_id;
+    const char *artwork_key;
+    const char *ext_id;
+    const char *ext_connection_id;
+    const char *ext_artwork_ref;
+    const char *ext_artwork_sha256;
+    const char *recording_id;
+    const char *release_id;
+    const char *listing_id;
+    const char *preference;
     double duration_sec;
     int sample_rate_hz;
     int bitrate_kbps;
@@ -96,12 +109,18 @@ typedef struct mzt_track {
     bool is_generated;
     bool missing;
     int play_next_ordinal;
-    char route_issue_kind[32];
-    char route_issue_message[192];
+    const char *route_issue_kind;
+    const char *route_issue_message;
     bool never_radio;
     bool no_learn;
-    mzt_track_navigation navigation;
+    bool local_library;
+    const mzt_track_links *links; /* NULL when the row leads nowhere */
 } mzt_track;
+
+/* An empty row: no rating, every text "". */
+void mzt_track_init(mzt_track *track);
+void mzt_track_set_navigation(mzt_track *track, mzt_text_pool *text, const mzt_track_navigation *nav);
+void mzt_track_get_navigation(const mzt_track *track, mzt_track_navigation *out);
 
 typedef struct mzt_radio_reason {
     char occurrence_id[128];
@@ -1337,6 +1356,8 @@ typedef struct mzt_ipc_state {
     char diff_summary[256];
     bool diff_loaded;
     bool diff_loading;
+
+    mzt_text_pool *text; /* text and links of every row below */
 
     /* Virtualized / sliced queue window */
     mzt_track *queue_items;

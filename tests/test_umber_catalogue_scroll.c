@@ -458,28 +458,27 @@ int main(void) {
 
         mzt_ui_set_view(ui, MZT_VIEW_QUEUE);
         mzt_track qitems[3];
-        memset(qitems, 0, sizeof(qitems));
+        for (size_t i = 0; i < 3; ++i) mzt_track_init(&qitems[i]);
         qitems[0].index = 0;
-        snprintf(qitems[0].occurrence_id, sizeof(qitems[0].occurrence_id), "occ-0");
-        snprintf(qitems[0].title, sizeof(qitems[0].title), "Short");
-        snprintf(qitems[0].artist, sizeof(qitems[0].artist), "Art");
-        snprintf(qitems[0].album, sizeof(qitems[0].album), "Alb");
-        snprintf(qitems[0].path, sizeof(qitems[0].path), "muzaiten-ext:fixture/opaque-id");
+        qitems[0].occurrence_id = mzt_text(state->text, "occ-0");
+        qitems[0].title = mzt_text(state->text, "Short");
+        qitems[0].artist = mzt_text(state->text, "Art");
+        qitems[0].album = mzt_text(state->text, "Alb");
+        qitems[0].path = mzt_text(state->text, "muzaiten-ext:fixture/opaque-id");
         qitems[1].index = 1;
-        snprintf(qitems[1].occurrence_id, sizeof(qitems[1].occurrence_id), "occ-1");
-        snprintf(qitems[1].title, sizeof(qitems[1].title), "Gone");
-        snprintf(qitems[1].artist, sizeof(qitems[1].artist), "Art");
-        snprintf(qitems[1].album, sizeof(qitems[1].album), "Alb");
-        snprintf(qitems[1].path, sizeof(qitems[1].path), "/music/gone.flac");
+        qitems[1].occurrence_id = mzt_text(state->text, "occ-1");
+        qitems[1].title = mzt_text(state->text, "Gone");
+        qitems[1].artist = mzt_text(state->text, "Art");
+        qitems[1].album = mzt_text(state->text, "Alb");
+        qitems[1].path = mzt_text(state->text, "/music/gone.flac");
         qitems[1].missing = true;
         qitems[2].index = 2;
-        snprintf(qitems[2].occurrence_id, sizeof(qitems[2].occurrence_id), "occ-2");
-        snprintf(qitems[2].title, sizeof(qitems[2].title),
-                 "An Extraordinarily Long Track Title That Will Definitely Overflow The Queue Title Column "
+        qitems[2].occurrence_id = mzt_text(state->text, "occ-2");
+        qitems[2].title = mzt_text(state->text, "An Extraordinarily Long Track Title That Will Definitely Overflow The Queue Title Column "
                  "Even On A Wide Desktop Viewport With Very Generous Column Proportions");
-        snprintf(qitems[2].artist, sizeof(qitems[2].artist), "Art");
-        snprintf(qitems[2].album, sizeof(qitems[2].album), "Alb");
-        snprintf(qitems[2].path, sizeof(qitems[2].path), "/music/long.flac");
+        qitems[2].artist = mzt_text(state->text, "Art");
+        qitems[2].album = mzt_text(state->text, "Alb");
+        qitems[2].path = mzt_text(state->text, "/music/long.flac");
 
         mzt_ipc_state syn = *state;
         syn.queue_items = qitems;
@@ -938,6 +937,7 @@ int main(void) {
         reply("{\"ok\":true,\"route_id\":\"R\",\"serial\":103,\"item\":{\"kind\":\"artist\",\"title\":\"Bob\"},\"items\":[]}");
 
         /* Umber mzt_track parses entity_links.artists array into nav_artists[] */
+        mzt_track_navigation row_links;
         CHECK(mzt_ipc_fetch_queue(client, 0, 50, false));
         sent("\"command\":\"queue\"");
         reply("{\"ok\":true,\"tracks\":["
@@ -952,11 +952,12 @@ int main(void) {
               "\"type\":\"catalogue-detail\",\"destination\":\"home\",\"service\":\"svc\",\"item\":\"artist\",\"key\":\"art-bob\",\"kind\":\"artist\",\"name\":\"Bob\"}"
               "]}}]}");
         CHECK(state->queue_count == 1U);
-        CHECK(state->queue_items[0].navigation.nav_artist_count == 2);
-        CHECK(!strcmp(state->queue_items[0].navigation.nav_artists[0].name, "Alice"));
-        CHECK(!strcmp(state->queue_items[0].navigation.nav_artists[0].key, "art-alice"));
-        CHECK(!strcmp(state->queue_items[0].navigation.nav_artists[1].name, "Bob"));
-        CHECK(!strcmp(state->queue_items[0].navigation.nav_artists[1].key, "art-bob"));
+        mzt_track_get_navigation(&state->queue_items[0], &row_links);
+        CHECK(row_links.nav_artist_count == 2);
+        CHECK(!strcmp(row_links.nav_artists[0].name, "Alice"));
+        CHECK(!strcmp(row_links.nav_artists[0].key, "art-alice"));
+        CHECK(!strcmp(row_links.nav_artists[1].name, "Bob"));
+        CHECK(!strcmp(row_links.nav_artists[1].key, "art-bob"));
 
         /* Legacy single entity_links.artist falls back into nav_artists[0] */
         CHECK(mzt_ipc_fetch_queue(client, 0, 50, false));
@@ -968,9 +969,10 @@ int main(void) {
               "\"type\":\"catalogue-detail\",\"destination\":\"home\",\"service\":\"svc\",\"item\":\"artist\",\"key\":\"art-solo\",\"kind\":\"artist\"}"
               "}}]}");
         CHECK(state->queue_count == 1U);
-        CHECK(state->queue_items[0].navigation.nav_artist_count == 1);
-        CHECK(!strcmp(state->queue_items[0].navigation.nav_artists[0].name, "Solo Act"));
-        CHECK(!strcmp(state->queue_items[0].navigation.nav_artists[0].key, "art-solo"));
+        mzt_track_get_navigation(&state->queue_items[0], &row_links);
+        CHECK(row_links.nav_artist_count == 1);
+        CHECK(!strcmp(row_links.nav_artists[0].name, "Solo Act"));
+        CHECK(!strcmp(row_links.nav_artists[0].key, "art-solo"));
     }
 
     /* Wave 2 (Pins #6, #9, #23 Part 2): Account avatars, Account > submenu, and multi-artist Go to artist submenus */

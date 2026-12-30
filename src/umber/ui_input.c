@@ -1471,7 +1471,7 @@ static void navigate_to_album(mzt_ui *ui, const char *artist, const char *album)
 /* A full row buffer can be a truncated prefix of another file name. */
 static bool local_file_identity(const char *path, char *identity, size_t cap) {
     struct stat sb;
-    if (path == NULL || path[0] != '/' || strlen(path) >= sizeof(((mzt_track *)0)->path) - 1U ||
+    if (path == NULL || path[0] != '/' || strlen(path) >= MZT_TRACK_ACTION_PATH_CAP - 1U ||
         strstr(path, "//") || strstr(path, "/../") || strstr(path, "/./") ||
         lstat(path, &sb) != 0 || !S_ISREG(sb.st_mode)) return false;
     if (identity != NULL)
@@ -1483,7 +1483,7 @@ static bool local_file_identity(const char *path, char *identity, size_t cap) {
 static bool show_in_file_manager(const char *path) {
 #if MUZAITEN_HAVE_SDBUS
     static const char hex[] = "0123456789ABCDEF";
-    char uri[sizeof("file://") + 3U * sizeof(((mzt_track *)0)->path)] = "file://";
+    char uri[sizeof("file://") + 3U * MZT_TRACK_ACTION_PATH_CAP] = "file://";
     size_t n = strlen(uri);
     for (const unsigned char *p = (const unsigned char *)path; *p; ++p) {
         if ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
@@ -1787,7 +1787,7 @@ typedef struct mzt_queue_move {
     int first, cursor;
     struct {
         int row;
-        char id[sizeof(((mzt_track *)0)->occurrence_id)];
+        char id[MZT_OCCURRENCE_ID_CAP];
     } items[];
 } mzt_queue_move;
 
@@ -1812,8 +1812,8 @@ typedef struct mzt_queue_action {
     char **ids;
     char **paths;
     int destination;
-    char anchor_id[sizeof(((mzt_track *)0)->occurrence_id)];
-    char expected_occ[sizeof(((mzt_track *)0)->occurrence_id)];
+    char anchor_id[MZT_OCCURRENCE_ID_CAP];
+    char expected_occ[MZT_OCCURRENCE_ID_CAP];
     bool need_anchor;
     int move_first;
     int move_cursor;
@@ -1824,7 +1824,7 @@ typedef struct mzt_queue_action {
 
 struct mzt_queue_row_key {
     int row;
-    char id[sizeof(((mzt_track *)0)->occurrence_id)];
+    char id[MZT_OCCURRENCE_ID_CAP];
 };
 
 static int queue_key_cmp_id(const void *a, const void *b) {
@@ -3135,7 +3135,9 @@ void mzt_sync_track_source(mzt_ui *ui, const mzt_ipc_state *st) {
         st->lib_track_count == (size_t)st->lib_track_total) {
         for (size_t i = 0; i < st->lib_track_count; ++i) {
             const mzt_track *track = &st->lib_tracks[i];
-            if (!same_source(&track->navigation.source, &ui->locate_source)) continue;
+            mzt_track_navigation nav;
+            mzt_track_get_navigation(track, &nav);
+            if (!same_source(&nav.source, &ui->locate_source)) continue;
             if (track->missing || found >= 0) {
                 source_unavailable(ui);
                 return;
@@ -3227,7 +3229,9 @@ static void locate_highlight(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st) 
         source_unavailable(ui);
         return;
     }
-    locate_source(ui, ipc, st, &track->navigation, track->occurrence_id,
+    mzt_track_navigation nav;
+    mzt_track_get_navigation(track, &nav);
+    locate_source(ui, ipc, st, &nav, track->occurrence_id,
                   track->ext_id, track->ext_connection_id, queue);
 }
 
@@ -4879,7 +4883,7 @@ static void resolve_track_meta_for_ctx(const mzt_ui *ui, const mzt_ipc_state *st
         }
     }
     if (tr != NULL) {
-        if (out_nav != NULL) *out_nav = tr->navigation;
+        if (out_nav != NULL) mzt_track_get_navigation(tr, out_nav);
         if (out_artist != NULL) cat_copy(out_artist, artist_cap, tr->artist);
         if (out_album != NULL) cat_copy(out_album, album_cap, tr->album);
         return;
@@ -5146,9 +5150,7 @@ static void open_history_ctx_menu(mzt_ui *ui, float mx, float my, int row, const
     cat_copy(ui->ctx_menu.target_title, sizeof(ui->ctx_menu.target_title), title);
     cat_copy(ui->ctx_menu.target_artist, sizeof(ui->ctx_menu.target_artist), artist);
     cat_copy(ui->ctx_menu.target_album, sizeof(ui->ctx_menu.target_album), album);
-    if (tr != NULL) {
-        ui->ctx_menu.target_navigation = tr->navigation;
-    }
+    if (tr != NULL) mzt_track_get_navigation(tr, &ui->ctx_menu.target_navigation);
 
     bool has_path = path[0] != '\0';
     int sel_n = live ? (int)ush_selection_count(ui->history_view.selection) : 1;
@@ -5183,16 +5185,17 @@ static void open_history_ctx_menu(mzt_ui *ui, float mx, float my, int row, const
 
     /* 4. Navigation */
     {
-        bool has_artist = (tr != NULL && (tr->navigation.artist.key[0] != '\0' || tr->navigation.nav_artist_count > 0)) ||
+        const mzt_track_navigation *nav = tr != NULL ? &ui->ctx_menu.target_navigation : NULL;
+        bool has_artist = (nav != NULL && (nav->artist.key[0] != '\0' || nav->nav_artist_count > 0)) ||
                           artist[0] != '\0';
-        bool has_album = (tr != NULL && tr->navigation.album.key[0] != '\0') || album[0] != '\0';
+        bool has_album = (nav != NULL && nav->album.key[0] != '\0') || album[0] != '\0';
         char file_id[128] = "";
         bool has_local = has_path && !ext_id[0] && !conn_id[0] &&
                          local_file_identity(path, file_id, sizeof(file_id));
         if (has_artist || has_album || has_local || has_path) {
             mzt_ctx_menu_add_sep(ui);
             if (has_artist) {
-                (void)add_track_nav_go_to_artist_menu(ui, tr ? &tr->navigation : NULL,
+                (void)add_track_nav_go_to_artist_menu(ui, nav,
                                                       artist[0] != '\0', CTX_TRACK_GO_TO_ARTIST);
             }
             if (has_album) {
@@ -5290,8 +5293,10 @@ static bool queue_retry_failed_radio(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_sta
         }
     }
     const mzt_extension_session *sess = NULL;
-    if (seed != NULL && seed->navigation.radio.extension_id[0] != '\0') {
-        sess = &seed->navigation.radio;
+    mzt_track_navigation seed_nav;
+    mzt_track_get_navigation(seed, &seed_nav);
+    if (seed_nav.radio.extension_id[0] != '\0') {
+        sess = &seed_nav.radio;
     } else if (strcmp(st->current_occurrence_id, seed_occ) == 0 &&
                st->current_navigation.radio.extension_id[0] != '\0') {
         sess = &st->current_navigation.radio;
@@ -5339,10 +5344,8 @@ static void open_queue_ctx_menu(mzt_ui *ui, float mx, float my, const mzt_visibl
         const mzt_track *track = st != NULL ? mzt_ipc_queue_item_at(st, rm->global_index) : NULL;
         bool track_ok = track != NULL && rm->occurrence_id[0] != '\0' &&
                         strcmp(track->occurrence_id, rm->occurrence_id) == 0;
-        const mzt_track_navigation *nav = track_ok ? &track->navigation : NULL;
-        if (track_ok) {
-            ui->ctx_menu.target_navigation = *nav;
-        }
+        const mzt_track_navigation *nav = track_ok ? &ui->ctx_menu.target_navigation : NULL;
+        if (track_ok) mzt_track_get_navigation(track, &ui->ctx_menu.target_navigation);
 
         /* 1. Primary playback & queue */
         mzt_ctx_menu_add_item(ui, "Play", "Enter", CTX_Q_PLAY, 0, NULL);
@@ -6639,10 +6642,12 @@ static bool exec_ctx_item(mzt_ui *ui, const mzt_ctx_item *item_ptr, mzt_ipc *ipc
     case CTX_Q_LOCATE_SOURCE: {
         const mzt_track *track = st ? mzt_ipc_queue_item_at(st, t_row) : NULL;
         const mzt_track_navigation *held = &ui->ctx_menu.target_navigation;
+        mzt_track_navigation nav;
+        mzt_track_get_navigation(track, &nav);
         if (!track || track->index != t_row || track->missing || st->queue_slice_revision != st->queue_revision ||
             strcmp(t_occ, track->occurrence_id) || strcmp(t_conn, track->ext_connection_id) ||
-            strcmp(t_path, track->path) || !same_source(&held->source, &track->navigation.source) ||
-            !same_entity(&held->album, &track->navigation.album)) source_unavailable(ui);
+            strcmp(t_path, track->path) || !same_source(&held->source, &nav.source) ||
+            !same_entity(&held->album, &nav.album)) source_unavailable(ui);
         else locate_source(ui, ipc, st, held, t_occ, track->ext_id, t_conn, true);
         return true;
     }
@@ -6664,7 +6669,7 @@ static bool exec_ctx_item(mzt_ui *ui, const mzt_ctx_item *item_ptr, mzt_ipc *ipc
             (void)mzt_ipc_open_track_entity(ipc, t_occ, album, &link);
         } else if (nav->local_library) {
             const mzt_track *track = st != NULL ? mzt_ipc_queue_item_at(st, t_row) : NULL;
-            if (track != NULL && track->navigation.local_library && strcmp(track->occurrence_id, t_occ) == 0) {
+            if (track != NULL && track->local_library && strcmp(track->occurrence_id, t_occ) == 0) {
                 if (album) navigate_to_album(ui, track->artist, track->album);
                 else navigate_to_artist(ui, track->artist);
             }

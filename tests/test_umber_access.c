@@ -63,8 +63,8 @@ static void build(int height) { build_sized(1280, height); }
 
 static void queue(void) {
     mzt_ui_set_view(ui, MZT_VIEW_QUEUE);
-    strcpy(state->queue_items[1].title, state->queue_items[0].title);
-    strcpy(state->queue_items[1].path, state->queue_items[0].path);
+    state->queue_items[1].title = state->queue_items[0].title;
+    state->queue_items[1].path = state->queue_items[0].path;
     build(480);
     assert(get("frame/tab[queue]")->flags & USH_ACCESS_SELECTED);
     assert(get("queue/list")->actions & USH_ACCESS_SCROLL);
@@ -78,10 +78,10 @@ static void queue(void) {
     assert(tree->revision == rev);
     char old_occurrence[128];
     strcpy(old_occurrence, state->queue_items[1].occurrence_id);
-    strcpy(state->queue_items[1].occurrence_id, state->queue_items[0].occurrence_id);
+    state->queue_items[1].occurrence_id = state->queue_items[0].occurrence_id;
     build(480);
     assert(row(0) && row(1) && strstr(row(1)->id, "#2"));
-    strcpy(state->queue_items[1].occurrence_id, old_occurrence);
+    state->queue_items[1].occurrence_id = mzt_text(state->text, old_occurrence);
     mzt_ui_bench_set_scroll(ui, 100, 0, 0, 0, 0, 0);
     build(480);
     assert(tree->revision != rev && !find(first) && mzt_access_table_row(ui, retained) == 7);
@@ -930,15 +930,16 @@ static void submenus_and_context_menus(mzt_ipc *ipc) {
 
         mzt_history_row hrow;
         memset(&hrow, 0, sizeof(hrow));
+        mzt_track_init(&hrow.track);
         hrow.id = 1;
         snprintf(hrow.listen_id, sizeof(hrow.listen_id), "listen-1");
         hrow.time_known = true;
         hrow.listened_at_secs = 1765210000;
         hrow.locally_recorded = true;
-        snprintf(hrow.track.title, sizeof(hrow.track.title), "History Track");
-        snprintf(hrow.track.artist, sizeof(hrow.track.artist), "History Artist");
-        snprintf(hrow.track.album, sizeof(hrow.track.album), "History Album");
-        snprintf(hrow.track.path, sizeof(hrow.track.path), "%s", probe_path);
+        hrow.track.title = mzt_textf(state->text, "History Track");
+        hrow.track.artist = mzt_textf(state->text, "History Artist");
+        hrow.track.album = mzt_textf(state->text, "History Album");
+        hrow.track.path = mzt_textf(state->text, "%s", probe_path);
 
         state->conn = MZT_CONN_CONNECTED;
         state->history_loaded = true;

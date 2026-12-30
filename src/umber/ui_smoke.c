@@ -181,6 +181,24 @@ static void sb_append_fmt(snap_buf *sb, const char *fmt, ...) {
     }
 }
 
+/* Row text for the fixtures. It lives as long as the process. */
+static const char *smoke_textf(const char *format, ...) {
+    static mzt_text_pool *pool;
+    if (pool == NULL) pool = mzt_text_pool_create();
+    char text[PATH_MAX];
+    va_list args;
+    va_start(args, format);
+    (void)vsnprintf(text, sizeof text, format, args);
+    va_end(args);
+    return mzt_text(pool, text);
+}
+
+static mzt_track *smoke_tracks(size_t count) {
+    mzt_track *tracks = calloc(count, sizeof(*tracks));
+    for (size_t i = 0U; tracks != NULL && i < count; ++i) mzt_track_init(&tracks[i]);
+    return tracks;
+}
+
 static void sb_append_json_str(snap_buf *sb, const char *s, size_t len) {
     sb_append_raw(sb, "\"");
     if (s != NULL) {
@@ -4435,8 +4453,9 @@ static bool smoke_file_commands(const mzt_paths *paths) {
     const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
     if (!st->queue_count) goto done;
     mzt_track *tr = &st->queue_items[0];
-    *tr = (mzt_track){.index = 0, .occurrence_id = "local-test"};
-    cat_copy(tr->path, sizeof(tr->path), file);
+    mzt_track_init(tr);
+    tr->occurrence_id = "local-test";
+    tr->path = smoke_textf("%s", file);
 
     step = "unbound file commands and panel search";
     mzt_keybinds_init_defaults(&ui->kb);
@@ -4476,10 +4495,10 @@ static bool smoke_file_commands(const mzt_paths *paths) {
     mzt_sel_set_single(ui, 0);
     if (mzt_kb_match(&ui->kb, MZT_KB_SCOPE_QUEUE, SDLK_F, SDL_KMOD_NONE, 1.0).consumed) goto done;
     mzt_kb_set_action_override(&ui->kb, MZT_KB_SCOPE_QUEUE, "find_file", &seq, 1);
-    cat_copy(tr->ext_id, sizeof(tr->ext_id), "service");
+    tr->ext_id = smoke_textf("%s", "service");
     send_key_ev(ui, ipc, SDLK_F, SDL_KMOD_NONE);
     if (ui->view != MZT_VIEW_QUEUE) goto done;
-    tr->ext_id[0] = '\0';
+    tr->ext_id = "";
     send_key_ev(ui, ipc, SDLK_F, SDL_KMOD_NONE);
     if (ui->view != MZT_VIEW_FILES || ui->selected_row != 0 || ui->files_entry_count != 1 ||
         strcmp(ui->files_entries[0].full_path, file)) goto done;
@@ -4713,11 +4732,18 @@ static bool smoke_drawer_track_identity(mzt_renderer *rnd, int width, int height
     if (!smoke_peer_send_and_poll(pair[1], ipc, "{\"ok\":true,\"protocol_version\":2}")) goto done;
 
     mzt_lib_album album = {.title = "Kind of Blue", .album_artist = "Artist", .track_count = 2};
-    mzt_track tracks[] = {
-        {.title = "Same title", .artist = "Artist", .album = "Kind of Blue", .path = "/music/active.flac"},
-        {.title = "Same title", .artist = "Artist", .album = "Kind of Blue", .path = "/music/other.flac"},
-    };
-    mzt_track unrelated = {.index = 0, .occurrence_id = "wrong-row", .path = "/music/unrelated.flac"};
+    mzt_track tracks[2];
+    for (size_t i = 0U; i < 2U; ++i) {
+        mzt_track_init(&tracks[i]);
+        tracks[i].title = "Same title";
+        tracks[i].artist = "Artist";
+        tracks[i].album = "Kind of Blue";
+        tracks[i].path = i == 0U ? "/music/active.flac" : "/music/other.flac";
+    }
+    mzt_track unrelated;
+    mzt_track_init(&unrelated);
+    unrelated.occurrence_id = "wrong-row";
+    unrelated.path = "/music/unrelated.flac";
     snapshot->conn = MZT_CONN_CONNECTED;
     snapshot->protocol_version = 2;
     snapshot->is_playing = true;
@@ -12887,10 +12913,10 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
 
     /* 16. Verify tall viewport (>48 rows/facets, zero cutoff), Search/Queue isolation, and unrated stars */
     mzt_ipc_state *syn = (mzt_ipc_state *)calloc(1U, sizeof(mzt_ipc_state));
-    mzt_track *syn_q = (mzt_track *)calloc(100U, sizeof(mzt_track));
+    mzt_track *syn_q = smoke_tracks(100U);
     mzt_lib_artist *syn_ar = (mzt_lib_artist *)calloc(100U, sizeof(mzt_lib_artist));
     mzt_lib_album *syn_al = (mzt_lib_album *)calloc(80U, sizeof(mzt_lib_album));
-    mzt_track *syn_lt = (mzt_track *)calloc(100U, sizeof(mzt_track));
+    mzt_track *syn_lt = smoke_tracks(100U);
     if (syn == NULL || syn_q == NULL || syn_ar == NULL || syn_al == NULL || syn_lt == NULL) {
         free(syn); free(syn_q); free(syn_ar); free(syn_al); free(syn_lt);
         return false;
@@ -12920,10 +12946,10 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
     for (int i = 0; i < 100; ++i) {
         mzt_track *qi = &syn_q[i];
         qi->index = i;
-        snprintf(qi->path, sizeof(qi->path), "/music/smoke_unrated_%03d.flac", i);
-        snprintf(qi->title, sizeof(qi->title), "Smoke Track %03d", i);
-        snprintf(qi->artist, sizeof(qi->artist), "Smoke Artist %03d", i);
-        snprintf(qi->album, sizeof(qi->album), "Smoke Album %03d", i % 80);
+        qi->path = smoke_textf("/music/smoke_unrated_%03d.flac", i);
+        qi->title = smoke_textf("Smoke Track %03d", i);
+        qi->artist = smoke_textf("Smoke Artist %03d", i);
+        qi->album = smoke_textf("Smoke Album %03d", i % 80);
         qi->duration_sec = 215.0;
         qi->effective_rating = -1;
 
@@ -12935,10 +12961,10 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
 
         mzt_track *lt = &syn_lt[i];
         lt->index = i;
-        snprintf(lt->path, sizeof(lt->path), "/music/smoke_unrated_%03d.flac", i);
-        snprintf(lt->title, sizeof(lt->title), "Smoke Track %03d", i);
-        snprintf(lt->artist, sizeof(lt->artist), "Smoke Artist %03d", i);
-        snprintf(lt->album, sizeof(lt->album), "Smoke Album %03d", i % 80);
+        lt->path = smoke_textf("/music/smoke_unrated_%03d.flac", i);
+        lt->title = smoke_textf("Smoke Track %03d", i);
+        lt->artist = smoke_textf("Smoke Artist %03d", i);
+        lt->album = smoke_textf("Smoke Album %03d", i % 80);
         lt->duration_sec = 215.0;
         lt->effective_rating = -1;
     }
@@ -13010,7 +13036,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         mzt_ipc_state *syn_big = (mzt_ipc_state *)calloc(1U, sizeof(mzt_ipc_state));
         mzt_lib_artist *big_ar = (mzt_lib_artist *)calloc((size_t)BIG_FACETS, sizeof(mzt_lib_artist));
         mzt_lib_album *big_al = (mzt_lib_album *)calloc((size_t)BIG_ALBUMS, sizeof(mzt_lib_album));
-        mzt_track *big_tr = (mzt_track *)calloc((size_t)BIG_TRACKS, sizeof(mzt_track));
+        mzt_track *big_tr = smoke_tracks((size_t)BIG_TRACKS);
         if (syn_big == NULL || big_ar == NULL || big_al == NULL || big_tr == NULL) {
             free(big_tr); free(big_al); free(big_ar); free(syn_big);
             return false;
@@ -13049,10 +13075,10 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         }
         for (int i = 0; i < BIG_TRACKS; ++i) {
             big_tr[i].index = i;
-            snprintf(big_tr[i].path, sizeof(big_tr[i].path), "/music/big/t_%04d.flac", i);
-            snprintf(big_tr[i].title, sizeof(big_tr[i].title), "Big Track %04d", i);
-            snprintf(big_tr[i].artist, sizeof(big_tr[i].artist), "Big Artist %04d", i % BIG_FACETS);
-            snprintf(big_tr[i].album, sizeof(big_tr[i].album), "Big Album %04d", i % BIG_ALBUMS);
+            big_tr[i].path = smoke_textf("/music/big/t_%04d.flac", i);
+            big_tr[i].title = smoke_textf("Big Track %04d", i);
+            big_tr[i].artist = smoke_textf("Big Artist %04d", i % BIG_FACETS);
+            big_tr[i].album = smoke_textf("Big Album %04d", i % BIG_ALBUMS);
             big_tr[i].duration_sec = 180.0;
             big_tr[i].effective_rating = -1;
         }
@@ -13117,7 +13143,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         mzt_ipc_state *syn_dup = (mzt_ipc_state *)calloc(1U, sizeof(mzt_ipc_state));
         mzt_lib_artist *dup_ar = (mzt_lib_artist *)calloc(1U, sizeof(mzt_lib_artist));
         mzt_lib_album *dup_al = (mzt_lib_album *)calloc(2U, sizeof(mzt_lib_album));
-        mzt_track *dup_tr = (mzt_track *)calloc(2U, sizeof(mzt_track));
+        mzt_track *dup_tr = smoke_tracks(2U);
         if (syn_dup == NULL || dup_ar == NULL || dup_al == NULL || dup_tr == NULL) {
             free(dup_tr); free(dup_al); free(dup_ar); free(syn_dup);
             return false;
@@ -13165,10 +13191,10 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
 
         for (int i = 0; i < 2; ++i) {
             dup_tr[i].index = i;
-            snprintf(dup_tr[i].path, sizeof(dup_tr[i].path), "/music/sapao_%d.flac", i);
-            snprintf(dup_tr[i].title, sizeof(dup_tr[i].title), "Sapao Track %d", i + 1);
-            snprintf(dup_tr[i].artist, sizeof(dup_tr[i].artist), "Sapao Artist");
-            snprintf(dup_tr[i].album, sizeof(dup_tr[i].album), "Sapao Original");
+            dup_tr[i].path = smoke_textf("/music/sapao_%d.flac", i);
+            dup_tr[i].title = smoke_textf("Sapao Track %d", i + 1);
+            dup_tr[i].artist = smoke_textf("Sapao Artist");
+            dup_tr[i].album = smoke_textf("Sapao Original");
             dup_tr[i].duration_sec = 200.0;
             dup_tr[i].effective_rating = -1;
         }
@@ -13348,7 +13374,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
     /* 20. Verify Queue viewport bounds, right-click Autoplay and the scrolling continuation action. */
     {
         mzt_ipc_state *syn_q2 = (mzt_ipc_state *)calloc(1U, sizeof(mzt_ipc_state));
-        mzt_track *q2_items = (mzt_track *)calloc(60U, sizeof(mzt_track));
+        mzt_track *q2_items = smoke_tracks(60U);
         if (syn_q2 == NULL || q2_items == NULL) {
             free(q2_items);
             free(syn_q2);
@@ -13366,11 +13392,11 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         syn_q2->dynamic_queue_loading = false;
         for (int qi = 0; qi < 60; ++qi) {
             q2_items[qi].index = qi;
-            snprintf(q2_items[qi].occurrence_id, sizeof(q2_items[qi].occurrence_id), "q2_occ_%03d", qi);
-            snprintf(q2_items[qi].path, sizeof(q2_items[qi].path), "/music/q2_%03d.flac", qi);
-            snprintf(q2_items[qi].title, sizeof(q2_items[qi].title), "Queue Track %03d", qi);
-            snprintf(q2_items[qi].artist, sizeof(q2_items[qi].artist), "Queue Artist");
-            snprintf(q2_items[qi].album, sizeof(q2_items[qi].album), "Queue Album");
+            q2_items[qi].occurrence_id = smoke_textf("q2_occ_%03d", qi);
+            q2_items[qi].path = smoke_textf("/music/q2_%03d.flac", qi);
+            q2_items[qi].title = smoke_textf("Queue Track %03d", qi);
+            q2_items[qi].artist = smoke_textf("Queue Artist");
+            q2_items[qi].album = smoke_textf("Queue Album");
             q2_items[qi].duration_sec = 210.0;
             q2_items[qi].effective_rating = -1;
         }
@@ -14059,11 +14085,11 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
             syn_s->search_hit_cap = 1U;
             syn_s->search_total_matches = 1;
             syn_s->search_indexed_tracks = 1000;
-            snprintf(hits[0].track.title, sizeof(hits[0].track.title),
-                     "a b a b a b a b a b a b a b a b a b a b");
-            snprintf(hits[0].track.artist, sizeof(hits[0].track.artist), "Miles Davis");
-            snprintf(hits[0].track.album, sizeof(hits[0].track.album), "Kind of Blue");
-            snprintf(hits[0].track.path, sizeof(hits[0].track.path), "/music/kind_of_blue.flac");
+            mzt_track_init(&hits[0].track);
+            hits[0].track.title = smoke_textf("a b a b a b a b a b a b a b a b a b a b");
+            hits[0].track.artist = smoke_textf("Miles Davis");
+            hits[0].track.album = smoke_textf("Kind of Blue");
+            hits[0].track.path = smoke_textf("/music/kind_of_blue.flac");
             for (uint32_t si = 0U; si < 10U; ++si) {
                 tsp[si].start = si * 4U;
                 tsp[si].end = si * 4U + 1U;
@@ -17086,7 +17112,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
 
                 /* MusicExplorer uncapped drawer: create synthetic IPC with 14 tracks on one album */
                 mzt_ipc_state *syn_me = (mzt_ipc_state *)calloc(1U, sizeof(mzt_ipc_state));
-                mzt_track *me_tr = (mzt_track *)calloc(14U, sizeof(mzt_track));
+                mzt_track *me_tr = smoke_tracks(14U);
                 mzt_lib_album *me_al = (mzt_lib_album *)calloc(1U, sizeof(mzt_lib_album));
                 bool drawer_uncapped_ok = false;
                 if (syn_me != NULL && me_tr != NULL && me_al != NULL) {
@@ -17101,10 +17127,10 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                     cat_copy(me_al[0].selection_key, sizeof(me_al[0].selection_key), "miles::uncapped");
                     me_al[0].track_count = 14;
                     for (int k = 0; k < 14; ++k) {
-                        snprintf(me_tr[k].title, sizeof(me_tr[k].title), "Track %02d", k + 1);
-                        cat_copy(me_tr[k].artist, sizeof(me_tr[k].artist), "Miles Davis");
-                        cat_copy(me_tr[k].album, sizeof(me_tr[k].album), "Uncapped Double LP");
-                        snprintf(me_tr[k].path, sizeof(me_tr[k].path), "/music/uncapped_%02d.flac", k + 1);
+                        me_tr[k].title = smoke_textf("Track %02d", k + 1);
+                        me_tr[k].artist = smoke_textf("%s", "Miles Davis");
+                        me_tr[k].album = smoke_textf("%s", "Uncapped Double LP");
+                        me_tr[k].path = smoke_textf("/music/uncapped_%02d.flac", k + 1);
                         me_tr[k].track_number = k + 1;
                         me_tr[k].duration_sec = 200.0;
                     }
@@ -17375,9 +17401,11 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                     syn_p->current_navigation.local_library = true;
 
                     /* Frame zero: the unfiltered library page and now-playing metadata are independent. */
-                    mzt_track first_track = {0};
-                    cat_copy(first_track.title, sizeof(first_track.title), "First Library Row");
-                    cat_copy(first_track.path, sizeof(first_track.path), "/music/first.flac");
+                    mzt_track first_track;
+                    mzt_track_init(&first_track);
+                    first_track.effective_rating = 0;
+                    first_track.title = smoke_textf("%s", "First Library Row");
+                    first_track.path = smoke_textf("%s", "/music/first.flac");
                     syn_p->lib_tracks = &first_track;
                     syn_p->lib_track_count = 1U;
                     syn_p->lib_tracks_loaded = true;
@@ -18106,29 +18134,32 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         rs->current_rating = -1;
         snprintf(rs->ext_active_id, sizeof(rs->ext_active_id), "ext.demo");
 
-        rs->queue_items = (mzt_track *)calloc(1U, sizeof(mzt_track));
+        rs->queue_items = smoke_tracks(1U);
         rs->queue_count = 1U; rs->queue_cap = 1U;
-        snprintf(rs->queue_items[0].path, sizeof(rs->queue_items[0].path), "%s", ext_uri);
+        rs->queue_items[0].path = smoke_textf("%s", ext_uri);
         rs->queue_items[0].effective_rating = -1;
 
-        rs->lib_tracks = (mzt_track *)calloc(1U, sizeof(mzt_track));
+        rs->lib_tracks = smoke_tracks(1U);
         rs->lib_track_count = 1U; rs->lib_track_cap = 1U;
-        snprintf(rs->lib_tracks[0].path, sizeof(rs->lib_tracks[0].path), "%s", ext_uri);
+        rs->lib_tracks[0].path = smoke_textf("%s", ext_uri);
         rs->lib_tracks[0].effective_rating = -1;
 
         rs->playlist_tracks = (mzt_playlist_track *)calloc(1U, sizeof(mzt_playlist_track));
+        mzt_track_init(&rs->playlist_tracks[0].track);
         rs->playlist_track_count = 1U; rs->playlist_track_cap = 1U;
-        snprintf(rs->playlist_tracks[0].track.path, sizeof(rs->playlist_tracks[0].track.path), "%s", ext_uri);
+        rs->playlist_tracks[0].track.path = smoke_textf("%s", ext_uri);
         rs->playlist_tracks[0].track.effective_rating = -1;
 
         rs->search_hits = (mzt_search_hit *)calloc(1U, sizeof(mzt_search_hit));
+        mzt_track_init(&rs->search_hits[0].track);
         rs->search_hit_count = 1U; rs->search_hit_cap = 1U;
-        snprintf(rs->search_hits[0].track.path, sizeof(rs->search_hits[0].track.path), "%s", ext_uri);
+        rs->search_hits[0].track.path = smoke_textf("%s", ext_uri);
         rs->search_hits[0].track.effective_rating = -1;
 
         rs->history_rows = (mzt_history_row *)calloc(1U, sizeof(mzt_history_row));
+        mzt_track_init(&rs->history_rows[0].track);
         rs->history_count = 1U; rs->history_cap = 1U;
-        snprintf(rs->history_rows[0].track.path, sizeof(rs->history_rows[0].track.path), "%s", ext_uri);
+        rs->history_rows[0].track.path = smoke_textf("%s", ext_uri);
         rs->history_rows[0].track.effective_rating = -1;
 
         rs->ext_items = (mzt_ext_item *)calloc(1U, sizeof(mzt_ext_item));
@@ -18224,17 +18255,17 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
             snprintf(rs->ext_items[0].delivering_key, sizeof(rs->ext_items[0].delivering_key), "trk-9");
             rs->ext_items[0].rating = 40;
 
-            rs->queue_items = (mzt_track *)calloc(4U, sizeof(mzt_track));
+            rs->queue_items = smoke_tracks(4U);
             rs->queue_count = 4U; rs->queue_cap = 4U;
-            snprintf(rs->queue_items[0].path, sizeof(rs->queue_items[0].path), "%s", ext_uri);
-            snprintf(rs->queue_items[0].ext_connection_id, sizeof(rs->queue_items[0].ext_connection_id), "conn-a");
+            rs->queue_items[0].path = smoke_textf("%s", ext_uri);
+            rs->queue_items[0].ext_connection_id = smoke_textf("conn-a");
             rs->queue_items[0].effective_rating = 40;
-            snprintf(rs->queue_items[1].path, sizeof(rs->queue_items[1].path), "%s", ext_uri);
-            snprintf(rs->queue_items[1].ext_connection_id, sizeof(rs->queue_items[1].ext_connection_id), "conn-b");
+            rs->queue_items[1].path = smoke_textf("%s", ext_uri);
+            rs->queue_items[1].ext_connection_id = smoke_textf("conn-b");
             rs->queue_items[1].effective_rating = -1;
-            snprintf(rs->queue_items[2].path, sizeof(rs->queue_items[2].path), "/music/a.flac");
+            rs->queue_items[2].path = smoke_textf("/music/a.flac");
             rs->queue_items[2].effective_rating = 20;
-            snprintf(rs->queue_items[3].path, sizeof(rs->queue_items[3].path), "/music/b.flac");
+            rs->queue_items[3].path = smoke_textf("/music/b.flac");
             rs->queue_items[3].effective_rating = -1;
 
             /* Overlapping clicks on conn-a (40 -> 80 -> 100): first fails (stays 100), second fails (restores 40!),
