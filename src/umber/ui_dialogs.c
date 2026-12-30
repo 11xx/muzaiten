@@ -375,6 +375,8 @@ static const char *const SCROB_STORAGE_DESCS[3] = {
     "Keep credentials in memory for this session only.",
 };
 static const char *const TASTE_EXCL_KINDS[3] = {"artist", "genre", "track"};
+/* The player finds a track by its file, because several songs can share a title. */
+static const char *const TASTE_EXCL_HINTS[3] = {"Artist name...", "Genre name...", "Full path of a music file..."};
 static const char *const PANEL_NAMES[4] = {"Artists", "Albums", "Tracks", "Queue"};
 static const struct {
     mzt_view view;
@@ -7735,7 +7737,7 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
             gishur_box kb = {bx, y, 70.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
             dlg_emit_btn(ui, elem++, &kb, TASTE_EXCL_KINDS[d->taste_excl_kind % 3], false, false, bclip, DACT_TASTE_EXCL_KIND, 0, 0, true);
             gishur_box inb = {bx + 76.0f, y, bw - 154.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-            dlg_emit_input_field(ui, elem++, &inb, 0, "Artist, genre, or track...", bclip);
+            dlg_emit_input_field(ui, elem++, &inb, 0, TASTE_EXCL_HINTS[d->taste_excl_kind % 3], bclip);
             gishur_box addb = {bx + bw - 72.0f, y, 72.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
             dlg_emit_btn_ex(ui, elem++, &addb, "Exclude", true, false,
                             p6_text_input_text(&d->inputs[0])[0] != '\0',
@@ -11296,8 +11298,8 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
     case DACT_TASTE_EXCL_ADD: {
         const char *val = p6_text_input_text(&d->inputs[0]);
         if (val[0] != '\0' && ipc != NULL) {
-            (void)mzt_ipc_taste_profile_exclude(ipc, "add", TASTE_EXCL_KINDS[d->taste_excl_kind % 3], val);
-            (void)p6_text_input_clear(&d->inputs[0]);
+            if (mzt_ipc_taste_profile_exclude(ipc, "add", TASTE_EXCL_KINDS[d->taste_excl_kind % 3], val))
+                (void)p6_text_input_clear(&d->inputs[0]);
         }
         return true;
     }
