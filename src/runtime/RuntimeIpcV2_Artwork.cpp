@@ -4430,8 +4430,8 @@ void RuntimeIpcV2::artworkSignWorkerLoop(muzaiten::native::EventLoop *ownerLoop,
                 signer = std::move(created);
             }
             auto result = signer->sign(rawBytes);
-            if (!result.ok || result.sha256Hex != job.expectedSha256Hex
-                || result.placeholder.empty() || result.palette.empty()) {
+            if (!result.refused && (!result.ok || result.sha256Hex != job.expectedSha256Hex
+                || result.placeholder.empty() || result.palette.empty())) {
                 signer->shutdown();
                 {
                     std::scoped_lock lock(m_artworkSignMutex);
@@ -4445,6 +4445,11 @@ void RuntimeIpcV2::artworkSignWorkerLoop(muzaiten::native::EventLoop *ownerLoop,
             measured = measurements.object(measurement);
         }
         const auto &signedArt = *measured;
+        if (signedArt.refused) {
+            // Settle the key. The image has no signature to wait for.
+            postReleaseKey(job.dedupKey, true);
+            continue;
+        }
 
         muzaiten::domain::AdmitArtworkObservation obs;
         obs.recording = heldRecording;
