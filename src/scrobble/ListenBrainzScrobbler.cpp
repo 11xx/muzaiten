@@ -12,6 +12,7 @@
 #include <chrono>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace {
 constexpr int maxListensPerImport = 99;
@@ -45,11 +46,55 @@ void addStringIfPresent(muzaiten::native::Json &object, std::string_view key, st
     }
 }
 
-void addArrayIfPresent(muzaiten::native::Json &object, std::string_view key, std::string_view value)
+bool isMusicBrainzId(std::string_view text) noexcept
 {
-    std::string trimmed = muzaiten::native::trimUnicode(value);
-    if (!trimmed.empty()) {
-        object[std::string(key)] = muzaiten::native::Json::array({std::move(trimmed)});
+    constexpr std::size_t length = 36;
+    if (text.size() != length) return false;
+    for (std::size_t i = 0; i < length; ++i) {
+        const char ch = text[i];
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (ch != '-') return false;
+        } else if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The MusicBrainz IDs in one tag value. Tag formats without lists join several
+// IDs with a separator. The server refuses a whole submission for one malformed
+// ID, and a listen is complete without them, so other text is left out.
+std::vector<std::string> musicBrainzIds(std::string_view value)
+{
+    constexpr std::string_view separators("/;,|+& \t\r\n\0", 11);
+    std::vector<std::string> ids;
+    while (!value.empty()) {
+        const std::size_t end = value.find_first_of(separators);
+        const std::string_view candidate = value.substr(0, end);
+        if (isMusicBrainzId(candidate) && std::ranges::find(ids, candidate) == ids.end()) {
+            ids.emplace_back(candidate);
+        }
+        if (end == std::string_view::npos) break;
+        value.remove_prefix(end + 1);
+    }
+    return ids;
+}
+
+void addMusicBrainzId(muzaiten::native::Json &object, std::string_view key, std::string_view value)
+{
+    if (auto ids = musicBrainzIds(value); !ids.empty()) {
+        object[std::string(key)] = std::move(ids.front());
+    }
+}
+
+void addMusicBrainzIds(muzaiten::native::Json &object, std::string_view key, std::string_view value)
+{
+    muzaiten::native::Json array = muzaiten::native::Json::array();
+    for (std::string &id : musicBrainzIds(value)) {
+        array.push_back(std::move(id));
+    }
+    if (!array.empty()) {
+        object[std::string(key)] = std::move(array);
     }
 }
 
@@ -831,11 +876,11 @@ muzaiten::native::Json ListenBrainzScrobbler::additionalInfoObject(const Track &
     if (std::string trimmedArtist = muzaiten::native::trimUnicode(display.artistName); !trimmedArtist.empty()) {
         additionalInfo["artist_names"] = muzaiten::native::Json::array({std::move(trimmedArtist)});
     }
-    addArrayIfPresent(additionalInfo, "artist_mbids", track.musicBrainz.artistId);
-    addStringIfPresent(additionalInfo, "release_mbid", track.musicBrainz.releaseId);
-    addStringIfPresent(additionalInfo, "recording_mbid", track.musicBrainz.recordingId);
-    addStringIfPresent(additionalInfo, "track_mbid", track.musicBrainz.trackId);
-    addArrayIfPresent(additionalInfo, "work_mbids", track.musicBrainz.workId);
+    addMusicBrainzIds(additionalInfo, "artist_mbids", track.musicBrainz.artistId);
+    addMusicBrainzId(additionalInfo, "release_mbid", track.musicBrainz.releaseId);
+    addMusicBrainzId(additionalInfo, "recording_mbid", track.musicBrainz.recordingId);
+    addMusicBrainzId(additionalInfo, "track_mbid", track.musicBrainz.trackId);
+    addMusicBrainzIds(additionalInfo, "work_mbids", track.musicBrainz.workId);
     if (track.trackNumber > 0) {
         additionalInfo["tracknumber"] = std::to_string(track.trackNumber);
     }

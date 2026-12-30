@@ -241,6 +241,7 @@ public:
         NT_CASE(bridgedEpochDriftDoesNotRepostFreshNativeListensAcrossBothScrobblers)
         NT_CASE(coherentBacklogReadNeverSendsFreshObligationUnderStaleEpoch)
         NT_CASE(listenBrainzSubmissionClientVersionUsesSchemaInteger)
+        NT_CASE(listenBrainzSubmissionHoldsOnlyWellFormedMusicBrainzIds)
     NT_END_SUITE()
 
     void aRejectedTokenDisablesOnlyItsOwnDestination();
@@ -272,6 +273,7 @@ public:
     void bridgedEpochDriftDoesNotRepostFreshNativeListensAcrossBothScrobblers();
     void coherentBacklogReadNeverSendsFreshObligationUnderStaleEpoch();
     void listenBrainzSubmissionClientVersionUsesSchemaInteger();
+    void listenBrainzSubmissionHoldsOnlyWellFormedMusicBrainzIds();
 };
 
 void ListenBrainzMultiDestinationTest::aRejectedTokenDisablesOnlyItsOwnDestination()
@@ -2732,6 +2734,61 @@ void ListenBrainzMultiDestinationTest::listenBrainzSubmissionClientVersionUsesSc
 
     server.releaseOne(200, "application/json", R"({"status":"ok"})");
     NT_TRY_COMPARE_WITH_TIMEOUT(store.pendingCount(dst), 0, 10000);
+}
+
+void ListenBrainzMultiDestinationTest::listenBrainzSubmissionHoldsOnlyWellFormedMusicBrainzIds()
+{
+    const std::string first = "11111111-aaaa-4bbb-8ccc-000000000001";
+    const std::string second = "22222222-aaaa-4bbb-8ccc-000000000002";
+
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    const StoreFile historyFile = StoreFixtureFile::at(dir.filePathString("history.sqlite"));
+    const std::string dst = ListenHistoryStore::ListenBrainz;
+    ListenHistoryStore store(historyFile.path());
+    NT_VERIFY(store.isOpen());
+
+    Track joined = makeTrack("Joined");
+    joined.musicBrainz.artistId = first + "/" + second;
+    joined.musicBrainz.workId = first + "; " + second;
+    joined.musicBrainz.recordingId = second;
+    joined.musicBrainz.releaseId = first + ", " + second;
+    Track malformed = makeTrack("Malformed");
+    malformed.musicBrainz.artistId = "not an id";
+    malformed.musicBrainz.workId = first + "0";
+    malformed.musicBrainz.recordingId = "http://musicbrainz.org/recording/" + second + "x";
+    malformed.musicBrainz.trackId = "11111111aaaa4bbb8ccc000000000001";
+    NT_VERIFY(store.recordListen(joined, 1700001901, {dst}) > 0);
+    NT_VERIFY(store.recordListen(malformed, 1700001902, {dst}) > 0);
+
+    HoldingHttpServer server;
+    NT_VERIFY(server.listen(0));
+    ListenBrainzScrobbler lb;
+    lb.configure(dst, "LB",
+                 ListenBrainzUrl::normalizeBase("http://127.0.0.1:" + std::to_string(server.serverPort())).apiRoot,
+                 true, true, "tok", historyFile);
+    NT_TRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1u, 10000);
+
+    const auto parsed = muzaiten::native::parseJsonObject(server.bodies.front());
+    NT_VERIFY(parsed.has_value());
+    const auto *payload = muzaiten::native::getArray(*parsed, "payload");
+    NT_VERIFY(payload != nullptr);
+    NT_COMPARE(payload->size(), 2u);
+    const auto infoAt = [payload](std::size_t index) {
+        return *muzaiten::native::getObject(*muzaiten::native::getObject((*payload)[index], "track_metadata"),
+                                            "additional_info");
+    };
+
+    const Json info = infoAt(0);
+    NT_COMPARE(muzaiten::native::dumpJson(info["artist_mbids"]), "[\"" + first + "\",\"" + second + "\"]");
+    NT_COMPARE(muzaiten::native::dumpJson(info["work_mbids"]), "[\"" + first + "\",\"" + second + "\"]");
+    NT_COMPARE(muzaiten::native::getString(info, "recording_mbid"), second);
+    NT_COMPARE(muzaiten::native::getString(info, "release_mbid"), first);
+
+    const Json bare = infoAt(1);
+    for (const char *key : {"artist_mbids", "work_mbids", "recording_mbid", "release_mbid", "track_mbid"}) {
+        NT_VERIFY(muzaiten::native::findField(bare, key) == nullptr);
+    }
 }
 
 NT_MAIN(ListenBrainzMultiDestinationTest)
