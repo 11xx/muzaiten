@@ -35,6 +35,7 @@ public:
         NT_CASE(upsertsTrackAndQueriesArtist)
         NT_CASE(repeatedScanSessionsReuseArtistsAndAlbums)
         NT_CASE(dedupMigrationRepointsAndRemovesOnlyTwins)
+        NT_CASE(laterTagsSetTheAlbumReleaseGroup)
         NT_CASE(dateZeroMigrationClearsLegacyDates)
         NT_CASE(sortTagsFoldIntoSearchIndex)
         NT_CASE(scannedRatingOverridesUserRating)
@@ -76,6 +77,7 @@ public:
     void upsertsTrackAndQueriesArtist();
     void repeatedScanSessionsReuseArtistsAndAlbums();
     void dedupMigrationRepointsAndRemovesOnlyTwins();
+    void laterTagsSetTheAlbumReleaseGroup();
     void dateZeroMigrationClearsLegacyDates();
     void sortTagsFoldIntoSearchIndex();
     void scannedRatingOverridesUserRating();
@@ -420,6 +422,44 @@ void SchemaTest::dedupMigrationRepointsAndRemovesOnlyTwins()
             NT_COMPARE(q->columnInt(0), 2);
         }
     }
+}
+
+void SchemaTest::laterTagsSetTheAlbumReleaseGroup()
+{
+    nt::TempDir temp;
+    NT_VERIFY(temp.isValid());
+
+    Database database(uniqueConn("schema-release-group-"));
+    NT_VERIFY2(database.open(temp.filePathString("library.sqlite")), database.lastError());
+    Track tagged = makeTrack(temp, "01.flac", -1);
+    Track untagged = makeTrack(temp, "02.flac", -1);
+    const auto scan = [&](const std::vector<Track> &tracks) {
+        database.beginScanSession();
+        for (const Track &track : tracks) {
+            NT_VERIFY2(database.upsertTrack(track), database.lastError());
+        }
+        database.endScanSession();
+    };
+    const auto releaseGroups = [&] {
+        std::vector<std::string> groups;
+        for (const RadioCandidateRow &row : database.radioCandidatesForPaths({tagged.path, untagged.path})) {
+            groups.push_back(row.releaseGroupId);
+        }
+        return groups;
+    };
+    scan({tagged, untagged});
+    NT_COMPARE(releaseGroups(), (std::vector<std::string>{"", ""}));
+
+    // The untagged file comes first, so the session has already met the album.
+    const std::string first = "33333333-3333-4333-8333-333333333333";
+    tagged.musicBrainz.releaseGroupId = first;
+    scan({untagged, tagged});
+    NT_COMPARE(releaseGroups(), (std::vector<std::string>{first, first}));
+
+    const std::string corrected = "44444444-4444-4444-8444-444444444444";
+    tagged.musicBrainz.releaseGroupId = corrected;
+    scan({tagged, untagged});
+    NT_COMPARE(releaseGroups(), (std::vector<std::string>{corrected, corrected}));
 }
 
 void SchemaTest::dateZeroMigrationClearsLegacyDates()
