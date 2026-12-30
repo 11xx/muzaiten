@@ -114,7 +114,7 @@ void ImportService::importMpd(MpdImportRequest request)
                     if (reply) reply->abort();
                 }
             };
-            auto guard = std::make_shared<CompletionGuard>(CompletionGuard{reply});
+            auto guard = std::make_shared<CompletionGuard>(reply);
             if (!alive.alive()) {
                 clearActive();
                 error = "Could not reach the selected MPD writer";

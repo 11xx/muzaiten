@@ -1036,6 +1036,12 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_mpd_core_import
+    SOURCES test_mpd_core_import.cpp
+    LIBS testlib::runtime testlib::mpd testlib::domain testlib::db testlib::core
+)
+
+muzaiten_add_native_test(
     TARGET test_history_filter_index
     SOURCES test_history_filter_index.cpp
     LIBS testlib::runtime testlib::domain testlib::musicdata testlib::scrobble testlib::db testlib::core
