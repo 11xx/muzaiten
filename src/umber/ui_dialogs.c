@@ -10122,6 +10122,15 @@ static void dlg_kb_assign(mzt_ui *ui, bool confirmed) {
     dlg_kb_cancel_capture(d);
 }
 
+/* A genre is ignored under its own name or under the name its alias points to. */
+static bool dlg_genre_unhide(mzt_ipc *ipc, const mzt_genre_entry *genre) {
+    char canonical[sizeof(genre->canonical)];
+    cat_copy(canonical, sizeof(canonical), genre->canonical);
+    return mzt_ipc_genre_curation_set(ipc, "unhide", genre->name, NULL, false) &&
+           (canonical[0] == '\0' || strcmp(canonical, genre->name) == 0 ||
+            mzt_ipc_genre_curation_set(ipc, "unhide", canonical, NULL, false));
+}
+
 static void dlg_src_excl_submit_add(mzt_ui *ui, mzt_ipc *ipc) {
     mzt_dialog_state *d = &ui->dlg;
     const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
@@ -11345,7 +11354,8 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
     case DACT_GENRE_HIDE_TOGGLE:
         if (ipc != NULL && st != NULL && h->index >= 0 && (size_t)h->index < st->genre_count) {
             const mzt_genre_entry *ge = &st->genres[h->index];
-            (void)mzt_ipc_genre_curation_set(ipc, ge->hidden ? "unhide" : "hide", ge->name, NULL, !ge->hidden);
+            if (ge->hidden) (void)dlg_genre_unhide(ipc, ge);
+            else (void)mzt_ipc_genre_curation_set(ipc, "hide", ge->name, NULL, true);
         }
         return true;
     case DACT_GENRE_ADD_TOGGLE:
@@ -11373,10 +11383,10 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
     case DACT_GENRE_REMOVE:
         if (ipc != NULL && st != NULL && h->index >= 0 && (size_t)h->index < st->genre_count) {
             const mzt_genre_entry *ge = &st->genres[h->index];
-            if (d->genre_tab == 1) {
-                (void)mzt_ipc_genre_curation_set(ipc, "unhide", ge->name, NULL, false);
-            } else {
-                (void)mzt_ipc_genre_curation_set(ipc, "hide", ge->name, NULL, true);
+            /* A removed row leaves the list, so the selection must not outlive it. */
+            if (d->genre_tab == 1 ? dlg_genre_unhide(ipc, ge)
+                                  : mzt_ipc_genre_curation_set(ipc, "unalias", ge->name, NULL, false)) {
+                d->selected_genre_idx = -1;
             }
         }
         return true;
