@@ -1331,6 +1331,38 @@ typedef struct mzt_prefetch_state {
     char queued_core_id[128];
 } mzt_prefetch_state;
 
+/* The panel shown in place of an empty library (ui_welcome.c). */
+typedef enum mzt_welcome_action {
+    MZT_WELCOME_MUSIC_DIR,
+    MZT_WELCOME_CHOOSE,
+    MZT_WELCOME_RESCAN,
+    MZT_WELCOME_SOURCES,
+    MZT_WELCOME_FILES,
+} mzt_welcome_action;
+
+typedef struct mzt_welcome_button {
+    mzt_welcome_action action;
+    const char *label; /* a literal or music_label */
+    gishur_box box;
+} mzt_welcome_button;
+
+typedef struct mzt_welcome {
+    bool visible;
+    bool music_checked;
+    bool searched;  /* a scan ended and the library is still empty */
+    bool searching; /* until the library read that follows a scan */
+    uint64_t scans;
+    uint64_t connection;
+    int focus;
+    int button_count;
+    mzt_welcome_button buttons[3];
+    gishur_box box;
+    char title[64];
+    char text[PATH_MAX + 64];
+    char music_dir[PATH_MAX];
+    char music_label[PATH_MAX + 8];
+} mzt_welcome;
+
 struct mzt_ui {
     mzt_marquees marquees;
     umber *measure_core;
@@ -1522,6 +1554,7 @@ struct mzt_ui {
     gishur_box last_as_corner_box;
     gishur_box last_album_corner_box;
     gishur_box last_track_corner_box;
+    mzt_welcome welcome;
     bool track_cols_popover_open;
     mzt_popup_rect popup_track_cols_rect;
     bool hist_dest_popover_open;
@@ -2454,6 +2487,11 @@ gishur_node_idx mzt_push_text_node(gishur_ctx *ctx, uint64_t id, gishur_node_idx
                                    gishur_axis_sizing w, gishur_axis_sizing h);
 void mzt_emit_kv_button(mzt_ui *ui, uint32_t elem, const gishur_box *b,
                         const char *label, bool primary, bool active, bool hov, uint16_t clip);
+bool mzt_welcome_wanted(const mzt_ui *ui, const mzt_ipc_state *st);
+void mzt_welcome_sync(mzt_ui *ui, mzt_ipc *ipc);
+void mzt_welcome_emit(mzt_ui *ui, const mzt_ipc_state *st, const gishur_box *area, bool allow_hover);
+bool mzt_welcome_click(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win, float x, float y);
+bool mzt_welcome_key(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win, SDL_Keycode key, SDL_Keymod mods, bool repeat);
 void mzt_emit_kv_button_ex(mzt_ui *ui, uint32_t elem, const gishur_box *b,
                            const char *label, bool primary, bool active, bool enabled, bool hov, uint16_t clip);
 void mzt_emit_adwaita_switch(mzt_ui *ui, uint32_t elem, const gishur_box *b,

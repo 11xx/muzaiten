@@ -11701,6 +11701,7 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         break;
     case REQ_LIB_SCAN_START: {
         bool started = mzt_json_bool(mzt_json_get(msg, "started"), true);
+        if (started) s->scan_starts++;
         if (mzt_json_get(msg, "running") != NULL) {
             s->scan_running = mzt_json_bool(mzt_json_get(msg, "running"), s->scan_running);
         }

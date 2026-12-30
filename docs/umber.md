@@ -1,8 +1,10 @@
 # The desktop
 
 Run `muzaiten gui`. To play a song straight away, open **Files**. To browse
-by artist and album, choose **Library > Open library directory...** and
-pick a folder. You can keep listening while muzaiten scans it.
+by artist and album, open **Library**. While the library is empty it offers
+your Music folder, if that holds something, and a folder chooser. **Library >
+Open library directory...** adds a folder at any time. You can keep listening
+while muzaiten scans it.
 
 ## Library
 

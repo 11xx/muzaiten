@@ -9049,6 +9049,8 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
         ui->live_seen_art_inval_rev = st->artwork_invalidation_rev;
     }
 
+    mzt_welcome_sync(ui, ipc);
+
     if (st->queue_autoplay_known) {
         ui->autoplay_enabled = st->queue_autoplay;
     }

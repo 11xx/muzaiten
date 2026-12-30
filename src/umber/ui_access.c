@@ -438,6 +438,17 @@ static void library(mzt_access *a, const char *p) {
         node(a, list, intersect(box(a, ID_AS_ROW_BASE + (uint64_t)i), vp), key, "row", f->label, "",
              ENABLED | SELECTED(selected) | (focus && selected && u->lib_focus_panel == MZT_LP_ARTISTS ? FOCUSED : 0), ACT);
     }
+    if (u->welcome.visible) {
+        const char *panel = node_with_desc(a, p, u->welcome.box, "library/welcome", "panel", u->welcome.title,
+                                           u->welcome.text, "", ENABLED, 0);
+        for (int i = 0; panel && i < u->welcome.button_count; ++i) {
+            const mzt_welcome_button *b = &u->welcome.buttons[i];
+            node(a, panel, b->box, format(a, "library/welcome[%d]", (int)b->action), "button", b->label, "",
+                 ENABLED | (focus && !u->player_focus && i == u->welcome.focus ? FOCUSED : 0), ACT);
+        }
+        button(a, p, u->last_as_corner_box, "library/group", "Group by");
+        return;
+    }
     vp = box(a, ID_ALBUM_GRID);
     list = node(a, p, vp, "library/albums", "list", "Albums", "", ENABLED, SCROLL);
     for (int i = 0; list && i < u->vis_album_count; ++i) {
