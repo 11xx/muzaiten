@@ -168,8 +168,10 @@ std::optional<std::string> readLineImpl(int fd, std::string &readBuf, size_t max
     const bool infinite = timeoutMs < 0;
     const auto deadline = SteadyClock::now() + std::chrono::milliseconds(std::max(0, timeoutMs));
 
+    // Bytes already searched stay searched, so a long line costs one pass.
+    size_t searched = 0;
     for (;;) {
-        if (const size_t nl = readBuf.find('\n'); nl != std::string::npos) {
+        if (const size_t nl = readBuf.find('\n', searched); nl != std::string::npos) {
             if (nl > maxBytes) {
                 lastError = SocketError::LineTooLong;
                 lastErrorString = "Socket response line exceeds maximum size";
@@ -184,6 +186,7 @@ std::optional<std::string> readLineImpl(int fd, std::string &readBuf, size_t max
             lastErrorString.clear();
             return line;
         }
+        searched = readBuf.size();
         if (readBuf.size() > maxBytes) {
             lastError = SocketError::LineTooLong;
             lastErrorString = "Socket response line exceeds maximum size";
