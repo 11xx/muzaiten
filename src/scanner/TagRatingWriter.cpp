@@ -99,7 +99,7 @@ TagRatingWriteResult TagRatingWriter::writeRating(const std::string &path, int r
     const std::string fileName = rawFsPath.filename().string();
     const std::size_t dot = fileName.rfind('.');
     const std::string extStr = (dot != std::string::npos) ? fileName.substr(dot) : std::string{};
-    std::string tmpPattern = dirPath + "/.muzaiten-tag-XXXXXX" + extStr;
+    std::string tmpPattern = dirPath + "/" + std::string(kTagRatingCopyPrefix) + "XXXXXX" + extStr;
 
     const int tmpFd = ::mkostemps(tmpPattern.data(), static_cast<int>(extStr.size()), O_CLOEXEC);
     if (tmpFd < 0) {
