@@ -7535,12 +7535,23 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
     float drawer_h = (expanded_album_idx >= 0 && drawer_track_count > 0)
         ? (12.0f + 22.0f + (float)drawer_track_count * drawer_row_h + 10.0f)
         : 0.0f;
-    float eff_grid_h = avail_grid_h - drawer_h;
-    if (eff_grid_h < tile_h) eff_grid_h = tile_h;
+    if (avail_grid_h < tile_h) avail_grid_h = tile_h;
 
     int album_total_rows = (ui->catalog.album_count + album_cols - 1) / album_cols;
     double album_row_pitch = (double)tile_h + 8.0;
-    double album_max_sc = (double)album_total_rows * album_row_pitch - (double)eff_grid_h;
+    /* Row r starts at r * pitch whether a drawer is open or not. The step that
+     * scrolls the expanded row away also scrolls its whole drawer away, so a
+     * drawer of any height can be read to its end. */
+    int drawer_row = drawer_h > 0.0f ? expanded_album_idx / album_cols : -1;
+    double drawer_row_top = (double)drawer_row * album_row_pitch;
+    double drawer_row_span = album_row_pitch + (double)drawer_h + 8.0;
+    double album_max_sc = (double)album_total_rows * album_row_pitch - (double)avail_grid_h;
+    if (drawer_row >= 0 && album_max_sc < drawer_row_top + album_row_pitch) {
+        album_max_sc += (double)drawer_h + 8.0;
+        if (album_max_sc > drawer_row_top) {
+            album_max_sc = drawer_row_top + (album_max_sc - drawer_row_top) * album_row_pitch / drawer_row_span;
+        }
+    }
     if (album_max_sc < 0.0) album_max_sc = 0.0;
     ui->last_album_max_scroll = album_max_sc;
     double album_y = ui->album_scroll_y;
@@ -7558,7 +7569,8 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
         ? (float)(album_y - (double)album_first_row * album_row_pitch) : 0.0f;
     if (album_frac_y < 0.0f) album_frac_y = 0.0f;
     if (album_frac_y >= (float)album_row_pitch) album_frac_y = 0.0f;
-    int album_rows_max = (int)ceilf((eff_grid_h + album_frac_y + 8.0f) / (tile_h + 8.0f)) + 1;
+    int album_rows_max = (int)ceilf((avail_grid_h + album_frac_y + 8.0f) / (tile_h + 8.0f)) + 1;
+    if (album_first_row == drawer_row) album_frac_y *= (float)(drawer_row_span / album_row_pitch);
     if (album_rows_max < 1) album_rows_max = 1;
     if (album_rows_max > 80) album_rows_max = 80; /* ID_ALBUM_ROW_BASE..ID_EXPLORER_DRAWER-1 */
     int album_start_idx = album_first_row * album_cols;
