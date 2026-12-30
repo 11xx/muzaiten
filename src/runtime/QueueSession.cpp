@@ -2802,14 +2802,14 @@ void QueueSession::pushQueueSnapshotToBacklog(const Json &snapshot)
     Json updatedBacklog = Json::array();
     updatedBacklog.push_back(snapshot);
     for (const Json &value : targetBacklog) {
+        if (limit > 0 && static_cast<int>(updatedBacklog.size()) >= limit) {
+            break;
+        }
         if (!value.is_object() || value.empty()
             || (!snapshotId.empty() && nj::getString(value, "id") == snapshotId)) {
             continue;
         }
         updatedBacklog.push_back(value);
-        if (limit > 0 && static_cast<int>(updatedBacklog.size()) >= limit) {
-            break;
-        }
     }
     targetBacklog = std::move(updatedBacklog);
     root.erase("previous");
