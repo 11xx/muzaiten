@@ -14438,7 +14438,9 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                     ui->lib_focus_panel = MZT_LP_TRACKS;
                     ui->lib_last_panel = 2;
                 }
-                if (ui->rating_col_slot >= 0 && col_off == ui->rating_col_slot + 1) {
+                /* Without a path the request would name the playing song. */
+                if (ui->rating_col_slot >= 0 && col_off == ui->rating_col_slot + 1 &&
+                    ui->vis_rows[slot].path[0] != '\0') {
                     gishur_box cell_b = {0};
                     float cell_x = mzt_find_box(&ui->last_gframe, hit_id, &cell_b) ? cell_b.x : hit_rect.x;
                     int half_step = (int)floorf((mx - (cell_x + 6.0f)) / 9.0f) + 1;
