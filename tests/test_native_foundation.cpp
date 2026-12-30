@@ -1218,6 +1218,70 @@ void testProcess()
 // 6. Json tests
 // ---------------------------------------------------------------------------
 
+// Reports whether pid is gone. A zombie waiting for its new parent counts too.
+bool processEnds(pid_t pid, std::chrono::milliseconds limit)
+{
+    const auto deadline = std::chrono::steady_clock::now() + limit;
+    do {
+        const auto stat = readFileText("/proc/" + std::to_string(pid) + "/stat", 4096);
+        const size_t paren = stat ? stat->rfind(')') : std::string::npos;
+        if (paren == std::string::npos || paren + 2 >= stat->size() || (*stat)[paren + 2] == 'Z') {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    } while (std::chrono::steady_clock::now() < deadline);
+    return false;
+}
+
+// Stopping a helper has to stop what the helper started, even when that ignores
+// SIGTERM and the helper itself does not.
+void testProcessStopEndsWholeGroup()
+{
+    ProcessSpec spec;
+    spec.executable = "/bin/sh";
+    spec.args = {"-c", "(trap '' TERM; exec sleep 60) >/dev/null 2>&1 & echo $!; exec sleep 60"};
+
+    const auto timedOut = runSync(spec, std::chrono::milliseconds(400));
+    CHECK(timedOut.timedOut);
+    CHECK(timedOut.termSignal == SIGTERM);
+    const pid_t first = static_cast<pid_t>(std::atoi(timedOut.stdoutData.c_str()));
+    CHECK(first > 0);
+    const bool firstEnded = processEnds(first, std::chrono::milliseconds(1000));
+    if (!firstEnded) {
+        ::kill(first, SIGKILL);
+    }
+
+    EventLoop loop;
+    std::string output;
+    int exitSignal = 0;
+    std::unique_ptr<AsyncProcess> process;
+    AsyncProcess::Callbacks callbacks;
+    callbacks.onStdout = [&](std::span<const uint8_t> data) {
+        output.append(reinterpret_cast<const char *>(data.data()), data.size());
+        // The child sets its trap right after this line. Give it the time.
+        loop.scheduleAfter(std::chrono::milliseconds(200), [&]() { process->terminate(); });
+    };
+    callbacks.onExit = [&](int, int signal) {
+        exitSignal = signal;
+        loop.quit();
+    };
+    auto started = AsyncProcess::start(loop, spec, std::move(callbacks));
+    CHECK_MSG(started.has_value(), started.error());
+    process = std::move(*started);
+    loop.run();
+    process.reset();
+    CHECK(exitSignal == SIGTERM);
+    const pid_t second = static_cast<pid_t>(std::atoi(output.c_str()));
+    CHECK(second > 0);
+    const bool secondEnded = processEnds(second, std::chrono::milliseconds(1000));
+    if (!secondEnded) {
+        ::kill(second, SIGKILL);
+    }
+
+    CHECK_MSG(firstEnded, "runSync left a process of the group running");
+    CHECK_MSG(secondEnded, "AsyncProcess left a process of the group running");
+}
+
 void testJson()
 {
     auto parsed = parseJson(R"({"name":"muzaiten","count":42,"ratio":3.5,"ok":true,"nested":{"k":"v"},"arr":[1,2,3]})");
@@ -2583,6 +2647,7 @@ int main()
         {"SqliteDb", &testSqliteDb},
         {"HttpClient", &testHttpClient},
         {"Process", &testProcess},
+        {"Process stop ends the whole group", &testProcessStopEndsWholeGroup},
         {"Json", &testJson},
         {"Utf8", &testUtf8},
         {"Crypto", &testCrypto},
