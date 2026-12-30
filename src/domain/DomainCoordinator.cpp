@@ -695,6 +695,7 @@ struct DomainCoordinator::Lanes {
         : core(ownerLoop, "mzt-core-lane")
         , history(ownerLoop, "mzt-hist-lane")
         , reader(ownerLoop, "mzt-read-lane")
+        , stage(ownerLoop, "mzt-stage-lane")
     {}
 
     ~Lanes()
@@ -702,9 +703,11 @@ struct DomainCoordinator::Lanes {
         core.stop();
         history.stop();
         reader.stop();
+        stage.stop();
         core.join();
         history.join();
         reader.join();
+        stage.join();
     }
 
     void pair(std::function<void(CoreStore *, const PairProtocol::HistoryCall &)> work,
@@ -727,6 +730,9 @@ struct DomainCoordinator::Lanes {
     NativeStoreLane<CoreLane> core;
     NativeStoreLane<HistoryLane> history;
     NativeStoreLane<ReaderLane> reader;
+    // Import files are staged apart from paired reads, which hold both writers
+    // until the reader lane has pinned its snapshots.
+    NativeStoreLane<ReaderLane> stage;
 };
 
 DomainCoordinator::DomainCoordinator(HistoryPath path, DomainOpen mode, Ready ready,
@@ -1471,7 +1477,7 @@ CoreResult<DomainRequest> DomainCoordinator::submit(muzaiten::native::AliveToken
 
     using Stage = std::unique_ptr<detail::PortableStage>;
     const auto prepared = std::make_shared<CoreResult<Stage>>();
-    lanes->reader.submit([prepared, command = std::move(command), stop](ReaderLane &) {
+    lanes->stage.submit([prepared, command = std::move(command), stop](ReaderLane &) {
         *prepared = detail::storeResult([&] { return std::make_unique<detail::PortableStage>(command, stop); });
     }, [this, life = m_alive.token(), prepared, stop, finish]
         (std::optional<CoreError> error) {
@@ -1785,11 +1791,12 @@ void DomainCoordinator::stop(CoreError reason)
         entry.cancelled->store(true);
     }
     openingError = std::move(reason);
-    stoppingLanes = 3;
+    stoppingLanes = 4;
     const auto stopped = [this, life = m_alive.token()] { if (life.alive()) laneStopped(); };
     lanes->core.stop(stopped);
     lanes->history.stop(stopped);
     lanes->reader.stop(stopped);
+    lanes->stage.stop(stopped);
     if (!destroying) {
         const auto life = m_alive.token();
         for (auto &entry : queued) {
