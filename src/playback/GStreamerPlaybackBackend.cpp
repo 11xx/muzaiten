@@ -2109,10 +2109,11 @@ void GStreamerPlaybackBackend::pauseInternal(bool release)
         m_softPaused = true;
         m_serviceProgress.invalidate();
         // READY releases the audio device but keeps the element graph intact
-        // so re-preroll on resume is fast.  State messages from the
-        // PLAYING→PAUSED→READY transitions are suppressed in handleMessage
-        // while m_softPaused is true.
-        gst_element_set_state(m_playbin, GST_STATE_READY);
+        // so re-preroll on resume is fast. playbin closes its sink on the way,
+        // while alsasink in the native DSD graph stays open until NULL. State
+        // messages from the way down are suppressed in handleMessage while
+        // m_softPaused is true.
+        gst_element_set_state(m_playbin, m_dsdActive ? GST_STATE_NULL : GST_STATE_READY);
         if (m_callbacks) m_callbacks->holdLocalPrepared.store(false, std::memory_order_release);
         m_pendingSeekMs = -1;
         clearSeekInFlight();
