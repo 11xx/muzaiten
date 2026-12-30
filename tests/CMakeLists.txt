@@ -1036,6 +1036,12 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_history_reopen_beside_reader
+    SOURCES test_history_reopen_beside_reader.cpp
+    LIBS testlib::core testlib::domain testlib::musicdata PkgConfig::GLIB
+)
+
+muzaiten_add_native_test(
     TARGET test_history_filter_index
     SOURCES test_history_filter_index.cpp
     LIBS testlib::runtime testlib::domain testlib::musicdata testlib::scrobble testlib::db testlib::core
