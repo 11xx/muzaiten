@@ -2428,11 +2428,15 @@ std::vector<Track> Database::searchTracksLike(const std::string &text, int limit
         return tracks;
     }
 
+    const std::string rootClause = hasScanRoots(m_db)
+        ? ("AND " + enabledLibraryRootPredicate("t", enabledLibraryRoots()) + " ")
+        : std::string();
     auto query = SqlUtil::prepare(
         m_db,
         trackSelectPrefix() +
             "WHERE t.missing = 0 AND (t.title LIKE ? ESCAPE '\\' OR t.artist_name LIKE ? ESCAPE '\\' "
             "OR t.album_artist_name LIKE ? ESCAPE '\\' OR t.album_title LIKE ? ESCAPE '\\' OR t.filename LIKE ? ESCAPE '\\') "
+            + rootClause +
             "ORDER BY lower(t.album_artist_name), lower(t.album_title), t.disc_number, t.track_number, lower(t.title) "
             "LIMIT ?");
     if (!query) return tracks;
