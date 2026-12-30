@@ -3734,11 +3734,38 @@ QueueSession::PreconditionStatus QueueSession::resetQueueToBasePlaylistFenced(
     return PreconditionStatus::Ok;
 }
 
+bool QueueSession::restoreClearedQueue()
+{
+    if (!m_clearedQueue) return false;
+    RadioRollbackStash cleared = std::move(*m_clearedQueue);
+    m_clearedQueue.reset();
+    if (!m_queueId.empty()) return false;
+    // Occurrence ids are unique, so one row of the emptied queue is enough to
+    // tell an undo from a new queue.
+    std::unordered_set<std::string> rows = cleared.generatedIds;
+    for (const auto &[id, link] : cleared.playlistLinks) rows.insert(id);
+    for (const Track &track : cleared.basePlaylistTracks) rows.insert(track.queueOccurrenceId);
+    const bool undone = std::ranges::any_of(m_player.queue(), [&](const Track &track) {
+        return !track.queueOccurrenceId.empty() && rows.contains(track.queueOccurrenceId);
+    });
+    if (!undone) return false;
+    cleared.queueId = newQueueIdentity();
+    cleared.playlistSyncMode = m_playlistSyncMode;
+    restoreRadioRollbackStash(cleared);
+    ++m_playlistRevision;
+    return true;
+}
+
 void QueueSession::syncQueueIdentity()
 {
     if (m_player.queue().empty() && !hasObservedLink()) {
+        if (!m_queueId.empty() && (m_queueSourceKind == "playlist" || !m_generatedIds.empty())) {
+            m_clearedQueue = captureRadioRollbackStash();
+            m_pendingEphemeralPaths.clear();
+            m_playlistRevisions.clear();
+        }
         setQueueIdentity({});
-    } else {
+    } else if (!restoreClearedQueue()) {
         ensureCurrentQueueIdentity();
     }
     scheduleQueueStateSave();
