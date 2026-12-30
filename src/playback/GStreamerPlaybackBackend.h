@@ -25,6 +25,7 @@ class OutputEndpointMonitor;
 class PipeWireStreamWatch;
 
 using GstBuffer = struct _GstBuffer;
+using GstBus = struct _GstBus;
 using GstElement = struct _GstElement;
 using GstEvent = struct _GstEvent;
 using GstMessage = struct _GstMessage;
@@ -187,6 +188,11 @@ private:
     // retarget before the sink reconnects.
     void retargetBeforeFormatChange(GstElement *sink, GstEvent *capsEvent);
     void poll();
+    // Position polling and the pipeline's message watch run together.
+    void startPolling();
+    void stopPolling();
+    void watchBus();
+    void unwatchBus();
     void pollBus();
     void pollPosition();
     void resetServiceProgress();
@@ -358,6 +364,8 @@ private:
     OutputMode m_pendingOutputMode = OutputMode::Normal;
     std::string m_dsdDevice;
     muzaiten::native::NativeTimer m_pollTimer;
+    GstBus *m_watchedBus = nullptr;
+    int m_watchedBusFd = -1;
     mutable std::mutex m_mutex;
     std::string m_currentUri;
     // The uri actually audible right now. Lags m_currentUri between
