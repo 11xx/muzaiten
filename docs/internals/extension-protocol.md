@@ -39,7 +39,7 @@ failures are reported through the application's storage warning surface.
   "name": "Example",
   "version": "1.0",
   "publisher": "Unverified publisher text",
-  "executable": "./extension",
+  "executable": "extension",
   "args": [],
   "protocol_versions": [1],
   "requires_features": ["stream-transport"],
@@ -1348,7 +1348,8 @@ offline inspection/reset, and `restart_required` behavior.
 
 Package one manifest named `<id>.extension.json` and the regular files it
 uses in a source directory. Its executable must name a file within that
-directory. Build one uncompressed POSIX USTAR archive per architecture. Use
+directory by its plain relative path, such as `extension` or `bin/helper`, without
+`./`. Build one uncompressed POSIX USTAR archive per architecture. Use
 the machine name reported by `uname -m`. Build a signed publisher release with the packaging tool.
 
 ```sh

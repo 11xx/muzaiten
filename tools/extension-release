@@ -31,11 +31,17 @@ def main():
     args = parser.parse_args()
     source, output = args.source.resolve(), args.output.resolve()
     release.require(not output.is_relative_to(source), "Use an output directory outside the package")
-    manifest_path, = source.glob("*.extension.json")
+    manifests = list(source.glob("*.extension.json"))
+    release.require(len(manifests) == 1, "Put exactly one <id>.extension.json at the top of the package")
+    manifest_path = manifests[0]
     manifest = json.loads(release.read_file(manifest_path, 1 << 20))
     ext = manifest["id"]
     release.require(re.fullmatch(release.ID, ext) and manifest_path.name == ext + ".extension.json",
                     "Name the manifest <id>.extension.json")
+    executable = manifest["executable"]
+    release.require(release.safe_path(executable),
+                    f"Write the manifest executable as a path inside the package, without ./ or ..: {executable}")
+    release.require((source / executable).is_file(), f"The package lacks its executable: {executable}")
     release.version(manifest["version"])
     release.version(args.minimum_muzaiten)
     release.require(re.fullmatch(r"[A-Za-z0-9_+-]{1,32}", args.architecture), "Invalid architecture")
@@ -64,12 +70,11 @@ def main():
             release.require(buffer.tell() + len(data) <= release.ARCHIVE_LIMIT, "Archive exceeds size limit")
             info = tarfile.TarInfo(name)
             info.size = len(data)
-            info.mode = 0o700 if name == manifest["executable"] else 0o600
+            info.mode = 0o700 if name == executable else 0o600
             tar.addfile(info, io.BytesIO(data))
             meta["files"][name] = release.digest(data)
     archive = buffer.getvalue()
-    release.require(len(archive) <= release.ARCHIVE_LIMIT and manifest["executable"] in meta["files"],
-                    "Package exceeds size limit or lacks its executable")
+    release.require(len(archive) <= release.ARCHIVE_LIMIT, "Archive exceeds size limit")
     meta["sha256"] = release.digest(archive)
     output.mkdir(parents=True, exist_ok=True)
     target = output / f"{ext}-{args.architecture}.tar"
