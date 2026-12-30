@@ -239,7 +239,7 @@ tools/radio-compare build/tests/radio_lab /path/to/other/build/tests/radio_lab -
 tools/radio-compare build/tests/radio_lab "build/tests/radio_lab --weights new.json" -- --analyzed 0.5
 ```
 
-`--analyzed`, `--tagged`, `--exploration`, `--artists`, `--per-artist` and
+`--analyzed`, `--compared`, `--tagged`, `--exploration`, `--artists`, `--per-artist` and
 `--drift` change the library or the mode. Tune on listeners 1 to 999. Judge the
 finished change once on listeners it has not met, for example with
 `--first 5001`, and write down beforehand what each result would mean.

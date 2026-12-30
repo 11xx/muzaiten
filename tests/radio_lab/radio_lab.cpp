@@ -53,7 +53,8 @@ struct Options {
     int perArtist = 12;
     int exploration = 30;
     int poolSize = 2500;
-    double analyzed = 1.0;   // share of songs with measurements and embeddings
+    double analyzed = 1.0;   // share of songs with measurements
+    double compared = 1.0;   // share of those with a sound comparison too
     double tagged = 0.88;    // share of songs with any genre tag
     double baseline = 0.5;   // cosine two unrelated songs share
     double steered = 0.5;    // share of sessions with something unwanted today
@@ -216,11 +217,12 @@ World makeWorld(std::uint64_t seed, const Options &options)
             }
             for (float &value : embedding) value = static_cast<float>(value / std::sqrt(norm));
             song.analyzed = rng.uniform() < options.analyzed;
+            const bool compared = rng.uniform() < options.compared;
             if (song.analyzed) {
                 candidate.contentGroupId = index;
                 candidate.tempoBpm = song.bpm;
                 candidate.energy = song.energy;
-                world.embeddings.emplace(index, std::move(embedding));
+                if (compared) world.embeddings.emplace(index, std::move(embedding));
             }
             song.track.path = candidate.path;
             song.track.title = "song " + std::to_string(index);
@@ -474,6 +476,7 @@ int main(int argc, char **argv)
         else if (argument == "--exploration") ok = number(value, &options.exploration);
         else if (argument == "--pool") ok = number(value, &options.poolSize);
         else if (argument == "--analyzed") ok = number(value, &options.analyzed);
+        else if (argument == "--compared") ok = number(value, &options.compared);
         else if (argument == "--tagged") ok = number(value, &options.tagged);
         else if (argument == "--baseline") ok = number(value, &options.baseline);
         else if (argument == "--steered") ok = number(value, &options.steered);
