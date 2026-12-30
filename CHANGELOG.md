@@ -375,7 +375,7 @@
   `muzaiten-umber`), forwards profile and remaining GUI flags intact, exits
   with code `2` on invalid frontend values or non-GUI `--ui` usage without
   falling back, and refuses `--startup-probe` with `--ui umber`.
-  [Select the desktop frontend](docs/cli.md#select-the-desktop-frontend).
+  [Start the desktop](docs/cli.md#start-and-stop-the-player).
 
 - Added `muzaiten-desktop` remote-attach mode against standalone headless
   `muzaiten-runtime` (auto-attach when a matching headless runtime owns the
@@ -409,7 +409,7 @@
 
 - Agents can identify the profile owner, wait for startup, play an extension item
   by ID, read its timing through first rendered audio and wait for clean shutdown.
-  The desktop can run offscreen with a clocked null output. [Desktop control](docs/cli.md#drive-a-desktop-instance).
+  The desktop can run offscreen with a clocked null output. [Desktop control](docs/cli.md#control-an-open-window).
 
 ### Performance
 
@@ -467,7 +467,7 @@
 
 - An opt-in playback trace times a track from its play request through
   resolution, durable admission, HTTP delivery, preroll and the first buffer
-  rendered by the audio sink. [Capture a cold and repeat play](docs/cli.md#time-playback-from-request-to-first-sound).
+  rendered by the audio sink. [Capture a cold and repeat play](docs/internals/diagnostics.md#time-playback-from-request-to-first-sound).
 
 - The desktop opens navigation and menus before storage recovery and queue
   restoration. The source index can reopen its validated on-disk projection,
