@@ -331,59 +331,50 @@ mzt_text_style mzt_style_info(uint32_t style_id) {
     }
 }
 
+/* Skin and layout files accept more than the window can use. The nearest usable size is
+ * closer to what the file asks for than the built-in one. */
+static float usable_size(float wanted, float lo, float hi, float fallback) {
+    if (!isfinite(wanted) || wanted <= 0.0f) return fallback;
+    return fminf(fmaxf(wanted, lo), hi);
+}
+
 mzt_text_style mzt_style_info_for(const mzt_ui *ui, uint32_t style_id) {
     mzt_text_style st = mzt_style_info(style_id);
     if (ui == NULL) return st;
-    if ((style_id == STYLE_BODY || style_id == STYLE_BODY_MEDIUM || style_id == STYLE_BODY_BOLD) &&
-        ui->skin.type.body_size >= 8.0f && ui->skin.type.body_size <= 24.0f &&
-        fabsf(ui->skin.type.body_size - 12.0f) > 0.01f) {
-        st.size += (ui->skin.type.body_size - 12.0f);
-        if (st.size < 8.0f) st.size = 8.0f;
-    } else if ((style_id == STYLE_SMALL || style_id == STYLE_SMALL_MEDIUM ||
-                style_id == STYLE_SMALL_SEMIBOLD || style_id == STYLE_SMALL_BOLD) &&
-               ui->skin.type.small_size >= 8.0f && ui->skin.type.small_size <= 24.0f &&
-               fabsf(ui->skin.type.small_size - 11.5f) > 0.01f) {
-        st.size += (ui->skin.type.small_size - 11.5f);
-        if (st.size < 8.0f) st.size = 8.0f;
+    if (style_id == STYLE_BODY || style_id == STYLE_BODY_MEDIUM || style_id == STYLE_BODY_BOLD) {
+        st.size = fmaxf(8.0f, st.size + usable_size(ui->skin.type.body_size, 8.0f, 24.0f, 12.0f) - 12.0f);
+    } else if (style_id == STYLE_SMALL || style_id == STYLE_SMALL_MEDIUM ||
+               style_id == STYLE_SMALL_SEMIBOLD || style_id == STYLE_SMALL_BOLD) {
+        st.size = fmaxf(8.0f, st.size + usable_size(ui->skin.type.small_size, 8.0f, 24.0f, 11.5f) - 11.5f);
     }
     return st;
 }
 
 float mzt_ui_menu_height(const mzt_ui *ui) {
-    float h = (ui != NULL && ui->skin.geometry.menu_height >= 18.0f && ui->skin.geometry.menu_height <= 36.0f)
-        ? ui->skin.geometry.menu_height : 22.0f;
-    return h;
+    return usable_size(ui != NULL ? ui->skin.geometry.menu_height : 0.0f, 18.0f, 36.0f, 22.0f);
 }
 
 float mzt_ui_nav_height(const mzt_ui *ui) {
-    float h = (ui != NULL && ui->skin.geometry.nav_height >= 24.0f && ui->skin.geometry.nav_height <= 48.0f)
-        ? ui->skin.geometry.nav_height : 34.0f;
-    return h;
+    return usable_size(ui != NULL ? ui->skin.geometry.nav_height : 0.0f, 24.0f, 48.0f, 34.0f);
 }
 
 float mzt_ui_player_height(const mzt_ui *ui) {
-    if (ui != NULL && ui->skin.geometry.player_height >= 48.0f && ui->skin.geometry.player_height <= 96.0f &&
-        fabsf(ui->skin.geometry.player_height - 62.0f) > 0.5f) {
-        return ui->skin.geometry.player_height;
+    if (ui == NULL) return 66.0f;
+    /* The built-in value leaves the height to the layout. */
+    if (ui->skin.geometry.player_height > 0.0f && fabsf(ui->skin.geometry.player_height - 62.0f) > 0.5f) {
+        return usable_size(ui->skin.geometry.player_height, 48.0f, 96.0f, 66.0f);
     }
-    if (ui != NULL && ui->layout.player_bar_height >= 48 && ui->layout.player_bar_height <= 96) {
-        return (float)ui->layout.player_bar_height;
-    }
-    return 66.0f;
+    return usable_size((float)ui->layout.player_bar_height, 48.0f, 96.0f, 66.0f);
 }
 
 float mzt_ui_control_radius(const mzt_ui *ui) {
-    if (ui != NULL && ui->skin.radius.control_r >= 0.0f && ui->skin.radius.control_r <= 12.0f) {
-        return ui->skin.radius.control_r;
-    }
-    return 4.0f;
+    float r = ui != NULL ? ui->skin.radius.control_r : 4.0f;
+    return r >= 0.0f ? fminf(r, 12.0f) : 4.0f;
 }
 
 float mzt_ui_card_radius(const mzt_ui *ui) {
-    if (ui != NULL && ui->skin.radius.card_r >= 0.0f && ui->skin.radius.card_r <= 16.0f) {
-        return ui->skin.radius.card_r;
-    }
-    return 6.0f;
+    float r = ui != NULL ? ui->skin.radius.card_r : 6.0f;
+    return r >= 0.0f ? fminf(r, 16.0f) : 6.0f;
 }
 
 gishur_status mzt_gishur_umber_measure(void *user_data, gishur_id node_id,
