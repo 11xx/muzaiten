@@ -718,7 +718,9 @@ Create, header edit, retire, append, occurrence edit, remove, reorder and
 restore run through `DomainCoordinator`. Each request has a client command ID
 and can fence on the Core frontier. A replay returns the original IDs and
 frontier. Successful mutations notify playlist readers and leave the local
-catalogue revision intact. Order history opens with a snapshot. Revision
+catalogue revision intact. Order history opens with a snapshot. For a
+playlist imported without history, the first edit saves the imported order
+as that snapshot. Revision
 orders refer to the current and former occurrences. Undo restores an earlier
 order using those same IDs.
 
