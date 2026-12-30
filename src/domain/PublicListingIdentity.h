@@ -46,8 +46,9 @@ PublicPairLookup findUniquePublicListingPair(const Database &db, std::string_vie
 
 // Returns true if automatic same-as linking between idA and idB is blocked by a
 // standing negative (rejected), disputed, conflicted, retracted, or candidate
-// head on the pair or across their canonical alias groups.
+// head on the pair or across their canonical alias groups. A caller that can
+// resolve its own candidate passes rejectCandidate=false.
 bool sameAsPairBlockedByStandingState(const Database &db, std::string_view idA,
-    std::string_view idB, GraphBudget &budget);
+    std::string_view idB, GraphBudget &budget, bool rejectCandidate = true);
 
 }
