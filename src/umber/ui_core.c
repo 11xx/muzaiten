@@ -831,6 +831,13 @@ void mzt_format_duration(double sec, char out[32]) {
     }
 }
 
+double mzt_playback_redraw_ms(double elapsed_sec, double duration_ms, double rate, double seek_px, double frame_ms) {
+    double wait = duration_ms > 0.0 && seek_px > 1.0 ? 0.5 * duration_ms / (seek_px * rate) : 250.0;
+    /* The label rounds to the nearest second, so it changes at every half second. */
+    double label = (floor(elapsed_sec + 0.5) + 0.5 - elapsed_sec) * 1000.0 / rate + 1.0;
+    return fmax(frame_ms, fmin(250.0, fmin(wait, label)));
+}
+
 void mzt_format_bytes(uint64_t bytes, char out[24]) {
     if (bytes == 0U) {
         out[0] = '\0';
