@@ -193,8 +193,9 @@ double applyDecayToWeight(double baseWeight, int trackNumber, const TrackScorer:
                           double floor)
 {
     // A zero scoring-weight is an intentional user setting, not an invitation
-    // for the session floor to silently turn that signal back on.
-    return baseWeight > 0.0
+    // for the session floor to silently turn that signal back on. Likewise the
+    // floor stops a weight from fading and never raises one set below it.
+    return baseWeight > floor
         ? std::max(floor, baseWeight * TrackScorer::computeDecayFactor(trackNumber, decay))
         : baseWeight;
 }

@@ -271,6 +271,7 @@ public:
         NT_CASE(linearDecayProgression)
         NT_CASE(exponentialDecayProgression)
         NT_CASE(decayFloorsAreEnforced)
+        NT_CASE(decayFloorNeverRaisesWeight)
         NT_CASE(sessionDepthDecaysBehavioralWeights)
         NT_CASE(sessionDecayPreservesSonicHierarchy)
         NT_CASE(componentsSumAndSignsMatchScore)
@@ -422,6 +423,7 @@ public:
     void linearDecayProgression();
     void exponentialDecayProgression();
     void decayFloorsAreEnforced();
+    void decayFloorNeverRaisesWeight();
     void sessionDepthDecaysBehavioralWeights();
     void sessionDecayPreservesSonicHierarchy();
     void componentsSumAndSignsMatchScore();
@@ -1679,6 +1681,21 @@ void RadioTest::decayFloorsAreEnforced()
                            decay.ratingDecayFloor));
     NT_COMPARE(TrackScorer::applyDecayToNoveltyWeight(0.0, 100, decay), 0.0);
     NT_COMPARE(TrackScorer::applyDecayToRatingWeight(0.0, 100, decay), 0.0);
+}
+
+void RadioTest::decayFloorNeverRaisesWeight()
+{
+    const TrackScorer::RadioSessionDecay decay = TrackScorer::defaultSessionDecay();
+    for (const int trackNumber : {1, 5, 100}) {
+        NT_COMPARE(TrackScorer::applyDecayToNoveltyWeight(0.02, trackNumber, decay), 0.02);
+        NT_COMPARE(TrackScorer::applyDecayToRatingWeight(0.05, trackNumber, decay), 0.05);
+    }
+
+    TrackScorer::Weights weights = TrackScorer::defaultWeights();
+    weights.ratingWeight = 0.05;
+    const TrackScorer::Scored scored = TrackScorer::score(
+        makeCandidate(std::string("/rated"), std::string("a"), {}, 0, 100), {}, {}, weights);
+    NT_VERIFY(nt::fuzzyCompare(componentValue(scored, std::string("rating")), 0.05));
 }
 
 void RadioTest::sessionDepthDecaysBehavioralWeights()
