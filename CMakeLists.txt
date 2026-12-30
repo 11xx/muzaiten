@@ -250,7 +250,8 @@ target_compile_options(muzaiten_musicdata PRIVATE
 )
 target_link_libraries(muzaiten_musicdata PRIVATE PkgConfig::ZSTD PkgConfig::GLIB)
 
-find_package(SQLite3 3.31 REQUIRED)
+# SqliteDb opens every store with SQLITE_OPEN_EXRESCODE, new in 3.37.
+find_package(SQLite3 3.37 REQUIRED)
 if(TARGET SQLite3::SQLite3)
     set(MUZAITEN_SQLITE_TARGET SQLite3::SQLite3)
 else()

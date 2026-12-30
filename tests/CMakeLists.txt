@@ -1012,6 +1012,8 @@ add_test(NAME test_vendored_stack_integrity
     COMMAND ${Python3_EXECUTABLE} -IB ${CMAKE_CURRENT_SOURCE_DIR}/test_vendored_stack_integrity.py
             "${CMAKE_SOURCE_DIR}"
 )
+add_test(NAME test_sqlite_minimum
+    COMMAND ${Python3_EXECUTABLE} -IB ${CMAKE_CURRENT_SOURCE_DIR}/test_sqlite_minimum.py ${CMAKE_COMMAND})
 add_test(NAME test_front_command
     COMMAND ${umber_display} ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_front_command.py $<TARGET_FILE:muzaiten>
 )
