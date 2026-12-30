@@ -8989,10 +8989,11 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             float right_res = 10.0f;
             if (cfg->artists_show_counts) {
                 const char *cnt = mzt_arena_printf(ui, "%d", fc->count);
-                gishur_box cb = {b.x + b.width - 30.0f, b.y, 24.0f, b.height, gishur_attach_idx_invalid(), 0U};
+                float cnt_w = fmaxf(24.0f, ceilf(mzt_measure_text_w(ui, cnt, STYLE_CAPTION)) + 1.0f);
+                gishur_box cb = {b.x + b.width - 6.0f - cnt_w, b.y, cnt_w, b.height, gishur_attach_idx_invalid(), 0U};
                 mzt_emit_text(ui, (uint32_t)fid, &cb, cnt, STYLE_CAPTION,
                               is_sel ? th->text_on_accent : th->text_muted, false, true, as_clip);
-                right_res = 38.0f;
+                right_res = 14.0f + cnt_w;
             }
 
             gishur_box nb = {b.x + 6.0f, b.y, b.width - right_res, b.height, gishur_attach_idx_invalid(), 0U};
@@ -12290,6 +12291,11 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                                           isz, th->ok_green, rq_clip);
                 } else if (!has_number_badge) {
                     const char *nstr = mzt_arena_printf(ui, "%d", qi + 1);
+                    if (mzt_measure_text_w(ui, nstr, STYLE_CAPTION) > nb.width) {
+                        /* From row 1000 on, use the margins between the edge and the cover. */
+                        nb.x = b.x + 1.0f;
+                        nb.width = 32.0f;
+                    }
                     mzt_emit_text(ui, (uint32_t)rrid, &nb, nstr, STYLE_CAPTION, detail_fg, false, true, rq_clip);
                 }
 
