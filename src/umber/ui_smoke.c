@@ -5520,7 +5520,7 @@ static bool smoke_s3d_indicators_pickers_tooltips(mzt_renderer *rnd) {
     if (!mzt_ipc_fetch_radio_reasons(ipc)) goto done;
     (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
     if (!smoke_reply(peer, ipc, smoke_command_id(wire, "radio-reasons"),
-                    "\"ok\":true,\"picks\":[{\"path\":\"/tests/radio.flac\",\"sentence\":\"Matches the seed rhythm\"}]") ||
+                    "\"ok\":true,\"picks\":[{\"path\":\"/tests/radio.flac\",\"sentence\":\"Radio pick: matches the pace\"}]") ||
         !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
         !smoke_frame_has_text(&frame, ID_S3D_STALL, "Buffer starved") ||
         !smoke_frame_has_text(&frame, ID_S3D_OUTPUT, "Waiting for USB DAC") ||
@@ -5546,7 +5546,8 @@ static bool smoke_s3d_indicators_pickers_tooltips(mzt_renderer *rnd) {
         ui->hover_deadline_ms <= mzt_now_ms()) goto done;
     ui->hover_deadline_ms = mzt_now_ms() - 1.0;
     if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
-        !smoke_frame_has_text(&frame, ID_S3D_TOOLTIP, "Matches the seed rhythm") ||
+        !smoke_frame_has_text(&frame, ID_S3D_TOOLTIP, "Radio pick: matches the pace") ||
+        smoke_frame_has_text(&frame, ID_S3D_TOOLTIP, "Radio pick: Radio pick") ||
         !smoke_frame_has_text(&frame, ID_S3D_TOOLTIP, "Sign in to play")) goto done;
     send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
     if (ui->hover_visible || ui->hover_deadline_ms != 0.0) goto done;

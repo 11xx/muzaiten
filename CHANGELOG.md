@@ -1131,6 +1131,8 @@
 
 ### Fixed
 
+- Radio's hover card says **Radio pick** once, and Search counts one match as
+  "1 match".
 - Honor Play/Pause during a seek just after an extension track starts.
   The command could leave the track playing.
 - Release streaming capacity when a prepared track replaces another

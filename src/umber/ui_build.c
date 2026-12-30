@@ -1374,10 +1374,9 @@ static const char *hover_track(mzt_ui *ui, const mzt_ipc_state *ipc, const mzt_t
     if (track->is_radio_pick) {
         const mzt_radio_reason *reason = track_radio_reason(ipc, track);
         if (reason != NULL) {
-            const char *rline = reason->breakdown[0] != '\0'
-                ? mzt_arena_printf(ui, "Radio pick: %s\n%s", reason->sentence, reason->breakdown)
-                : mzt_arena_printf(ui, "Radio pick: %s", reason->sentence);
-            tooltip = tooltip_append(ui, tooltip, rline);
+            /* The runtime's sentence already opens with "Radio pick". */
+            tooltip = tooltip_append(ui, tooltip, reason->sentence[0] != '\0' ? reason->sentence : "Radio pick");
+            if (reason->breakdown[0] != '\0') tooltip = tooltip_append(ui, tooltip, reason->breakdown);
         } else {
             tooltip = tooltip_append(ui, tooltip, "Radio pick");
         }
@@ -9424,8 +9423,9 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 } else if (search_q[0] == '\0') {
                     tel = mzt_arena_printf(ui, "Index %s · %d tracks · %s", index_state, ipc->search_indexed_tracks, mode_s);
                 } else {
-                    tel = mzt_arena_printf(ui, "%d matches%s · Index %s · %.1f ms · %s",
-                                           ipc->search_total_matches, hid_s, index_state, ms, mode_s);
+                    tel = mzt_arena_printf(ui, "%d match%s%s · Index %s · %.1f ms · %s",
+                                           ipc->search_total_matches,
+                                           ipc->search_total_matches == 1 ? "" : "es", hid_s, index_state, ms, mode_s);
                 }
             } else {
                 tel = mzt_arena_printf(ui, "%llu / %d · %s%s",
