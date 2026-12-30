@@ -8678,6 +8678,9 @@ static void choose_root(mzt_ui *ui, const mzt_ipc_state *st, int row) {
     if (path && path[0]) files_navigate_to(ui, st, path);
 }
 
+static bool menu_target(mzt_ui *ui, uint64_t owner, int row, const mzt_menu_def *md,
+                        const mzt_ipc_state *st, bool activating);
+
 static void choose_preference(mzt_ui *ui, mzt_ipc *ipc, int row) {
     const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
     static const char *const names[] = {"like", "dislike", "clear"};
@@ -9161,7 +9164,12 @@ static bool handle_floating_popups_click(mzt_ui *ui, float mx, float my, uint8_t
     if (ui->heart_menu_open && ui->popup_heart_rect.visible) {
         if (mzt_point_in_popup(mx, my, &ui->popup_heart_rect)) {
             int row = (int)floorf((my - (ui->popup_heart_rect.y + 4.0f)) / 26.0f);
-            choose_preference(ui, ipc, row);
+            if (menu_target(ui, MZT_OVERLAY_HEART, row, NULL, mzt_ipc_get_state(ipc), true)) {
+                choose_preference(ui, ipc, row);
+            } else {
+                ui->heart_menu_open = false;
+                mzt_ui_set_notice(ui, "Menu item changed. Open the menu again.");
+            }
             return true;
         }
         ui->heart_menu_open = false;
@@ -10125,7 +10133,7 @@ static bool open_keyboard_context(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win) {
     }
     if (!mzt_ui_find_node_box(ui, id, &box)) return false;
     if (id == ID_PB_FAV_BTN) {
-        ui->heart_menu_open = true;
+        ui->heart_menu_open = menu_target(ui, MZT_OVERLAY_HEART, 0, NULL, mzt_ipc_get_state(ipc), false);
         return true;
     }
     float x = box.x + box.width * 0.5f, y = box.y + box.height * 0.5f;
@@ -12409,7 +12417,8 @@ static bool activate_player(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st, S
     if (hit_id == ID_PB_FAV_BTN) {
         if (!has_track) return true;
         if (open_preferences) {
-            ui->heart_menu_open = !ui->heart_menu_open;
+            ui->heart_menu_open = !ui->heart_menu_open &&
+                menu_target(ui, MZT_OVERLAY_HEART, 0, NULL, st, false);
         } else {
             const char *cp = (st != NULL && st->current_path[0] != '\0') ? st->current_path : NULL;
             const char *cc = (st != NULL && st->current_ext_connection_id[0] != '\0') ? st->current_ext_connection_id : NULL;
