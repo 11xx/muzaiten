@@ -206,6 +206,7 @@ typedef struct mzt_placeholder_pool_slot {
     uint8_t bytes[48];
     uint8_t len;
     uint64_t last_used;
+    uint64_t last_frame; /* frame_epoch of the last use */
     bool used;
 } mzt_placeholder_pool_slot;
 
