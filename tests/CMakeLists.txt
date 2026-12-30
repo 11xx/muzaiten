@@ -849,6 +849,12 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_apple_double_files
+    SOURCES test_apple_double_files.cpp
+    LIBS testlib::scanner
+)
+
+muzaiten_add_native_test(
     TARGET test_path_resolver
     SOURCES test_path_resolver.cpp
     LIBS testlib::core
