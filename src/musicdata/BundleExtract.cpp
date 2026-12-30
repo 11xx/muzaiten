@@ -65,6 +65,14 @@ void appendClaim(TransformRecords &claims, std::pmr::set<Digest> &known, std::st
     claims.emplace_back(Evidence, encodeNamed(Evidence, evidence), &context.memory);
 }
 
+bool addsTracks(const Value &held, const Value &incoming)
+{
+    std::set<std::string_view> heldTracks, incomingTracks;
+    releaseTracks(held, [&](const Value &track) { heldTracks.insert(textMember(track, "id")); });
+    releaseTracks(incoming, [&](const Value &track) { incomingTracks.insert(textMember(track, "id")); });
+    return incomingTracks.size() > heldTracks.size() && std::ranges::includes(incomingTracks, heldTracks);
+}
+
 // Apply chain order to shared holdings. Immutable copies join disclosure
 // markers. Later conflicting entity facts are observations of the same ID.
 void joinHoldings(TransformRecords &records, TransformContext &context)
@@ -119,8 +127,14 @@ void joinHoldings(TransformRecords &records, TransformContext &context)
                 const auto *held = member(old, field);
                 if (!held || marked(held) || std::holds_alternative<std::monostate>(held->data))
                     setMember(old, field, std::move(value));
-                else if (valueDigest(*held) != valueDigest(value))
+                else if (valueDigest(*held) != valueDigest(value)) {
+                    // Tracks are held only inside their release. A list that keeps
+                    // every held track and adds more has to stay in the body, or
+                    // records about an added track lose their target.
+                    if (kind == Release && field == "media" && addsTracks(old, body))
+                        std::swap(*editMember(old, field), value);
                     appendClaim(claims, knownClaims, id, field, value, context);
+                }
             }
         }
         previous.replace(encodeNamed(oldKind, old));
