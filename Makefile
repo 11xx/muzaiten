@@ -62,7 +62,7 @@ default_landing_parallel = $(shell n=$$(nproc 2>/dev/null || echo 4); p=$$((n / 
 QT_QPA_PLATFORM            ?= offscreen
 MUZAITEN_LASTFM_API_KEY    ?=
 MUZAITEN_LASTFM_SHARED_SECRET ?=
-APP := $(BUILD_DIR)/muzaiten
+APP := $(abspath $(BUILD_DIR))/muzaiten
 
 help:
 	@printf '%s\n' \
@@ -182,19 +182,19 @@ test-asan:
 		-j"$(ASAN_JOBS)" --no-tests=error --output-on-failure
 
 smoke:
-	timeout 2s env QT_QPA_PLATFORM=$(QT_QPA_PLATFORM) ./$(APP) gui; \
+	timeout 2s env QT_QPA_PLATFORM=$(QT_QPA_PLATFORM) $(APP) gui; \
 	status=$$?; \
 	if [ $$status -ne 0 ] && [ $$status -ne 124 ]; then \
 		exit $$status; \
 	fi
 
 run:
-	./$(APP) gui --verbose
+	$(APP) gui --verbose
 
 # Dev launcher: MUZAITEN_DEV_STATE points all dirs at ./dev-state (CWD-relative),
 # so data/state/cache are isolated in the repo and shared across every build dir.
 dev: build
-	env -u MUZAITEN_LASTFM_API_KEY -u MUZAITEN_LASTFM_SHARED_SECRET MUZAITEN_DEV_STATE=1 ./$(APP) gui --verbose
+	env -u MUZAITEN_LASTFM_API_KEY -u MUZAITEN_LASTFM_SHARED_SECRET MUZAITEN_DEV_STATE=1 $(APP) gui --verbose
 
 # Installs the existing build. Run `make build` (optionally with
 # CMAKE_BUILD_TYPE=Release) first. Defaults to the user-space ~/.local prefix
