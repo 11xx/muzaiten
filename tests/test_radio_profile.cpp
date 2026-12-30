@@ -51,6 +51,7 @@ public:
         NT_CASE(missingStorageFallsBack)
         NT_CASE(legacyWeightsSeedDefaultOnce)
         NT_CASE(corruptStorageFallsBack)
+        NT_DATA_CASE(storedDecayOutsideImportLimitsUsesDefaults)
         NT_CASE(writeReadRoundTrip)
         NT_CASE(historyCapsAtFiftySnapshots)
         NT_CASE(undoRedoDiscardsRedoTail)
@@ -143,6 +144,42 @@ public:
         }));
         NT_COMPARE(store.profiles().size(), std::size_t{1});
         NT_COMPARE(store.activeProfileName(), std::string("Default"));
+    }
+
+    void storedDecayOutsideImportLimitsUsesDefaults_data()
+    {
+        nt::addRow("start-huge", std::string("decayStartTrack"), 1e18);
+        nt::addRow("start-negative", std::string("decayStartTrack"), -2147483648.0);
+        nt::addRow("start-fraction", std::string("decayStartTrack"), 2.5);
+        nt::addRow("curve-high", std::string("decayCurve"), 40.0);
+        nt::addRow("novelty-floor-high", std::string("noveltyDecayFloor"), 5000.0);
+        nt::addRow("rating-floor-negative", std::string("ratingDecayFloor"), -3.0);
+    }
+
+    void storedDecayOutsideImportLimitsUsesDefaults()
+    {
+        const auto &[key, stored] = nt::fetch<std::string, double>();
+        RadioProfileStore store;
+        RadioProfile profile = store.activeProfile();
+        profile.weights.audioWeight = 4.25;
+        profile.sessionDecay = {17, 1.0, 0.35, 0.6};
+        NT_VERIFY(store.setProfiles({profile}, profile.name));
+        NT_VERIFY(store.save());
+
+        auto document = native::parseJson(contents(RadioProfileStore::storagePath()));
+        NT_VERIFY(document.has_value());
+        (*document)["profiles"][0]["sessionDecay"][key] = stored;
+        NT_VERIFY(writeFile(RadioProfileStore::storagePath(), native::dumpJson(*document)));
+
+        RadioProfileStore restored;
+        NT_VERIFY(restored.load());
+        const TrackScorer::RadioSessionDecay defaults = TrackScorer::defaultSessionDecay();
+        const TrackScorer::RadioSessionDecay &loaded = restored.activeProfile().sessionDecay;
+        NT_COMPARE(loaded.decayStartTrack, key == "decayStartTrack" ? defaults.decayStartTrack : 17);
+        NT_COMPARE(loaded.decayCurve, key == "decayCurve" ? defaults.decayCurve : 1.0);
+        NT_COMPARE(loaded.noveltyDecayFloor, key == "noveltyDecayFloor" ? defaults.noveltyDecayFloor : 0.35);
+        NT_COMPARE(loaded.ratingDecayFloor, key == "ratingDecayFloor" ? defaults.ratingDecayFloor : 0.6);
+        NT_COMPARE(restored.activeProfile().weights.audioWeight, 4.25);
     }
 
     void writeReadRoundTrip()

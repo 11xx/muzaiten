@@ -9,9 +9,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -48,29 +50,23 @@ Json decayToJson(const TrackScorer::RadioSessionDecay &decay)
     };
 }
 
+// The limits RadioProfileExchange::parse applies to an imported profile. A
+// missing or unusable value keeps its default, so one damaged entry neither
+// reaches scoring nor discards the other profiles.
 TrackScorer::RadioSessionDecay decayFromJson(const Json &object)
 {
     TrackScorer::RadioSessionDecay decay = TrackScorer::defaultSessionDecay();
-    if (const Json *v = muzaiten::native::findField(object, "decayStartTrack")) {
-        if (const auto n = muzaiten::native::getDouble(*v)) {
-            decay.decayStartTrack = static_cast<int>(*n);
-        }
+    const auto within = [&object](std::string_view key, double minimum, double maximum) -> std::optional<double> {
+        const Json *field = muzaiten::native::findField(object, key);
+        const auto number = field != nullptr ? muzaiten::native::getDouble(*field) : std::nullopt;
+        return number && std::isfinite(*number) && *number >= minimum && *number <= maximum ? number : std::nullopt;
+    };
+    if (const auto start = within("decayStartTrack", 1.0, 1000.0); start && std::floor(*start) == *start) {
+        decay.decayStartTrack = static_cast<int>(*start);
     }
-    if (const Json *v = muzaiten::native::findField(object, "decayCurve")) {
-        if (const auto n = muzaiten::native::getDouble(*v)) {
-            decay.decayCurve = *n;
-        }
-    }
-    if (const Json *v = muzaiten::native::findField(object, "noveltyDecayFloor")) {
-        if (const auto n = muzaiten::native::getDouble(*v)) {
-            decay.noveltyDecayFloor = *n;
-        }
-    }
-    if (const Json *v = muzaiten::native::findField(object, "ratingDecayFloor")) {
-        if (const auto n = muzaiten::native::getDouble(*v)) {
-            decay.ratingDecayFloor = *n;
-        }
-    }
+    decay.decayCurve = within("decayCurve", 0.0, 1.0).value_or(decay.decayCurve);
+    decay.noveltyDecayFloor = within("noveltyDecayFloor", 0.0, 1.0).value_or(decay.noveltyDecayFloor);
+    decay.ratingDecayFloor = within("ratingDecayFloor", 0.0, 1.0).value_or(decay.ratingDecayFloor);
     return decay;
 }
 
