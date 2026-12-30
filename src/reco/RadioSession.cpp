@@ -50,6 +50,8 @@ std::unordered_set<std::string> recentArtistTokens(const std::vector<std::string
 // Hard sequencing throttles (enforced before scoring, not as score terms).
 constexpr int kThrottleArtists = 3;   // no artist within the last 3 picks/plays
 constexpr int kAlbumCap = 2;          // at most 2 tracks per album per session
+// The scanner's name for a file without an artist tag, as it appears folded.
+constexpr std::string_view kUntaggedArtist = "[unknown artist]";
 // Caps failed resolver lookups per nextTracks() call so an unresolvable pool
 // cannot stall the runtime thread with unbounded work.
 constexpr int kMaxFailedResolutionsPerCall = 64;
@@ -94,9 +96,10 @@ double drawExternalDouble(std::mt19937_64 *rng)
 }
 
 // Keep only the most recent `limit` entries of a consecutive-deduped artist list.
+// Files without an artist tag share a placeholder, not an artist, and stay out of it.
 void pushRecentArtist(std::vector<std::string> &artists, const std::string &folded, int limit)
 {
-    if (folded.empty()) {
+    if (folded.empty() || folded == kUntaggedArtist) {
         return;
     }
     if (artists.empty() || artists.back() != folded) {

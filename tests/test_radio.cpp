@@ -278,6 +278,7 @@ public:
         NT_CASE(mutationGenerationMovesEvenWhenNoPickResolves)
         NT_CASE(unresolvedPinnedCandidateLeavesConstraintsUntouched)
         NT_CASE(artistThrottleNeverPicksSameArtistConsecutively)
+        NT_CASE(artistThrottleIgnoresFilesWithoutArtistTag)
         NT_CASE(albumCapLimitsTracksPerAlbum)
         NT_CASE(songKeyDedupUsesRecordingMbid)
         NT_CASE(songKeyDedupFallsBackToArtistTitle)
@@ -431,6 +432,7 @@ public:
     void mutationGenerationMovesEvenWhenNoPickResolves();
     void unresolvedPinnedCandidateLeavesConstraintsUntouched();
     void artistThrottleNeverPicksSameArtistConsecutively();
+    void artistThrottleIgnoresFilesWithoutArtistTag();
     void albumCapLimitsTracksPerAlbum();
     void songKeyDedupUsesRecordingMbid();
     void songKeyDedupFallsBackToArtistTitle();
@@ -1959,6 +1961,20 @@ void RadioTest::artistThrottleNeverPicksSameArtistConsecutively()
     for (std::size_t i = 1; i < picks.size(); ++i) {
         NT_VERIFY(artistOf(picks.at(i - 1).path) != artistOf(picks.at(i).path));
     }
+}
+
+void RadioTest::artistThrottleIgnoresFilesWithoutArtistTag()
+{
+    std::vector<TrackScorer::Candidate> pool;
+    for (int i = 0; i < 8; ++i) {
+        const std::string suffix = std::to_string(i);
+        pool.push_back(makeCandidate("/untagged" + suffix, FoldKey::fold("[unknown artist]"), {}, 0, -1, false,
+                                     "album:" + suffix));
+    }
+    std::mt19937_64 rng(999u);
+    RadioSession session(pool, {}, {}, 30, 1'000'000'000, &rng);
+    session.notePlayed(playedTrack(std::string("/untagged0"), std::string("[unknown artist]")));
+    NT_COMPARE(session.nextTracks(7, {}, resolvePathToTrack).size(), std::size_t{7});
 }
 
 void RadioTest::albumCapLimitsTracksPerAlbum()
