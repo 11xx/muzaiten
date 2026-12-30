@@ -1099,6 +1099,45 @@ void aliasesAndTrust(muzaiten::test::ProcessCoordinator &owner, const d::History
     verifyReopen(owner, path, {wideRoot, members.back()});
 }
 
+// An imported link can name the authority recording before Core holds it.
+void referencedAuthorityRecording(d::DomainCoordinator &owner, const std::string &origin)
+{
+    using enum m::RecordKind;
+    const auto resolve = [&](std::string name, std::string outcome, std::string requested, std::string resolved) {
+        d::AdmitAuthorityResolution command;
+        command.requested = std::move(requested);
+        command.outcome = std::move(outcome);
+        command.resolved = std::move(resolved);
+        command.at = 1;
+        take(submit<d::CoreCommandOutcome>(owner, d::CoreCommand{std::move(name), std::move(command), {}}));
+    };
+    const auto same = "musicbrainz-recording:00000000-0000-4000-8000-000000000031"s;
+    const auto old = "musicbrainz-recording:00000000-0000-4000-8000-000000000032"s;
+    const auto current = "musicbrainz-recording:00000000-0000-4000-8000-000000000033"s;
+    const auto local = id("recording");
+    std::vector<d::CatalogueItem> rows{record(Recording, local)};
+    for (const auto &key : {same, current})
+        rows.push_back(link(id("link"), origin, local, "same-as", m::TypeId::forAuthorityRecord(key).format()));
+    write(owner, "referenced-authority", std::move(rows));
+    resolve("resolve-referenced", "same", same, same);
+    resolve("redirect-to-referenced", "redirect", old, current);
+    take(await<d::CoreResult<d::PairedCut>>([&](auto reply) {
+        take(owner.readPair({}, [&](const auto &stores, const auto &) -> d::CoreResult<void> {
+            const auto group = stores.core.canonical(d::AliasRelation::SameAs, local);
+            if (!group) return std::unexpected(group.error());
+            for (const auto &key : {same, old, current}) {
+                const auto entity = m::TypeId::forAuthorityRecord(key).format();
+                const auto held = stores.core.find(entity);
+                if (!held) return std::unexpected(held.error());
+                if (!*held || std::ranges::find(group->members, entity) == group->members.end())
+                    return std::unexpected(d::CoreError{d::CoreErrorCode::Rejected,
+                        "A resolved authority recording is not held in its group"});
+            }
+            return {};
+        }, std::move(reply)));
+    }));
+}
+
 void listingDisclosure(muzaiten::test::ProcessCoordinator &process, const d::HistoryPath &path,
     const std::string &origin, std::string instance)
 {
@@ -11694,6 +11733,7 @@ int qualify(unsigned unrelated, unsigned alternatives)
 
     commitBoundary(owner, path, e, origin);
     aliasesAndTrust(owner, path, e, origin);
+    referencedAuthorityRecording(*owner, origin);
     listingDisclosure(owner, path, origin, "account-one");
     listingDisclosure(owner, path, origin, "");
     measureChange(*owner, "small", e.recording, origin);
