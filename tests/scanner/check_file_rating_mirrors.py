@@ -146,6 +146,32 @@ def chapter_offsets(root, caller):
         assert call("verify", source, shifted) == "preservation-mismatch"
 
 
+def frames_without_offsets(root, caller):
+    """Rate MP3 files without padding whose extra frame holds no file position."""
+    fixtures = {
+        b"UFID": b"http://identifier.invalid\0" + b"7" * 36,
+        b"RVA2": b"track\0\x01\xfe\x00\x10\x40\x00",
+        b"MCDI": bytes(range(40)),
+        b"PCNT": b"\0\0\0\x07",
+        b"IPLS": b"\0producer\0Juniper Vale\0",
+        b"MVNM": b"\0Second movement",
+    }
+    source, dest = root / "frame.mp3", root / "frame-stage.mp3"
+    media(source, "85")
+    raw = source.read_bytes()
+    end, frames_end = 10 + unsyncsafe(raw[6:10]), 10
+    while frames_end < end and raw[frames_end]:
+        frames_end += 10 + unsyncsafe(raw[frames_end + 4:frames_end + 8])
+    for name, payload in fixtures.items():
+        frame = name + syncsafe(len(payload)) + b"\0\0" + payload
+        tags = raw[10:frames_end] + frame
+        source.write_bytes(raw[:6] + syncsafe(len(tags)) + tags + raw[end:])
+        result = json.loads(output(caller, "prepare", source, "100", dest))
+        assert result["status"] == "staged", (name, result)
+        assert frame in dest.read_bytes() and dest.read_bytes().endswith(raw[end:])
+        dest.unlink()
+
+
 def id3_prefixed_flac(root, caller):
     def invoke(mode, path, *args):
         return json.loads(output(caller, mode, path, *args))
@@ -396,6 +422,7 @@ def check(root, caller, core):
 
     chapter_offsets(stage_root, caller)
     vorbis_header_pages(stage_root, caller)
+    frames_without_offsets(stage_root, caller)
     id3_prefixed_flac(stage_root, caller)
 
     # The caller sees exact values on restart without writing a tag or an annotation.

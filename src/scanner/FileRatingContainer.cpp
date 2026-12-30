@@ -487,12 +487,15 @@ std::expected<bool, Error> id3Rating(std::string_view payload, FileRatingFields 
     return true;
 }
 
-// Chapter and seek frames can address bytes from the start of the file.
-// Opaque frames also keep their original audio offset.
+// Chapter, seek, index and buffer frames can address bytes from the start of
+// the file. Those, private frames and unknown ones keep the original audio
+// offset. The frames below hold no position in the file.
 bool offsetIndependentFrame(std::string_view id)
 {
-    return id.starts_with('T') || id.starts_with('W') || id == "APIC"
-        || id == "COMM" || id == "USLT" || id == "POPM";
+    constexpr std::array<std::string_view, 24> frames{"APIC", "COMM", "COMR", "EQU2", "EQUA", "ETCO", "GRP1", "IPLS",
+        "MCDI", "MVIN", "MVNM", "OWNE", "PCNT", "PCST", "POPM", "POSS", "RVA2", "RVAD", "RVRB", "SYLT", "SYTC", "UFID",
+        "USER", "USLT"};
+    return id.starts_with('T') || id.starts_with('W') || std::ranges::binary_search(frames, id);
 }
 
 std::expected<RatingContainerHeader, Error> mp3(RawFdReader &file, bool rawWitness, const FileRatingFields *desired)
