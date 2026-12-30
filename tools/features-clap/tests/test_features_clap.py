@@ -5,6 +5,7 @@ import io
 import json
 import threading
 import sqlite3
+import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -226,6 +227,7 @@ def test_scan_upgrades_schema_and_skips_existing_embeddings(features_path: Path)
         "groups": 3,
         "embedded": 3,
         "skipped": 0,
+        "failed": 0,
         "timings": {
             "decode_ms": {
                 "count": 0,
@@ -331,6 +333,73 @@ def test_scan_commits_each_completed_batch(features_path: Path) -> None:
             "SELECT content_group_id FROM embeddings ORDER BY content_group_id"
         ).fetchall()
     assert [int(row["content_group_id"]) for row in group_ids] == [10, 11]
+
+
+def _write_tone(path: Path, frequency: int) -> None:
+    subprocess.run(
+        ["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", f"sine={frequency}:d=1", str(path)],
+        check=True,
+    )
+
+
+@dataclass
+class DecodingEmbedder:
+    """Decodes real files and returns a fixed vector for each one."""
+
+    split: bool
+    model: str = "fake-clap"
+    version: str = "fixture"
+    dimension: int = 2
+
+    def embed_audio_paths(self, paths, durations_ms=None):
+        decoded = [model.decode_audio_ffmpeg(path) for path in paths]
+        return [(1.0, 0.0) for _ in decoded]
+
+    def __getattr__(self, name: str):
+        if name == "decode_audio_paths" and self.split:
+            return lambda paths, durations: [model.decode_audio_ffmpeg(path) for path in paths]
+        if name == "embed_audio_data" and self.split:
+            return lambda waveforms: [(1.0, 0.0) for _ in waveforms]
+        raise AttributeError(name)
+
+
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("batch_size", [1, 8])
+def test_scan_continues_past_songs_that_cannot_be_decoded(
+    features_path: Path, tmp_path: Path, split: bool, batch_size: int
+) -> None:
+    songs = [tmp_path / name for name in ("a-gone.wav", "b.wav", "c-damaged.wav", "d.wav")]
+    _write_tone(songs[1], 300)
+    songs[2].write_bytes(b"not audio")
+    _write_tone(songs[3], 400)
+    with sqlite3.connect(features_path) as conn:
+        conn.execute("DELETE FROM files")
+        conn.executemany(
+            "INSERT INTO files(path, mtime, size, content_group_id, analyzed_at) VALUES(?, 1, 2, ?, 1)",
+            [(str(path), group) for group, path in zip((10, 11, 12, 13), songs, strict=True)],
+        )
+    progress: list[tuple[int, int]] = []
+
+    result = scan(
+        features_path,
+        DecodingEmbedder(split),
+        batch_size=batch_size,
+        progress=lambda completed, total: progress.append((completed, total)),
+    )
+
+    assert (result.groups, result.embedded, result.skipped, result.failed) == (4, 2, 0, 2)
+    assert progress[-1] == (4, 4)
+    with db.connect(features_path) as conn:
+        rows = conn.execute("SELECT content_group_id FROM embeddings ORDER BY 1").fetchall()
+        assert [row[0] for row in rows] == [11, 13]
+
+
+def test_scan_still_stops_when_ffmpeg_is_missing(
+    features_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PATH", "")
+    with pytest.raises(RuntimeError, match="ffmpeg is required"):
+        scan(features_path, DecodingEmbedder(split=True))
 
 
 def test_split_api_lookahead_matches_sequential_vectors_and_resume(
