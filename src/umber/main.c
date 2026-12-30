@@ -1,6 +1,7 @@
 #include "access_host.h"
 #include "desktop_control.h"
 #include "ipc.h"
+#include "ipc_wake.h"
 #include "layout_config.h"
 #include "mzt_paths.h"
 #include "p6/p6_utf8.h"
@@ -46,9 +47,7 @@ typedef struct mzt_wake_ctx {
     _Atomic bool queued;
 } mzt_wake_ctx;
 
-static void handle_renderer_wake(void *user_data, uint32_t flags, uint64_t geometry_gen) {
-    (void)flags;
-    (void)geometry_gen;
+static void wake_ui(void *user_data) {
     mzt_wake_ctx *ctx = (mzt_wake_ctx *)user_data;
     if (ctx == NULL || ctx->event_type == 0U || ctx->event_type == (Uint32)-1) return;
     if (atomic_exchange_explicit(&ctx->queued, true, memory_order_acq_rel)) return;
@@ -58,6 +57,12 @@ static void handle_renderer_wake(void *user_data, uint32_t flags, uint64_t geome
     if (!SDL_PushEvent(&ev)) {
         atomic_store_explicit(&ctx->queued, false, memory_order_release);
     }
+}
+
+static void handle_renderer_wake(void *user_data, uint32_t flags, uint64_t geometry_gen) {
+    (void)flags;
+    (void)geometry_gen;
+    wake_ui(user_data);
 }
 
 typedef struct mzt_picker_target {
@@ -1897,6 +1902,9 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
         }
     }
 
+    mzt_ipc_wake ipc_wake;
+    (void)mzt_ipc_wake_open(&ipc_wake, wake_ui, &wake_ctx);
+
     mzt_access_host access_host;
     bool access_ok = mzt_access_host_open(&access_host, ui, ipc, win, opts.protocol_path);
     if (!access_ok) {
@@ -2645,8 +2653,9 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
                 int until_second = (int)fmin(250.0, fmax(1.0, ceil(next_second - now)));
                 if (until_second < idle_wait_ms) idle_wait_ms = until_second;
             }
-            /* SDL waits do not wake for runtime socket input. */
-            if ((attaching || (now - mzt_renderer_timings(rnd)->ipc_ready_ms < 4000.0 &&
+            /* Without a watched socket the wait has to end by itself to see replies. */
+            if (!mzt_ipc_wake_watch(&ipc_wake, mzt_ipc_fd(ipc)) &&
+                (attaching || (now - mzt_renderer_timings(rnd)->ipc_ready_ms < 4000.0 &&
                 mzt_ui_get_view(ui) == MZT_VIEW_LIBRARY &&
                 (st->lib_tracks_loading || st->lib_artists_loading || st->lib_albums_loading))) &&
                 idle_wait_ms > 8) idle_wait_ms = 8;
@@ -2660,7 +2669,8 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
     }
 
     mzt_access_host_close(&access_host);
-    /* Retire wake callback synchronously before leaving wake_ctx scope or destroying host. */
+    /* Retire wake callbacks synchronously before leaving wake_ctx scope or destroying host. */
+    mzt_ipc_wake_close(&ipc_wake);
     mzt_renderer_set_wake_callback(rnd, NULL, NULL);
     if (opts.verbose) {
         ush_host_stats hst;

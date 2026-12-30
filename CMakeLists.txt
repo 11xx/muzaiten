@@ -1375,6 +1375,7 @@ add_executable(muzaiten-umber
     src/umber/ui_access.c
     src/umber/ui_access_actions.c
     src/umber/access_host.c
+    src/umber/ipc_wake.c
     src/umber/main.c
 )
 if(BUILD_TESTING)
