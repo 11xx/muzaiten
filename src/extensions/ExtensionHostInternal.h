@@ -71,6 +71,8 @@ struct Approval {
 };
 
 Approval readApproval(const std::string &setting);
+// Capabilities the user has neither granted nor been asked about.
+std::vector<std::string> unreviewedCapabilities(const ExtensionStatus &status, const Approval &approval);
 std::vector<std::string> grantFor(const ExtensionManifest &manifest, const Approval &approval);
 muzaiten::native::Json failure(const std::string &error);
 std::string plainText(const std::string &text);
