@@ -1,10 +1,18 @@
 #include "scanner/TagRatingWriter.h"
 
 #include "core/MediaRef.h"
+#include "native/Utf8.h"
+#include "scanner/FileRatingContainer.h"
+#include "scanner/FileRatingMirror.h"
 #include "scanner/TagRating.h"
 #include "scanner/TagReader.h"
 
+#include <taglib/aifffile.h>
 #include <taglib/fileref.h>
+#include <taglib/id3v2header.h>
+#include <taglib/id3v2tag.h>
+#include <taglib/mpegfile.h>
+#include <taglib/wavfile.h>
 
 #include <array>
 #include <cerrno>
@@ -12,6 +20,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -38,6 +47,58 @@ bool copyDescriptor(int srcFd, int dstFd)
             off += static_cast<std::size_t>(w);
         }
     }
+}
+
+bool writeAll(int fd, std::string_view bytes)
+{
+    while (!bytes.empty()) {
+        const ssize_t written = ::write(fd, bytes.data(), bytes.size());
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) return false;
+        bytes.remove_prefix(static_cast<std::size_t>(written));
+    }
+    return true;
+}
+
+enum class DirectWrite { Unavailable, Unchanged, Written };
+
+// FLAC, MP3 and Opus files are copied with only their rating fields replaced.
+// TagLib renders every tag again, so it is left for the other layouts.
+DirectWrite writeRatingFields(int srcFd, int dstFd, std::string_view extension, int rating)
+{
+    using namespace muzaiten::scanner;
+    detail::RawFdReader reader(srcFd);
+    const auto current = detail::readRatingContainer(reader, extension, true);
+    if (!current) return DirectWrite::Unavailable;
+    const auto intended = projectFileRating(current->fields, SetFileRating{rating});
+    if (!intended) return DirectWrite::Unavailable;
+    if (*intended == current->fields) return DirectWrite::Unchanged;
+    if (!reader.seek(0)) return DirectWrite::Unavailable;
+    const auto edited = detail::readRatingContainer(reader, extension, true, &*intended);
+    detail::Sha256Stream whole, tail;
+    if (edited && writeAll(dstFd, edited->replacement)
+        && detail::streamRatingTail(reader, *edited, whole, tail, dstFd))
+        return DirectWrite::Written;
+    return DirectWrite::Unavailable;
+}
+
+TagLib::ID3v2::Version renderedVersion(const TagLib::ID3v2::Tag *tag, bool onDisk)
+{
+    return onDisk && tag && tag->header()->majorVersion() < 4 ? TagLib::ID3v2::v3 : TagLib::ID3v2::v4;
+}
+
+// The plain save() renders ID3v2.4 and copies MPEG tags into a new ID3v1 tag.
+bool saveTags(TagLib::File &file)
+{
+    if (auto *mpeg = dynamic_cast<TagLib::MPEG::File *>(&file))
+        return mpeg->save(TagLib::MPEG::File::ID3v2, TagLib::File::StripNone,
+            renderedVersion(mpeg->ID3v2Tag(), mpeg->hasID3v2Tag()), TagLib::File::DoNotDuplicate);
+    if (auto *wav = dynamic_cast<TagLib::RIFF::WAV::File *>(&file))
+        return wav->save(TagLib::RIFF::WAV::File::AllTags, TagLib::File::StripOthers,
+            renderedVersion(wav->ID3v2Tag(), wav->hasID3v2Tag()));
+    if (auto *aiff = dynamic_cast<TagLib::RIFF::AIFF::File *>(&file))
+        return aiff->save(renderedVersion(aiff->tag(), aiff->hasID3v2Tag()));
+    return file.save();
 }
 
 bool fsyncFile(const std::string &path)
@@ -108,17 +169,27 @@ TagRatingWriteResult TagRatingWriter::writeRating(const std::string &path, int r
         return result;
     }
 
-    const bool copied = copyDescriptor(srcFd, tmpFd) && ::fchmod(tmpFd, srcStat.st_mode & 0777) == 0;
+    const std::string suffix = muzaiten::native::toLowerAscii(
+        extStr.empty() ? std::string_view{} : std::string_view(extStr).substr(1));
+    const DirectWrite direct = writeRatingFields(srcFd, tmpFd, suffix, normalized);
+    const bool copied = (direct != DirectWrite::Unavailable
+            || (::ftruncate(tmpFd, 0) == 0 && ::lseek(tmpFd, 0, SEEK_SET) == 0 && copyDescriptor(srcFd, tmpFd)))
+        && ::fchmod(tmpFd, srcStat.st_mode & 0777) == 0;
     ::close(srcFd);
     const bool closedTmp = (::close(tmpFd) == 0);
+    if (direct == DirectWrite::Unchanged) {
+        ::unlink(tmpPattern.c_str());
+        result.ok = true;
+        return result;
+    }
     if (!copied || !closedTmp) {
         ::unlink(tmpPattern.c_str());
         result.error = "Could not stage audio file copy";
         return result;
     }
 
-    bool saved = false;
-    {
+    bool saved = direct == DirectWrite::Written;
+    if (!saved) {
         TagLib::FileRef file(tmpPattern.c_str(), false);
         if (file.isNull() || file.file() == nullptr) {
             ::unlink(tmpPattern.c_str());
@@ -128,7 +199,7 @@ TagRatingWriteResult TagRatingWriter::writeRating(const std::string &path, int r
         TagLib::PropertyMap properties = file.file()->properties();
         setMusicBeeRating(properties, normalized);
         file.file()->setProperties(properties);
-        saved = file.file()->save();
+        saved = saveTags(*file.file());
     }
     if (!saved || !fsyncFile(tmpPattern)) {
         ::unlink(tmpPattern.c_str());
