@@ -1298,6 +1298,15 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_large_track_list_order
+    SOURCES test_large_track_list_order.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 180
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+
+muzaiten_add_native_test(
     TARGET test_local_catalogue_browse_scale
     SOURCES test_local_catalogue_browse_scale.cpp
     LIBS testlib::runtime testlib::domain testlib::musicdata testlib::core ${MUZAITEN_SQLITE_TARGET}
