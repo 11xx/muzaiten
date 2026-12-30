@@ -48,6 +48,7 @@ public:
         NT_CASE(providerStatusAllowsSlowModelInspection)
         NT_CASE(forcedRefreshCopiesWithoutTouchingAudio)
         NT_CASE(orphanedFileFeatureRowsAreSwept)
+        NT_CASE(remainingCopyIsMeasuredWhenTheFirstIsGone)
         NT_CASE(decodeCeilingReportsOversizedWithoutPartialWrite)
         NT_CASE(replacingAnalyzedFileWithOversizedClearsFileFeatures)
         NT_DATA_CASE(semanticProviderCancelEmitsTerminalResult)
@@ -72,6 +73,7 @@ public:
     void providerStatusAllowsSlowModelInspection();
     void forcedRefreshCopiesWithoutTouchingAudio();
     void orphanedFileFeatureRowsAreSwept();
+    void remainingCopyIsMeasuredWhenTheFirstIsGone();
     void decodeCeilingReportsOversizedWithoutPartialWrite();
     void replacingAnalyzedFileWithOversizedClearsFileFeatures();
     void semanticProviderCancelEmitsTerminalResult_data();
@@ -2115,6 +2117,46 @@ void IndexerScanTest::orphanedFileFeatureRowsAreSwept()
         NT_VERIFY(r.has_value() && *r);
         NT_COMPARE(gone->columnInt(0), 0);
     }
+}
+
+// Claim: when the first path of a group is gone, a new analyzer version still
+// measures the group, from a copy that can be read.
+void IndexerScanTest::remainingCopyIsMeasuredWhenTheFirstIsGone()
+{
+    requireTool("ffmpeg");
+
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    const std::string first = dir.filePathString("a.wav");
+    const std::string copy = dir.filePathString("b.wav");
+    ffmpeg({"-f", "lavfi", "-i",
+            "anoisesrc=color=pink:duration=12:amplitude=0.2:sample_rate=44100:seed=21", first});
+    std::filesystem::copy_file(first, copy);
+    const std::string library = dir.filePathString("library.sqlite");
+    const std::string features = dir.filePathString("features.sqlite");
+    createLibrary(library, {first, copy});
+    const std::vector<std::string> arguments{
+        "refresh", "--library", library, "--features", features,
+        "--state", dir.filePathString("state.sqlite"), "--json"};
+    runIndexer(arguments);
+    std::vector<std::string> measured;
+    {
+        auto db = muzaiten::native::SqliteDb::open(features);
+        NT_VERIFY(db.has_value());
+        NT_COMPARE(groupFor(*db, first), groupFor(*db, copy));
+        measured = featureRows(*db);
+        std::string error;
+        NT_VERIFY2(execSql(*db, "UPDATE features SET version = 'older'", &error), error);
+        NT_VERIFY2(execSql(*db, "UPDATE file_features SET version = 'older'", &error), error);
+    }
+    NT_VERIFY(std::filesystem::remove(first));
+    NT_VERIFY(std::filesystem::remove(library));
+    createLibrary(library, {copy});
+
+    runIndexer(arguments);
+    auto db = openReadOnly(features);
+    NT_VERIFY(db.has_value());
+    NT_COMPARE(featureRows(*db), measured);
 }
 
 // Claim: a stream that decodes past the per-track ceiling is reported as

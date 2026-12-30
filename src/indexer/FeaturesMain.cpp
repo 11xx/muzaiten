@@ -2804,6 +2804,27 @@ MaterializedStaleReps materializeStaleReps(const SqliteDb &database)
     return stale;
 }
 
+// The representative is the first path of its group, and rows of songs that
+// moved or left the library stay in the store. A group whose representative
+// cannot be read is measured from its next readable copy instead.
+void replaceUnreadableRepresentatives(const SqliteDb &database, std::vector<StaleRep> &representatives)
+{
+    auto members = prepareOrFail(
+        database, "SELECT path FROM files WHERE content_group_id = ? AND status = 'ok' ORDER BY path;");
+    for (StaleRep &representative : representatives) {
+        if (::access(representative.path.c_str(), R_OK) == 0) continue;
+        members.resetAndClear();
+        members.bind(1, representative.groupId);
+        while (stepOrFail(members)) {
+            const std::string path = colQString(members, 0);
+            if (::access(path.c_str(), R_OK) == 0) {
+                representative.path = path;
+                break;
+            }
+        }
+    }
+}
+
 // Fills each decode representative's duration from its files row, so its
 // decode reserves its memory up front instead of growing into it.
 void loadRepresentativeDurations(const SqliteDb &database, std::vector<StaleRep> &representatives)
@@ -2823,6 +2844,7 @@ FeatureFillResult ensureFeatureRows(SqliteDb &database,
 {
     FeatureFillResult result;
     MaterializedStaleReps stale = materializeStaleReps(database);
+    replaceUnreadableRepresentatives(database, stale.decodes);
     loadRepresentativeDurations(database, stale.decodes);
     result.total = static_cast<int>(stale.copies.size() + stale.decodes.size());
 

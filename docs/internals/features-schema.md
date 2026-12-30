@@ -237,7 +237,8 @@ embedder representative policy. After grouping, the feature phase copies a
 fresh representative `file_features` row into `features` without touching the
 audio. If that per-file row is missing or stale, the existing parallel fallback
 decodes and analyzes the representative once, writes both rows, and thereby
-backfills the copy path for a retry or later refresh. Files analyzed in the
+backfills the copy path for a retry or later refresh. If the representative
+cannot be read, that decode uses the first copy in path order that can. Files analyzed in the
 same scan already have their per-file row, so they are never decoded a second
 time merely to create the group row.
 
