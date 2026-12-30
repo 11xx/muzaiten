@@ -1,4 +1,4 @@
-"""Verify provenance and SHA-256 integrity of vendored third_party Umber stack."""
+"""Verify provenance and SHA-256 integrity of the pinned components in third_party."""
 import hashlib
 import os
 from pathlib import Path
@@ -10,6 +10,7 @@ ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 else Path(__file__).
 
 COMPONENTS = (
     ("gishur", r"\d+\.\d+\.\d+"),
+    ("libfold", r"\d+\.\d+\.\d+"),
     ("umber", r"\d+\.\d+\.\d+\.\d+"),
     ("umber-shell", r"\d+\.\d+\.\d+"),
 )

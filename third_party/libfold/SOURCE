@@ -1,0 +1,4 @@
+libfold 0.3.0, ref v0.3.0, commit 8568081eaef267659ad5eb37030cf3728c4f64e3, unmodified.
+SHA256SUMS covers every vendored file in third_party/libfold/.
+The reading tables carry data under the terms in data/tables/han/NOTICE.
+To take another revision, run scripts/refresh-libfold LIBFOLD_CHECKOUT REF.
