@@ -301,6 +301,7 @@ typedef struct mzt_dialog_state {
     uint64_t analysis_seen_rev;
     uint64_t semantic_seen_rev;
     uint64_t mpd_seen_rev;
+    bool mpd_fields_loaded; /* The saved source fills the fields once per opening. */
     int library_shuffle_percent;
     int radio_shuffle_percent;
     bool shuffle_write_pending;

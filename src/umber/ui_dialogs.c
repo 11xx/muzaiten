@@ -1408,6 +1408,7 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
     d->audio_combo_count = 0;
     d->workflow_ipc = ipc;
     d->workflow_serial = 0U;
+    d->mpd_fields_loaded = false;
     d->annotation_serial = 0U;
     d->workflow_row = -1;
     d->workflow_subrow = -1;
@@ -7452,8 +7453,8 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
     }
     case MZT_DLG_MPD_CONFIG: {
         const mzt_json *mpd = workflow_data(ipc, MZT_WORKFLOW_MPD);
-        if (d->workflow_serial == 0U && workflow_text(mpd, "host")[0]) {
-            d->workflow_serial = 1U;
+        if (!d->mpd_fields_loaded && workflow_text(mpd, "host")[0]) {
+            d->mpd_fields_loaded = true;
             (void)p6_text_input_set_text(&d->inputs[0], workflow_text(mpd, "host"));
             char port[12];
             snprintf(port, sizeof(port), "%d", (int)mzt_json_i64(mzt_json_get(mpd, "port"), 6600));
