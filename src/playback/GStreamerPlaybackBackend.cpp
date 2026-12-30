@@ -2602,6 +2602,21 @@ void GStreamerPlaybackBackend::seek(std::int64_t positionMs)
         return;
     }
 
+    // A pipeline that has not prerolled refuses a seek outright, and the song
+    // would play from its beginning. Hold the position like a resumed one.
+    if (!m_serviceSource && m_waitingForTargetState && !m_seekInFlight && positionMs > 0) {
+        GstState current = GST_STATE_NULL;
+        gst_element_get_state(m_playbin, &current, nullptr, 0);
+        if (current < GST_STATE_PAUSED) {
+            queuePositionRestore(positionMs);
+            if (m_positionMs != positionMs) {
+                m_positionMs = positionMs;
+                positionChanged(m_positionMs);
+            }
+            return;
+        }
+    }
+
     // A pre-armed preroll audio skip already targets this position on the open stream.
     if (m_audioSkipInFlight && m_callbacks && m_callbacks->skipPrerollMode.load(std::memory_order_acquire)) {
         if (positionMs == m_lastSeekMs) {
