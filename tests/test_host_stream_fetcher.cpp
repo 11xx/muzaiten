@@ -333,6 +333,7 @@ public:
         NT_CASE(watermarkBehaviorUnderDrip)
         NT_CASE(heldContinuationDetectedWhileBufferIsFull)
         NT_CASE(rangedJoinAndValidatorMismatchRefused)
+        NT_CASE(hangingRangeRetryIsRepeated)
         NT_CASE(finalBufferBeforeHttpCompletionStillEndsPlayback)
         NT_CASE(concurrentSeekPushDeliversOnlyPostSeekOffsets)
         NT_CASE(deadContinuationDetectedWhilePausedAtHighWatermark)
@@ -1347,6 +1348,52 @@ public:
             NT_COMPARE(st.windowEnd, std::int64_t{0});
             NT_COMPARE(rangeRequests, 0);
         }
+    }
+
+    // The stream goes quiet, and so does the first request for the rest of it.
+    void hangingRangeRetryIsRepeated()
+    {
+        const std::string payload(200000, 'x');
+        constexpr std::int64_t splitOffset = 80000;
+        OwnedTcpServer server;
+        NT_VERIFY(server.listen());
+        int rangeRequests = 0;
+        server.onNewConnection([&] {
+            auto *socket = server.nextPendingConnection();
+            socket->onReadyRead([&, socket] {
+                if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
+                const std::string req = socket->readAll();
+                if (!parseRangeHeader(req)) {
+                    socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nETag: \"v1\"\r\nContent-Length: "
+                                  + std::to_string(payload.size()) + "\r\n\r\n" + payload.substr(0, splitOffset));
+                    return;
+                }
+                if (++rangeRequests == 1) return;
+                const std::string tail = payload.substr(static_cast<std::size_t>(splitOffset));
+                socket->write("HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes "
+                              + std::to_string(splitOffset) + "-" + std::to_string(payload.size() - 1) + "/"
+                              + std::to_string(payload.size()) + "\r\nContent-Length: "
+                              + std::to_string(tail.size()) + "\r\nConnection: close\r\n\r\n" + tail);
+                socket->disconnectFromHost();
+            });
+        });
+
+        HostStreamFetcher fetcher;
+        std::atomic<int> stalls{0};
+        NetworkStreamRequest req;
+        req.url = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/quiet";
+        req.deliveryKind = "loopback-gateway";
+        req.representation.mode = StreamRepresentation::Mode::Ranged;
+        req.representation.contentLength = payload.size();
+        req.representation.etag = "\"v1\"";
+        req.continuationStallTimeoutMs = 300;
+        req.continuationStalled = [&](bool) { ++stalls; };
+        auto session = fetcher.open(std::move(req));
+
+        NT_TRY_COMPARE_WITH_TIMEOUT(rangeRequests, 2, 4000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(session->stats().eof, 3000);
+        NT_COMPARE(session->stats().windowEnd, static_cast<std::int64_t>(payload.size()));
+        NT_COMPARE(stalls.load(), 1);
     }
 
     void finalBufferBeforeHttpCompletionStillEndsPlayback()
