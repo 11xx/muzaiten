@@ -488,11 +488,14 @@ bool mzt_layout_dsl_parse(mzt_layout_config *cfg, const char *src, size_t len,
                         return false;
                     }
                 } else if (strcmp(k, "skin") == 0) {
-                    if (!mzt_paths_is_safe_name(v)) {
+                    /* A percent sign that starts no escape belongs to the name. */
+                    char decoded[sizeof(out.skin_name)];
+                    const char *name = parse_path(decoded, sizeof(decoded), v) ? decoded : v;
+                    if (!mzt_paths_is_safe_name(name)) {
                         set_err(err, err_cap, source_name, line_no, "invalid skin name '%s'", v);
                         return false;
                     }
-                    ccopy(out.skin_name, sizeof(out.skin_name), v);
+                    ccopy(out.skin_name, sizeof(out.skin_name), name);
                 } else if (strcmp(k, "default-view") == 0) {
                     if (!mzt_view_from_name(v, &out.default_view)) {
                         set_err(err, err_cap, source_name, line_no, "unknown default-view '%s'", v);
@@ -1181,11 +1184,17 @@ static size_t layout_format(const mzt_layout_config *cfg, char *out, size_t cap,
     dsl_buf b = {out, cap, 0U, false};
 
     db_printf(&b, "# Muzaiten workspace layout\n");
-    db_printf(&b, "layout version=%d preset=%s theme=%s skin=%s default-view=%s status-bar=%s art-resolution=%d\n",
+    db_printf(&b, "layout version=%d preset=%s theme=%s skin=",
               cfg->version > 0 ? cfg->version : 1,
               mzt_preset_name(cfg->preset),
-              mzt_theme_name(cfg->theme),
-              mzt_paths_is_safe_name(cfg->skin_name) ? cfg->skin_name : "classic",
+              mzt_theme_name(cfg->theme));
+    /* A space or an operator in a file name would end the value or be refused. */
+    const char *skin = mzt_paths_is_safe_name(cfg->skin_name) ? cfg->skin_name : "classic";
+    for (const unsigned char *c = (const unsigned char *)skin; *c != 0U; ++c) {
+        if (*c >= 0x80U || isalnum(*c) || strchr("_.-", *c) != NULL) db_printf(&b, "%c", *c);
+        else db_printf(&b, "%%%02X", (unsigned int)*c);
+    }
+    db_printf(&b, " default-view=%s status-bar=%s art-resolution=%d\n",
               mzt_view_name(cfg->default_view),
               yesno(cfg->show_status_bar),
               cfg->album_art_resolution > 0 ? cfg->album_art_resolution : 512);
