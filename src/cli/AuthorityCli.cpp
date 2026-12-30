@@ -130,6 +130,11 @@ int runResolve(std::vector<std::string> arguments, bool json)
                 return printError("--cache-dir requires a directory path", json);
             }
             config.cacheDir = arguments[++i];
+        } else if (arg.starts_with("--cache-dir=")) {
+            config.cacheDir = arg.substr(std::string_view("--cache-dir=").size());
+            if (config.cacheDir.empty()) {
+                return printError("--cache-dir requires a directory path", json);
+            }
         } else if (arg == "--min-interval-ms") {
             if (i + 1 >= arguments.size()) {
                 return printError("--min-interval-ms requires a non-negative integer", json);

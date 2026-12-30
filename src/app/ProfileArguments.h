@@ -31,6 +31,9 @@ struct Selection {
     {
         consumed.resize(argc);
         bool sawCommand = false;
+        // `authority resolve` has its own --cache-dir for lookup responses.
+        std::string_view command;
+        bool ownsCacheDir = false;
         int opaqueOperands = 0;
         for (int i = 1; i < argc; ++i) {
             const std::string_view word(argv[i]);
@@ -44,6 +47,7 @@ struct Selection {
                 const bool joined = option.takesValue && word.starts_with(option.name)
                     && word.substr(option.name.size()).starts_with('=');
                 if (word != option.name && !joined) continue;
+                if (ownsCacheDir && option.name == "--cache-dir") break;
                 if (values[j]) {
                     std::fprintf(stderr, "muzaiten: %s may be given once\n", option.name.data());
                     return false;
@@ -65,7 +69,10 @@ struct Selection {
             if (launcher && !sawCommand && !matched && word != "--json") {
                 if (word == "gui") break;
                 sawCommand = true;
+                command = word;
                 if (word == "play-extension") opaqueOperands = 2;
+            } else if (command == "authority" && !matched && word == "resolve") {
+                ownsCacheDir = true;
             }
         }
         if (values[0] && values[1]) {
