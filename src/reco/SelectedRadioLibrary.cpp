@@ -8,6 +8,7 @@
 #include "projections/CatalogueSnapshot.h"
 #include "runtime/LocalCatalogue.h"
 #include "scanner/LibraryScanner.h"
+#include "search/SearchSource.h"
 
 #include <algorithm>
 #include <charconv>
@@ -399,6 +400,7 @@ try {
     if (!stamp.empty()) {
         handle.snapshot = CatalogueRegistry::openCached(cachePath, stamp);
     }
+    const bool opened = handle.snapshot != nullptr;
     if (!handle.snapshot && allowCompile) {
         auto compiled = compileCatalogueProjection(config, corePath, core, {}, {}, /*writeProjectionFile=*/true);
         if (compiled.ok && compiled.snapshot) {
@@ -408,6 +410,9 @@ try {
     if (handle.snapshot) {
         handle.delta = CatalogueRegistry::deltaFor(cachePath);
         if (allowCompile) {
+            // The stamp does not follow ratings, so a saved index can miss the
+            // ones made since it was written. A compiled one has read them.
+            if (opened) handle.delta->applyStoredRatings(*handle.snapshot, Search::readStoredRatings(core));
             bool foundBridged = false;
             const auto check = core.visitBridgedLocalFiles([&](std::string_view, std::string_view,
                 std::string_view, const Value &) {
