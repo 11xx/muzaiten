@@ -549,6 +549,10 @@ private:
     bool sourceUsable(const PlayableSource &source) const;
     void skipCurrentTrack(const std::string &excludePath = {});
     void collapsePlayNextIfStale();
+    // Rows the listener asked to play next wait right after the current row.
+    bool playNextAhead() const;
+    // Whether stepping to index follows the queue order or the play-next rows.
+    bool isLinearConsume(int index) const;
     void scheduleStopAfterDeadlineWakeup();
     void handleStopAfterDeadlineWakeup();
     bool consumeNaturalCompletion();

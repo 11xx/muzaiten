@@ -275,6 +275,7 @@ public:
         NT_CASE(queueMutationStabilizesAudibleSuccessorBeforeReordering)
         NT_CASE(removingCurrentAdvancesPlayback)
         NT_CASE(removingCurrentWhilePausedStaysPausedOnNext)
+        NT_CASE(playNextComesBeforeShufflePicks)
         NT_CASE(removingLastTrackClearsPlayback)
         NT_CASE(removalFiltersInvalidRowsAndMarksSuccessorAutomatic)
         NT_CASE(removingOtherRowDoesNotRepresentCurrentTrack)
@@ -409,6 +410,7 @@ public:
     void queueMutationStabilizesAudibleSuccessorBeforeReordering();
     void removingCurrentAdvancesPlayback();
     void removingCurrentWhilePausedStaysPausedOnNext();
+    void playNextComesBeforeShufflePicks();
     void removingLastTrackClearsPlayback();
     void removalFiltersInvalidRowsAndMarksSuccessorAutomatic();
     void removingOtherRowDoesNotRepresentCurrentTrack();
@@ -647,6 +649,49 @@ void PlayerCoreTest::removingCurrentAdvancesPlayback()
     NT_COMPARE(m_backend->playedUrls.back(), fileUrl("/c"));
     NT_COMPARE(std::get<0>(changed.last()).path, std::string("/c"));
     NT_COMPARE(std::get<1>(changed.last()), true);  // new track playing → scrobbler notified
+}
+
+void PlayerCoreTest::playNextComesBeforeShufflePicks()
+{
+    const auto asked = [this](bool byGaplessChange) {
+        if (byGaplessChange) {
+            NT_COMPARE(m_backend->preparedUrls.back(), fileUrl("/first"));
+            m_backend->preparedTrackStarted();
+            NT_COMPARE(m_core->currentTrack().path, std::string("/first"));
+        } else {
+            m_core->next();
+            NT_COMPARE(m_backend->playedUrls.back(), fileUrl("/first"));
+        }
+        // The second song still belongs to the region, and nothing else does.
+        NT_COMPARE(m_core->playNextInsertIndex(), m_core->queueIndex() + 2);
+        m_backend->finished();
+        NT_COMPARE(m_core->currentTrack().path, std::string("/second"));
+        NT_COMPARE(m_core->playNextInsertIndex(), m_core->queueIndex() + 1);
+    };
+    m_core->setRandomTrackProvider([](int, const std::unordered_set<std::string> &) {
+        return makeTracks({"/pulled"});
+    });
+    m_core->setLibraryShufflePercent(100);
+    for (const ShuffleMode mode : {ShuffleMode::Queue, ShuffleMode::Library}) {
+        for (const unsigned seed : {1u, 2u, 3u, 4u, 5u, 6u}) {
+            m_core->setShuffleMode(mode);
+            m_core->seedRandom(seed);
+            m_core->resetQueue(makeTracks({"/a", "/b", "/c", "/d", "/e", "/f"}));
+            m_core->playAt(0);
+            m_core->playTracksNext(makeTracks({"/first", "/second"}));
+            asked(seed % 2 == 0);
+        }
+    }
+
+    // Going back leaves a trail of songs already heard. The request still wins.
+    m_core->setShuffleMode(ShuffleMode::Queue);
+    m_core->resetQueue(makeTracks({"/a", "/b", "/c", "/d", "/e", "/f"}));
+    m_core->playAt(0);
+    m_core->next();
+    m_core->next();
+    m_core->previous();
+    m_core->playTracksNext(makeTracks({"/first", "/second"}));
+    asked(false);
 }
 
 void PlayerCoreTest::removingCurrentWhilePausedStaysPausedOnNext()
