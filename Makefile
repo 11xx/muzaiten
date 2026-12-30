@@ -59,7 +59,6 @@ cache_options = base_dir=$(CURDIR);sloppiness=pch_defines,time_macros$(if $(wild
 # Default parallelism for prepare-landing: half of available CPUs, clamped to
 # [2, 8], while honoring any caller-supplied CMAKE_BUILD_PARALLEL_LEVEL.
 default_landing_parallel = $(shell n=$$(nproc 2>/dev/null || echo 4); p=$$((n / 2)); [ $$p -lt 2 ] && p=2; [ $$p -gt 8 ] && p=8; echo $$p)
-QT_QPA_PLATFORM            ?= offscreen
 MUZAITEN_LASTFM_API_KEY    ?=
 MUZAITEN_LASTFM_SHARED_SECRET ?=
 APP := $(BUILD_DIR)/muzaiten
@@ -75,7 +74,7 @@ help:
 		'  make test-all   Build and run all retained CTests' \
 		'  make test-asan  Build and run CTests under ASan+UBSan in $(ASAN_BUILD_DIR)' \
 		'  make test-release  Verify package, compatibility, and file-publication checks' \
-		'  make smoke      Run the existing build offscreen as a startup smoke test' \
+		'  make smoke      Start the existing build offscreen with a private profile' \
 		'  make run        Launch the existing build with --verbose (XDG dirs)' \
 		'  make dev        Build and launch with isolated ./dev-state (MUZAITEN_DEV_STATE)' \
 		'  make install    Install the existing build (user-space ~/.local by default)' \
@@ -182,7 +181,8 @@ test-asan:
 		-j"$(ASAN_JOBS)" --no-tests=error --output-on-failure
 
 smoke:
-	timeout 2s env QT_QPA_PLATFORM=$(QT_QPA_PLATFORM) ./$(APP) gui; \
+	tools/test-session "$(BUILD_DIR)" env SDL_VIDEO_DRIVER=offscreen SDL_AUDIO_DRIVER=dummy \
+		timeout 2s "$(abspath $(APP))" gui; \
 	status=$$?; \
 	if [ $$status -ne 0 ] && [ $$status -ne 124 ]; then \
 		exit $$status; \
