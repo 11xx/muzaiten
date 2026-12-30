@@ -28,13 +28,15 @@ bool occupied(const std::string &path) noexcept
 }
 
 // The errors link(2) reports on filesystems without hard links: vfat and
-// exFAT, and many FUSE and SMB mounts.
+// exFAT, and many FUSE and SMB mounts. A FUSE filesystem that does not
+// implement link reports ENOSYS on kernels that pass its answer through.
 bool lacksHardLinks(int code) noexcept
 {
     switch (code) {
     case EPERM:
     case EOPNOTSUPP:
     case EXDEV:
+    case ENOSYS:
         return true;
     default:
         return code == ENOTSUP;
