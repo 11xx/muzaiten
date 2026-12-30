@@ -1223,9 +1223,11 @@ static void apply_window_mode(SDL_Window *window, const mzt_window_state *state)
 static void capture_window_state(SDL_Window *window, mzt_window_state *state) {
     if (window == NULL) return;
     SDL_WindowFlags flags = SDL_GetWindowFlags(window);
+    /* A window that is away reports neither, and comes back as it was. */
+    if ((flags & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN)) != 0U) return;
     state->fullscreen = (flags & SDL_WINDOW_FULLSCREEN) != 0U;
     if (!state->fullscreen) state->maximized = (flags & SDL_WINDOW_MAXIMIZED) != 0U;
-    if (state->fullscreen || state->maximized || (flags & SDL_WINDOW_MINIMIZED) != 0U) return;
+    if (state->fullscreen || state->maximized) return;
 
     int w, h, x, y;
     if (SDL_GetWindowSize(window, &w, &h) && w > 0 && h > 0) {
