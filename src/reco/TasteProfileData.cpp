@@ -117,7 +117,13 @@ bool libraryCandidates(const StoreFile &libraryFile, const std::string &features
             }
             TrackScorer::Candidate track;
             track.path = row.path;
-            track.songKey = FoldKey::songKey(row.mbRecordingId, row.artistName, row.title);
+            // The scanner names a missing artist "[unknown artist]" and takes the
+            // title from the file name, which tells no two songs apart. Without a
+            // song key the path does.
+            const std::string artist = FoldKey::fold(row.artistName);
+            if (!row.mbRecordingId.empty() || (!artist.empty() && artist != "[unknown artist]")) {
+                track.songKey = FoldKey::songKey(row.mbRecordingId, row.artistName, row.title);
+            }
             track.year = row.year;
             for (const std::string &raw : row.genresFolded) {
                 const std::string genreStd = GenreTags::canonical(GenreTags::folded(raw), aliases);
