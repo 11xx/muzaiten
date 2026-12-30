@@ -9141,7 +9141,7 @@ static void dlg_open_combo(mzt_ui *ui, const mzt_dlg_hit *h, const mzt_ipc_state
             cat_copy(d->combo.labels[i], sizeof(d->combo.labels[i]), SCROB_KIND_LABELS[i]);
             d->combo.values[i] = i;
         }
-        d->combo.selected_idx = d->scrob_kind_idx % 3;
+        d->combo.selected_idx = d->scrob_kind_idx;
         break;
     case DCOMBO_PL_SUBTITLE:
         d->combo.count = MZT_PL_SUBTITLE_COUNT;
@@ -11870,6 +11870,7 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         }
         return true;
     case DACT_SCROB_KIND_SEL:
+        if (h->index == d->scrob_kind_idx) return true;
         p6_password_clear(&d->scrob_api_secret_pw);
         p6_password_clear(&d->scrob_token_pw);
         d->scrob_kind_idx = h->index;
