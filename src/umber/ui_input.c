@@ -3039,6 +3039,31 @@ static void cancel_source_lookup(mzt_ui *ui, mzt_ipc *ipc) {
     mzt_ipc_cancel_track_link(ipc);
 }
 
+/* FNV-1a. An occurrence names one queue row for as long as the row exists. */
+static uint64_t occurrence_hash(const char *occ) {
+    uint64_t hash = UINT64_C(14695981039346656037);
+    for (const unsigned char *p = (const unsigned char *)occ; *p != '\0'; ++p) {
+        hash = (hash ^ *p) * UINT64_C(1099511628211);
+    }
+    return hash;
+}
+
+static bool lookup_row(const mzt_ui *ui, const char *occ, const mzt_local_source *source) {
+    return occ[0] != '\0' && occurrence_hash(occ) == ui->locate_queue_rev &&
+           strcmp(source->file, ui->locate_source.file) == 0 &&
+           strcmp(source->version, ui->locate_source.version) == 0;
+}
+
+/* Edits elsewhere in the queue leave a lookup alone. */
+static bool lookup_row_kept(const mzt_ui *ui, const mzt_ipc_state *st) {
+    if (lookup_row(ui, st->current_occurrence_id, &st->current_navigation.source)) return true;
+    for (size_t i = 0U; i < st->queue_count; ++i) {
+        const mzt_track *track = &st->queue_items[i];
+        if (!track->missing && lookup_row(ui, track->occurrence_id, &track->navigation.source)) return true;
+    }
+    return false;
+}
+
 /* Keep the original view until the file has a unique, current catalogue placement. */
 static void locate_source(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st,
                           const mzt_track_navigation *nav, const char *occ, const char *ext,
@@ -3074,14 +3099,17 @@ static void locate_source(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st,
     ui->locate_serial = st->workflows[MZT_WORKFLOW_TRACK_SOURCE].serial;
     ui->locate_connection = st->connection_generation;
     ui->locate_library_rev = st->library_push_rev;
-    ui->locate_queue_rev = st->queue_revision;
+    ui->locate_queue_rev = queue ? occurrence_hash(occ) : 0U;
     ui->locate_queue = queue;
 }
 
 void mzt_sync_track_source(mzt_ui *ui, const mzt_ipc_state *st) {
     if (!ui->locate_serial && !ui->locate_loading) return;
-    if (ui->locate_connection != st->connection_generation || ui->locate_library_rev != st->library_push_rev ||
-        (ui->locate_queue && ui->locate_queue_rev != st->queue_revision)) {
+    const bool same_library = ui->locate_connection == st->connection_generation &&
+                              ui->locate_library_rev == st->library_push_rev;
+    /* The rows of a new queue revision arrive after its number. */
+    if (same_library && ui->locate_queue && st->queue_slice_revision != st->queue_revision) return;
+    if (!same_library || (ui->locate_queue && !lookup_row_kept(ui, st))) {
         ui->locate_serial = 0;
         ui->locate_loading = false;
         source_unavailable(ui);
