@@ -3717,8 +3717,9 @@ int runRefresh(const RefreshOptions &options)
     if (options.semanticDecodeWorkers.has_value()) {
         scanParameters["decode_workers"] = *options.semanticDecodeWorkers;
     }
-    constexpr int kSemanticScanTimeoutMs = 4 * 60 * 60 * 1000;
-    constexpr int kSemanticNeighborTimeoutMs = 30 * 60 * 1000;
+    // Neither step has a total limit: how long one takes depends on the library
+    // and the processor. A provider that stops reporting progress is ended.
+    constexpr int kNoTotalLimit = 0;
     constexpr int kSemanticIdleTimeoutMs = 15 * 60 * 1000;
     const FeatureProvider::Invocation scan = FeatureProvider::invoke(
         provider->path,
@@ -3726,7 +3727,7 @@ int runRefresh(const RefreshOptions &options)
         scanParameters,
         options.progress,
         stopRequested,
-        kSemanticScanTimeoutMs,
+        kNoTotalLimit,
         kSemanticIdleTimeoutMs);
     const Json &scanResultJson = scan.result;
     if (providerFailureCode(scan) == 130 || stopRequested()) {
@@ -3764,7 +3765,7 @@ int runRefresh(const RefreshOptions &options)
             Json{{"features", featuresPathStd}},
             options.progress,
             stopRequested,
-            kSemanticNeighborTimeoutMs,
+            kNoTotalLimit,
             kSemanticIdleTimeoutMs);
         if (providerFailureCode(neighbor) == 130 || stopRequested()) {
             result["canceled"] = true;
