@@ -234,6 +234,8 @@ using the same backoff. Each retry waits for process exit and checks the
 current approval again. Pending requests fail once. Playback waiting for
 the helper can request a fresh resolution when the helper is ready.
 A failed handshake during managed update probation triggers rollback.
+So does an exit during probation, but a normal quit does not mark the new
+version as failed, so an automatic update can install it later.
 
 A host shutdown kills extension processes asynchronously and closes the report
 worker within the supplied shutdown budget. Durable unacknowledged reports
