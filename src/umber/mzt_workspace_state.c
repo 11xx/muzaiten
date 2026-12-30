@@ -45,6 +45,16 @@ void mzt_workspace_compute_base_hash(const char *base_path, mzt_preset fallback_
     ush_sha256_hex((const unsigned char *)buf, len, out_sha256);
 }
 
+/* Development builds wrote these while the built-in text named the Files layout. */
+static bool is_former_preset_hash(mzt_preset preset, const char *sha256) {
+    static const char *const former[] = {
+        "7075a545f9270016b3fb63675196d7190fe051af6143ad809ec2461f46577dc5",
+        "2620f014b3f04bef0810170b4216a77a1a1ae20cbde80c3e349599560eb1ee54",
+        "83b28b3602f17b0cb41132d88f16eeb2273561e92ed924baadbcbccac8f23e02",
+    };
+    return (size_t)preset < sizeof(former) / sizeof(former[0]) && strcmp(former[preset], sha256) == 0;
+}
+
 static bool read_whole_file(const char *path, char **out_buf, size_t *out_len) {
     if (path == NULL || out_buf == NULL || out_len == NULL) return false;
     *out_buf = NULL;
@@ -153,7 +163,8 @@ bool mzt_workspace_load(const mzt_paths *paths, const char *base_layout_path,
             break;
         }
 
-        bool sha_matches = (stored_sha[0] != '\0' && strcmp(stored_sha, res.base_layout_sha256) == 0);
+        bool sha_matches = (stored_sha[0] != '\0' && strcmp(stored_sha, res.base_layout_sha256) == 0) ||
+                           (!from_disk && is_former_preset_hash(fallback_preset, stored_sha));
         bool path_matches = (stored_path[0] == '\0' || strcmp(stored_path, eff_base) == 0);
 
         if (sha_matches && path_matches && body_start < ws_len) {
