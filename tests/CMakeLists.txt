@@ -1008,6 +1008,9 @@ add_test(NAME test_cli_version
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_cli_version.py
             ${CMAKE_COMMAND} ${CMAKE_BINARY_DIR} "${MUZAITEN_VERSION}"
 )
+add_test(NAME test_install_runtime_link
+    COMMAND ${Python3_EXECUTABLE} -IB ${CMAKE_CURRENT_SOURCE_DIR}/test_install_runtime_link.py ${CMAKE_COMMAND}
+)
 add_test(NAME test_vendored_stack_integrity
     COMMAND ${Python3_EXECUTABLE} -IB ${CMAKE_CURRENT_SOURCE_DIR}/test_vendored_stack_integrity.py
             "${CMAKE_SOURCE_DIR}"

@@ -1705,24 +1705,8 @@ install(TARGETS muzaiten-artwork-signer muzaiten-umber
 install(TARGETS muzaiten-audio-verify
     LIBRARY DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/muzaiten"
 )
-file(RELATIVE_PATH MUZAITEN_RUNTIME_INSTALL_REL
-    "/${CMAKE_INSTALL_LIBEXECDIR}/muzaiten"
-    "/${CMAKE_INSTALL_BINDIR}/muzaiten"
-)
-install(CODE "
-    set(_mzt_libexec_dir \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_LIBEXECDIR}/muzaiten\")
-    set(_mzt_link \"\${_mzt_libexec_dir}/muzaiten-runtime\")
-    file(MAKE_DIRECTORY \"\${_mzt_libexec_dir}\")
-    file(REMOVE \"\${_mzt_link}\")
-    execute_process(
-        COMMAND \"${CMAKE_COMMAND}\" -E create_symlink \"${MUZAITEN_RUNTIME_INSTALL_REL}\" \"\${_mzt_link}\"
-        RESULT_VARIABLE _mzt_rc
-    )
-    if(NOT _mzt_rc EQUAL 0)
-        message(FATAL_ERROR \"Failed to create muzaiten-runtime symlink at \${_mzt_link}\")
-    endif()
-    list(APPEND CMAKE_INSTALL_MANIFEST_FILES \"\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_LIBEXECDIR}/muzaiten/muzaiten-runtime\")
-")
+include(cmake/RuntimeLink.cmake)
+muzaiten_install_runtime_link()
 # The standalone playlist-import helper (convert/youtube subcommands). Deployed
 # to bin/ alongside the binaries so it shares the muzaiten* namespace and turns
 # up under `muzaiten<Tab>`. PROGRAMS (not FILES) preserves its executable bit; a
