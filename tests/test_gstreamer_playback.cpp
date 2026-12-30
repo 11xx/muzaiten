@@ -313,6 +313,8 @@ public:
         NT_CASE(shortSuccessorCannotCancelPendingHandoff)
         NT_CASE(lateStopSuppressionCancelsConsumedSuccessor)
         NT_CASE(gaplessHandoffsCommitEverySuccessorAtZero)
+        NT_CASE(shortGaplessSongsReportTheirOwnLength)
+        NT_CASE(lengthMissedAtAHandoffIsLearnedLater)
         NT_CASE(pipelineRebuildInvalidatesArmedHandoff)
         NT_CASE(pauseDuringArmedHandoffResumesTheAudibleTrack)
         NT_DATA_CASE(cancelledHandoffErrorCannotRestartPreroll)
@@ -2089,6 +2091,58 @@ public:
         NT_COMPARE(errors.count(), std::size_t{0});
         NT_COMPARE(positionsAtAdvance, std::vector<std::int64_t>({0, 0}));
         NT_COMPARE(backend.state(), PlaybackBackend::State::Stopped);
+    }
+
+    // A short song is read to its end before it is heard, so its own
+    // about-to-finish comes before its first sound and nothing follows it. Its
+    // length must still replace the one before.
+    void shortGaplessSongsReportTheirOwnLength()
+    {
+        nt::TempDir dir;
+        const std::vector<int> lengths{2500, 1000, 1200, 3000};
+        std::vector<Track> tracks;
+        for (const int length : lengths) {
+            Track track;
+            track.path = dir.filePathString(std::to_string(length) + ".wav");
+            NT_VERIFY(writeToneWav(track.path, 440.0, length));
+            tracks.push_back(track);
+        }
+        auto *backend = new GStreamerPlaybackBackend;
+        PlayerCore player(backend);
+        player.resetQueue(tracks);
+        std::vector<int> heard;
+        std::vector<std::string> wrong;
+        backend->positionChanged.connect([&](std::int64_t position) {
+            // Leave a few polls for the length to arrive.
+            if (position < 500) return;
+            const int length = lengths.at(static_cast<std::size_t>(player.queueIndex()));
+            if (heard.empty() || heard.back() != length) heard.push_back(length);
+            if (backend->duration() != length) {
+                wrong.push_back(std::to_string(length) + " ms song at " + std::to_string(position)
+                                + " ms reported " + std::to_string(backend->duration()) + " ms");
+            }
+        });
+        player.playAt(0);
+        NT_TRY_VERIFY_WITH_TIMEOUT(player.queueIndex() == 3 && backend->state() == PlaybackBackend::State::Stopped,
+                                   15000);
+        NT_COMPARE(heard, lengths);
+        NT_VERIFY2(wrong.empty(), wrong.empty() ? "" : wrong.front().c_str());
+    }
+
+    // A song read to its end with nothing queued behind it leaves the boundary
+    // closed. A length that was unknown when it reached the sink must still arrive.
+    void lengthMissedAtAHandoffIsLearnedLater()
+    {
+        nt::TempDir dir;
+        const std::string path = dir.filePathString("tone.wav");
+        NT_VERIFY(writeToneWav(path, 440.0, 1000));
+        GStreamerPlaybackBackend backend;
+        nt::SignalSpy readToItsEnd(backend.aboutToNeedNext);
+        backend.play(fileUrlStd(path));
+        NT_TRY_VERIFY_WITH_TIMEOUT(readToItsEnd.count() > 0 && backend.state() == PlaybackBackend::State::Playing,
+                                   3000);
+        backend.m_durationMs = 0;
+        NT_TRY_COMPARE_WITH_TIMEOUT(backend.duration(), std::int64_t{1000}, 700);
     }
 
     void pipelineRebuildInvalidatesArmedHandoff()
