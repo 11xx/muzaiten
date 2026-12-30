@@ -117,32 +117,27 @@ This produces, under `dist/`:
 CMake installs `UNLICENSE`, the scoped Han `NOTICE`, and exact license copies
 under `share/licenses/muzaiten/`. Native archives and both AUR packages inherit
 these install rules; the AUR packages use their own package name for the license
-directory. Source distributions retain the tracked NOTICE, registry and copies.
+directory. The notice and copies come from `third_party/libfold/data/tables/han`
+and stay in source distributions.
 
-`tools/fold-han-source-terms.json` is the trusted source-term registry. Exact
-source URL/revision/hash pins select attribution facts and legal-text hashes.
-`python3 tools/fold-han-notice.py render --write` generates NOTICE scopes from
-source table headers; `python3 tools/fold-han-notice.py check` checks the source
-inventory and copies. Unknown pins, absent statements/scopes and changed legal
-texts block distribution. To check a staged install, use
-`python3 tools/fold-han-notice.py check --package STAGE/share/licenses/muzaiten`.
-The CMake staging fixture installs the `HanNotices` component without compiling
-C++ and checks its files and hashes.
+libfold generates the notice from its table headers and checks it against
+pinned sources. `python3 tests/test_han_notices.py` checks what this repository
+ships: the notice names every licence copy, a staged install of the
+`HanNotices` component has the exact files, and the package metadata declares
+the same licences.
 
-The shipped data components are the authored fold tables, the generated Unihan
-18.0.0-derived readings and mappings, and the partial rare tables (`tgh.tsv`,
-`big5-2.tsv`, `core.tsv`, `uro.tsv`, `extb.tsv`, `extc.tsv`), whose rows draw
-on Unihan, CNS 11643 and OpenCC. NOTICE scopes each source to exactly the table
-files that use it. Source packages, native archives and AppStream metadata
-declare `Unlicense`, `Unicode-3.0`, `OGDL-Taiwan-1.0` and `Apache-2.0` for these
-components. The `muzaiten-bin` recipe repackages a published release artifact,
-so its license list names the components of that release and changes with its
-version bump. Adding attributed rows from another source requires regenerating
-NOTICE and updating package metadata with that row-bearing change; available
-reference terms alone do not add a package license. Unicode and the pinned
-OpenCC Apache texts are exact upstream copies. Full OGDL text and OpenCC AUTHORS
-are conservative offline credits chosen by project policy, rather than required
-license copies. Their inclusion is checked as that policy.
+The shipped data components are libfold's authored tables, its readings and
+mappings derived from Unihan 18.0.0, and its partial rare tables, whose rows
+draw on Unihan, CNS 11643 and OpenCC. NOTICE scopes each source to exactly the
+libfold table files that use it. Those tables are compiled into the program.
+Source packages, native archives and AppStream metadata declare `Unlicense`,
+`Unicode-3.0`, `OGDL-Taiwan-1.0` and `Apache-2.0` for these components. The
+`muzaiten-bin` recipe repackages a published release artifact, so its license
+list names the components of that release and changes with its version bump. If
+a new libfold version names another licence, update the package metadata in the
+same change. Unicode and the pinned OpenCC Apache texts are exact upstream
+copies. Full OGDL text and OpenCC AUTHORS are conservative offline credits
+chosen by project policy, rather than required license copies.
 
 CNS-derived pronunciation and mapping data uses OGDL-Taiwan-1.0 with the full
 agency/year/title/version statement, conditional-use text, license URL and

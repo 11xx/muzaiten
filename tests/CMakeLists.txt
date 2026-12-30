@@ -1028,12 +1028,6 @@ add_test(NAME test_playlist_converter
 add_test(NAME test_arch_provider_gate
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_arch_provider_gate.py
             ${CMAKE_SOURCE_DIR}/packaging/features-clap/check-arch-gate.py)
-add_test(NAME test_fold_sweep
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_fold_sweep.py)
-add_test(NAME test_fold_han_data
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_fold_han_data.py ${CMAKE_SOURCE_DIR})
-add_test(NAME test_fold_han_rare
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_fold_han_rare.py)
 
 muzaiten_add_native_test(
     TARGET test_allocator_and_lazy_history
@@ -1287,8 +1281,8 @@ add_test(NAME test_lastfm_build_inputs
     COMMAND ${Python3_EXECUTABLE} -IB ${CMAKE_CURRENT_SOURCE_DIR}/test_lastfm_build_inputs.py)
 set_tests_properties(test_lastfm_build_inputs PROPERTIES TIMEOUT 120)
 
-add_test(NAME test_fold_han_notice
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_fold_han_notice.py)
+add_test(NAME test_han_notices
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_han_notices.py)
 
 muzaiten_add_native_test(
     TARGET test_catalogue_projection
@@ -1406,7 +1400,7 @@ muzaiten_add_native_test(
 
 add_subdirectory(p4)
 
-set_tests_properties(test_version test_cli_version test_fold_han_notice test_arch_provider_gate
+set_tests_properties(test_version test_cli_version test_han_notices test_arch_provider_gate
     test_gui_launcher test_storage_cli test_runtime_timing test_umber_boot test_umber_control test_front_command
     test_lastfm_build_credentials test_lastfm_build_inputs
     PROPERTIES LABELS publication)

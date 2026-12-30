@@ -106,4 +106,4 @@ For scripts and automation, give `muzaiten search` a search term. It prints tab-
 
 ## Licence
 
-Public domain under the [Unlicense](UNLICENSE). The tables for reading Chinese characters have [their own terms](src/search/fold/tables/han/NOTICE).
+Public domain under the [Unlicense](UNLICENSE). The tables for reading Chinese characters have [their own terms](third_party/libfold/data/tables/han/NOTICE).

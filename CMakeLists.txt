@@ -1694,7 +1694,7 @@ endif()
 # alike drop the binary plus a desktop entry, icon, and AppStream metadata into
 # the standard prefix.
 include(cmake/HanNotices.cmake)
-muzaiten_install_han_notices("${CMAKE_CURRENT_SOURCE_DIR}" "${Python3_EXECUTABLE}")
+muzaiten_install_han_notices("${CMAKE_CURRENT_SOURCE_DIR}")
 
 install(TARGETS muzaiten
     RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
