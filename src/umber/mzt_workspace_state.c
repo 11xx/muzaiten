@@ -93,6 +93,7 @@ bool mzt_workspace_load(const mzt_paths *paths, const char *base_layout_path,
     /* 1. Load base .layout (or built-in preset fallback) and compute its SHA-256. */
     mzt_layout_apply_preset(out_cfg, fallback_preset);
     bool from_disk = false;
+    bool base_refused = false;
     mzt_workspace_compute_base_hash(eff_base, fallback_preset, res.base_layout_sha256, &from_disk);
     if (from_disk) {
         char lerr[256] = "";
@@ -104,6 +105,7 @@ bool mzt_workspace_load(const mzt_paths *paths, const char *base_layout_path,
             mzt_layout_apply_preset(out_cfg, fallback_preset);
             mzt_workspace_compute_base_hash(NULL, fallback_preset, res.base_layout_sha256, NULL);
             from_disk = false;
+            base_refused = true;
         }
     }
 
@@ -155,15 +157,19 @@ bool mzt_workspace_load(const mzt_paths *paths, const char *base_layout_path,
 
         bool sha_matches = (stored_sha[0] != '\0' && strcmp(stored_sha, res.base_layout_sha256) == 0);
         bool path_matches = (stored_path[0] == '\0' || strcmp(stored_path, eff_base) == 0);
+        /* A refused file says nothing about the wanted layout. Keep the last one, with the hash
+         * it was saved against, so that a repaired file is still recognized as edited. */
+        bool keep_last = base_refused && stored_sha[0] != '\0' && path_matches;
 
-        if (sha_matches && path_matches && body_start < ws_len) {
+        if ((sha_matches || keep_last) && path_matches && body_start < ws_len) {
             mzt_layout_config delta_cfg = *out_cfg;
             if (mzt_layout_dsl_parse(&delta_cfg, ws_buf + body_start, ws_len - body_start,
                                      ws_path, NULL, 0U)) {
                 *out_cfg = delta_cfg;
                 res.applied_workspace_state = true;
+                if (keep_last) ccopy(res.base_layout_sha256, sizeof(res.base_layout_sha256), stored_sha);
             }
-        } else if (stored_sha[0] != '\0' && !sha_matches) {
+        } else if (stored_sha[0] != '\0' && !sha_matches && !base_refused) {
             /* User edited .layout on disk: edited .layout wins immediately!
              * Clear stale workspace deltas and record the new base hash. */
             res.base_hash_changed = true;

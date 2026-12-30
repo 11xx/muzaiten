@@ -1396,6 +1396,7 @@ struct mzt_ui {
 
     /* Non-intrusive transient status / error notice */
     char status_notice[256];
+    char file_notice[256]; /* Refused layout or skin file, repeated once the runtime answers. */
     double status_notice_until_ms;
     const char *link_notice; /* Persistent, shown while no other notice is. NULL when linked. */
     bool status_notice_is_error;
