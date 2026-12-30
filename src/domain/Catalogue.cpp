@@ -118,6 +118,7 @@ private:
     void trackOwners(RowId release, const Value &body);
     void indexTracks(RowId release, const Value &body);
     void checkMember(const Value &body) const;
+    void revisitListing(RowId listing);
     void assertion(RecordKind kind, Value &body, std::string_view id, ByteView raw);
     void indexRevision(RecordKind kind, RowId rid, const Value &body, bool inserted);
     void indexEvidence(RowId rid, const Value &body);
@@ -240,6 +241,21 @@ void Admission::checkMember(const Value &body) const
     requireCatalogue(std::ranges::find(admitted, prefix(subject), asText) != admitted.end(), "COLLECTION-ADMITS");
 }
 
+// Public listings that are the same are published under their canonical member
+// once Core holds it. Its bindings can be older than that holding.
+void Admission::revisitListing(RowId listing)
+{
+    Query rows(db, R"(SELECT k.k FROM alias own CROSS JOIN alias peer CROSS JOIN link_key k
+        WHERE own.relation='same-as' AND own.member_rid=?1
+            AND peer.relation='same-as' AND peer.canon_rid=own.canon_rid
+            AND k.from_rid=peer.member_rid AND k.relation='listing-of' AND k.state=?2)",
+        listing, static_cast<RowId>(LinkState::Accepted));
+    while (rows.next()) {
+        budget.step();
+        changes.keys.insert({Link, rows.integer(0)});
+    }
+}
+
 void Admission::entity(RecordKind kind, Value &body, std::string_view id, ByteView raw)
 {
     const auto markWitness = [&] {
@@ -254,7 +270,10 @@ void Admission::entity(RecordKind kind, Value &body, std::string_view id, ByteVi
         markWitness();
         save(rid, name, raw);
         write(db, "INSERT INTO entity VALUES(?1,?2)", rid, name);
-        if (kind == Listing) indexPortableListingKey(db, rid, body);
+        if (kind == Listing) {
+            indexPortableListingKey(db, rid, body);
+            revisitListing(rid);
+        }
         if (kind == File) indexFileLocator(db, rid, body);
         if (kind == Release) {
             trackOwners(rid, body);
