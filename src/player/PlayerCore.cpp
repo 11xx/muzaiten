@@ -6383,10 +6383,24 @@ void PlayerCore::setRadioActive(bool active)
     radioActiveChanged(m_radioActive);
 }
 
+bool PlayerCore::playNextPending() const
+{
+    return m_queueIndex >= 0 && m_playNextInsertIndex > m_queueIndex + 1
+        && m_playNextInsertIndex <= std::ssize(m_queue);
+}
+
+bool PlayerCore::consumesPlayNext(int target) const
+{
+    return target == m_queueIndex + 1 && (m_shuffleMode == ShuffleMode::Off || playNextPending());
+}
+
 std::string PlayerCore::effectiveNextOccurrenceId() const
 {
     if (m_queueIndex < 0 || m_queueIndex >= std::ssize(m_queue)) {
         return {};
+    }
+    if (m_shuffleMode != ShuffleMode::Off && playNextPending()) {
+        return m_queue.at(m_queueIndex + 1).queueOccurrenceId;
     }
     if (m_shuffleMode != ShuffleMode::Off && !m_shuffleForward.empty()) {
         const int idx = std::clamp(m_shuffleForward.back(), 0, static_cast<int>(m_queue.size()) - 1);
@@ -6462,6 +6476,11 @@ PlayerCore::AutoNext PlayerCore::decideAutoNext(ShufflePull pull)
 {
     if (m_queue.empty() || m_queueIndex < 0) {
         return {};
+    }
+    // Songs the listener asked to hear next come before any shuffle pick. They
+    // sit right after the current row, so each one is a plain step forward.
+    if (m_shuffleMode != ShuffleMode::Off && playNextPending()) {
+        return {m_queueIndex + 1, {}};
     }
     // A remembered forward trail (built by Previous) wins over any re-roll or
     // library injection: Next/auto-advance must retrace the exact order the user
@@ -7214,11 +7233,12 @@ bool PlayerCore::applyAutoNext(const AutoNext &next, bool userInitiated, Resolve
         if (endSessionAsSkipped) {
             m_sessionTracker->end(PlaybackSessionEvent::EndReason::Skipped);
         }
-        // A plain non-shuffle step to the very next row consumes the play-next
-        // region in order; every other move (shuffle pick, remembered retrace,
-        // repeat-all wrap) is a jump that must collapse the region so the rows it
-        // skips over aren't spuriously badged as "play next".
-        const bool linearConsume = m_shuffleMode == ShuffleMode::Off && next.index == m_queueIndex + 1;
+        // A step to the very next row that follows queue order or a play-next
+        // request consumes the play-next region in order; every other move
+        // (shuffle pick, remembered retrace, repeat-all wrap) is a jump that must
+        // collapse the region so the rows it skips over aren't spuriously badged
+        // as "play next".
+        const bool linearConsume = consumesPlayNext(next.index);
         recordForwardStep(m_queueIndex, next.index);
         if (!linearConsume) {
             m_playNextInsertIndex = -1;
@@ -7360,8 +7380,7 @@ void PlayerCore::stageExistingAutoNext(const AutoNext &next)
         }
 
         m_backend->setOutputMode(PlaybackBackend::OutputMode::Normal);
-        const bool linearConsume = m_shuffleMode == ShuffleMode::Off
-            && next.index == m_queueIndex + 1;
+        const bool linearConsume = consumesPlayNext(next.index);
         recordForwardStep(m_queueIndex, next.index);
         if (linearConsume) {
             m_queueIndex = next.index;
@@ -7494,10 +7513,11 @@ void PlayerCore::onPreparedTrackStarted()
     const bool triggered = consumeNaturalCompletion();
 
     m_backend->onGaplessTrackAdvanced();
-    // Mirror applyAutoNext: only a plain non-shuffle step to the next row consumes
-    // the play-next region; a shuffle pick, remembered retrace or repeat-all wrap
-    // is a jump that collapses it (so skipped rows aren't badged "play next").
-    const bool linearConsume = m_shuffleMode == ShuffleMode::Off && committedTarget == m_queueIndex + 1;
+    // Mirror applyAutoNext: only a step that follows queue order or a play-next
+    // request consumes the play-next region; a shuffle pick, remembered retrace or
+    // repeat-all wrap is a jump that collapses it (so skipped rows aren't badged
+    // "play next").
+    const bool linearConsume = consumesPlayNext(committedTarget);
     recordForwardStep(m_queueIndex, committedTarget);
     m_queueIndex = committedTarget;
     if (linearConsume) {

@@ -406,6 +406,12 @@ private:
     };
     DecisionContext decisionContext() const;
     std::string effectiveNextOccurrenceId() const;
+    // Whether songs the listener asked to hear next still wait after the
+    // current row.
+    bool playNextPending() const;
+    // Whether advancing to `target` takes the next row in order, leaving the
+    // rest of the play-next region in place, rather than jumping.
+    bool consumesPlayNext(int target) const;
     // Whether an advance rolls the Library or Radio shuffle pull chance, keeps
     // to the queue because the roll came up empty, or keeps a positive roll
     // outcome while picking a fresh candidate.

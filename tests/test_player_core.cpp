@@ -302,6 +302,8 @@ public:
         NT_CASE(shuffleManualPickRefreshesBucketAndPreservesPrevious)
         NT_CASE(shuffleAppendAndPlayRefreshesBucket)
         NT_CASE(shuffleBackwardJumpDoesNotBadgePlayNext)
+        NT_CASE(shufflePlaysRequestedSongsNext)
+        NT_CASE(libraryShufflePlaysRequestedSongsBeforePulls)
         NT_CASE(linearPreviousDoesNotBadgeDepartedRowAsPlayNext)
         NT_CASE(previousAndDirectJumpEmitNavigationSignal)
         NT_CASE(libraryShuffleInjectsLibraryTrack)
@@ -436,6 +438,8 @@ public:
     void shuffleManualPickRefreshesBucketAndPreservesPrevious();
     void shuffleAppendAndPlayRefreshesBucket();
     void shuffleBackwardJumpDoesNotBadgePlayNext();
+    void shufflePlaysRequestedSongsNext();
+    void libraryShufflePlaysRequestedSongsBeforePulls();
     void linearPreviousDoesNotBadgeDepartedRowAsPlayNext();
     void previousAndDirectJumpEmitNavigationSignal();
     void libraryShuffleInjectsLibraryTrack();
@@ -1126,6 +1130,58 @@ void PlayerCoreTest::shuffleBackwardJumpDoesNotBadgePlayNext()
     NT_COMPARE(m_core->playNextInsertIndex(), m_core->queueIndex() + 1);
     m_core->previous();
     NT_COMPARE(m_core->playNextInsertIndex(), m_core->queueIndex() + 1);
+}
+
+void PlayerCoreTest::shufflePlaysRequestedSongsNext()
+{
+    std::vector<std::string> paths;
+    for (int i = 0; i < 40; ++i) paths.push_back("/row" + std::to_string(i));
+    // One advance by Next, one at a gapless boundary, one after the song ends.
+    for (std::uint32_t seed = 0; seed < 8; ++seed) {
+        m_core->clearAll();
+        m_core->setShuffleMode(ShuffleMode::Off);
+        m_core->resetQueue(makeTracks(paths));
+        m_core->seedRandom(seed);
+        m_core->setShuffleMode(ShuffleMode::Queue);
+        m_core->playAt(20);
+        m_core->playTracksNext(makeTracks({"/x", "/y", "/z"}));
+        NT_COMPARE(m_backend->preparedUrls.back(), fileUrl("/x"));
+
+        m_core->next();
+        NT_COMPARE(m_core->currentTrack().path, std::string("/x"));
+        NT_COMPARE(m_core->playNextInsertIndex(), 24);
+        NT_COMPARE(m_backend->preparedUrls.back(), fileUrl("/y"));
+        m_backend->preparedTrackStarted();
+        NT_COMPARE(m_core->currentTrack().path, std::string("/y"));
+        m_backend->finished();
+        NT_COMPARE(m_core->currentTrack().path, std::string("/z"));
+        NT_COMPARE(m_core->playNextInsertIndex(), m_core->queueIndex() + 1);
+
+        // Shuffle goes on afterwards and leaves the requested songs out.
+        std::unordered_set<std::string> heard{"/row20", "/x", "/y", "/z"};
+        for (int i = 0; i < 39; ++i) {
+            m_core->next();
+            NT_VERIFY(heard.insert(m_core->currentTrack().path).second);
+            NT_COMPARE(m_core->playNextInsertIndex(), m_core->queueIndex() + 1);
+        }
+        NT_COMPARE(heard.size(), std::size_t(43));
+    }
+}
+
+void PlayerCoreTest::libraryShufflePlaysRequestedSongsBeforePulls()
+{
+    m_core->resetQueue(makeTracks({"/a", "/b", "/c"}));
+    m_core->setRandomTrackProvider([](int, const std::unordered_set<std::string> &) {
+        return std::vector<Track>{makeTrack(std::string("/lib"))};
+    });
+    m_core->setShuffleMode(ShuffleMode::Library);
+    m_core->setLibraryShufflePercent(100);
+    m_core->playAt(0);
+    m_core->playTracksNext(makeTracks({"/x"}));
+    m_core->next();
+    NT_COMPARE(m_core->currentTrack().path, std::string("/x"));
+    m_core->next();
+    NT_COMPARE(m_core->currentTrack().path, std::string("/lib"));
 }
 
 void PlayerCoreTest::linearPreviousDoesNotBadgeDepartedRowAsPlayNext()
