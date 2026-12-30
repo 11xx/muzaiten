@@ -130,7 +130,7 @@ local resource refusal exits 3. `--base FILE` is repeatable. Use
 The record-value limit, cumulative decoded-byte limit, and aggregate
 semantic memory limit are independent. The CLI exposes them as
 `--value-bytes`, `--budget-bytes`, and `--retained-bytes`. The default
-128 MiB aggregate budget counts allocated graph, causal and history
+512 MiB aggregate budget counts allocated graph, causal and history
 indexes and verification work buffers. The semantic reader keeps one
 preceding extension's encoded sort key and one binding tuple for the
 active playlist. Edit values and immutable member signatures are retained
@@ -188,7 +188,7 @@ preserve the previous committed state.
 MZT imports admit up to 1 GiB serialized input. `--mzt-bytes` can lower
 that ceiling. MHM uses the adapter's separate 2 GiB serialized default.
 Both carriers share the 512 MiB decoded-data budget, the strict reader's
-128 MiB retained-state budget and its 16 MiB per-record value budget.
+512 MiB retained-state budget and its 16 MiB per-record value budget.
 Limits on the native API can be lowered for a caller's workload.
 
 `export` selects one playlist and preserves its current occurrence IDs
@@ -291,7 +291,7 @@ resource exhaustion exits 3, and cancellation before publication exits 4.
 | `--serialized-bytes` | 2 GiB | Bytes read across original input and named ancestors |
 | `--staging-bytes` | 512 MiB | Serialized bytes written to the private stage |
 | `--output-bytes` | 512 MiB | Bytes admitted for publication |
-| `--transform-bytes` | 128 MiB | Peak allocated canonical records, transform indexes, and twin text and JSON workspace |
+| `--transform-bytes` | 512 MiB | Peak allocated canonical records, transform indexes, and twin text and JSON workspace |
 | `--twin-line-bytes` | 32 MiB | Serialized bytes in one twin line, including LF |
 
 `--metrics` prints counters for these byte quantities except maximum twin-line

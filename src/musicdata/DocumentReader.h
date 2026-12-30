@@ -13,7 +13,8 @@ using RevisionIdentity = std::variant<std::string, std::array<std::uint8_t, 32>>
 
 struct ReaderOptions {
     StructureOptions structure;
-    std::size_t retainedBudget = 128 * 1024 * 1024;
+    // The graph of a million flat records needs about 350 MiB.
+    std::size_t retainedBudget = 512ULL << 20;
     std::optional<RevisionIdentity> currentRevision;
     std::function<bool()> cancelled;
 };
