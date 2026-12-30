@@ -97,6 +97,8 @@ void mzt_workspace_compute_base_hash(const char *base_path, mzt_preset fallback_
  *    - If stored base_layout_sha256 MATCHES current base SHA-256 -> applies live workspace deltas.
  *    - If stored base_layout_sha256 CHANGED -> edited base .layout wins immediately, stale
  *      workspace.state is cleared, and out_res->notice is set to "Reloaded layout from config".
+ *    - If the base .layout is refused -> err holds the reason, and the last workspace.state of
+ *      that layout is applied and left alone.
  * NEVER writes to <config>/! */
 bool mzt_workspace_load(const mzt_paths *paths, const char *base_layout_path,
                         mzt_preset fallback_preset, mzt_layout_config *out_cfg,

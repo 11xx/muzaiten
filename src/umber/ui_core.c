@@ -3508,6 +3508,17 @@ size_t mzt_ui_list_skins(const mzt_ui *ui, char (*out_names)[64], size_t max_nam
     return mzt_skin_list_available(cfg_dir, out_names, max_names);
 }
 
+/* The reason starts with the full path of the file, which would push it out of the notice. */
+static void report_refused_file(mzt_ui *ui, const char *kind, const char *reason) {
+    fprintf(stderr, "muzaiten-umber: %s file not loaded: %s\n", kind, reason);
+    const char *text = reason;
+    for (const char *c = reason; *c != '\0' && *c != ':'; ++c) {
+        if (*c == '/') text = c + 1;
+    }
+    snprintf(ui->file_notice, sizeof(ui->file_notice), "%s file not loaded. %s", kind, text);
+    mzt_ui_set_notice_ex(ui, ui->file_notice, true, false, 12000);
+}
+
 void mzt_ui_load_workspace_and_skin(mzt_ui *ui, const char *explicit_layout_path,
                                     bool has_preset_override, mzt_preset preset_override,
                                     bool update_view, const mzt_session_state *ss) {
@@ -3532,8 +3543,13 @@ void mzt_ui_load_workspace_and_skin(mzt_ui *ui, const char *explicit_layout_path
             mzt_ui_set_notice(ui, wres.notice);
         }
     }
+    ui->file_notice[0] = '\0';
+    if (err[0] != '\0') report_refused_file(ui, "Layout", err);
 
-    (void)mzt_ui_load_skin_name(ui, ui->layout.skin_name, NULL, 0U);
+    char skin_err[256] = "";
+    if (!mzt_ui_load_skin_name(ui, ui->layout.skin_name, skin_err, sizeof(skin_err)) && skin_err[0] != '\0') {
+        report_refused_file(ui, "Skin", skin_err);
+    }
 
     /* Declarative layouts own the view modes. A preset-only install can still
      * restore modes recorded by an older client. */
@@ -10767,6 +10783,8 @@ void mzt_sync_ipc_to_settings(mzt_ui *ui, const mzt_ipc_state *ipc) {
     }
     if (first) {
         ui->initial_ipc_synced = true;
+        /* The connecting notice has replaced this one since startup. */
+        if (ui->file_notice[0] != '\0') mzt_ui_set_notice_ex(ui, ui->file_notice, true, false, 12000);
     }
 }
 
