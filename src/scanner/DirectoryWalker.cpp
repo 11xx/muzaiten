@@ -3,11 +3,13 @@
 #include "core/ScanReadWitness.h"
 #include "scanner/DirectoryExclusion.h"
 #include "scanner/LibraryScanner.h"
+#include "scanner/TagRatingWriter.h"
 
 #include <condition_variable>
 #include <cerrno>
 #include <deque>
 #include <mutex>
+#include <string_view>
 #include <thread>
 #include <unordered_set>
 
@@ -160,6 +162,9 @@ std::vector<DirectoryWalker::Found> DirectoryWalker::enumerate(const std::string
                             ++pending;
                             cv.notify_one();
                         } else if (type == DT_REG) {
+                            if (std::string_view(name).starts_with(kTagRatingCopyPrefix)) {
+                                continue;
+                            }
                             const std::size_t len = std::char_traits<char>::length(name);
                             const std::string suffix = lowerSuffix(name, len);
                             if (suffix.empty() || audioExtensions.find(suffix) == audioExtensions.end()) {
