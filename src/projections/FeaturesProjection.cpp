@@ -313,6 +313,15 @@ bool FeaturesProjection::build(const std::string &featuresDbPath,
     const bool hasEmbSources = hasTable(db, "analysis_embedding_sources");
     const bool hasNeighborGraph = hasTable(db, "analysis_neighbor_graph");
 
+    // An error in the middle of a table ends its loop like the last row does.
+    // It is kept here, so that a half-read store is never published as current.
+    std::string readError;
+    const auto nextRow = [&readError](muzaiten::native::SqliteStmt &query) {
+        const auto row = query.step();
+        if (!row && readError.empty()) readError = row.error();
+        return row && *row;
+    };
+
     // 1. Active semantic generation
     FeatureStore::SemanticGeneration activeGen;
     if (schemaVersion >= 5 && hasTable(db, "semantic_generations")) {
@@ -479,8 +488,7 @@ bool FeaturesProjection::build(const std::string &featuresDbPath,
         if (!qualifiedMode) {
             if (auto sq = db.prepare("SELECT " + scalarColumnList(schemaVersion, true) + " FROM features WHERE version = ?;")) {
                 sq->bind(1, std::string_view(Dsp::kDspVersion));
-                while (auto row = sq->step()) {
-                    if (!*row) break;
+                while (nextRow(*sq)) {
                     storeScalarRow(sq->columnInt64(0), *sq, 1);
                 }
             }
@@ -498,8 +506,7 @@ bool FeaturesProjection::build(const std::string &featuresDbPath,
                         "SELECT path, " + scalarColumnList(schemaVersion, false)
                         + " FROM file_features WHERE version = ? AND extractor = 'muzaiten-dsp';")) {
                     sq->bind(1, std::string_view(Dsp::kDspVersion));
-                    while (auto row = sq->step()) {
-                        if (!*row) break;
+                    while (nextRow(*sq)) {
                         const auto gIt = repPathToGroup.find(SqlUtil::columnString(*sq, 0));
                         if (gIt != repPathToGroup.end()) storeScalarRow(gIt->second, *sq, 1);
                     }
@@ -512,8 +519,7 @@ bool FeaturesProjection::build(const std::string &featuresDbPath,
                         + " FROM features f JOIN analysis_scalar_adoptions a ON a.content_group_id = f.content_group_id"
                         + " WHERE f.version = ? AND f.extractor = 'muzaiten-dsp';")) {
                     aq->bind(1, std::string_view(Dsp::kDspVersion));
-                    while (auto row = aq->step()) {
-                        if (!*row) break;
+                    while (nextRow(*aq)) {
                         const std::int64_t gid = aq->columnInt64(0);
                         const auto repIt = repByGroup.find(gid);
                         if (repIt == repByGroup.end()) continue;
@@ -567,8 +573,7 @@ bool FeaturesProjection::build(const std::string &featuresDbPath,
         }
         if (eq) {
             bool legacyMismatch = false;
-            while (auto row = eq->step()) {
-                if (!*row) break;
+            while (nextRow(*eq)) {
                 const std::int64_t gid = eq->columnInt64(0);
                 const auto gIt = groupIdToIdx.find(gid);
                 if (gIt == groupIdToIdx.end()) continue;
@@ -643,8 +648,7 @@ bool FeaturesProjection::build(const std::string &featuresDbPath,
             std::uint32_t lastSrcIdx = 0;
             bool lastSrcValid = false;
 
-            while (auto row = nq->step()) {
-                if (!*row) break;
+            while (nextRow(*nq)) {
                 const std::int64_t srcGid = nq->columnInt64(0);
                 if (srcGid != lastSrcGid) {
                     lastSrcGid = srcGid;
@@ -680,6 +684,10 @@ bool FeaturesProjection::build(const std::string &featuresDbPath,
                 ++currentGroupCursor;
             }
         }
+    }
+
+    if (!readError.empty()) {
+        return fail("Failed reading feature store: " + readError);
     }
 
     // Guard against concurrent modification during compilation.
