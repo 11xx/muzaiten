@@ -1389,8 +1389,10 @@ bool mzt_atomic_write_file(const char *path, const void *data, size_t len,
     }
     size_t wr = len > 0U ? fwrite(data, 1U, len, fp) : 0U;
     int fl = fflush(fp);
+    /* The contents must reach the disk before the rename publishes them. */
+    int sy = fl == 0 ? fsync(fileno(fp)) : -1;
     int cl = fclose(fp);
-    if (wr != len || fl != 0 || cl != 0) {
+    if (wr != len || fl != 0 || sy != 0 || cl != 0) {
         (void)unlink(tmp_path);
         if (err != NULL && err_cap > 0U) snprintf(err, err_cap, "write failed for %s", path);
         return false;
