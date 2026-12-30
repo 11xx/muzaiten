@@ -2141,17 +2141,10 @@ bool PlayerCore::blockServiceStart(const Track &track, ServiceStart start, Resol
     if (route->status == ServiceRouteResult::Status::Routed && wait.empty()) return false;
 
     const auto occurrenceId = track.queueOccurrenceId;
-    int rowIndex = -1;
-    for (int i = 0; i < std::ssize(m_queue); ++i) {
-        if (m_queue.at(i).queueOccurrenceId == occurrenceId) {
-            rowIndex = i;
-            break;
-        }
-    }
     const bool present = currentOccurrenceId() == occurrenceId && m_currentTrack.queueOccurrenceId != occurrenceId;
     stop();
     if (!wait.empty()) {
-        m_routeWait = RouteWait{occurrenceId, rowIndex, start, purpose, explicitJump, userInitiated,
+        m_routeWait = RouteWait{occurrenceId, start, purpose, explicitJump, userInitiated,
                                 kind, endSessionAsSkipped};
     } else {
         trackStartBlocked(route->message);
@@ -2160,13 +2153,9 @@ bool PlayerCore::blockServiceStart(const Track &track, ServiceStart start, Resol
     return true;
 }
 
-void PlayerCore::cancelRouteWaitIfRowMovedOrRemoved()
+void PlayerCore::followRouteWaitRow()
 {
-    if (!m_routeWait) return;
-    if (m_routeWait->rowIndex < 0 || m_routeWait->rowIndex >= std::ssize(m_queue)
-        || m_queue.at(m_routeWait->rowIndex).queueOccurrenceId != m_routeWait->occurrenceId) {
-        m_routeWait.reset();
-    }
+    if (m_routeWait && indexOfOccurrence(m_routeWait->occurrenceId) < 0) m_routeWait.reset();
 }
 
 void PlayerCore::playCurrent(ServiceStart start, ResolvePurpose purpose)
@@ -3592,7 +3581,7 @@ void PlayerCore::playTracksNext(const std::vector<Track> &tracks, const std::str
         recordQueueHistory(actorId, std::string("play-next"), ids);
     }
     playNextAdded(ids);
-    cancelRouteWaitIfRowMovedOrRemoved();
+    followRouteWaitRow();
     remapShuffleStateByOccurrence(oldOrder);
     m_queueRevision->advance();
     prepareNext();
@@ -3664,7 +3653,7 @@ void PlayerCore::restoreEnqueuedTracks(const std::vector<std::pair<std::ptrdiff_
         if (index <= m_queueIndex) ++m_queueIndex;
         if (index < m_playNextInsertIndex) ++m_playNextInsertIndex;
     }
-    cancelRouteWaitIfRowMovedOrRemoved();
+    followRouteWaitRow();
     remapShuffleStateByOccurrence(oldOrder);
     m_queueRevision->advance();
     prepareNext();
@@ -3747,7 +3736,7 @@ std::vector<std::string> PlayerCore::insertContinuationTracksAt(int destinationR
         m_playNextInsertIndex = m_queueIndex + 1;
     }
     collapsePlayNextIfStale();
-    cancelRouteWaitIfRowMovedOrRemoved();
+    followRouteWaitRow();
     remapShuffleStateByOccurrence(oldOrder);
     m_queueRevision->advance();
     prepareNext();
@@ -3825,7 +3814,7 @@ void PlayerCore::insertTracksAt(int destinationRow, const std::vector<Track> &tr
         pushActorUndoOp(actorId, std::move(op));
         recordQueueHistory(actorId, std::string("insert"), ids);
     }
-    cancelRouteWaitIfRowMovedOrRemoved();
+    followRouteWaitRow();
     remapShuffleStateByOccurrence(oldOrder);
     m_queueRevision->advance();
     prepareNext();
@@ -3979,7 +3968,7 @@ void PlayerCore::moveRows(const std::vector<int> &rows, int destinationRow, cons
         recordQueueHistory(actorId, std::string("move"), movedIds);
     }
     cancelPendingInjectedServiceStart();
-    cancelRouteWaitIfRowMovedOrRemoved();
+    followRouteWaitRow();
     remapShuffleStateByOccurrence(oldOrder);
     m_queueRevision->advance();
     prepareNext();
@@ -4099,7 +4088,7 @@ void PlayerCore::removeRows(const std::vector<int> &rows, const std::string &act
         recordQueueHistory(actorId, std::string("remove"), removedIds);
     }
     cancelPendingInjectedServiceStart();
-    cancelRouteWaitIfRowMovedOrRemoved();
+    followRouteWaitRow();
     remapShuffleStateByOccurrence(oldOrder);
     m_queueRevision->advance();
     prepareNext();
@@ -4187,7 +4176,7 @@ void PlayerCore::clearKeepingCurrent(const std::string &actorId)
             recordQueueHistory(actorId, std::string("clear-keeping-current"), removedIds);
         }
     }
-    m_routeWait.reset();
+    followRouteWaitRow();
     cancelPendingInjectedServiceStart();
     resetShuffleState();
     m_queueRevision->advance();
@@ -4649,7 +4638,7 @@ PlayerCore::UndoOutcome PlayerCore::applyUndoOp(const std::string &actorId, Queu
             }
         }
 
-        m_routeWait.reset();
+        followRouteWaitRow();
         cancelPendingInjectedServiceStart();
         remapShuffleStateByOccurrence(oldOrder);
         m_queueRevision->advance();
@@ -4733,7 +4722,7 @@ PlayerCore::UndoOutcome PlayerCore::applyUndoOp(const std::string &actorId, Queu
             }
         }
 
-        m_routeWait.reset();
+        followRouteWaitRow();
         cancelPendingInjectedServiceStart();
         remapShuffleStateByOccurrence(oldOrder);
         m_queueRevision->advance();
@@ -4848,7 +4837,7 @@ PlayerCore::UndoOutcome PlayerCore::applyUndoOp(const std::string &actorId, Queu
             }
         }
 
-        m_routeWait.reset();
+        followRouteWaitRow();
         cancelPendingInjectedServiceStart();
         remapShuffleStateByOccurrence(oldOrder);
         m_queueRevision->advance();
@@ -4992,7 +4981,7 @@ PlayerCore::UndoOutcome PlayerCore::applyUndoOp(const std::string &actorId, Queu
     inverseOut.afterCurrentOccurrenceId = currentOccurrenceId();
     inverseOut.replaceIntent = op.replaceIntent;
 
-    m_routeWait.reset();
+    followRouteWaitRow();
     cancelPendingInjectedServiceStart();
     remapShuffleStateByOccurrence(oldOrder);
     m_queueRevision->advance();
@@ -5432,12 +5421,11 @@ void PlayerCore::serviceRoutingChanged(bool approvalsSettled)
     if (m_currentTrack.hasServiceSource()) currentTrackUpdated(m_currentTrack);
     if (m_routeWait) {
         const auto pending = *m_routeWait;
-        if (pending.rowIndex < 0 || pending.rowIndex >= std::ssize(m_queue)
-            || m_queue.at(pending.rowIndex).queueOccurrenceId != pending.occurrenceId) {
+        const int index = indexOfOccurrence(pending.occurrenceId);
+        if (index < 0) {
             m_routeWait.reset();
             return;
         }
-        const int index = pending.rowIndex;
         const auto &track = m_queue.at(index);
         const auto route = m_mediaResolver->trackRoute(track);
         if (route && !m_mediaResolver->playbackWaitReason(track, *route).empty()) return;
