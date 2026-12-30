@@ -217,12 +217,17 @@ std::string enabledLibraryRootPredicate(std::string_view trackAlias, const std::
 // placeholders (metadata_scanned=0 with a guessed album_artist_name) when the
 // "show guessed metadata" setting is on. Blank placeholders (NULL artist) and the
 // off state both reduce to the plain metadata_scanned=1 check.
+//
+// Nearly every row is scanned and present, but SQLite has no statistics here
+// and would rate the indexes on those flags as highly as one on an artist, a
+// folder or a path. A unary plus keeps a flag out of that choice. Queries that
+// narrow the library down write +t.missing for the same reason.
 std::string visibleTrackPredicate(std::string_view alias, bool showGuessed)
 {
     if (showGuessed) {
-        return "(" + std::string(alias) + ".metadata_scanned = 1 OR " + std::string(alias) + ".album_artist_name IS NOT NULL)";
+        return "(+" + std::string(alias) + ".metadata_scanned = 1 OR " + std::string(alias) + ".album_artist_name IS NOT NULL)";
     }
-    return std::string(alias) + ".metadata_scanned = 1";
+    return "+" + std::string(alias) + ".metadata_scanned = 1";
 }
 
 std::vector<std::string> radioGenreLookupTerms(
@@ -1882,7 +1887,7 @@ std::vector<Database::TrackMatchRow> Database::trackMatchRowsForIdentityKeys(
             const std::size_t count = std::min(kChunk, values.size() - start);
             std::string sql =
                 "SELECT t.path, t.artist_name, t.title, t.musicbrainz_recording_id "
-                "FROM tracks t " + std::string(join) + " WHERE t.missing = 0 AND "
+                "FROM tracks t " + std::string(join) + " WHERE +t.missing = 0 AND "
                 + std::string(valueExpression) + " IN (" + SqlUtil::sqlPlaceholders(count) + ")";
             if (!extraPredicate.empty()) {
                 sql += " AND " + std::string(extraPredicate);
@@ -2031,7 +2036,7 @@ std::vector<std::pair<std::string, int>> Database::genreCountsForArtist(const st
     std::string sql =
         "SELECT g.genre_folded, COUNT(*) "
         "FROM track_genres g JOIN tracks t ON t.id = g.track_id "
-        "WHERE t.album_artist_name = ? AND t.missing = 0 AND "
+        "WHERE t.album_artist_name = ? AND +t.missing = 0 AND "
         + visibleTrackPredicate("t", m_showGuessedPlaceholders);
     if (hasScanRoots(m_db)) {
         sql += " AND " + enabledLibraryRootPredicate("t", enabledLibraryRoots());
@@ -2195,7 +2200,7 @@ std::vector<Album> Database::albumsForArtist(const std::string &albumArtist) con
         "LEFT JOIN user_track_ratings utr ON utr.track_path = t.path "
         "LEFT JOIN pending_track_rating_writes p ON p.track_path = t.path "
         "LEFT JOIN user_album_ratings uar ON uar.album_artist_name = t.album_artist_name AND uar.album_title = t.album_title "
-        "WHERE t.album_artist_name = ? AND t.missing = 0 AND " + visibleTrackPredicate("t", m_showGuessedPlaceholders)
+        "WHERE t.album_artist_name = ? AND +t.missing = 0 AND " + visibleTrackPredicate("t", m_showGuessedPlaceholders)
         + " " + rootClause + excludedClause + " "
         "GROUP BY t.album_title, uar.rating_0_100";
     auto query = SqlUtil::prepare(m_db, sql);
@@ -2278,7 +2283,7 @@ std::vector<Track> Database::tracksForArtist(const std::string &albumArtist, con
 
     std::vector<Track> tracks;
     std::string sql = trackSelectPrefix()
-        + "WHERE t.album_artist_name = ? AND t.missing = 0 AND "
+        + "WHERE t.album_artist_name = ? AND +t.missing = 0 AND "
         + visibleTrackPredicate("t", m_showGuessedPlaceholders);
     if (hasScanRoots(m_db)) {
         sql += " AND " + enabledLibraryRootPredicate("t", enabledLibraryRoots());
@@ -3152,7 +3157,7 @@ std::vector<Track> Database::tracksForDirectory(const std::string &directory) co
             cleanDirectory, m_exclusionState->roots, /*isFile=*/false)) {
         return tracks;
     }
-    std::string sql = trackSelectPrefix() + "WHERE t.parent_dir = ? AND t.missing = 0";
+    std::string sql = trackSelectPrefix() + "WHERE t.parent_dir = ? AND +t.missing = 0";
     if (hasScanRoots(m_db)) {
         sql += " AND " + enabledLibraryRootPredicate("t", enabledLibraryRoots());
     }
@@ -3184,7 +3189,7 @@ bool Database::visitDirectoryTree(const std::string &directory, std::size_t maxF
     const std::string first = cleanDirectory == "/" ? cleanDirectory : cleanDirectory + '/';
     std::string end = first;
     end.back() = '0';
-    std::string sql = "SELECT t.path FROM tracks t WHERE t.path >= ? AND t.path < ? AND t.missing = 0";
+    std::string sql = "SELECT t.path FROM tracks t WHERE t.path >= ? AND t.path < ? AND +t.missing = 0";
     if (hasScanRoots(m_db)) {
         sql += " AND " + enabledLibraryRootPredicate("t", enabledLibraryRoots());
     }
@@ -3258,7 +3263,7 @@ std::vector<RadioCandidateRow> Database::radioCandidates(const std::vector<std::
         "LEFT JOIN albums a ON a.id = t.album_id "
         "LEFT JOIN user_track_ratings utr ON utr.track_path = t.path "
         "LEFT JOIN pending_track_rating_writes p ON p.track_path = t.path "
-        "WHERE t.missing = 0 AND t.metadata_scanned = 1 AND " + playablePredicate("t")
+        "WHERE +t.missing = 0 AND +t.metadata_scanned = 1 AND " + playablePredicate("t")
         + " AND t.id IN (SELECT track_id FROM track_genres WHERE genre_folded IN ("
         + SqlUtil::sqlPlaceholders(lookupGenres.size()) + "))";
     if (hasScanRoots(m_db)) {
@@ -3344,7 +3349,7 @@ std::vector<RadioCandidateRow> Database::radioCandidatesForPaths(const std::vect
             "LEFT JOIN albums a ON a.id = t.album_id "
             "LEFT JOIN user_track_ratings utr ON utr.track_path = t.path "
             "LEFT JOIN pending_track_rating_writes p ON p.track_path = t.path "
-            "WHERE t.missing = 0 AND t.metadata_scanned = 1 AND " + playablePredicate("t")
+            "WHERE +t.missing = 0 AND +t.metadata_scanned = 1 AND " + playablePredicate("t")
             + " AND t.path IN (" + SqlUtil::sqlPlaceholders(count) + ")";
         if (hasScanRoots(m_db)) {
             sql += " AND " + enabledLibraryRootPredicate("t", enabledLibraryRoots());
