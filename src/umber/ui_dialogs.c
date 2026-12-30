@@ -435,9 +435,24 @@ static p6_key_event dlg_sdl_to_p6_key(SDL_Keycode key, SDL_Keymod mod) {
 
 static void dlg_hits_clear(mzt_dialog_state *d) {
     d->hit_count = 0;
+    d->stop_count = 0;
 }
 
-static bool dlg_hits_push(mzt_dialog_state *d, mzt_dlg_hit_kind kind, const gishur_box *rect,
+static void dlg_stop_push(mzt_dialog_state *d, const mzt_dlg_hit *hit, const gishur_box *rect, bool body) {
+    if (d->stop_count >= d->stop_cap) {
+        const int cap = d->stop_cap == 0 ? 64 : d->stop_cap * 2;
+        mzt_dlg_stop *stops = realloc(d->stops, (size_t)cap * sizeof(*stops));
+        if (stops == NULL) return;
+        d->stops = stops;
+        d->stop_cap = cap;
+    }
+    mzt_dlg_stop *stop = &d->stops[d->stop_count++];
+    stop->hit = *hit;
+    stop->hit.rect = *rect;
+    stop->body = body;
+}
+
+static bool dlg_hits_add(mzt_dialog_state *d, mzt_dlg_hit_kind kind, const gishur_box *rect,
                           int action_id, int index, int aux,
                           const char *label, bool active, bool enabled) {
     if (d == NULL || rect == NULL) return false;
@@ -471,6 +486,14 @@ static bool dlg_hits_push(mzt_dialog_state *d, mzt_dlg_hit_kind kind, const gish
     return true;
 }
 
+static bool dlg_hits_push(mzt_dialog_state *d, mzt_dlg_hit_kind kind, const gishur_box *rect,
+                          int action_id, int index, int aux,
+                          const char *label, bool active, bool enabled) {
+    if (!dlg_hits_add(d, kind, rect, action_id, index, aux, label, active, enabled)) return false;
+    dlg_stop_push(d, &d->hits[d->hit_count - 1], rect, false);
+    return true;
+}
+
 static bool dlg_hits_push_clipped_to(mzt_dialog_state *d, mzt_dlg_hit_kind kind, const gishur_box *rect,
                                      const gishur_box *clip_box, int action_id, int index, int aux,
                                      const char *label, bool active, bool enabled) {
@@ -481,9 +504,19 @@ static bool dlg_hits_push_clipped_to(mzt_dialog_state *d, mzt_dlg_hit_kind kind,
         ? (rect->x + rect->width) : (clip_box->x + clip_box->width);
     float y1 = (rect->y + rect->height) < (clip_box->y + clip_box->height)
         ? (rect->y + rect->height) : (clip_box->y + clip_box->height);
-    if (x1 <= x0 + 1.0f || y1 <= y0 + 1.0f) return false;
+    const bool body = clip_box == &d->body_rect;
+    if (x1 <= x0 + 1.0f || y1 <= y0 + 1.0f) {
+        if (body) {
+            const mzt_dlg_hit hit = {.kind = enabled ? kind : MZT_DHIT_NONE, .control = kind,
+                                     .action_id = action_id, .index = index, .aux = aux, .active = active};
+            dlg_stop_push(d, &hit, rect, true);
+        }
+        return false;
+    }
     gishur_box clipped = {x0, y0, x1 - x0, y1 - y0, gishur_attach_idx_invalid(), 0U};
-    return dlg_hits_push(d, kind, &clipped, action_id, index, aux, label, active, enabled);
+    if (!dlg_hits_add(d, kind, &clipped, action_id, index, aux, label, active, enabled)) return false;
+    dlg_stop_push(d, &d->hits[d->hit_count - 1], body ? rect : &clipped, body);
+    return true;
 }
 
 static bool dlg_hits_push_clipped(mzt_dialog_state *d, mzt_dlg_hit_kind kind, const gishur_box *rect,
@@ -696,6 +729,8 @@ void mzt_dialogs_destroy(mzt_ui *ui) {
     free(ui->dlg.confirm_items);
     free(ui->dlg.hits);
     ui->dlg.hits = NULL;
+    free(ui->dlg.stops);
+    ui->dlg.stops = NULL;
     ui->dlg.hit_count = 0;
     ui->dlg.hit_cap = 0;
     mzt_search_ranking_clear(&ui->dlg.ranking_draft);
@@ -1454,6 +1489,8 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
     d->ckpt_selected_idx = 0;
     d->ckpt_accept_prefix = false;
     d->ckpt_drawn_id[0] = '\0';
+    d->focus.visible = false;
+    d->focus.control = MZT_DHIT_NONE;
     mzt_smooth_cancel(&d->smooth);
     dlg_hits_clear(d);
     for (int i = 0; i < 3; ++i) p6_text_input_reset(&d->inputs[i]);
@@ -7290,6 +7327,41 @@ static float dlg_emit_annotation_conflict(mzt_ui *ui, const mzt_ipc_state *ipc, 
 }
 #include "ui_classic_editors.inc"
 
+/* ==================== Keyboard Focus ==================== */
+
+static bool dlg_is_input(mzt_dlg_hit_kind kind) {
+    return kind == MZT_DHIT_TEXT_INPUT || kind == MZT_DHIT_PW_INPUT;
+}
+
+static bool dlg_focus_matches(const mzt_dialog_state *d, const mzt_dlg_hit *hit) {
+    return d->focus.control == hit->control && d->focus.action_id == hit->action_id &&
+           d->focus.index == hit->index && d->focus.aux == hit->aux;
+}
+
+static void dlg_focus_remember(mzt_dialog_state *d, const mzt_dlg_hit *hit, bool visible) {
+    d->focus.visible = visible;
+    d->focus.control = hit->control;
+    d->focus.action_id = hit->action_id;
+    d->focus.index = hit->index;
+    d->focus.aux = hit->aux;
+}
+
+static int dlg_focus_find(const mzt_dialog_state *d) {
+    for (int i = 0; i < d->stop_count; ++i)
+        if (dlg_focus_matches(d, &d->stops[i].hit)) return i;
+    return -1;
+}
+
+bool mzt_dialogs_hit_focused(const mzt_dialog_state *d, const mzt_dlg_hit *hit) {
+    return d->focus.visible && !dlg_is_input(hit->control) && hit->kind != MZT_DHIT_NONE && dlg_focus_matches(d, hit);
+}
+
+/* Rows of a list and the tabs of a strip are one stop. Arrow keys move inside. */
+static bool dlg_same_group(const mzt_dlg_hit *a, const mzt_dlg_hit *b) {
+    return (a->control == MZT_DHIT_ROW || a->control == MZT_DHIT_TAB) &&
+           a->control == b->control && a->action_id == b->action_id;
+}
+
 void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) {
     if (ui == NULL || ui->dlg.active == MZT_DLG_NONE) return;
     mzt_dialog_state *d = &ui->dlg;
@@ -8957,6 +9029,13 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
     }
 
     /* Disk read-ahead [i] tooltip (rendered above card on clip 0U when hovered or toggled) */
+    const int focus = d->focus.visible ? dlg_focus_find(d) : -1;
+    if (focus >= 0 && mzt_dialogs_hit_focused(d, &d->stops[focus].hit)) {
+        const gishur_box *r = &d->stops[focus].hit.rect;
+        mzt_emit_border_xywh(ui, ID_DLG_ITEM_BASE, r->x - 2.0f, r->y - 2.0f, r->width + 4.0f, r->height + 4.0f,
+                             7.0f, 2.0f, th->accent, d->stops[focus].body ? bclip : 0U);
+    }
+
     if (d->active == MZT_DLG_PLAYBACK_PROFILE && !d->combo.open &&
         d->pb_info_btn_rect.width > 1.0f && d->pb_info_btn_rect.height > 1.0f &&
         (d->pb_info_tooltip_open || mzt_point_in_box(ui->mouse_x, ui->mouse_y, &d->pb_info_btn_rect))) {
@@ -12125,10 +12204,81 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
     }
 }
 
+/* Use a control. The pointer position only matters where a control has a scale. */
+static bool dlg_press(mzt_ui *ui, const mzt_dlg_hit *hit, float mx, mzt_ipc *ipc, SDL_Window *win) {
+    mzt_dialog_state *d = &ui->dlg;
+    const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
+    if (hit->kind == MZT_DHIT_CLOSE) {
+        mzt_dialogs_close(ui, win);
+        return true;
+    }
+    if (d->active == MZT_DLG_KEYBINDINGS) {
+        if (d->kb_conflict_idx >= 0 && hit->action_id != DACT_KB_REASSIGN && hit->action_id != DACT_KB_KEEP) {
+            return true;
+        }
+        if (hit->action_id != DACT_KB_REASSIGN &&
+            (d->kb_capturing || d->kb_conflict_idx >= 0 || d->kb_reset_pending || d->kb_capture.count > 0U)) {
+            dlg_kb_cancel_capture(d);
+        }
+        if (hit->action_id != DACT_KB_FIND_KEY) {
+            d->kb_find_key_mode = false;
+        }
+        d->notice[0] = '\0';
+        d->notice_is_error = false;
+    }
+    if (hit->kind == MZT_DHIT_COMBO) {
+        if (d->active == MZT_DLG_PLAYLIST_METADATA || d->active == MZT_DLG_TRACK_INFO_CFG ||
+            (d->active == MZT_DLG_RANKING && d->inputs[0].focused)) {
+            dlg_focus_input(ui, -1, win);
+        }
+        if (d->active == MZT_DLG_RADIO_CUSTOM && d->inputs[2].focused)
+            (void)radio_commit_weight_input(ui, ipc, win, false);
+        dlg_open_combo(ui, hit, st);
+        return true;
+    }
+    if (hit->kind == MZT_DHIT_TEXT_INPUT && hit->index >= 0 && hit->index < 3) {
+        if (d->active == MZT_DLG_RADIO_CUSTOM && d->inputs[2].focused && hit->index != 2) {
+            (void)radio_commit_weight_input(ui, ipc, win, false);
+        }
+        if (d->active == MZT_DLG_STOP_AFTER) d->stop_after_dirty = true;
+        dlg_focus_input(ui, hit->index, win);
+        gishur_box tb = d->input_boxes[hit->index];
+        if (tb.width > 1.0f) {
+            mzt_text_geom_ctx gctx;
+            p6_text_geom geom = mzt_make_text_geom(&gctx, ui, STYLE_SMALL);
+            bool shift = (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
+            (void)p6_text_input_mouse_down(&d->inputs[hit->index], mx - tb.x, tb.width, shift,
+                                           (uint64_t)dlg_now_ms(), &geom);
+        }
+        return true;
+    }
+    if (hit->kind == MZT_DHIT_PW_INPUT) {
+        dlg_focus_input(ui, hit->index, win);
+        return true;
+    }
+    if (d->active == MZT_DLG_RADIO_CUSTOM && d->inputs[2].focused &&
+        hit->action_id != DACT_RADIO_WEIGHT_SELECT &&
+        hit->action_id != DACT_RADIO_WEIGHT &&
+        hit->action_id != DACT_RADIO_UNDO &&
+        hit->action_id != DACT_RADIO_REDO &&
+        hit->action_id != DACT_RADIO_PROF_SEL &&
+        hit->action_id != DACT_RADIO_PROFILE_ACTION) {
+        (void)radio_commit_weight_input(ui, ipc, win, false);
+    }
+    if (d->active == MZT_DLG_TRACK_INFO_CFG && d->inputs[0].focused) {
+        if (hit->action_id == DACT_TI_RESET) {
+            dlg_blur_inputs_raw(ui);
+            mzt_sync_text_input_mode(ui, win);
+        } else {
+            dlg_focus_input(ui, -1, win);
+        }
+    }
+    return dlg_execute_action(ui, hit, mx, ipc, win);
+}
+
 bool mzt_dialogs_handle_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *ipc, SDL_Window *win) {
     if (ui == NULL || ui->dlg.active == MZT_DLG_NONE) return false;
     mzt_dialog_state *d = &ui->dlg;
-    const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
 
     /* Open combo popover intercepts ALL clicks while open */
     if (d->combo.open) {
@@ -12184,78 +12334,15 @@ bool mzt_dialogs_handle_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *ip
     }
 
     if (d->editor) d->editor_focus = d->editor->focus_op = -1;
+    d->focus.visible = false;
 
     /* Reverse iterate dynamic hit table so top-most controls win */
     for (int i = d->hit_count - 1; i >= 0; --i) {
         const mzt_dlg_hit *h = &d->hits[i];
         if (h->kind == MZT_DHIT_NONE || !mzt_point_in_box(mx, my, &h->rect)) continue;
-        if (h->kind == MZT_DHIT_CLOSE) {
-            mzt_dialogs_close(ui, win);
-            return true;
-        }
-        mzt_dlg_hit hit = *h;
-        if (d->active == MZT_DLG_KEYBINDINGS) {
-            if (d->kb_conflict_idx >= 0 && hit.action_id != DACT_KB_REASSIGN && hit.action_id != DACT_KB_KEEP) {
-                return true;
-            }
-            if (hit.action_id != DACT_KB_REASSIGN &&
-                (d->kb_capturing || d->kb_conflict_idx >= 0 || d->kb_reset_pending || d->kb_capture.count > 0U)) {
-                dlg_kb_cancel_capture(d);
-            }
-            if (hit.action_id != DACT_KB_FIND_KEY) {
-                d->kb_find_key_mode = false;
-            }
-            d->notice[0] = '\0';
-            d->notice_is_error = false;
-        }
-        if (hit.kind == MZT_DHIT_COMBO) {
-            if (d->active == MZT_DLG_PLAYLIST_METADATA || d->active == MZT_DLG_TRACK_INFO_CFG ||
-                (d->active == MZT_DLG_RANKING && d->inputs[0].focused)) {
-                dlg_focus_input(ui, -1, win);
-            }
-            if (d->active == MZT_DLG_RADIO_CUSTOM && d->inputs[2].focused)
-                (void)radio_commit_weight_input(ui, ipc, win, false);
-            dlg_open_combo(ui, &hit, st);
-            return true;
-        }
-        if (hit.kind == MZT_DHIT_TEXT_INPUT && hit.index >= 0 && hit.index < 3) {
-            if (d->active == MZT_DLG_RADIO_CUSTOM && d->inputs[2].focused && hit.index != 2) {
-                (void)radio_commit_weight_input(ui, ipc, win, false);
-            }
-            if (d->active == MZT_DLG_STOP_AFTER) d->stop_after_dirty = true;
-            dlg_focus_input(ui, hit.index, win);
-            gishur_box tb = d->input_boxes[hit.index];
-            if (tb.width > 1.0f) {
-                mzt_text_geom_ctx gctx;
-                p6_text_geom geom = mzt_make_text_geom(&gctx, ui, STYLE_SMALL);
-                bool shift = (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
-                (void)p6_text_input_mouse_down(&d->inputs[hit.index], mx - tb.x, tb.width, shift,
-                                               (uint64_t)dlg_now_ms(), &geom);
-            }
-            return true;
-        }
-        if (hit.kind == MZT_DHIT_PW_INPUT) {
-            dlg_focus_input(ui, hit.index, win);
-            return true;
-        }
-        if (d->active == MZT_DLG_RADIO_CUSTOM && d->inputs[2].focused &&
-            hit.action_id != DACT_RADIO_WEIGHT_SELECT &&
-            hit.action_id != DACT_RADIO_WEIGHT &&
-            hit.action_id != DACT_RADIO_UNDO &&
-            hit.action_id != DACT_RADIO_REDO &&
-            hit.action_id != DACT_RADIO_PROF_SEL &&
-            hit.action_id != DACT_RADIO_PROFILE_ACTION) {
-            (void)radio_commit_weight_input(ui, ipc, win, false);
-        }
-        if (d->active == MZT_DLG_TRACK_INFO_CFG && d->inputs[0].focused) {
-            if (hit.action_id == DACT_TI_RESET) {
-                dlg_blur_inputs_raw(ui);
-                mzt_sync_text_input_mode(ui, win);
-            } else {
-                dlg_focus_input(ui, -1, win);
-            }
-        }
-        return dlg_execute_action(ui, &hit, mx, ipc, win);
+        const mzt_dlg_hit hit = *h;
+        dlg_focus_remember(d, &hit, false);
+        return dlg_press(ui, &hit, mx, ipc, win);
     }
 
     d->pb_info_tooltip_open = false;
@@ -12407,8 +12494,7 @@ static bool is_modifier_only_key(SDL_Keycode key) {
            key == SDLK_LGUI || key == SDLK_RGUI;
 }
 
-static bool rdlg_handle_focused_key(mzt_ui *ui, int slot, SDL_Keycode key, SDL_Keymod mod,
-                                    mzt_ipc *ipc, SDL_Window *win) {
+static bool rdlg_handle_focused_key(mzt_ui *ui, int slot, SDL_Keycode key, mzt_ipc *ipc, SDL_Window *win) {
     const mzt_dialog_state *d = &ui->dlg;
     if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
         if (d->active == MZT_DLG_RADIO_CUSTOM && slot == 2 && d->workflow_row >= 0) {
@@ -12428,21 +12514,143 @@ static bool rdlg_handle_focused_key(mzt_ui *ui, int slot, SDL_Keycode key, SDL_K
         }
         return false;
     }
-    if (key == SDLK_TAB && d->active == MZT_DLG_TRACK_INFO_CFG && slot == 0) {
-        dlg_focus_input(ui, -1, win);
-        return true;
+    return false;
+}
+
+static bool dlg_owns_tab(const mzt_dialog_state *d) {
+    /* These hold a single choice that Tab changes, and Enter commits it. */
+    return d->active == MZT_DLG_STOP_AFTER ||
+           (d->active == MZT_DLG_CONFIRM_ACTION && d->confirm_action == MZT_CONFIRM_REMOVE_SCROBBLER);
+}
+
+static int dlg_focused_input(const mzt_dialog_state *d, mzt_dlg_hit_kind *kind) {
+    for (int i = 0; i < 3; ++i) {
+        if (!d->inputs[i].focused) continue;
+        *kind = MZT_DHIT_TEXT_INPUT;
+        return i;
     }
-    if (key == SDLK_TAB && d->active == MZT_DLG_RADIO_CUSTOM) {
-        if (slot == 2 && d->workflow_row >= 0) {
-            if (!radio_commit_weight_input(ui, ipc, win, true)) return true;
-            dlg_focus_input(ui, (mod & SDL_KMOD_SHIFT) ? 1 : 0, win);
-            return true;
+    *kind = MZT_DHIT_PW_INPUT;
+    return dlg_password_focused(d);
+}
+
+/* An edit that cannot be saved keeps the focus, with the reason beside it. */
+static bool dlg_leave_input(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win) {
+    mzt_dialog_state *d = &ui->dlg;
+    for (int i = 0; i < 3; ++i)
+        if (d->inputs[i].focused && d->inputs[i].preedit_len > 0U) return false;
+    if (d->active == MZT_DLG_PLAYLIST_METADATA && d->inputs[0].focused) return dlg_save_playlist_date(ui, win);
+    if (d->active == MZT_DLG_RADIO_CUSTOM && d->inputs[2].focused && d->workflow_row >= 0)
+        return radio_commit_weight_input(ui, ipc, win, true);
+    return true;
+}
+
+static void dlg_focus_stop(mzt_ui *ui, int index, SDL_Window *win) {
+    mzt_dialog_state *d = &ui->dlg;
+    const mzt_dlg_stop *stop = &d->stops[index];
+    dlg_focus_remember(d, &stop->hit, true);
+    if (stop->body && d->max_scroll > 0.0) {
+        const float top = stop->hit.rect.y - d->body_rect.y - 6.0f;
+        const float bottom = top + stop->hit.rect.height + 12.0f - d->body_rect.height;
+        const double by = top < 0.0f ? (double)top : bottom > 0.0f ? (double)bottom : 0.0;
+        if (by != 0.0) {
+            mzt_smooth_cancel(&d->smooth);
+            d->scroll_y = fmax(0.0, fmin(d->max_scroll, d->scroll_y + by));
         }
-        int slots = d->workflow_row >= 0 ? 3 : 2;
-        int next = (mod & SDL_KMOD_SHIFT) ? ((slot + slots - 1) % slots) : ((slot + 1) % slots);
-        dlg_focus_input(ui, next, win);
+    }
+    dlg_focus_input(ui, dlg_is_input(stop->hit.control) ? stop->hit.index : -1, win);
+}
+
+/* A list is entered at its current row, or at the first one. */
+static int dlg_group_entry(const mzt_dialog_state *d, int index) {
+    int entry = index;
+    for (int i = d->stop_count - 1; i >= 0; --i) {
+        const mzt_dlg_hit *hit = &d->stops[i].hit;
+        if (hit->kind == MZT_DHIT_NONE || !dlg_same_group(hit, &d->stops[index].hit)) continue;
+        entry = i;
+        if (hit->active) return i;
+    }
+    return entry;
+}
+
+static void dlg_focus_step(mzt_ui *ui, int step, mzt_ipc *ipc, SDL_Window *win) {
+    mzt_dialog_state *d = &ui->dlg;
+    /* Leaving can save the field and let go of it. */
+    mzt_dlg_hit_kind kind;
+    const int slot = dlg_focused_input(d, &kind);
+    if (d->stop_count == 0 || !dlg_leave_input(ui, ipc, win)) return;
+    int from = dlg_focus_find(d);
+    if (slot >= 0) {
+        for (from = d->stop_count - 1; from >= 0; --from)
+            if (d->stops[from].hit.control == kind && d->stops[from].hit.index == slot) break;
+    }
+    /* Enter saves a field and lets go of it. Tab takes it up again. */
+    if (slot < 0 && step > 0 && from >= 0 && d->stops[from].hit.kind != MZT_DHIT_NONE &&
+        dlg_is_input(d->stops[from].hit.control)) {
+        dlg_focus_stop(ui, from, win);
+        return;
+    }
+    int at = from >= 0 ? from : step > 0 ? -1 : d->stop_count;
+    for (int i = 0; i < d->stop_count; ++i) {
+        at = (at + step + d->stop_count) % d->stop_count;
+        const mzt_dlg_hit *hit = &d->stops[at].hit;
+        /* Escape does what the close button in the header does. */
+        if (hit->kind == MZT_DHIT_NONE || hit->kind == MZT_DHIT_INFO ||
+            (hit->kind == MZT_DHIT_CLOSE && hit->index == 1) ||
+            (from >= 0 && dlg_same_group(hit, &d->stops[from].hit))) continue;
+        if (at != dlg_group_entry(d, at)) continue;
+        dlg_focus_stop(ui, at, win);
+        return;
+    }
+}
+
+static bool dlg_focus_group_step(mzt_ui *ui, int from, int step, SDL_Window *win) {
+    mzt_dialog_state *d = &ui->dlg;
+    for (int i = from + step; i >= 0 && i < d->stop_count; i += step) {
+        const mzt_dlg_hit *hit = &d->stops[i].hit;
+        if (hit->kind == MZT_DHIT_NONE || !dlg_same_group(hit, &d->stops[from].hit)) continue;
+        dlg_focus_stop(ui, i, win);
         return true;
     }
+    return false;
+}
+
+static bool dlg_focus_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc *ipc, SDL_Window *win) {
+    mzt_dialog_state *d = &ui->dlg;
+    const bool shift = (mod & SDL_KMOD_SHIFT) != 0;
+    if ((mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)) != 0 || dlg_owns_tab(d)) return false;
+    if (key == SDLK_TAB) {
+        dlg_focus_step(ui, shift ? -1 : 1, ipc, win);
+        return true;
+    }
+    mzt_dlg_hit_kind kind;
+    const int at = d->focus.visible && dlg_focused_input(d, &kind) < 0 ? dlg_focus_find(d) : -1;
+    if (at < 0 || d->stops[at].hit.kind == MZT_DHIT_NONE || dlg_is_input(d->stops[at].hit.control)) return false;
+    /* Using a control can rebuild the list it came from. */
+    const mzt_dlg_hit hit = d->stops[at].hit;
+    if (key == SDLK_RETURN || key == SDLK_KP_ENTER || key == SDLK_SPACE) {
+        if (hit.kind == MZT_DHIT_STARS) return true;
+        return dlg_press(ui, &hit, hit.rect.x + hit.rect.width * 0.5f, ipc, win);
+    }
+    const int across = key == SDLK_RIGHT ? 1 : key == SDLK_LEFT ? -1 : 0;
+    const int down = key == SDLK_DOWN ? 1 : key == SDLK_UP ? -1 : 0;
+    if (hit.kind == MZT_DHIT_COMBO && down != 0) return dlg_press(ui, &hit, hit.rect.x, ipc, win);
+    if (hit.kind == MZT_DHIT_TAB && across != 0) {
+        if (!dlg_focus_group_step(ui, at, across, win)) return true;
+        const mzt_dlg_hit next = d->stops[dlg_focus_find(d)].hit;
+        return dlg_press(ui, &next, next.rect.x, ipc, win);
+    }
+    if (hit.kind == MZT_DHIT_STARS && across != 0) {
+        const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
+        if (st == NULL || !st->properties_details.loaded) return true;
+        const int now = st->properties_details.track.effective_rating;
+        const int half = (now > 0 ? now : 0) / 10 + across;
+        if (half < 1 || half > 10) return true;
+        return dlg_press(ui, &hit, hit.rect.x + 4.0f + 11.0f * (float)half - 5.5f, ipc, win);
+    }
+    /* The playlist dialogs move their own selection with these keys. */
+    if (hit.kind == MZT_DHIT_ROW && down != 0 && hit.action_id != DACT_PL_SELECT_TRACK &&
+        hit.action_id != DACT_PL_PICK_MATCH) return dlg_focus_group_step(ui, at, down, win) || true;
+    if (down != 0) d->focus.visible = false;
     return false;
 }
 
@@ -12549,6 +12757,7 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
     }
 
     if (d->active == MZT_DLG_KEYBINDINGS && d->kb_conflict_idx >= 0) {
+        if (dlg_focus_key(ui, key, mod, ipc, win)) return true;
         if (key == SDLK_ESCAPE || key == SDLK_RETURN || key == SDLK_KP_ENTER) {
             dlg_kb_cancel_capture(d);
         }
@@ -12638,6 +12847,8 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
         mzt_dialogs_close(ui, win);
         return true;
     }
+
+    if (!d->editor && dlg_focus_key(ui, key, mod, ipc, win)) return true;
 
     if (d->active == MZT_DLG_PANEL_ORDER) {
         if (d->panel_selected_idx < 0 || d->panel_selected_idx > 3) {
@@ -12740,14 +12951,10 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
     }
 
     if (d->active == MZT_DLG_PLAYLIST_METADATA) {
-        if (key == SDLK_TAB) {
-            if (d->inputs[0].focused) (void)dlg_save_playlist_date(ui, win);
-            else dlg_focus_input(ui, 0, win);
-            return true;
-        }
         if (!d->inputs[0].focused && (key == SDLK_DOWN || key == SDLK_UP || key == SDLK_SPACE)) {
             for (int i = 0; i < d->hit_count; ++i) {
                 if (d->hits[i].kind == MZT_DHIT_COMBO) {
+                    dlg_focus_remember(d, &d->hits[i], true);
                     dlg_open_combo(ui, &d->hits[i], NULL);
                     break;
                 }
@@ -12781,11 +12988,6 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
             if (secret_slot != SCROB_VAULT_PASS) dlg_submit_scrobble_creds(ui, ipc, win);
             return true;
         }
-        if (key == SDLK_TAB) {
-            dlg_focus_input(ui, d->active == MZT_DLG_MPD_CONFIG ? 0
-                : secret_slot == SCROB_VAULT_PASS ? 2 : SCROB_VAULT_PASS, win);
-            return true;
-        }
         p6_key_event pev = dlg_sdl_to_p6_key(key, mod);
         char clip_unused[16] = {0};
         size_t clip_len = 0U;
@@ -12799,7 +13001,7 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
         return true;
     }
 
-    if (dlg_playlist_multiline_focused(d) && key != SDLK_TAB)
+    if (dlg_playlist_multiline_focused(d))
         return dlg_playlist_multiline_key(ui, key, mod, ipc);
     if ((d->active == MZT_DLG_PLAYLIST_ADD ||
          (d->active == MZT_DLG_PLAYLIST_IMPORT && d->pl_rows > 0) ||
@@ -12813,10 +13015,6 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
         return true;
     }
     if (d->active == MZT_DLG_PLAYLIST_IMPORT && !d->inputs[0].focused && !d->inputs[1].focused) {
-        if (key == SDLK_TAB) {
-            dlg_focus_input(ui, 0, win);
-            return true;
-        }
         if (d->pl_rows > 0 && (key == SDLK_HOME || key == SDLK_END)) {
             d->pl_selection = key == SDLK_HOME ? 0 : d->pl_rows - 1;
             if (d->pl_selection < d->pl_first) d->pl_first = d->pl_selection;
@@ -12837,10 +13035,6 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
             return dlg_playlist_import(ui, ipc, !ready);
         }
     }
-    if (d->active == MZT_DLG_PLAYLIST_ADD && !d->inputs[0].focused && key == SDLK_TAB) {
-        dlg_focus_input(ui, 0, win);
-        return true;
-    }
     if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
         if (d->active == MZT_DLG_CONFIRM_ACTION) {
             const mzt_dlg_hit hit = {.action_id = DACT_CONFIRM_ACTION};
@@ -12853,7 +13047,7 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
     /* Active plain p6_text_input keyboard handling */
     for (int i = 0; i < 3; ++i) {
         if (!d->inputs[i].focused) continue;
-        if (rdlg_handle_focused_key(ui, i, key, mod, ipc, win)) return true;
+        if (rdlg_handle_focused_key(ui, i, key, ipc, win)) return true;
         if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
             if (d->active == MZT_DLG_SEMANTIC_SEARCH) {
                 const char *q = p6_text_input_text(&d->inputs[0]);
@@ -12906,28 +13100,6 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
             }
             return true;
         }
-        if (key == SDLK_TAB) {
-            if (d->active == MZT_DLG_SCROBBLE_CREDS) {
-                if (i == 0) dlg_focus_input(ui, 2, win);
-                else if (i == 2 && (dlg_scrobble_is_lastfm(d) || !d->scrob_edit_mode)) dlg_focus_input(ui, 1, win);
-                else dlg_focus_input(ui, dlg_scrobble_is_lastfm(d) ? SCROB_API_SECRET : SCROB_TOKEN, win);
-            } else if (d->active == MZT_DLG_RANKING) {
-                if (i == 0) {
-                    dlg_focus_input(ui, 1, win);
-                } else if (d->rank_selected_idx >= 0) {
-                    dlg_focus_input(ui, 0, win);
-                } else {
-                    mzt_dialogs_blur_inputs(ui);
-                    mzt_sync_text_input_mode(ui, win);
-                }
-            } else if (d->active == MZT_DLG_LINK_ROOTS || d->active == MZT_DLG_PLAYLIST_IMPORT ||
-                       d->active == MZT_DLG_GENRE_CURATION || d->active == MZT_DLG_CHECKPOINT_RESTORE ||
-                       (d->active == MZT_DLG_PLAYLIST_ACTION && (d->pl_action == MZT_PLAYLIST_DIALOG_IMPORT_PORTABLE
-                        || d->pl_action == MZT_PLAYLIST_DIALOG_EXPORT_HISTORY))) {
-                dlg_focus_input(ui, (i + 1) % 2, win);
-            }
-            return true;
-        }
         if (d->active == MZT_DLG_PLAYLIST_ACTION && d->pl_action == MZT_PLAYLIST_DIALOG_EDIT_COMMENT &&
             d->comment_truncated) {
             bool ctrl = (mod & SDL_KMOD_CTRL) != 0;
@@ -12952,5 +13124,10 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
         return true;
     }
 
+    if (key == SDLK_PAGEUP || key == SDLK_PAGEDOWN) {
+        const double by = fmax(28.0, (double)d->body_rect.height - 40.0);
+        mzt_smooth_cancel(&d->smooth);
+        d->scroll_y = fmax(0.0, fmin(d->max_scroll, d->scroll_y + (key == SDLK_PAGEUP ? -by : by)));
+    }
     return true;
 }

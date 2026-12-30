@@ -14837,6 +14837,9 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
         if (ui->dlg.active != MZT_DLG_NONE) {
             if (ui->dlg.active == MZT_DLG_KEYBINDINGS && ui->dlg.kb_capturing && ev->key.repeat)
                 return true;
+            /* Holding a key must not switch a focused control back and forth. */
+            if (ui->dlg.focus.visible && ev->key.repeat &&
+                (key == SDLK_RETURN || key == SDLK_KP_ENTER || key == SDLK_SPACE)) return true;
             return mzt_dialogs_handle_key(ui, key, mod, ipc, win);
         }
 
