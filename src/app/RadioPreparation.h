@@ -49,6 +49,8 @@ public:
     Track trackForPath(const std::string &path) const;
     std::vector<Track> randomTracks(int count, const std::unordered_set<std::string> &excludePaths) const;
     std::vector<Track> tracksForArtist(const std::string &artist) const;
+    // Whether tracksForArtist(artist) finds this track.
+    bool isByArtist(const Track &track, const std::string &artist) const;
     std::vector<std::pair<std::string, int>> genreCountsForArtist(const std::string &artist) const;
     std::unordered_set<std::string> flaggedPaths(Database::TrackFlag flag) const;
     bool trackFlag(const std::string &path, Database::TrackFlag flag) const;
