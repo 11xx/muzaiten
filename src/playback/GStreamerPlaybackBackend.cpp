@@ -43,6 +43,8 @@ namespace {
 
 constexpr int kRetirementWorkers = 2;
 constexpr int kTransitionTimeoutMs = 15000;
+// Long enough for a sleeping disk array to spin up drive by drive.
+constexpr int kStorageTimeoutMs = 30000;
 
 void initializeGStreamer()
 {
@@ -426,6 +428,8 @@ GStreamerPlaybackBackend::GStreamerPlaybackBackend(InitPolicy initPolicy, muzait
     , m_externalMoveTimer(*m_loop)
     , m_transitionTimer(*m_loop)
     , m_seekWatchdog(*m_loop)
+    , m_openCheck(*m_loop, [this] { storageAnswered(); })
+    , m_openCheckTimer(*m_loop)
 {
     assertRuntimeEntry();
     StartupTiming::mark("audio_backend_start");
@@ -442,6 +446,11 @@ GStreamerPlaybackBackend::GStreamerPlaybackBackend(InitPolicy initPolicy, muzait
     m_pollTimer.setInterval(100);
     m_pollTimer.onTimeout([this, alive]() {
         if (alive) poll();
+    });
+    m_openCheckTimer.setSingleShot(true);
+    m_openCheckTimer.setInterval(kStorageTimeoutMs);
+    m_openCheckTimer.onTimeout([this, alive]() {
+        if (alive) storageTimedOut();
     });
     m_openingTimer.setInterval(100);
     m_openingTimer.onTimeout([this, alive]() {
@@ -513,6 +522,7 @@ GStreamerPlaybackBackend::~GStreamerPlaybackBackend()
     m_openingTimer.stop();
     m_transitionTimer.stop();
     m_seekWatchdog.stop();
+    dropStorageWait();
     m_routeCheckTimer.stop();
     m_externalMoveTimer.stop();
     m_endpointAddedConn.disconnect();
@@ -579,6 +589,7 @@ void GStreamerPlaybackBackend::setProfile(const PlaybackProfile &profile)
     const bool rebuild = (m_playbin == nullptr) || outputConfigDiffers(m_profile, profile);
     if (rebuild && !m_waitingForInit) {
         m_waitingStart.reset();
+        dropStorageWait();
         noteTransportRequest();
         ++m_sourceRevision;
         observeRouteBeforeClose();
@@ -669,6 +680,7 @@ void GStreamerPlaybackBackend::loadPaused(const std::string &url)
 void GStreamerPlaybackBackend::startSource(const std::string &url, State target)
 {
     m_waitingStart.reset();
+    dropStorageWait();
     assertRuntimeEntry();
     clearFailureState();
     m_timing.reset();
@@ -697,6 +709,7 @@ void GStreamerPlaybackBackend::startSource(const std::string &url, State target)
     m_deferredDsdUri.clear();
     observeRouteBeforeClose();
     const bool native = m_pendingOutputMode == OutputMode::NativeDsd && !m_serviceSource;
+    waitForStorage(url);
     if (m_waitingForInit || !GStreamerInit::isReady()) {
         // A single continuation opens the latest request. Transport commands
         // edit or discard it just as they do while a device is closing.
@@ -758,7 +771,7 @@ void GStreamerPlaybackBackend::openPlaybin(const std::string &url, State target,
 
 bool GStreamerPlaybackBackend::waitForRetirement(const std::string &url, State target, bool native)
 {
-    if (canOpenAfterRetirement(native)) return false;
+    if (!m_openCheck.pending() && canOpenAfterRetirement(native)) return false;
     m_waitingStart = WaitingStart{url, target, native};
     finishTargetTransition();
     updateState(target == State::Playing ? State::Buffering : State::Paused);
@@ -778,9 +791,49 @@ void GStreamerPlaybackBackend::retirementFinished(bool exclusive)
     resumeWaitingStart();
 }
 
+bool GStreamerPlaybackBackend::waitForStorage(const std::string &url)
+{
+    const auto path = muzaiten::native::localPathFromFileUrlFlexible(url);
+    if (!path || m_openCheck.start(*path)) return false;
+    m_openCheckTimer.start();
+    return true;
+}
+
+void GStreamerPlaybackBackend::dropStorageWait()
+{
+    m_openCheck.cancel();
+    m_openCheckTimer.stop();
+    m_resumeAfterStorage = false;
+}
+
+void GStreamerPlaybackBackend::storageAnswered()
+{
+    m_openCheckTimer.stop();
+    if (std::exchange(m_resumeAfterStorage, false)) {
+        if (m_softPaused) resume();
+        return;
+    }
+    resumeWaitingStart();
+}
+
+void GStreamerPlaybackBackend::storageTimedOut()
+{
+    const bool wanted = m_resumeAfterStorage || m_waitingStart;
+    dropStorageWait();
+    if (!wanted) return;
+    m_waitingStart.reset();
+    failPendingTimingOpen();
+    recordFailureState("playback_error", std::string("The disk or network share with this song is not responding"));
+    m_targetState = State::Error;
+    finishTargetTransition();
+    updateState(State::Error);
+    errorOccurred(m_lastErrorMessage, OutputFailure::None);
+}
+
 void GStreamerPlaybackBackend::resumeWaitingStart()
 {
-    if (!m_waitingStart || !canOpenAfterRetirement(m_waitingStart->native)) return;
+    if (!m_waitingStart || m_waitingForInit || m_openCheck.pending()
+        || !canOpenAfterRetirement(m_waitingStart->native)) return;
     const auto start = *std::exchange(m_waitingStart, std::nullopt);
     if (!start.native) {
         std::string prepared;
@@ -1998,6 +2051,11 @@ void GStreamerPlaybackBackend::pause()
         updateState(State::Paused);
         return;
     }
+    if (m_resumeAfterStorage) {
+        dropStorageWait();
+        updateState(State::Paused);
+        return;
+    }
     if (!hasSource()) return;
     if (m_waitingForOutput) {
         // Nothing is open; only the intent for the endpoint's return changes.
@@ -2154,6 +2212,7 @@ void GStreamerPlaybackBackend::resume()
         }
         return;
     }
+    if (m_resumeAfterStorage) return;
     if (m_softPaused) {
         const bool direct = m_profile.mode == std::string("bit-perfect") || m_dsdActive;
         bool present = true;
@@ -2191,6 +2250,11 @@ void GStreamerPlaybackBackend::resume()
             m_resumeOnOutput = true;
             updateState(State::Buffering);
             publishOutputStatus();
+            return;
+        }
+        if (!m_serviceSource && waitForStorage(m_playingUri)) {
+            m_resumeAfterStorage = true;
+            updateState(State::Buffering);
             return;
         }
         if (!authorizeSourceOpen(m_playingUri, State::Playing, m_resumePositionMs)) return;
@@ -2430,6 +2494,7 @@ void GStreamerPlaybackBackend::clearSource(State finalState)
     serviceHandoffInterrupted("stop");
     retireFetcher(std::move(m_drainingServiceFetcher));
     m_waitingStart.reset();
+    dropStorageWait();
     const bool hadSource = hasSource();
     stopHostFetch();
     failPendingTimingOpen();

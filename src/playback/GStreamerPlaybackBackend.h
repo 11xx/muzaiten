@@ -9,6 +9,7 @@
 #include "native/EventLoop.h"
 #include "native/Signal.h"
 #include "native/ThreadPool.h"
+#include "playback/SourceOpenCheck.h"
 
 #include <atomic>
 #include <cstdint>
@@ -151,6 +152,12 @@ private:
     bool waitForRetirement(const std::string &url, State target, bool native);
     bool canOpenAfterRetirement(bool native) const;
     void retirementFinished(bool exclusive);
+    // Checks that a local file can be opened. Returns true while the storage has
+    // yet to answer, and storageAnswered() or storageTimedOut() follows.
+    bool waitForStorage(const std::string &url);
+    void dropStorageWait();
+    void storageAnswered();
+    void storageTimedOut();
     struct WaitingStart {
         std::string url;
         State target;
@@ -158,6 +165,8 @@ private:
         std::int64_t seekMs = -1;
     };
     std::optional<WaitingStart> m_waitingStart;
+    // A released pause opens its file again on resume, which waits like a start.
+    bool m_resumeAfterStorage = false;
     muzaiten::native::ThreadPool m_retirements{2, "mzt-gst-retire"};
     int m_closingGraphs = 0;
     int m_closingExclusive = 0;
@@ -459,6 +468,8 @@ private:
     std::int64_t m_queuedSeekMs = -1;
     std::int64_t m_lastSeekMs = -1;
     muzaiten::native::NativeTimer m_seekWatchdog;
+    SourceOpenCheck m_openCheck;
+    muzaiten::native::NativeTimer m_openCheckTimer;
     std::optional<std::uint64_t> m_outputFailureRevision;
     std::string m_lastErrorCode;
     std::string m_lastErrorMessage;

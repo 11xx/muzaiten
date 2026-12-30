@@ -379,6 +379,7 @@ set(MUZAITEN_FS_SOURCES
     src/fs/FilePublish.cpp
     src/fs/MediaProbe.cpp
     src/fs/PathResolver.cpp
+    src/fs/StorageProbe.cpp
 )
 
 set(MUZAITEN_CORE_SOURCES
@@ -498,6 +499,7 @@ set(MUZAITEN_PLAYBACK_SOURCES
     src/playback/DirectDeviceResolver.h
     src/playback/GStreamerInit.cpp
     src/playback/GStreamerPlaybackBackend.cpp
+    src/playback/SourceOpenCheck.cpp
     src/playback/GstPlaybackAnalysis.cpp
     src/playback/GstPlaybackTiming.cpp
     src/playback/HostStreamFetcher.cpp
