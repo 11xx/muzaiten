@@ -4818,6 +4818,41 @@ void PlayerCoreTest::serviceDeferralCancellationAndNoEarlyMutation()
         m_core->setShuffleMode(ShuffleMode::Off);
     }
 
+    // (e2) Next, Previous and shuffled navigation that had to wait keep a pause given meanwhile.
+    {
+        const Track local = makeTrack(std::string("/pause-local"));
+        const Track ext = makeExt(std::string("pause-wait"));
+        const auto expectPausedStart = [&](const std::vector<Track> &tracks, int from, int target, auto navigate) {
+            resolver.routesByPath.erase(ext.path);
+            m_core->resetQueue(tracks, from, from + 1);
+            m_core->playAt(from, true, false, false);
+            resolver.routesByPath[(ext.path)] = loadingRoute;
+            navigate();
+            NT_VERIFY(m_core->hasPendingServiceResolution());
+            m_core->pause();
+            const auto played = m_backend->playedUrls.size();
+            const auto loaded = m_backend->loadedPausedUrls.size();
+            resolver.routesByPath.erase(ext.path);
+            m_core->serviceRoutingChanged();
+            NT_COMPARE(m_core->queueIndex(), target);
+            NT_COMPARE(m_backend->playedUrls.size(), played);
+            NT_COMPARE(m_backend->loadedPausedUrls.size(), loaded + 1);
+            NT_COMPARE(m_backend->state(), PlaybackBackend::State::Paused);
+        };
+        expectPausedStart({local, ext}, 0, 1, [this] { m_core->next(); });
+        expectPausedStart({ext, local}, 1, 0, [this] { m_core->previous(); });
+        m_core->setRepeatMode(RepeatMode::All);
+        expectPausedStart({local, ext}, 0, 1, [this] { m_core->next(); });
+        m_core->setRepeatMode(RepeatMode::Off);
+        m_core->setShuffleMode(ShuffleMode::Queue);
+        expectPausedStart({local, ext}, 0, 1, [this] { m_core->next(); });
+        expectPausedStart({ext, local}, 0, 0, [&] {
+            m_core->playAt(1, true, false, true);
+            m_core->previous();
+        });
+        m_core->setShuffleMode(ShuffleMode::Off);
+    }
+
     // (f) Injected async resolve failure on route block (needs_sign_in) stops with trackStartBlocked,
     //     does not record resolve_failed, and does not cascade-skip.
     {

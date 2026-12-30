@@ -3150,7 +3150,7 @@ void PlayerCore::previous()
         if (m_queueIndex >= 0 && m_queueIndex < std::ssize(m_queue)) {
             m_shuffleForward.push_back(m_queueIndex);
         }
-        playShuffleJump(previousIndex, attempt);
+        playShuffleJump(previousIndex, {true, false, false, attempt});
         return;
     }
     // Stepping back must not leave the old boundary behind: the play-next
@@ -5447,7 +5447,8 @@ void PlayerCore::serviceRoutingChanged(bool approvalsSettled)
             stageExistingAutoNext({index, {}});
             break;
         case RouteWait::Kind::AutoNext:
-            applyAutoNext({index, {}}, pending.userInitiated, pending.purpose, pending.endSessionAsSkipped, pending.start.timingAttempt);
+            applyAutoNext({index, {}}, pending.userInitiated, pending.purpose, pending.endSessionAsSkipped,
+                          pending.start.timingAttempt, pending.start.startPaused);
             break;
         case RouteWait::Kind::PreviousShuffle:
             if (m_shuffleMode != ShuffleMode::Off && !m_shuffleHistory.empty()
@@ -5462,7 +5463,7 @@ void PlayerCore::serviceRoutingChanged(bool approvalsSettled)
                     m_shuffleForward.push_back(m_queueIndex);
                 }
             }
-            playShuffleJump(index, pending.start.timingAttempt);
+            playShuffleJump(index, pending.start);
             break;
         case RouteWait::Kind::PreviousLinear:
             if (blockServiceStart(m_queue.at(index), pending.start, pending.purpose,
@@ -5471,14 +5472,14 @@ void PlayerCore::serviceRoutingChanged(bool approvalsSettled)
             m_sessionTracker->end(PlaybackSessionEvent::EndReason::Skipped);
             aboutToNavigateWithoutRejecting();
             m_playNextInsertIndex = -1;
-            playAt(index, true, false, false, true, ResolvePurpose::Play, pending.start.timingAttempt);
+            startAt(index, pending.start, false, pending.userInitiated, pending.purpose);
             break;
         case RouteWait::Kind::NextLinear:
             if (blockServiceStart(m_queue.at(index), pending.start, pending.purpose,
                                   false, pending.userInitiated, RouteWait::Kind::NextLinear))
                 return;
             m_sessionTracker->end(PlaybackSessionEvent::EndReason::Skipped);
-            playAt(index, true, false, false, true, ResolvePurpose::Play, pending.start.timingAttempt);
+            startAt(index, pending.start, false, pending.userInitiated, pending.purpose);
             break;
         case RouteWait::Kind::PlayCurrent:
         case RouteWait::Kind::PlayAt:
@@ -7199,7 +7200,7 @@ PlayerCore::InjectedAdmission PlayerCore::applyInjectedAutoNext(
 }
 
 bool PlayerCore::applyAutoNext(const AutoNext &next, bool userInitiated, ResolvePurpose purpose,
-                               bool endSessionAsSkipped, std::uint64_t timingAttempt)
+                               bool endSessionAsSkipped, std::uint64_t timingAttempt, bool startPaused)
 {
     if (!next.injected.path.empty()) {
         // Library-wide or radio injection: run admission checks before
@@ -7209,7 +7210,7 @@ bool PlayerCore::applyAutoNext(const AutoNext &next, bool userInitiated, Resolve
             != InjectedAdmission::Declined;
     }
     if (next.index >= 0 && next.index < std::ssize(m_queue)) {
-        if (blockServiceStart(m_queue.at(next.index), {true, false, false, timingAttempt}, purpose,
+        if (blockServiceStart(m_queue.at(next.index), {true, startPaused, false, timingAttempt}, purpose,
                               false, userInitiated, RouteWait::Kind::AutoNext, endSessionAsSkipped)) return true;
         if (endSessionAsSkipped) {
             m_sessionTracker->end(PlaybackSessionEvent::EndReason::Skipped);
@@ -7223,7 +7224,7 @@ bool PlayerCore::applyAutoNext(const AutoNext &next, bool userInitiated, Resolve
         if (!linearConsume) {
             m_playNextInsertIndex = -1;
         }
-        playAt(next.index, true, false, false, userInitiated, purpose, timingAttempt);
+        playAt(next.index, true, startPaused, false, userInitiated, purpose, timingAttempt);
         return true;
     }
     return false;
@@ -7257,16 +7258,16 @@ void PlayerCore::recordForwardStep(int fromIndex, int toIndex)
     }
 }
 
-void PlayerCore::playShuffleJump(int index, std::uint64_t timingAttempt)
+void PlayerCore::playShuffleJump(int index, ServiceStart start)
 {
     // An internal shuffle jump is never a linear consume: force the play-next
     // region to collapse to the new current+1 (playAt's stale-collapse will turn
     // the -1 sentinel into queueIndex+1) so the rows between the old and new
     // positions aren't badged. The forward trail is intentionally preserved.
-    if (blockServiceStart(m_queue.at(index), {true, false, false, timingAttempt}, ResolvePurpose::Play,
+    if (blockServiceStart(m_queue.at(index), start, ResolvePurpose::Play,
                           false, true)) return;
     m_playNextInsertIndex = -1;
-    playAt(index, true, false, false, true, ResolvePurpose::Play, timingAttempt);
+    startAt(index, start, false, true, ResolvePurpose::Play);
 }
 
 void PlayerCore::refreshShuffleForManualPick(int previousIndex, int selectedIndex)
