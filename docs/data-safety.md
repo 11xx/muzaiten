@@ -75,6 +75,8 @@ Recovery & checkpoints...**. Enter an existing folder you own outside the
 profile, preferably on another drive. **Save folder** creates a private
 **Muzaiten Recovery** directory inside it. **Current work protected**
 means the last verified point covers the current library and history.
+After a full disk or a drive error the next copy starts by itself, first
+after a minute and later every 30 minutes until one succeeds.
 
 Select a point and leave **Destination directory** blank to **Verify
 selected**. To restore, enter a new directory name under a private parent
