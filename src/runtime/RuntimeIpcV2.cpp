@@ -2198,7 +2198,7 @@ Json RuntimeIpcV2::handleLibraryArtists(const Json &args)
     const int limit = parseClampedInt(args, "limit", kDefaultListLimit, 0, kMaxCollectionLimit);
 
     auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
-    auto finish = [this, sharedReply, filter, sortKey, descending, offset, limit](std::vector<Artist> artists) mutable {
+    auto finish = [revision = m_libraryRevision, sharedReply, filter, sortKey, descending, offset, limit](std::vector<Artist> artists) mutable {
         if (!filter.empty()) {
             std::vector<Artist> matched;
             matched.reserve(artists.size());
@@ -2238,7 +2238,7 @@ Json RuntimeIpcV2::handleLibraryArtists(const Json &args)
         }
         if (*sharedReply) {
             (*sharedReply)(Json{
-                {"revision", static_cast<std::int64_t>(m_libraryRevision)},
+                {"revision", static_cast<std::int64_t>(revision)},
                 {"total_count", total},
                 {"offset", start},
                 {"limit", limit},
@@ -2564,7 +2564,10 @@ Json RuntimeIpcV2::handleLibraryTracks(const Json &args)
     };
 
     auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
-    auto finish = [this, sharedReply, filter, field, descending, offset, limit](TrackPage page) mutable {
+    // The rows belong to the library as it is asked for, not as it is when the
+    // reply leaves. A client compares revisions to join pages.
+    const auto revision = m_libraryRevision;
+    auto finish = [this, revision, sharedReply, filter, field, descending, offset, limit](TrackPage page) mutable {
         auto &tracks = page.tracks;
         if (!filter.empty()) {
             std::vector<Track> matched;
@@ -2598,7 +2601,7 @@ Json RuntimeIpcV2::handleLibraryTracks(const Json &args)
         }
         if (*sharedReply) {
             (*sharedReply)(Json{
-                {"revision", static_cast<std::int64_t>(m_libraryRevision)},
+                {"revision", static_cast<std::int64_t>(revision)},
                 {"total_count", total},
                 {"offset", start},
                 {"limit", limit},
@@ -2629,7 +2632,7 @@ Json RuntimeIpcV2::handleLibraryTracks(const Json &args)
         query.sortField = field;
         query.sortDescending = descending;
         reader->localCatalogue(reqCtx, readRevision, std::move(query),
-            [this, finish = std::move(finish), sharedReply, offset, limit](Async::Result<LibraryReader::CatalogueRows> res) mutable {
+            [this, revision, finish = std::move(finish), sharedReply, offset, limit](Async::Result<LibraryReader::CatalogueRows> res) mutable {
                 if (res.status == Async::Status::Superseded) {
                     if (*sharedReply) (*sharedReply)(makeError("Request superseded by a newer library query", "superseded"));
                     return;
@@ -2650,7 +2653,7 @@ Json RuntimeIpcV2::handleLibraryTracks(const Json &args)
                     }
                     if (*sharedReply) {
                         (*sharedReply)(Json{
-                            {"revision", static_cast<std::int64_t>(m_libraryRevision)},
+                            {"revision", static_cast<std::int64_t>(revision)},
                             {"total_count", total},
                             {"offset", start},
                             {"limit", limit},
