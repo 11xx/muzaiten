@@ -1042,6 +1042,12 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_library_writer_stores
+    SOURCES test_library_writer_stores.cpp
+    LIBS testlib::runtime testlib::scrobble testlib::db testlib::core
+)
+
+muzaiten_add_native_test(
     TARGET test_player_core
     SOURCES test_player_core.cpp
     LIBS testlib::player testlib::playback
