@@ -3240,10 +3240,9 @@ static void emit_player_bar_commands(mzt_ui *ui, const gishur_frame *gf,
         emit_label(ui, playback_label(ipc, ID_PB_TITLE, false), ID_PB_TITLE, &l1, np_title,
                    STYLE_BODY_BOLD, th->text_primary, false, false, tclip);
         if (np_artist[0] != '\0' || np_album[0] != '\0') {
-            const char *sub = np_date[0] != '\0'
-                ? mzt_arena_printf(ui, "%s - %s (%s)", np_artist, np_album, np_date)
-                : mzt_arena_printf(ui, "%s%s%s", np_artist,
-                                   (np_artist[0] != '\0' && np_album[0] != '\0') ? " - " : "", np_album);
+            const char *sub = mzt_arena_printf(ui, "%s%s%s", np_artist,
+                                               (np_artist[0] != '\0' && np_album[0] != '\0') ? " - " : "", np_album);
+            if (np_date[0] != '\0') sub = mzt_arena_printf(ui, "%s (%s)", sub, np_date);
             if (mzt_hover_hit(ui, &l2, allow_hover)) ui->hover_text = sub;
             emit_label(ui, playback_label(ipc, ID_PB_SUBTITLE, false), ID_PB_SUBTITLE, &l2, sub,
                        STYLE_SMALL, th->text_secondary, false, false, tclip);
