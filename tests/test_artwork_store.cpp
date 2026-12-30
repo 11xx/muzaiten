@@ -299,6 +299,48 @@ void testSourceByteSha256Dedup()
     std::cout << "PASS testSourceByteSha256Dedup\n";
 }
 
+// A hand-written TIFF: one uncompressed strip of RGBA pixels with unassociated alpha.
+void testTiffAlphaKeepsColors()
+{
+    if (!isSupportedImageExtension("tiff")) {
+        std::cout << "SKIP testTiffAlphaKeepsColors: built without TIFF\n";
+        return;
+    }
+    constexpr std::uint32_t kSide = 16;
+    constexpr std::uint32_t kPixels = 8;
+    constexpr std::uint32_t kDepths = kPixels + kSide * kSide * 4;
+    constexpr std::uint32_t kDirectory = kDepths + 8;
+    std::vector<std::uint8_t> tiff{'I', 'I', 42, 0};
+    const auto put = [&](std::uint32_t value, int bytes) {
+        for (int i = 0; i < bytes; ++i) tiff.push_back(static_cast<std::uint8_t>(value >> (8 * i)));
+    };
+    put(kDirectory, 4);
+    for (std::uint32_t i = 0; i < kSide * kSide; ++i) tiff.insert(tiff.end(), {200, 100, 50, 128});
+    for (int i = 0; i < 4; ++i) put(8, 2);
+    struct Entry { std::uint32_t tag, type, count, value; };
+    constexpr Entry kEntries[] = {
+        {256, 4, 1, kSide}, {257, 4, 1, kSide}, {258, 3, 4, kDepths}, {259, 3, 1, 1}, {262, 3, 1, 2},
+        {273, 4, 1, kPixels}, {277, 3, 1, 4}, {278, 4, 1, kSide}, {279, 4, 1, kSide * kSide * 4},
+        {284, 3, 1, 1}, {338, 3, 1, 2},
+    };
+    put(static_cast<std::uint32_t>(std::size(kEntries)), 2);
+    for (const auto &e : kEntries) {
+        put(e.tag, 2);
+        put(e.type, 2);
+        put(e.count, 4);
+        put(e.value, 4);
+    }
+    put(0, 4);
+
+    const RawImage image = decodeSourceBytes(tiff);
+    CHECK(image.valid() && image.format == PixelFormat::Rgba8888);
+    CHECK(image.pixels[3] == 128);
+    CHECK(std::abs(image.pixels[0] - 200) <= 1);
+    CHECK(std::abs(image.pixels[1] - 100) <= 1);
+    CHECK(std::abs(image.pixels[2] - 50) <= 1);
+    std::cout << "PASS testTiffAlphaKeepsColors\n";
+}
+
 // 3. Multi-tier emission + JPEG q90 4:4:4@64/128 & 4:2:0@256 + real alpha PNG + avg_rgb.
 void testMultiTierAndCodecInvariants()
 {
@@ -1674,6 +1716,7 @@ int main()
 {
     testCanonicalTiers();
     testSourceByteSha256Dedup();
+    testTiffAlphaKeepsColors();
     testMultiTierAndCodecInvariants();
     testLocalSourceRevalidation();
     testLocalEmbeddedSelectionAcrossRestart();
