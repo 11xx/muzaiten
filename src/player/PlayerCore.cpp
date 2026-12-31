@@ -576,6 +576,7 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, muzaiten::native::EventLoop *lo
         } else if (state == PlaybackBackend::State::Stopped) {
             m_pausedAtMs = 0;
         }
+        settleTakeoverResume(state);
     }));
     m_stopAfterTimer.setSingleShot(true);
     m_stopAfterTimer.onTimeout([this, alive]() {
@@ -3031,17 +3032,27 @@ void PlayerCore::resolveDsdTakeover(bool accepted)
         }
         startTrack(liveTrack, livePath, pending.notifyScrobbler, pending.startPaused, plan, pending.timingAttempt);
     }
-    if (pending.seekOnResolve && pending.resumePositionMs > 0) {
-        const std::uint64_t transportRequests = m_backend->transportRequests();
-        m_loop->scheduleAfter(std::chrono::milliseconds(250),
-                              [this, alive = m_alive.token(), pending, transportRequests]() {
-            if (!alive) return;
-            if (m_currentTrack.path == pending.track.path
-                && m_backend->transportRequests() == transportRequests) {
-                seekTo(pending.resumePositionMs);
-            }
-        });
+    if (pending.seekOnResolve && pending.resumePositionMs > 0 && m_currentTrack.path == pending.track.path) {
+        m_takeoverResume = TakeoverResume{m_currentTrack.queueOccurrenceId, pending.resumePositionMs,
+                                          m_backend->transportRequests()};
+        settleTakeoverResume(m_backend->state());
     }
+}
+
+void PlayerCore::settleTakeoverResume(PlaybackBackend::State state)
+{
+    if (!m_takeoverResume) return;
+    if (state == PlaybackBackend::State::Error) m_takeoverResume.reset();
+    if (state != PlaybackBackend::State::Playing && state != PlaybackBackend::State::Paused) return;
+    // The backend can publish this state from inside its own message handling.
+    muzaiten::native::postGuarded(*m_loop, m_alive.token(), [this] {
+        const auto resume = std::exchange(m_takeoverResume, std::nullopt);
+        // A seek, stop or start made since the takeover replaces the saved position.
+        if (resume && m_currentTrack.queueOccurrenceId == resume->occurrenceId
+            && m_backend->transportRequests() == resume->transportRequests) {
+            seekTo(resume->positionMs);
+        }
+    });
 }
 
 std::optional<PlayerCore::DsdTakeoverRequest> PlayerCore::pendingDsdTakeoverRequest() const

@@ -336,6 +336,7 @@ public:
         NT_CASE(providerInstalledAfterPreparingIsConsulted)
         NT_CASE(dsdTakeoverDefersThenStartsNatively)
         NT_CASE(deferredDsdTakeoverRestoresSavedPosition)
+        NT_CASE(deferredDsdTakeoverSeeksWhenTheDeviceHasOpened)
         NT_CASE(deferredDsdTakeoverWithoutAutoSeekLeavesTransportToCaller)
         NT_CASE(declinedDsdSkipsContiguousBlockUntilPlaybackStarts)
         NT_CASE(stopAfterStartsUnarmed)
@@ -478,6 +479,7 @@ public:
     void providerInstalledAfterPreparingIsConsulted();
     void dsdTakeoverDefersThenStartsNatively();
     void deferredDsdTakeoverRestoresSavedPosition();
+    void deferredDsdTakeoverSeeksWhenTheDeviceHasOpened();
     void deferredDsdTakeoverWithoutAutoSeekLeavesTransportToCaller();
     void declinedDsdSkipsContiguousBlockUntilPlaybackStarts();
     void stopAfterStartsUnarmed();
@@ -1564,6 +1566,55 @@ void PlayerCoreTest::deferredDsdTakeoverRestoresSavedPosition()
     NT_COMPARE(m_backend->lastSeekMs, std::int64_t{-1});
     NT_TRY_COMPARE_WITH_TIMEOUT(m_backend->lastSeekMs, std::int64_t{42000}, 1000);
     NT_VERIFY(!m_core->pendingDsdTakeoverRequest().has_value());
+}
+
+void PlayerCoreTest::deferredDsdTakeoverSeeksWhenTheDeviceHasOpened()
+{
+    Track dsd = makeTrack("/music/slow-device.dsf");
+    dsd.codec = "dsf";
+    m_core->setPlaybackStartPlanner([](const Track &) {
+        PlayerCore::PlaybackStartPlan plan;
+        plan.action = PlayerCore::PlaybackStartPlan::Action::DeferForDsdTakeover;
+        plan.device = "hw:999";
+        return plan;
+    });
+    m_backend->loadPausedLeavesStopped = true;
+    const auto acceptAt = [&](std::int64_t positionMs) {
+        m_core->resetQueue({dsd, dsd});
+        m_core->playAt(0, false, true, false);
+        NT_VERIFY(m_core->setPendingDsdResumePosition(positionMs));
+        m_backend->lastSeekMs = -1;
+        m_core->resolveDsdTakeover(true);
+    };
+    const auto open = [&] {
+        m_backend->pause();
+        m_backend->stateChanged(PlaybackBackend::State::Paused);
+    };
+
+    // The device takes longer to open than any fixed delay would allow.
+    acceptAt(42000);
+    NT_WAIT(400);
+    NT_COMPARE(m_backend->lastSeekMs, std::int64_t{-1});
+    open();
+    NT_TRY_COMPARE_WITH_TIMEOUT(m_backend->lastSeekMs, std::int64_t{42000}, 1000);
+
+    // The saved position is applied once.
+    m_backend->lastSeekMs = -1;
+    open();
+    NT_WAIT(20);
+    NT_COMPARE(m_backend->lastSeekMs, std::int64_t{-1});
+
+    // A seek or a stop in the meantime wins.
+    acceptAt(42000);
+    m_core->seekTo(7000);
+    open();
+    NT_WAIT(20);
+    NT_COMPARE(m_backend->lastSeekMs, std::int64_t{7000});
+    acceptAt(42000);
+    m_core->stop();
+    open();
+    NT_WAIT(20);
+    NT_COMPARE(m_backend->lastSeekMs, std::int64_t{-1});
 }
 
 void PlayerCoreTest::deferredDsdTakeoverWithoutAutoSeekLeavesTransportToCaller()
