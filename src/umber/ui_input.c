@@ -1518,7 +1518,7 @@ static void navigate_to_album(mzt_ui *ui, const char *artist, const char *album_
     const char *group = "";
     if (key[0] == '\0' && artist != NULL) {
         if (strcmp(mode, "track_artist") == 0) group = artist;
-        else if (strcmp(mode, "album_artist") == 0) group = library_lists_group(ui, artist) ? artist : album_artist;
+        else if (strcmp(mode, "album_artist") == 0) group = album_artist[0] != '\0' ? album_artist : artist;
         else if (strcmp(mode, "album_artist_combined") == 0 && library_lists_group(ui, artist)) group = artist;
     }
     clear_library_filters(ui);
@@ -4959,9 +4959,11 @@ static void resolve_track_meta_for_ctx(const mzt_ui *ui, const mzt_ipc_state *st
                                        const mzt_visible_row_meta *rm,
                                        mzt_track_navigation *out_nav,
                                        char *out_artist, size_t artist_cap,
+                                       char *out_album_artist, size_t album_artist_cap,
                                        char *out_album, size_t album_cap) {
     if (out_nav != NULL) memset(out_nav, 0, sizeof(*out_nav));
     if (out_artist != NULL && artist_cap > 0U) out_artist[0] = '\0';
+    out_album_artist[0] = '\0';
     if (out_album != NULL && album_cap > 0U) out_album[0] = '\0';
     if (ui == NULL || rm == NULL) return;
 
@@ -4992,6 +4994,7 @@ static void resolve_track_meta_for_ctx(const mzt_ui *ui, const mzt_ipc_state *st
     if (tr != NULL) {
         if (out_nav != NULL) *out_nav = tr->navigation;
         if (out_artist != NULL) cat_copy(out_artist, artist_cap, tr->artist);
+        cat_copy(out_album_artist, album_artist_cap, tr->album_artist);
         if (out_album != NULL) cat_copy(out_album, album_cap, tr->album);
         return;
     }
@@ -5050,6 +5053,7 @@ static void open_track_ctx_menu(mzt_ui *ui, float mx, float my,
         cat_copy(ui->ctx_menu.target_conn_id, sizeof(ui->ctx_menu.target_conn_id), rm->ext_connection_id);
         resolve_track_meta_for_ctx(ui, st, rm, &ui->ctx_menu.target_navigation,
                                    ui->ctx_menu.target_artist, sizeof(ui->ctx_menu.target_artist),
+                                   ui->ctx_menu.target_album_artist, sizeof(ui->ctx_menu.target_album_artist),
                                    ui->ctx_menu.target_album, sizeof(ui->ctx_menu.target_album));
         lookup_track_flags(st, rm->path, &cur_never_radio, &cur_no_learn);
     }
@@ -5256,6 +5260,8 @@ static void open_history_ctx_menu(mzt_ui *ui, float mx, float my, int row, const
     cat_copy(ui->ctx_menu.target_conn_id, sizeof(ui->ctx_menu.target_conn_id), conn_id);
     cat_copy(ui->ctx_menu.target_title, sizeof(ui->ctx_menu.target_title), title);
     cat_copy(ui->ctx_menu.target_artist, sizeof(ui->ctx_menu.target_artist), artist);
+    cat_copy(ui->ctx_menu.target_album_artist, sizeof(ui->ctx_menu.target_album_artist),
+             tr != NULL ? tr->album_artist : "");
     cat_copy(ui->ctx_menu.target_album, sizeof(ui->ctx_menu.target_album), album);
     if (tr != NULL) {
         ui->ctx_menu.target_navigation = tr->navigation;
@@ -6484,12 +6490,13 @@ static bool exec_ctx_item(mzt_ui *ui, const mzt_ctx_item *item_ptr, mzt_ipc *ipc
     const mzt_ctx_item it = *item_ptr;
     if (it.is_sep || it.is_header || it.disabled) return false;
 
-    char t_path[PATH_MAX], t_conn[128], t_title[192], t_occ[128], t_artist[192], t_album[192];
+    char t_path[PATH_MAX], t_conn[128], t_title[192], t_occ[128], t_artist[192], t_album_artist[192], t_album[192];
     cat_copy(t_path, sizeof(t_path), ui->ctx_menu.files_path[0] ? ui->ctx_menu.files_path : ui->ctx_menu.target_path);
     cat_copy(t_conn, sizeof(t_conn), ui->ctx_menu.target_conn_id);
     cat_copy(t_title, sizeof(t_title), ui->ctx_menu.target_title);
     cat_copy(t_occ, sizeof(t_occ), ui->ctx_menu.target_occ);
     cat_copy(t_artist, sizeof(t_artist), ui->ctx_menu.target_artist);
+    cat_copy(t_album_artist, sizeof(t_album_artist), ui->ctx_menu.target_album_artist);
     cat_copy(t_album, sizeof(t_album), ui->ctx_menu.target_album);
     int t_row = ui->ctx_menu.target_row;
     int t_pl = ui->ctx_menu.target_playlist_idx;
@@ -7279,7 +7286,7 @@ static bool exec_ctx_item(mzt_ui *ui, const mzt_ctx_item *item_ptr, mzt_ipc *ipc
         if (has_link) {
             (void)mzt_ipc_open_track_entity(ipc, t_occ, album, &link);
         } else if (album && t_album[0] != '\0') {
-            navigate_to_album(ui, t_artist, "", t_album, nav->source.album);
+            navigate_to_album(ui, t_artist, t_album_artist, t_album, nav->source.album);
         } else if (!album && t_artist[0] != '\0') {
             navigate_to_artist(ui, t_artist);
         }

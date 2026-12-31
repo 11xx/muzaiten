@@ -545,6 +545,7 @@ typedef struct mzt_ctx_menu {
     char target_conn_id[128];
     char target_title[192];
     char target_artist[192];
+    char target_album_artist[192];
     char target_library_key[192];
     char target_album[192];
     char target_occ[128];
