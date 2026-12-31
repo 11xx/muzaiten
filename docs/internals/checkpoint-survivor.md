@@ -227,6 +227,8 @@ points can appear when their verified cuts cannot be ordered.
 To identify a point explicitly, pass its lineage and `tip` values to
 `muzaiten checkpoint inspect /absolute/private-directory INSTALLATION CORE_ORIGIN HISTORY_ORIGIN GENERATION SHA256`.
 Inspection verifies the requested generation and lowercase digest again.
+Reading works on a copy whose files other users can read, but not on one
+that they can change. Writing a checkpoint needs owner-only modes.
 Discovery and inspection only read the recovery folder. They exit with
 status 3 on a resource limit, 4 if publication changed the folder during
 the read, and 130 on cancellation. Inspection exits with status 1 if the

@@ -113,6 +113,22 @@ fs::path privateDirectory(const fs::path &path)
     return path;
 }
 
+// A copy of a recovery folder rarely keeps its private modes. Its content is
+// verified by digest, so reading needs only that no other user can change it.
+constexpr mode_t changeableByOthers = 022;
+
+fs::path readableDirectory(const fs::path &path)
+{
+    struct stat info{};
+    if (!path.is_absolute() || ::lstat(path.c_str(), &info) != 0 || !S_ISDIR(info.st_mode)
+        || info.st_uid != geteuid() || fs::canonical(path) != path)
+        fail(CoreErrorCode::UnsafePath, "Checkpoint directory must be an absolute, canonical path to a directory you own");
+    if (info.st_mode & changeableByOthers)
+        fail(CoreErrorCode::UnsafePath, "Other users can change the checkpoint directory " + path.string()
+            + ". Remove their write permission from it and everything in it, then try again");
+    return path;
+}
+
 CheckpointDirectoryIdentity directoryIdentity(const fs::path &path)
 {
     struct stat info{};
@@ -338,9 +354,10 @@ std::optional<CheckpointManifest> readManifest(const fs::path &path, const Check
     if (input.fd < 0) ioFailure("Cannot open checkpoint manifest");
     struct stat info{};
     if (::fstat(input.fd, &info) != 0) ioFailure("Cannot inspect checkpoint manifest");
-    if (!S_ISREG(info.st_mode) || info.st_uid != geteuid()
-        || (info.st_mode & 077) || info.st_size <= 0 || info.st_size > manifestLimit)
+    if (!S_ISREG(info.st_mode) || info.st_uid != geteuid() || info.st_size <= 0 || info.st_size > manifestLimit)
         fail(CoreErrorCode::RecoveryRequired, "Checkpoint manifest is unsafe or oversized");
+    if (info.st_mode & changeableByOthers)
+        fail(CoreErrorCode::RecoveryRequired, "Other users can change the checkpoint manifest. Remove their write permission");
     Bytes raw(info.st_size);
     std::size_t n = 0;
     while (n != raw.size()) {
@@ -710,8 +727,10 @@ public:
         }
         struct stat info{};
         if (::fstat(input.fd, &info) != 0) ioFailure("Cannot inspect checkpoint segment");
-        if (!S_ISREG(info.st_mode) || info.st_uid != geteuid() || (info.st_mode & 077))
+        if (!S_ISREG(info.st_mode) || info.st_uid != geteuid())
             fail(CoreErrorCode::RecoveryRequired, "Checkpoint segment is missing or unsafe");
+        if (info.st_mode & changeableByOthers)
+            fail(CoreErrorCode::RecoveryRequired, "Other users can change a checkpoint segment. Remove their write permission");
     }
 
 private:
@@ -810,7 +829,7 @@ std::string verifyChain(const fs::path &directory, const CheckpointManifest &man
 
 class DirectoryView {
 public:
-    explicit DirectoryView(const fs::path &path) : directory(privateDirectory(path))
+    explicit DirectoryView(const fs::path &path) : directory(readableDirectory(path))
     {
         if (::lstat(directory.c_str(), &initial) != 0) ioFailure("Cannot inspect checkpoint directory");
     }
@@ -1505,7 +1524,7 @@ CoreResult<CheckpointManifest> verifyCheckpoint(const fs::path &directory, const
 {
     return result([&] {
         checkLimits(limits);
-        const auto root = privateDirectory(namespaceFor(privateDirectory(directory), lineage));
+        const auto root = readableDirectory(namespaceFor(readableDirectory(directory), lineage));
         auto manifest = readManifest(root / manifestName, lineage);
         if (!manifest) fail(CoreErrorCode::Unopened, "There is no published checkpoint for this lineage");
         const auto settings = readerSettings(limits, {});
