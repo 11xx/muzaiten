@@ -315,6 +315,7 @@ public:
         NT_CASE(radioJitPlaysPreparedPickWithOneProviderCallPerStep)
         NT_CASE(radioJitCommitsOnlyPlayedPicks)
         NT_CASE(radioJitDeclinedPickIsReplacedByFreshPick)
+        NT_CASE(previousPassesMissingFiles)
         NT_CASE(radioProviderReplacementDropsPreparedPick)
         NT_CASE(radioEmptyProviderFallsBackToEndOfQueue)
         NT_CASE(radioInactiveLeavesShuffleUntouched)
@@ -449,6 +450,7 @@ public:
     void radioJitPlaysPreparedPickWithOneProviderCallPerStep();
     void radioJitCommitsOnlyPlayedPicks();
     void radioJitDeclinedPickIsReplacedByFreshPick();
+    void previousPassesMissingFiles();
     void radioProviderReplacementDropsPreparedPick();
     void radioEmptyProviderFallsBackToEndOfQueue();
     void radioInactiveLeavesShuffleUntouched();
@@ -2418,6 +2420,46 @@ void PlayerCoreTest::radioJitCommitsOnlyPlayedPicks()
     NT_COMPARE(m_core->currentTrack().path, std::string("/radio-2"));
     NT_COMPARE(proposed, (std::vector<std::string>{"/radio-1", "/radio-2", "/radio-3"}));
     NT_COMPARE(committed, std::vector<std::string>{"/radio-2"});
+}
+
+void PlayerCoreTest::previousPassesMissingFiles()
+{
+    std::unordered_set<std::string> missing;
+    m_core->setPathResolver([&missing](const Track &track) {
+        return missing.contains(track.path) ? std::string() : track.path;
+    });
+    m_core->resetQueue(makeTracks({"/a", "/b", "/c", "/d"}));
+    m_core->playAt(3);
+    missing = {"/b", "/c"};
+    m_core->previous();
+    NT_COMPARE(m_core->currentTrack().path, std::string("/a"));
+    NT_COMPARE(m_backend->playedUrls.back(), fileUrl("/a"));
+
+    // With shuffle on, Previous walks back through the songs that were heard.
+    missing.clear();
+    m_core->setShuffleMode(ShuffleMode::Queue);
+    m_core->resetQueue(makeTracks({"/a", "/b", "/c", "/d"}));
+    m_core->playAt(0);
+    std::vector<std::string> heard{m_core->currentTrack().path};
+    for (int i = 0; i < 3; ++i) {
+        m_core->next();
+        heard.push_back(m_core->currentTrack().path);
+    }
+    missing = {heard.at(1), heard.at(2)};
+    m_core->previous();
+    NT_COMPARE(m_core->currentTrack().path, heard.at(0));
+
+    // Next returns to the song that Previous left.
+    m_core->next();
+    NT_COMPARE(m_core->currentTrack().path, heard.at(3));
+
+    // With nothing playable before it, the current song starts again.
+    m_core->setShuffleMode(ShuffleMode::Off);
+    m_core->resetQueue(makeTracks({"/x", "/y"}));
+    m_core->playAt(1);
+    missing = {"/x"};
+    m_core->previous();
+    NT_COMPARE(m_core->currentTrack().path, std::string("/y"));
 }
 
 void PlayerCoreTest::radioJitDeclinedPickIsReplacedByFreshPick()
