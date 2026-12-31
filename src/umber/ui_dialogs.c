@@ -10206,6 +10206,17 @@ static void dlg_semantic_run(mzt_ui *ui, mzt_ipc *ipc) {
     mzt_smooth_cancel(&d->smooth);
 }
 
+/* Each change sends the whole list, so it must start from the saved one. */
+static bool dlg_src_excl_ready(mzt_dialog_state *d, mzt_ipc *ipc, const mzt_ipc_state *st) {
+    if (st->conn != MZT_CONN_CONNECTED) return true;
+    const bool pending = st->workflows[MZT_WORKFLOW_SCAN_CONFIG].pending;
+    if (st->scan_excluded_dirs_loaded && !pending) return true;
+    if (!pending) (void)mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_SCAN_CONFIG, "library-scan-config", "{}");
+    cat_copy(d->notice, sizeof(d->notice), "Still reading the excluded directories. Try again.");
+    d->notice_is_error = true;
+    return false;
+}
+
 static void dlg_src_excl_submit_add(mzt_ui *ui, mzt_ipc *ipc) {
     mzt_dialog_state *d = &ui->dlg;
     const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
@@ -10223,7 +10234,7 @@ static void dlg_src_excl_submit_add(mzt_ui *ui, mzt_ipc *ipc) {
     memcpy(trimmed, raw, len);
     trimmed[len] = '\0';
 
-    if (ipc == NULL || st == NULL) return;
+    if (ipc == NULL || st == NULL || !dlg_src_excl_ready(d, ipc, st)) return;
     for (size_t i = 0U; i < st->scan_excluded_dir_count; ++i) {
         if (strcmp(st->scan_excluded_dirs[i], trimmed) == 0) {
             p6_text_input_reset(&d->inputs[1]);
@@ -10643,7 +10654,8 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         dlg_src_excl_submit_add(ui, ipc);
         return true;
     case DACT_SRC_EXCL_REMOVE:
-        if (ipc != NULL && st != NULL && h->index >= 0 && (size_t)h->index < st->scan_excluded_dir_count) {
+        if (ipc != NULL && st != NULL && h->index >= 0 && (size_t)h->index < st->scan_excluded_dir_count &&
+            dlg_src_excl_ready(d, ipc, st)) {
             size_t next_count = st->scan_excluded_dir_count - 1U;
             char (*next_dirs)[256] = next_count > 0U
                 ? (char (*)[256])calloc(next_count, sizeof(*next_dirs))
