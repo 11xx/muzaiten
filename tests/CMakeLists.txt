@@ -1807,10 +1807,13 @@ target_compile_options(test_artwork_signer PRIVATE
     ${MUZAITEN_TEST_CXX_OPT_FLAGS}
 )
 muzaiten_require_qt_free(test_artwork_signer "")
+file(ARCHIVE_EXTRACT INPUT "${MUZAITEN_MUSICDATA_CONTRACT}"
+    DESTINATION "${CMAKE_CURRENT_BINARY_DIR}/musicdata-contract" PATTERNS "vectors/artwork/*")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${MUZAITEN_MUSICDATA_CONTRACT}")
 add_test(NAME test_artwork_signer COMMAND test_artwork_signer)
 set_tests_properties(test_artwork_signer PROPERTIES
     TIMEOUT 30
-    ENVIRONMENT "MUZAITEN_ARTWORK_SIGNER_BIN=$<TARGET_FILE:muzaiten-artwork-signer>"
+    ENVIRONMENT "MUZAITEN_ARTWORK_SIGNER_BIN=$<TARGET_FILE:muzaiten-artwork-signer>;MUZAITEN_ARTWORK_VECTORS=${CMAKE_CURRENT_BINARY_DIR}/musicdata-contract/vectors/artwork"
 )
 
 add_executable(test_helper_paths test_helper_paths.cpp)
