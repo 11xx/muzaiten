@@ -128,6 +128,11 @@ CatalogueDelta::CatalogueDelta()
 {
 }
 
+CatalogueDelta::CatalogueDelta(const CatalogueDelta &other)
+    : m_state(other.m_state.load(std::memory_order_acquire))
+{
+}
+
 CatalogueDelta::Snapshot CatalogueDelta::snapshot() const noexcept
 {
     return Snapshot(m_state.load(std::memory_order_acquire));

@@ -319,6 +319,8 @@ public:
     };
 
     CatalogueDelta();
+    // A private overlay that starts with the edits of another one.
+    CatalogueDelta(const CatalogueDelta &other);
 
     void setRatingByPath(std::string_view pathUtf8, int rating0To100, bool hasUserRating = true);
     void setRatingByRecording(std::string_view recordingUtf8, int rating0To100, bool hasUserRating = true);

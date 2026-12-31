@@ -392,7 +392,8 @@ CoreResult<void> appendBridgedFiles(const CoreStore &core,
 } // namespace
 
 CoreResult<SnapshotHandle> openSnapshot(CoreStore &core, const Database &config,
-                                        const CorePath &corePath, bool allowCompile)
+                                        const CorePath &corePath, bool allowCompile,
+                                        std::optional<std::uint64_t> ratingsReadAt)
 try {
     SnapshotHandle handle;
     const std::string cachePath = catalogueProjectionPath(corePath);
@@ -402,7 +403,8 @@ try {
     }
     const bool opened = handle.snapshot != nullptr;
     if (!handle.snapshot && allowCompile) {
-        auto compiled = compileCatalogueProjection(config, corePath, core, {}, {}, /*writeProjectionFile=*/true);
+        auto compiled = compileCatalogueProjection(config, corePath, core, {}, {}, /*writeProjectionFile=*/true,
+            nullptr, std::nullopt, ratingsReadAt.value_or(0));
         if (compiled.ok && compiled.snapshot) {
             handle.snapshot = std::move(compiled.snapshot);
         }
@@ -413,8 +415,10 @@ try {
             // The stamp does not follow ratings, so a saved index can miss the
             // ones made since it was written. A compiled one has read them.
             if (opened) {
-                const auto readAt = handle.delta->version();
-                handle.delta->applyStoredRatings(*handle.snapshot, Search::readStoredRatings(core), readAt);
+                if (!ratingsReadAt || handle.delta->version() != *ratingsReadAt)
+                    handle.delta = std::make_shared<CatalogueDelta>(*handle.delta);
+                handle.delta->applyStoredRatings(*handle.snapshot, Search::readStoredRatings(core),
+                    ratingsReadAt.value_or(std::numeric_limits<std::uint64_t>::max()));
             }
             bool foundBridged = false;
             const auto check = core.visitBridgedLocalFiles([&](std::string_view, std::string_view,
