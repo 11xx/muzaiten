@@ -15,6 +15,7 @@
 #include "reco/TasteProfile.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -32,7 +33,20 @@
 #include <utility>
 #include <vector>
 
+#include <fcntl.h>
+#include <unistd.h>
+
 extern char **environ;
+
+// Stands in for link(2) of the C library, which a filesystem without hard
+// links makes fail with this error. 0 links as usual.
+static int linkError = 0;
+extern "C" int link(const char *from, const char *to) noexcept
+{
+    if (linkError == 0) return ::linkat(AT_FDCWD, from, AT_FDCWD, to, 0);
+    errno = linkError;
+    return -1;
+}
 
 class StoreFixtureFile {
 public:
@@ -306,6 +320,7 @@ public:
         NT_CASE(strictParsing)
         NT_CASE(normalizedBound)
         NT_CASE(twoInstallations)
+        NT_CASE(exportsWithoutHardLinks)
         NT_CASE(seedStoreLimits)
         NT_CASE(legacySeedStore)
         NT_CASE(constraintsAndSessionSnapshots)
@@ -319,6 +334,7 @@ public:
     void strictParsing();
     void normalizedBound();
     void twoInstallations();
+    void exportsWithoutHardLinks();
     void seedStoreLimits();
     void legacySeedStore();
     void constraintsAndSessionSnapshots();
@@ -943,6 +959,25 @@ void TasteProfileTest::twoInstallations()
     seeded.setTasteProfile({}, {});
     NT_VERIFY(seeded.tasteProfileName().empty());
     m_evidence.clear();
+}
+
+void TasteProfileTest::exportsWithoutHardLinks()
+{
+    nt::TempDir temporary;
+    NT_VERIFY(temporary.isValid());
+    TasteProfile profile;
+    profile.genres = {{"jazz", 1.0}};
+    std::string preview;
+    std::string error;
+    NT_VERIFY(TasteProfiles::encode(profile, &preview, &error));
+    for (const int code : {EPERM, ENOSYS}) {
+        const auto path = temporary.filePath("taste-" + std::to_string(code) + ".json").string();
+        linkError = code;
+        const bool written = TasteProfiles::write(path, preview, false, &error);
+        linkError = 0;
+        NT_VERIFY2(written, error);
+        NT_COMPARE(readFileOrEmpty(path), preview);
+    }
 }
 
 void TasteProfileTest::seedStoreLimits()
