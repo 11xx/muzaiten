@@ -7942,11 +7942,38 @@ static void apply_recovery_status(mzt_recovery_status *recovery, const mzt_json 
     copy_str(recovery->error, sizeof(recovery->error), mzt_json_str(mzt_json_get(status, "error"), ""));
 }
 
+/* The page shows one folder. The points of another one go, and its own are asked for. */
+static void show_recovery_folder(mzt_ipc *c, const char *folder) {
+    mzt_ipc_state *s = &c->st;
+    copy_str(s->recovery_folder, sizeof(s->recovery_folder), folder);
+    s->recovery_status.discovery_error[0] = '\0';
+    s->checkpoint_count = 0U;
+    s->checkpoints_loaded = false;
+    (void)mzt_ipc_checkpoints_list(c);
+}
+
+static void apply_recovery_event(mzt_ipc *c, const mzt_json *status) {
+    mzt_ipc_state *s = &c->st;
+    const char *folder = mzt_json_str(mzt_json_get(status, "folder"), NULL);
+    if (folder != NULL && s->recovery_folder[0] != '\0' && strcmp(folder, s->recovery_folder) != 0) {
+        show_recovery_folder(c, folder);
+    }
+    apply_recovery_status(&s->recovery_status, status);
+}
+
 static void apply_checkpoints_reply(mzt_ipc *c, const mzt_json *msg) {
     mzt_ipc_state *s = &c->st;
-    s->checkpoints_loaded = true;
     mzt_recovery_status *recovery = &s->recovery_status;
-    apply_recovery_status(recovery, mzt_json_get(msg, "recovery_status"));
+    const mzt_json *status = mzt_json_get(msg, "recovery_status");
+    apply_recovery_status(recovery, status);
+    const char *chosen = mzt_json_str(mzt_json_get(status, "folder"), "");
+    const char *listed = mzt_json_str(mzt_json_get(msg, "recovery_folder"), chosen);
+    if (chosen[0] != '\0' && strcmp(chosen, listed) != 0) {
+        /* The folder changed during the search. Its own list may be on the way. */
+        if (s->checkpoints_loaded || strcmp(chosen, s->recovery_folder) != 0) show_recovery_folder(c, chosen);
+        return;
+    }
+    s->checkpoints_loaded = true;
     copy_str(recovery->discovery_error, sizeof(recovery->discovery_error),
              mzt_json_str(mzt_json_get(msg, "message"), ""));
     const char *rf = mzt_json_str(mzt_json_get(msg, "recovery_folder"), NULL);
@@ -10196,7 +10223,7 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
                 if (json_array_has_str(ck, "mpd_import")) s->mpd_import_rev++;
                 if (json_array_has_str(ck, "scan_config")) apply_scan_config(s, mzt_json_get(msg, "scan_config"));
                 const mzt_json *copies = mzt_json_get(msg, "recovery_status");
-                if (copies != NULL) apply_recovery_status(&s->recovery_status, copies);
+                if (copies != NULL) apply_recovery_event(c, copies);
 
                 if (ck_has_library) {
                     if (s->scan_running) {
@@ -20024,9 +20051,9 @@ bool mzt_ipc_checkpoints_list(mzt_ipc *c) {
 bool mzt_ipc_recovery_folder_set(mzt_ipc *c, const char *path) {
     if (c == NULL || path == NULL || path[0] == '\0') return false;
     if (refuse_offline(c)) return false;
-    copy_str(c->st.recovery_folder, sizeof(c->st.recovery_folder), path);
-    c->st.state_version++;
     if (c->st.conn == MZT_CONN_DEMO) {
+        copy_str(c->st.recovery_folder, sizeof(c->st.recovery_folder), path);
+        c->st.state_version++;
         copy_str(c->st.dialog_notice, sizeof(c->st.dialog_notice), "Recovery folder updated.");
         c->st.dialog_notice_is_error = false;
         return true;

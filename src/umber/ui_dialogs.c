@@ -1372,6 +1372,11 @@ static void dlg_sync_drafts_from_ipc(mzt_dialog_state *d, const mzt_ipc_state *s
     if (d->active == MZT_DLG_RANKING) {
         (void)dlg_ranking_sync_from_ipc(d, st);
     }
+    if (d->active == MZT_DLG_CHECKPOINT_RESTORE && !st->checkpoints_loaded) {
+        /* A choice belongs to the list it was made in. */
+        d->ckpt_selected_idx = 0;
+        d->ckpt_accept_prefix = false;
+    }
     if (d->active == MZT_DLG_CHECKPOINT_RESTORE && !d->ckpt_folder_loaded &&
         st->checkpoints_loaded && st->recovery_folder[0] != '\0') {
         d->ckpt_folder_loaded = true;

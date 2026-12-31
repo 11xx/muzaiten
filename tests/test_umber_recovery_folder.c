@@ -113,6 +113,45 @@ static void test_library_without_copies(fixture *fx) {
     mzt_dialogs_close(fx->ui, NULL);
 }
 
+#define STATUS(FOLDER, FLAGS) "\"recovery_status\":{\"folder\":\"" FOLDER "\"," FLAGS "}"
+#define POINT(ID) "\"checkpoints\":[{\"id\":\"" ID "\",\"path\":\"/drive\",\"kind\":\"retained\"}]"
+
+/* Status, path and points on the page belong to one folder, also when another window chooses. */
+static void test_page_shows_one_folder(fixture *fx) {
+    const mzt_ipc_state *st = mzt_ipc_get_state(fx->ipc);
+    mzt_dialogs_open(fx->ui, MZT_DLG_CHECKPOINT_RESTORE, fx->ipc, NULL);
+    reply(fx, last_request(fx, "checkpoints-list"),
+          "\"recovery_folder\":\"/a\"," STATUS("/a", "\"newer\":true") "," POINT("point-a"));
+    CHECK(st->checkpoint_count == 1U && strcmp(st->recovery_folder, "/a") == 0);
+    CHECK(mzt_ipc_checkpoints_list(fx->ipc));
+    mzt_json *late = last_request(fx, "checkpoints-list");
+
+    CHECK(dprintf(fx->peer, "{\"type\":\"delta\",\"domain\":\"library\",\"changed_keys\":[\"recovery_folder\"],%s}\n",
+                  STATUS("/b", "\"current\":true")) > 0);
+    mzt_json *asked = last_request(fx, "checkpoints-list");
+    CHECK(asked != NULL);
+    CHECK(strcmp(st->recovery_folder, "/b") == 0 && st->recovery_status.current);
+    CHECK(st->checkpoint_count == 0U && !st->checkpoints_loaded);
+
+    /* The search of the former folder ends after the change. */
+    reply(fx, late, "\"recovery_folder\":\"/a\"," STATUS("/b", "\"current\":true") "," POINT("point-a"));
+    CHECK(strcmp(st->recovery_folder, "/b") == 0 && st->checkpoint_count == 0U && !st->checkpoints_loaded);
+    CHECK(last_request(fx, "checkpoints-list") == NULL);
+    draw(fx);
+    reply(fx, asked, "\"recovery_folder\":\"/b\"," STATUS("/b", "\"current\":true") "," POINT("point-b"));
+    CHECK(st->checkpoints_loaded && st->checkpoint_count == 1U && strcmp(st->checkpoints[0].id, "point-b") == 0);
+    CHECK(strcmp(st->recovery_folder, "/b") == 0 && st->recovery_status.current);
+
+    /* The reply can be the first to tell of the change. */
+    CHECK(mzt_ipc_checkpoints_list(fx->ipc));
+    reply(fx, last_request(fx, "checkpoints-list"),
+          "\"recovery_folder\":\"/b\"," STATUS("/c", "\"busy\":true") "," POINT("point-b"));
+    CHECK(strcmp(st->recovery_folder, "/c") == 0 && st->checkpoint_count == 0U);
+    reply(fx, last_request(fx, "checkpoints-list"), "\"recovery_folder\":\"/c\"," STATUS("/c", "\"busy\":true") ",\"checkpoints\":[]");
+    CHECK(st->checkpoints_loaded && st->checkpoint_count == 0U);
+    mzt_dialogs_close(fx->ui, NULL);
+}
+
 int main(void) {
     mzt_paths paths = {0};
     CHECK(getenv("MUZAITEN_STATE_ROOT") != NULL && mzt_paths_resolve(&(mzt_paths_cli){0}, &paths));
@@ -137,6 +176,7 @@ int main(void) {
     test_folder_can_be_emptied(&fx);
     test_late_folder_keeps_draft(&fx);
     test_library_without_copies(&fx);
+    test_page_shows_one_folder(&fx);
 
     mzt_ipc_destroy(fx.ipc);
     close(fx.peer);
