@@ -5,9 +5,14 @@
 #include "app/StorePathChecks.h"
 #include "musicdata/CodecError.h"
 
+#include <list>
+#include <memory>
+#include <mutex>
 #include <sqlite3.h>
+#include <string_view>
 #include <sys/types.h>
 #include <type_traits>
+#include <unordered_map>
 
 namespace muzaiten::domain {
 struct AdmitCatalogue;
@@ -73,6 +78,41 @@ enum class CacheProfile { WritableOwner, WritableNoMmap, ReusableReader, Transie
 
 enum class DatabaseAccess { ReadOnly, ReadOnlyWal, Immutable, Write };
 
+/**
+ * Idle compiled statements of one connection, keyed by SQL text.
+ *
+ * Compiling a statement costs more than running a typical point query or
+ * insert. take() removes a statement from the cache, so nested queries with
+ * equal text each own a separate one. give() accepts only statements that
+ * reset cleanly. SQLite recompiles a cached statement after a schema change.
+ * The lock matches SQLite's own serialized use of a connection.
+ */
+class StatementCache {
+public:
+    static constexpr std::size_t maxIdle = 128;
+
+    StatementCache() = default;
+    ~StatementCache() { close(); }
+    StatementCache(const StatementCache &) = delete;
+    StatementCache &operator=(const StatementCache &) = delete;
+
+    // PRAGMA and transaction statements can act while they compile.
+    static bool reusable(std::string_view sql);
+    sqlite3_stmt *take(std::string_view sql);
+    void give(sqlite3_stmt *statement);
+    void clear();
+    // Statements returned after close() are finalized.
+    void close();
+
+private:
+    using Idle = std::list<sqlite3_stmt *>;
+
+    std::mutex m_mutex;
+    Idle m_idle; // Most recently used first.
+    std::unordered_multimap<std::string_view, Idle::iterator> m_bySql; // Keys point at sqlite3_sql().
+    bool m_closed = false;
+};
+
 class Database {
 public:
     // SQLite owns the local, delete-on-close backing file of a temporary database.
@@ -88,10 +128,24 @@ public:
     RowId inserted() const { return sqlite3_last_insert_rowid(handle.get()); }
     sqlite3 *get() const { return handle.get(); }
     void configureWal(bool persistent) const;
-    void shrinkMemory() const { if (handle) sqlite3_db_release_memory(handle.get()); }
-    void close() { handle.reset(); }
+    const std::shared_ptr<StatementCache> &statements() const { return idle; }
+    void shrinkMemory() const
+    {
+        if (!handle) return;
+        idle->clear();
+        sqlite3_db_release_memory(handle.get());
+    }
+    void close()
+    {
+        if (idle) idle->close();
+        handle.reset();
+    }
+    ~Database() { close(); }
+    Database(Database &&) = default;
+    Database &operator=(Database &&) = delete;
 
 private:
+    std::shared_ptr<StatementCache> idle = std::make_shared<StatementCache>();
     std::unique_ptr<sqlite3, decltype(&sqlite3_close_v2)> handle{nullptr, sqlite3_close_v2};
 };
 
@@ -122,10 +176,18 @@ public:
     template<class... Args>
     Query(const Database &owner, std::string_view sql, const Args &...args) : db(owner)
     {
-        sqlite3_stmt *prepared = nullptr;
-        const int status = sqlite3_prepare_v2(db.get(), sql.data(), static_cast<int>(sql.size()), &prepared, nullptr);
-        statement.reset(prepared);
-        db.check(status);
+        const bool reusable = StatementCache::reusable(sql);
+        if (reusable) {
+            statement.get_deleter().cache = db.statements();
+            statement.reset(db.statements()->take(sql));
+        }
+        if (!statement) {
+            sqlite3_stmt *prepared = nullptr;
+            const int status = sqlite3_prepare_v3(db.get(), sql.data(), static_cast<int>(sql.size()),
+                reusable ? SQLITE_PREPARE_PERSISTENT : 0U, &prepared, nullptr);
+            statement.reset(prepared);
+            db.check(status);
+        }
         [[maybe_unused]] int index = 0;
         (bind(++index, args), ...);
     }
@@ -180,8 +242,17 @@ private:
         else db.check(sqlite3_bind_null(statement.get(), index));
     }
 
+    struct Release {
+        std::shared_ptr<StatementCache> cache;
+        void operator()(sqlite3_stmt *held) const
+        {
+            if (cache) cache->give(held);
+            else sqlite3_finalize(held);
+        }
+    };
+
     const Database &db;
-    std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> statement{nullptr, sqlite3_finalize};
+    std::unique_ptr<sqlite3_stmt, Release> statement;
 };
 
 template<class... Args>
