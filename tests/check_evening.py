@@ -162,6 +162,11 @@ class Evening:
         assert self.queue() == wanted, self.queue()
         self.player.do("queue-playlist-sync", direction="queue_to_playlist", **key)
         assert until(lambda: self.playlist(key), "The playlist is empty") == wanted, self.playlist(key)
+        # The delayed queue save can come between. The refusal changes nothing.
+        self.player.retry("playlist-undo", **key)
+        assert self.playlist(key) == titles[:4], self.playlist(key)
+        self.player.retry("playlist-redo", **key)
+        assert self.playlist(key) == wanted, self.playlist(key)
         return {"key": key, "titles": wanted}
 
     def radio_from_one_star(self, songs: dict[str, Path]) -> None:

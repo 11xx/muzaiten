@@ -2269,9 +2269,25 @@ void QueueSession::writeGeneratedProvenance(Json &target, const Json &generated)
     }
 }
 
+static Json leftOutJson(const std::set<std::string> &entries)
+{
+    Json out = Json::array();
+    for (const auto &entry : entries) out.push_back(entry);
+    return out;
+}
+
+static std::set<std::string> leftOutFromJson(const Json &entries)
+{
+    std::set<std::string> out;
+    for (const auto &entry : entries)
+        if (entry.is_string()) out.insert(nj::getStringOr(entry));
+    return out;
+}
+
 void QueueSession::saveCoreEphemeralIds()
 {
-    if (m_explicitEphemeralIds.empty() && m_generatedIds.empty() && m_savedEphemeralJson.empty()) return;
+    if (m_explicitEphemeralIds.empty() && m_generatedIds.empty() && m_playlistLeftOut.empty()
+        && m_savedEphemeralJson.empty()) return;
     Json ids = Json::array();
     Json generated = Json::array();
     for (const auto &track : m_player.queue()) {
@@ -2287,7 +2303,8 @@ void QueueSession::saveCoreEphemeralIds()
         {"generated", generated},
     };
     writeGeneratedProvenance(payload, generated);
-    const auto encoded = ids.empty() ? std::string{} : nj::dumpJson(payload);
+    if (!m_playlistLeftOut.empty()) payload["left_out"] = leftOutJson(m_playlistLeftOut);
+    const auto encoded = ids.empty() && m_playlistLeftOut.empty() ? std::string{} : nj::dumpJson(payload);
     if (encoded == m_savedEphemeralJson) return;
     if (encoded.empty() ? m_state.removeSetting(key) : m_state.setSetting(key, encoded)) {
         m_savedEphemeralJson = encoded;
@@ -2438,6 +2455,10 @@ std::string QueueSession::currentQueueStructureFingerprint() const
     if (m_core) addString(m_queueSourcePlaylistCoreId);
     const std::vector<Track> &queue = m_player.queue();
     addInt(static_cast<std::int64_t>(queue.size()));
+    if (!m_core) {
+        addInt(static_cast<std::int64_t>(m_playlistLeftOut.size()));
+        for (const auto &entry : m_playlistLeftOut) addString(entry);
+    }
     for (const Track &track : queue) {
         const auto display = track.persistedDisplayFields(Track::Destination::Private);
         if (track.extensionEntities) {
@@ -2548,6 +2569,7 @@ bool QueueSession::loadQueueState()
                                     nj::getString(detours, "autoplay_run"),
                                     nj::getString(detours, "autoplay_via"),
                                     nj::findField(detours, "generated_provenance"));
+                m_playlistLeftOut = leftOutFromJson(nj::getArrayOrEmpty(detours, "left_out"));
             }
             StartupTiming::mark("queue_model_inserted");
             if (m_extensionQueueRestored) m_extensionQueueRestored();
@@ -2614,6 +2636,7 @@ bool QueueSession::loadQueueState()
                         nj::getString(root, "autoplay_run"),
                         nj::getString(root, "autoplay_via"),
                         nj::findField(root, "generated_provenance"));
+    m_playlistLeftOut = leftOutFromJson(nj::getArrayOrEmpty(root, "playlistLeftOut"));
     restoreObservedQueue();
     StartupTiming::mark("queue_model_inserted");
     if (m_extensionQueueRestored) m_extensionQueueRestored();
@@ -2670,6 +2693,7 @@ void QueueSession::saveQueueState()
         root["queueSourceKind"] = m_queueSourceKind;
         root["queueSourcePlaylistId"] = std::to_string(m_queueSourcePlaylistId);
         root["queueSourceName"] = m_queueSourceName;
+        if (!m_playlistLeftOut.empty()) root["playlistLeftOut"] = leftOutJson(m_playlistLeftOut);
         if (m_state.setSetting("queue.state", muzaiten::native::dumpJsonSafe(root))) {
             m_savedStructureFingerprint = fingerprint;
         }
@@ -3217,6 +3241,7 @@ void QueueSession::setQueueIdentity(const std::string &id, const std::string &ki
         m_pendingEphemeralPaths.clear();
         m_playlistRevisions.clear();
         m_playlistLinks.clear();
+        m_playlistLeftOut.clear();
         m_basePlaylistTracks = m_queueSourceKind == "playlist"
             ? std::vector<Track>(m_player.queue().begin(), m_player.queue().end())
             : std::vector<Track>{};
@@ -3230,6 +3255,13 @@ void QueueSession::setPlaylistLinks(PlaylistLinks links)
 {
     if (links == m_playlistLinks) return;
     m_playlistLinks = std::move(links);
+    scheduleQueueStateSave();
+}
+
+void QueueSession::setPlaylistLeftOut(std::set<std::string> entries)
+{
+    if (entries == m_playlistLeftOut) return;
+    m_playlistLeftOut = std::move(entries);
     scheduleQueueStateSave();
 }
 
@@ -3557,13 +3589,15 @@ bool QueueSession::applyTracksToBackingPlaylist(const std::vector<Track> &target
             }
             playlistItemsChanged();
         };
-        if (newTracks.empty() && toUpdate.empty() && resolvedOrder == allExistingIds) {
+        auto fullOrder = keepEntriesLeftOut(resolvedOrder, allExistingIds,
+            [this](const std::string &entry) { return m_playlistLeftOut.contains(entry); });
+        if (newTracks.empty() && toUpdate.empty() && fullOrder == allExistingIds) {
             saved(resolvedOrder);
-            if (done) done({}, false);
+            if (done) done({}, false, fullOrder);
             return true;
         }
 
-        SavePlaylistOccurrences edit{playlistCore, std::move(*storedRevision), resolvedOrder};
+        SavePlaylistOccurrences edit{playlistCore, std::move(*storedRevision), fullOrder};
         // Missing titles are filled in a few thousand at a time. The next save goes on.
         constexpr std::size_t maxUpdates = 4096;
         if (toUpdate.size() > maxUpdates) toUpdate.resize(maxUpdates);
@@ -3577,18 +3611,22 @@ bool QueueSession::applyTracksToBackingPlaylist(const std::vector<Track> &target
         const auto refused = [this, done](const CoreError &error) {
             m_playlistSaving = false;
             if (done) done(error.detail.empty() ? "The playlist could not be saved" : error.detail,
-                           error.code == CoreErrorCode::StaleRevision);
+                           error.code == CoreErrorCode::StaleRevision, {});
             else failed(error.detail);
         };
         m_playlistSaving = true;
         const auto sent = m_core->submit(m_alive.token(), {newQueueIdentity(), PlaylistCommand{std::move(edit)}, {}},
-            [saved, refused, done, order = std::move(resolvedOrder), slots = std::move(newTrackIndices)]
+            [saved, refused, done, order = std::move(resolvedOrder), slots = std::move(newTrackIndices),
+             entries = std::move(fullOrder)]
             (const CoreResult<CoreCommandOutcome> &result) mutable {
                 if (!result) return refused(result.error());
                 for (std::size_t i = 0; i < slots.size() && i < result->occurrenceIds.size(); ++i)
                     order[static_cast<std::size_t>(slots[i])] = result->occurrenceIds[i];
                 saved(order);
-                if (done) done({}, false);
+                auto added = result->occurrenceIds.begin();
+                for (auto &entry : entries)
+                    if (entry.empty() && added != result->occurrenceIds.end()) entry = *added++;
+                if (done) done({}, false, entries);
             });
         if (!sent) refused(sent.error());
         return true;
@@ -3609,8 +3647,10 @@ bool QueueSession::applyTracksToBackingPlaylist(const std::vector<Track> &target
     std::unordered_map<std::string, std::vector<std::int64_t>> idsByPath;
     std::unordered_map<std::int64_t, PlaylistItem> itemById;
     std::unordered_set<std::int64_t> allCurrentIds;
+    std::vector<std::int64_t> storedIds;
     for (const PlaylistItem &item : *currentItems) {
         allCurrentIds.insert(item.id);
+        storedIds.push_back(item.id);
         idsByPath[item.trackPath].push_back(item.id);
         itemById.insert_or_assign(item.id, item);
     }
@@ -3711,6 +3751,10 @@ bool QueueSession::applyTracksToBackingPlaylist(const std::vector<Track> &target
         keptIds.insert(itemId);
         desiredIds.push_back(itemId);
     }
+    for (std::int64_t id : keptIds) m_playlistLeftOut.erase(std::to_string(id));
+    desiredIds = keepEntriesLeftOut(desiredIds, storedIds,
+        [this](std::int64_t id) { return m_playlistLeftOut.contains(std::to_string(id)); });
+    keptIds.insert(desiredIds.begin(), desiredIds.end());
     for (std::int64_t id : allCurrentIds) {
         if (!keptIds.contains(id)) {
             if (!m_playlists.removeItem(id)) return unchanged();

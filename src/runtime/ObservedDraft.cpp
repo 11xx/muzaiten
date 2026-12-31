@@ -704,6 +704,7 @@ QueueSession::RadioRollbackStash QueueSession::captureRadioRollbackStash()
     stash.sourcePlaylistCoreId = m_queueSourcePlaylistCoreId;
     stash.playlistSyncMode = m_playlistSyncMode;
     stash.playlistLinks = m_playlistLinks;
+    stash.playlistLeftOut = m_playlistLeftOut;
     stash.basePlaylistTracks = m_basePlaylistTracks;
     stash.ephemeralOccurrenceIds = m_ephemeralOccurrenceIds;
     stash.explicitEphemeralIds = m_explicitEphemeralIds;
@@ -727,6 +728,7 @@ QueueSession::RadioRollbackStash QueueSession::captureRadioRollbackStash()
     m_queueSourceName.clear();
     m_queueSourcePlaylistCoreId.clear();
     m_playlistLinks.clear();
+    m_playlistLeftOut.clear();
     m_basePlaylistTracks.clear();
     m_ephemeralOccurrenceIds.clear();
     m_explicitEphemeralIds.clear();
@@ -749,6 +751,7 @@ void QueueSession::restoreRadioRollbackStash(const RadioRollbackStash &stash)
     m_queueSourcePlaylistCoreId = stash.sourcePlaylistCoreId;
     m_playlistSyncMode = stash.playlistSyncMode;
     m_playlistLinks = stash.playlistLinks;
+    m_playlistLeftOut = stash.playlistLeftOut;
     m_basePlaylistTracks = stash.basePlaylistTracks;
     m_ephemeralOccurrenceIds = stash.ephemeralOccurrenceIds;
     m_explicitEphemeralIds = stash.explicitEphemeralIds;

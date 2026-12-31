@@ -293,7 +293,7 @@ class Listener:
 
     def undo_playlist(self):
         before = self.seen
-        done = self.dice.choice([self.add, self.take_out, self.reorder, self.no_doubles])()
+        done = self.dice.choice([self.add, self.take_out, self.reorder, self.no_doubles, self.save_over])()
         if not done or not done[1]["ok"]:
             return done
         after = self.look()

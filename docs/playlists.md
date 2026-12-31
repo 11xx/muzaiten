@@ -28,6 +28,8 @@ Restore saved queue...**.
 - A save happens completely or not at all. If the playlist changed in the
   meantime, for example in another window, nothing is saved. Open **Review
   Diff...** again to see the current changes.
+- A save is one step. To bring back the former songs with their notes, open
+  the playlist and press **Ctrl+Z**. **Ctrl+Shift+Z** repeats the save.
 - **Fork as New Playlist...** saves the queue as a new playlist and leaves
   the linked one alone.
 - Temporary additions and recommendations stay out of the comparison by
@@ -57,6 +59,9 @@ file name stay, and so do approximate matches.
 Each import creates a playlist, even if the name matches one you have.
 To fix a match, highlight the song and press **e**. Pick an available
 candidate or search the library. Missing songs keep their titles and notes.
+A missing song never enters the queue. Saving the queue over the playlist
+keeps it after the song it followed, even if its file is back by then. To
+take it out, remove it in the playlist.
 
 ## Portable files
 

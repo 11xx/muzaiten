@@ -4751,11 +4751,15 @@ static void emit_active_modal(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, fl
         float by_btn = my + mh - 42.0f;
         const bool selected = ipc != NULL && ipc->diff_selected_count > 0U;
         const bool diff_actionable = ipc != NULL && !ipc->diff_loading && en_cnt > 0U;
+        /* A review with a token lists what can be applied. Songs that stay are listed too. */
+        bool can_update = diff_actionable && ipc->diff_token[0] == '\0';
+        for (size_t i = 0U; diff_actionable && !can_update && i < en_cnt; ++i)
+            can_update = ipc->diff_entries[i].selectable;
         gishur_box ubtn = {mx + 16.0f, by_btn, 182.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
-        ui->popup_diff_btn_update_rect = (mzt_popup_rect){ubtn.x, ubtn.y, ubtn.width, ubtn.height, diff_actionable};
+        ui->popup_diff_btn_update_rect = (mzt_popup_rect){ubtn.x, ubtn.y, ubtn.width, ubtn.height, can_update};
         mzt_emit_kv_button_ex(ui, ID_ROOT, &ubtn, selected ? "Apply selected changes" : "Update Playlist from Queue",
-                              true, false, diff_actionable,
-                              diff_actionable && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &ubtn), 0U);
+                              true, false, can_update,
+                              can_update && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &ubtn), 0U);
 
         gishur_box rbtn = {mx + 206.0f, by_btn, 166.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
         ui->popup_diff_btn_reset_rect = (mzt_popup_rect){rbtn.x, rbtn.y, rbtn.width, rbtn.height, diff_actionable};

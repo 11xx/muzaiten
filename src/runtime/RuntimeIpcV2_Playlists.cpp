@@ -365,6 +365,74 @@ QueueSession::PlaylistLinks projectPlaylistRows(std::vector<Track> &tracks,
     return projected;
 }
 
+bool playableStatus(const PlaylistItem &item)
+{
+    return item.status == PlaylistItemStatus::Matched || item.status == PlaylistItemStatus::Approximate;
+}
+
+// The older storage gives a playlist no revision. What a listener sees of it stands for one.
+std::string playlistContents(const Playlist &playlist, const std::vector<PlaylistItem> &items)
+{
+    Json contents = Json::array({playlist.name, playlist.comment});
+    for (const auto &item : items) {
+        contents.push_back(Json::array({item.id, item.trackPath, item.comment, static_cast<int>(item.status),
+            item.titleSnapshot, item.artistSnapshot, item.albumSnapshot, item.durationMs}));
+        for (const auto &path : item.candidatePaths) contents.push_back(path);
+    }
+    return sha256HexStr(muzaiten::native::dumpJsonSafe(contents));
+}
+
+// Entries of an older playlist without a song to play. `resolved` holds the library row of each entry.
+std::unordered_set<std::string> entriesWithoutSong(const std::vector<PlaylistItem> &items, const std::vector<Track> &resolved)
+{
+    std::unordered_set<std::string> out;
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        const std::string &path = items[i].trackPath;
+        const bool found = (i < resolved.size() && !resolved[i].path.empty()) || isExtensionMedia(path)
+            || (!path.empty() && pathExists(path));
+        if (!found || !playableStatus(items[i])) out.insert(std::to_string(items[i].id));
+    }
+    return out;
+}
+
+std::unordered_set<std::string> entriesWithoutSong(const std::vector<PlaylistItem> &items,
+                                                   const std::unordered_map<std::string, Track> &tracks)
+{
+    std::unordered_set<std::string> out;
+    for (const auto &item : items) {
+        const auto track = tracks.find(item.occurrenceId);
+        if (track == tracks.end() || track->second.path.empty() || !playableStatus(item)) out.insert(item.occurrenceId);
+    }
+    return out;
+}
+
+// The entries whose absence from the queue is no removal. `linked` is the session of a queue that was
+// loaded from this playlist. An entry that it knows to have been in the queue counts as removed.
+std::set<std::string> entriesLeftOut(const QueueSession *linked, const std::unordered_set<std::string> &withoutSong)
+{
+    std::set<std::string> out(withoutSong.begin(), withoutSong.end());
+    if (!linked) return out;
+    for (const auto &[queued, entry] : linked->playlistLinks()) out.erase(entry);
+    out.insert(linked->playlistLeftOut().begin(), linked->playlistLeftOut().end());
+    return out;
+}
+
+// The entries that no row of the queue stands for.
+std::set<std::string> entriesNotQueued(const std::vector<std::string> &entries, const QueueSession::PlaylistLinks &links,
+                                       const std::vector<Track> &queue)
+{
+    std::set<std::string> out(entries.begin(), entries.end());
+    for (const Track &track : queue) out.erase(mapValue(links, track.queueOccurrenceId, track.queueOccurrenceId));
+    return out;
+}
+
+std::vector<std::string> entryIds(const std::vector<PlaylistItem> &items)
+{
+    std::vector<std::string> out;
+    for (const auto &item : items) out.push_back(item.occurrenceId.empty() ? std::to_string(item.id) : item.occurrenceId);
+    return out;
+}
+
 Json diffTrackSummaryJson(const Track &track, const std::string &op = {})
 {
     const std::string path = TrackJson::publicPath(track.path);
@@ -716,25 +784,38 @@ Json RuntimeIpcV2::handleQueuePlaylistDiff(const Json &args, const std::string &
     const bool argsRemote = nj::getBool(args, "remote_options", false);
     const auto complete = [this, liveQueue, ephemeralIds, playNextBegin, playNextEnd, includeEphemeral, argsRemote,
                            queueRevision, playlistRevision, isLinkedTarget, edit, action, token, selected, name, actor]
-        (const Playlist &pl, std::vector<Track> baseTracks, IpcServer::Reply later) -> std::optional<Json> {
+        (const Playlist &pl, std::vector<Track> baseTracks, const std::unordered_set<std::string> &withoutSong,
+         IpcServer::Reply later) -> std::optional<Json> {
+        auto *session = m_core.m_queueSession;
+        auto leftOutEntries = entriesLeftOut(isLinkedTarget ? session : nullptr, withoutSong);
         Json basis = Json::array({pl.id, pl.coreId, pl.revision, static_cast<std::int64_t>(queueRevision),
                                   static_cast<std::int64_t>(playlistRevision), includeEphemeral, playNextBegin, playNextEnd});
         for (const auto &track : baseTracks) {
-            basis.push_back(Json::array({track.queueOccurrenceId, queuePlaylistCanonicalKey(track)}));
+            basis.push_back(Json::array({track.queueOccurrenceId, queuePlaylistCanonicalKey(track),
+                                         leftOutEntries.contains(track.queueOccurrenceId)}));
         }
         const auto diffToken = sha256HexStr(muzaiten::native::dumpJsonSafe(basis));
-        auto *session = m_core.m_queueSession;
         const std::string plCoreIdQ = pl.coreId;
         const bool linked = isLinkedTarget && session && plCoreIdQ == session->sourcePlaylistCoreId()
             && (!pl.coreId.empty() || !session->playlistLinks().empty());
         QueueSession::PlaylistLinks links;
+        std::vector<std::string> entries;
+        for (const auto &track : baseTracks) entries.push_back(track.queueOccurrenceId);
         if (linked) links = projectPlaylistRows(baseTracks, session->playlistLinks(), liveQueue);
         const std::vector<Track> baseVec(baseTracks.begin(), baseTracks.end());
         const std::vector<Track> liveVec(liveQueue.begin(), liveQueue.end());
         std::unordered_set<std::string> ephemeralSet;
         for (const std::string &eid : ephemeralIds) ephemeralSet.insert(eid);
+        std::unordered_set<std::string> leftOut;
+        for (std::size_t i = 0; i < entries.size(); ++i)
+            if (leftOutEntries.contains(entries[i])) leftOut.insert(baseVec[i].queueOccurrenceId);
         const auto diff = computeQueuePlaylistDiff(baseVec, liveVec, ephemeralSet, playNextBegin,
-                                                  playNextEnd, includeEphemeral, linked);
+                                                  playNextEnd, includeEphemeral, linked, leftOut);
+        for (std::size_t i = 0; i < entries.size(); ++i) {
+            if (diff.baseToLive[i] < 0) continue;
+            leftOutEntries.erase(entries[i]);
+            leftOut.erase(baseVec[i].queueOccurrenceId);
+        }
         if (!edit) {
             Json out = buildQueuePlaylistDiffReply(pl.id, plCoreIdQ, pl.name, liveQueue, diff);
             if (isLinkedTarget) {
@@ -772,26 +853,37 @@ Json RuntimeIpcV2::handleQueuePlaylistDiff(const Json &args, const std::string &
         if (linked && session->playlistLinks().empty() && !baseTracks.empty() && !liveQueue.empty())
             return makeError("Reopen the playlist to identify its queue rows", "stale-precondition");
         if (action == "apply") {
+            if (m_playlistEditsPending.contains(pl.coreId))
+                return makeError("Another edit to this playlist is in progress", "busy");
             const auto priorLinks = session->playlistLinks();
             if (linked) session->setPlaylistLinks(std::move(links));
-            const auto targetVec = applySelectedDiffHunks(baseVec, liveVec, diff, hunks);
-            const std::vector<Track> target(targetVec.begin(), targetVec.end());
+            // The save puts the entries that were left out of the queue back in their place.
+            session->setPlaylistLeftOut(leftOutEntries);
+            auto target = applySelectedDiffHunks(baseVec, liveVec, diff, hunks);
+            std::erase_if(target, [&](const Track &row) { return leftOut.contains(row.queueOccurrenceId); });
             const bool deferred = static_cast<bool>(later);
             QueueSession::PlaylistSaveDone done;
             if (deferred) {
-                done = [this, alive = m_alive.token(), later = std::move(later)](const std::string &error, bool outdated) {
+                m_playlistEditsPending.insert(pl.coreId);
+                done = [this, alive = m_alive.token(), later = std::move(later), core = pl.coreId, actor, entries]
+                       (const std::string &error, bool outdated, const std::vector<std::string> &savedEntries) {
                     if (!alive) return;
+                    m_playlistEditsPending.erase(core);
+                    if (error.empty()) recordQueueSave(core, actor, entries, savedEntries);
                     later(error.empty() ? Json{{"applied", true}, {"status", m_core.ipcStatus()}}
                                         : makeError(error, outdated ? "stale-precondition" : "playlist-error"));
                 };
             }
             const auto stored = pl.coreId.empty() ? std::nullopt : std::optional(pl.revision);
+            auto before = pl.coreId.empty() ? olderPlaylist(pl.id) : PlaylistUndoState{};
             if (session->applyTracksToBackingPlaylistFenced(target, {queueRevision, playlistRevision, stored}, {}, std::move(done))
                 != QueueSession::PreconditionStatus::Ok) {
                 if (linked) session->setPlaylistLinks(priorLinks);
+                m_playlistEditsPending.erase(pl.coreId);
                 return makeError("Could not apply the selected queue changes", "playlist-error");
             }
             if (deferred) return std::nullopt;
+            recordQueueSave(std::to_string(pl.id), actor, std::move(before), olderPlaylist(pl.id));
         } else {
             if (linked) session->setPlaylistLinks(std::move(links));
             auto target = action == "reset" ? baseVec : revertSelectedDiffHunks(baseVec, liveVec, diff, hunks);
@@ -803,6 +895,8 @@ Json RuntimeIpcV2::handleQueuePlaylistDiff(const Json &args, const std::string &
                 }
             }
             player->resetQueue(target, index, -1, PlayerCore::QueueResetIntent::DerivedEdit, actor, /*recordUndo=*/true);
+            session->setPlaylistLeftOut(action == "reset"
+                ? entriesNotQueued(entries, session->playlistLinks(), player->queue()) : std::move(leftOutEntries));
             player->prepareNext();
             session->scheduleQueueStateSave();
         }
@@ -851,7 +945,7 @@ Json RuntimeIpcV2::handleQueuePlaylistDiff(const Json &args, const std::string &
                     track.queueOccurrenceId = it.occurrenceId;
                     baseTracks.push_back(std::move(track));
                 }
-                if (const auto out = complete(*found, baseTracks, reply)) reply(*out);
+                if (const auto out = complete(*found, baseTracks, entriesWithoutSong(items, res.value->tracks), reply)) reply(*out);
             });
         return Json::object();
     }
@@ -859,11 +953,12 @@ Json RuntimeIpcV2::handleQueuePlaylistDiff(const Json &args, const std::string &
     if (m_core.m_playlistDb == nullptr) {
         return makeError("Playlist store is unavailable");
     }
-    const Playlist pl = m_core.m_playlistDb->playlist(playlistId);
+    Playlist pl = m_core.m_playlistDb->playlist(playlistId);
     if (pl.id == 0) {
         return makeError("Playlist not found", "not-found");
     }
     const std::vector<PlaylistItem> items = m_core.m_playlistDb->items(playlistId);
+    pl.revision = playlistContents(pl, items);
     std::vector<std::string> paths;
     paths.reserve(items.size());
     for (const PlaylistItem &it : items) {
@@ -885,7 +980,7 @@ Json RuntimeIpcV2::handleQueuePlaylistDiff(const Json &args, const std::string &
         track.queueOccurrenceId = std::to_string(it.id);
         baseTracks.push_back(std::move(track));
     }
-    return *complete(pl, baseTracks, {});
+    return *complete(pl, baseTracks, entriesWithoutSong(items, resolved), {});
 }
 
 
@@ -1818,7 +1913,7 @@ Json RuntimeIpcV2::handleQueuePlaylistSync(const Json &args, const std::string &
         return makeError("The queue changed", "stale-precondition");
 
     auto applyPlaylistToQueue = [this, effectiveActor, stale](const Playlist &pl, std::vector<Track> tracks,
-                                                       bool deferred) -> Json {
+                                                       const std::vector<std::string> &entries, bool deferred) -> Json {
         if (m_core.m_queueSession == nullptr || m_core.m_player == nullptr) {
             return makeError("Queue session is unavailable");
         }
@@ -1847,6 +1942,8 @@ Json RuntimeIpcV2::handleQueuePlaylistSync(const Json &args, const std::string &
         m_core.m_queueSession->setBasePlaylistTracks(tracks);
         const std::uint64_t revBefore = m_core.m_player->queueRevision();
         m_core.m_queueSession->resetQueueToBasePlaylistFenced({}, effectiveActor);
+        m_core.m_queueSession->setPlaylistLeftOut(
+            entriesNotQueued(entries, m_core.m_queueSession->playlistLinks(), m_core.m_player->queue()));
         if (!tracks.empty()) {
             const auto &afterQueue = m_core.m_player->queue();
             m_core.m_queueSession->setBasePlaylistTracks(std::vector<Track>(afterQueue.begin(), afterQueue.end()));
@@ -1880,7 +1977,7 @@ Json RuntimeIpcV2::handleQueuePlaylistSync(const Json &args, const std::string &
         ensureLibraryReader()->corePlaylists(
             ctx->token(), 1, targetCore, /*includeItems=*/true,
             [this, ctx, playlistId, coreId, direction, stale, applyPlaylistToQueue = std::move(applyPlaylistToQueue),
-             sharedReply](Async::Result<LibraryReader::PlaylistSnapshot> res) mutable {
+             sharedReply, effectiveActor](Async::Result<LibraryReader::PlaylistSnapshot> res) mutable {
                 if (!*sharedReply) return;
                 if (!res.ok() || !res.value) {
                     (*sharedReply)(makeError(res.error.message.empty() ? "Playlist read failed" : res.error.message));
@@ -1918,7 +2015,8 @@ Json RuntimeIpcV2::handleQueuePlaylistSync(const Json &args, const std::string &
                             tracks.push_back(std::move(track));
                         }
                     }
-                    (*sharedReply)(applyPlaylistToQueue(targetPlaylist, std::move(tracks), /*deferred=*/true));
+                    (*sharedReply)(applyPlaylistToQueue(targetPlaylist, std::move(tracks), entryIds(existingItems),
+                                                         /*deferred=*/true));
                     return;
                 }
 
@@ -1926,7 +2024,9 @@ Json RuntimeIpcV2::handleQueuePlaylistSync(const Json &args, const std::string &
                 std::vector<Track> liveQueue = m_core.m_player != nullptr
                     ? std::vector<Track>(m_core.m_player->queue().begin(), m_core.m_player->queue().end())
                     : std::vector<Track>{};
-                auto runCoreSync = [this, targetPlaylist, existingItems, sharedReply, stale](std::vector<Track> tracks) mutable {
+                auto runCoreSync = [this, targetPlaylist, existingItems, sharedReply, stale, effectiveActor,
+                                    withoutSong = entriesWithoutSong(existingItems, res.value->tracks)]
+                                   (std::vector<Track> tracks) mutable {
                     if (stale()) {
                         (*sharedReply)(makeError("The queue or playlist changed", "stale-precondition"));
                         return;
@@ -1936,6 +2036,10 @@ Json RuntimeIpcV2::handleQueuePlaylistSync(const Json &args, const std::string &
                     const bool linked = m_core.m_queueSession->sourcePlaylistCoreId() == targetCoreQ;
                     if (linked && !existingItems.empty() && m_core.m_queueSession->playlistLinks().empty()) {
                         (*sharedReply)(makeError("Reopen the playlist to identify its queue rows", "stale-precondition"));
+                        return;
+                    }
+                    if (m_playlistEditsPending.contains(targetCoreQ)) {
+                        (*sharedReply)(makeError("Another edit to this playlist is in progress", "busy"));
                         return;
                     }
                     const std::string playlistCore = targetPlaylist.coreId;
@@ -1962,6 +2066,7 @@ Json RuntimeIpcV2::handleQueuePlaylistSync(const Json &args, const std::string &
                         std::vector<PlaylistOccurrenceInput> newInputs;
                         std::vector<int> newTrackIndices;
                         std::vector<std::string> resolvedOrder;
+                        std::vector<std::string> fullOrder; // With the entries that were left out of the queue.
                         std::vector<std::string> initialOrder;
                         std::shared_ptr<IpcServer::Reply> reply;
                     };
@@ -2013,6 +2118,11 @@ Json RuntimeIpcV2::handleQueuePlaylistSync(const Json &args, const std::string &
                         }
                     }
 
+                    const auto leftOut = entriesLeftOut(linked ? m_core.m_queueSession : nullptr, withoutSong);
+                    if (linked) m_core.m_queueSession->setPlaylistLeftOut(leftOut);
+                    state->fullOrder = keepEntriesLeftOut(state->resolvedOrder, state->initialOrder,
+                        [&](const std::string &entry) { return leftOut.contains(entry); });
+
                     // Committing playlist commands advances the playlist revision.
                     auto finish = [this, state, queue = m_core.m_queueSession->queueId()]() {
                         if (m_core.m_queueSession && m_core.m_queueSession->queueId() == queue
@@ -2038,21 +2148,28 @@ Json RuntimeIpcV2::handleQueuePlaylistSync(const Json &args, const std::string &
                         }
                     };
 
-                    if (state->newInputs.empty() && state->resolvedOrder == state->initialOrder) {
+                    if (state->newInputs.empty() && state->fullOrder == state->initialOrder) {
                         finish();
                         return;
                     }
                     // All changes or none, and only on the playlist that was read above.
-                    const auto refused = [state](const CoreError &error) {
+                    m_playlistEditsPending.insert(playlistCore);
+                    const auto refused = [this, state](const CoreError &error) {
+                        m_playlistEditsPending.erase(state->targetPlaylist.coreId);
                         if (*state->reply)
                             (*state->reply)(error.code == CoreErrorCode::StaleRevision
                                 ? makeError(error.detail, "stale-precondition") : makeError(error.detail));
                     };
                     const auto sent = m_core.m_catalogueOwner->submit(m_alive.token(),
                         CoreCommand{mintUuidString(), PlaylistCommand{SavePlaylistOccurrences{playlistCore,
-                            state->targetPlaylist.revision, state->resolvedOrder, std::move(state->newInputs)}}, {}},
-                        [state, finish, refused](const CoreResult<CoreCommandOutcome> &out) {
+                            state->targetPlaylist.revision, state->fullOrder, std::move(state->newInputs)}}, {}},
+                        [this, state, finish, refused, effectiveActor](const CoreResult<CoreCommandOutcome> &out) {
                             if (!out) return refused(out.error());
+                            m_playlistEditsPending.erase(state->targetPlaylist.coreId);
+                            auto added = out->occurrenceIds.begin();
+                            for (auto &entry : state->fullOrder)
+                                if (entry.empty() && added != out->occurrenceIds.end()) entry = *added++;
+                            recordQueueSave(state->targetPlaylist.coreId, effectiveActor, state->initialOrder, state->fullOrder);
                             for (std::size_t i = 0; i < state->newTrackIndices.size() && i < out->occurrenceIds.size(); ++i)
                                 state->resolvedOrder[static_cast<std::size_t>(state->newTrackIndices[i])] = out->occurrenceIds[i];
                             finish();
@@ -2130,7 +2247,7 @@ Json RuntimeIpcV2::handleQueuePlaylistSync(const Json &args, const std::string &
             t.queueOccurrenceId = std::to_string(it.id);
             if (!t.path.empty()) tracks.push_back(std::move(t));
         }
-        return applyPlaylistToQueue(pl, std::move(tracks), /*deferred=*/false);
+        return applyPlaylistToQueue(pl, std::move(tracks), entryIds(items), /*deferred=*/false);
     }
 
     // queue_to_playlist on Legacy store.
@@ -2138,7 +2255,15 @@ Json RuntimeIpcV2::handleQueuePlaylistSync(const Json &args, const std::string &
         ? std::vector<Track>(m_core.m_player->queue().begin(), m_core.m_player->queue().end())
         : std::vector<Track>{};
     const bool isLinkedTarget = hasLinked && m_core.m_queueSession->sourcePlaylistId() == playlistId;
+    const std::vector<PlaylistItem> currentItems = m_core.m_playlistDb->items(playlistId);
+    std::vector<std::string> currentPaths;
+    for (const PlaylistItem &item : currentItems) currentPaths.push_back(item.trackPath);
+    const auto leftOut = entriesLeftOut(isLinkedTarget ? m_core.m_queueSession : nullptr,
+        entriesWithoutSong(currentItems, m_core.m_database ? m_core.m_database->tracksForPaths(currentPaths)
+                                                           : std::vector<Track>{}));
+    PlaylistUndoState before{pl, currentItems};
     if (isLinkedTarget) {
+        m_core.m_queueSession->setPlaylistLeftOut(leftOut);
         if (!m_core.m_queueSession->applyTracksToBackingPlaylist(liveQueue, "IPC sync")) {
             return makeError("Failed to update playlist from queue");
         }
@@ -2153,10 +2278,11 @@ Json RuntimeIpcV2::handleQueuePlaylistSync(const Json &args, const std::string &
             db.rollbackBatch();
             return makeError(error.empty() ? "Failed to update playlist from queue" : error);
         };
-        const std::vector<PlaylistItem> currentItems = db.items(playlistId);
         std::unordered_map<std::string, std::vector<std::int64_t>> idsByPath;
+        std::vector<std::int64_t> storedIds;
         for (const PlaylistItem &item : currentItems) {
             idsByPath[item.trackPath].push_back(item.id);
+            storedIds.push_back(item.id);
         }
         std::unordered_map<std::string, std::size_t> cursorByPath;
         std::unordered_set<std::int64_t> keptIds;
@@ -2187,6 +2313,9 @@ Json RuntimeIpcV2::handleQueuePlaylistSync(const Json &args, const std::string &
             if (newIds.size() != newItems.size()) return failed();
             for (std::size_t i = 0; i < newIds.size(); ++i) desiredIds[newSlots[i]] = newIds[i];
         }
+        desiredIds = keepEntriesLeftOut(desiredIds, storedIds,
+            [&](std::int64_t id) { return leftOut.contains(std::to_string(id)); });
+        keptIds.insert(desiredIds.begin(), desiredIds.end());
         // Each removal renumbers every row after it. The rows to remove go to the
         // end first and leave from there, so nothing is renumbered.
         const auto kept = desiredIds.size();
@@ -2200,6 +2329,7 @@ Json RuntimeIpcV2::handleQueuePlaylistSync(const Json &args, const std::string &
         if (!db.commitBatch()) return failed();
         notifyPlaylistsChanged();
     }
+    recordQueueSave(std::to_string(playlistId), effectiveActor, std::move(before), olderPlaylist(playlistId));
     return Json{
         {"playlist_id", pl.id},
         {"direction", "queue_to_playlist"},
@@ -4012,6 +4142,76 @@ Json RuntimeIpcV2::handlePlaylistDelete(const Json &args)
     };
 }
 
+void RuntimeIpcV2::recordPlaylistStep(const std::string &key, const std::string &actor, PlaylistUndoState oldState,
+                                      PlaylistUndoState newState, bool undo, bool redo)
+{
+    auto &history = m_playlistHistory[{key, actor}];
+    if (undo) {
+        history.redo.push_back(std::move(history.undo.back()));
+        history.undo.pop_back();
+    } else if (redo) {
+        history.undo.push_back(std::move(history.redo.back()));
+        history.redo.pop_back();
+    } else {
+        history.redo.clear();
+        history.undo.push_back({std::move(oldState), std::move(newState)});
+    }
+    constexpr std::size_t historyLimit = 50;
+    if (history.undo.size() > historyLimit) history.undo.erase(history.undo.begin());
+    if (history.redo.size() > historyLimit) history.redo.erase(history.redo.begin());
+
+    // Each step holds the whole playlist twice, so long playlists keep fewer
+    // steps. Other playlists and clients give up theirs first.
+    constexpr std::size_t rowLimit = 100'000;
+    const auto stepRows = [](const PlaylistUndoEntry &step) {
+        return step.before.items.size() + step.after.items.size();
+    };
+    std::size_t rows = 0;
+    for (const auto &[owner, steps] : m_playlistHistory) {
+        for (const auto &step : steps.undo) rows += stepRows(step);
+        for (const auto &step : steps.redo) rows += stepRows(step);
+    }
+    const auto dropOldest = [&](std::vector<PlaylistUndoEntry> &steps, std::size_t keep) {
+        std::size_t count = 0;
+        while (rows > rowLimit && steps.size() - count > keep) rows -= stepRows(steps[count++]);
+        steps.erase(steps.begin(), steps.begin() + static_cast<std::ptrdiff_t>(count));
+    };
+    for (auto it = m_playlistHistory.begin(); rows > rowLimit && it != m_playlistHistory.end();) {
+        // An undo that is still being saved has yet to take its step from the list.
+        const bool saving = it->first.first != key && m_playlistEditsPending.contains(it->first.first);
+        if (&it->second == &history || saving) { ++it; continue; }
+        dropOldest(it->second.undo, 0);
+        dropOldest(it->second.redo, 0);
+        it = it->second.undo.empty() && it->second.redo.empty() ? m_playlistHistory.erase(it) : std::next(it);
+    }
+    dropOldest(history.redo, undo ? 1 : 0);
+    dropOldest(history.undo, 1);
+}
+
+RuntimeIpcV2::PlaylistUndoState RuntimeIpcV2::olderPlaylist(std::int64_t id) const
+{
+    return {m_core.m_playlistDb->playlist(id), m_core.m_playlistDb->items(id)};
+}
+
+void RuntimeIpcV2::recordQueueSave(const std::string &key, const std::string &actor, PlaylistUndoState before,
+                                   PlaylistUndoState after)
+{
+    if (entryIds(before.items) != entryIds(after.items))
+        recordPlaylistStep(key, actor, std::move(before), std::move(after), false, false);
+}
+
+void RuntimeIpcV2::recordQueueSave(const std::string &coreId, const std::string &actor,
+                                   const std::vector<std::string> &before, const std::vector<std::string> &after)
+{
+    // Core keeps every entry it ever held, so the order is enough to bring one back.
+    const auto state = [](const std::vector<std::string> &order) {
+        PlaylistUndoState out;
+        for (const auto &entry : order) out.items.emplace_back().occurrenceId = entry;
+        return out;
+    };
+    recordQueueSave(coreId, actor, state(before), state(after));
+}
+
 Json RuntimeIpcV2::handlePlaylistEdit(const std::string &command, const Json &args, const std::string &actor)
 {
     using namespace muzaiten::domain;
@@ -4361,47 +4561,7 @@ Json RuntimeIpcV2::handlePlaylistEdit(const std::string &command, const Json &ar
             }
 
             auto record = [this, key, actor, undo, redo](PlaylistUndoState oldState, PlaylistUndoState newState) {
-                auto &history = m_playlistHistory[{key, actor}];
-                if (undo) {
-                    history.redo.push_back(std::move(history.undo.back()));
-                    history.undo.pop_back();
-                } else if (redo) {
-                    history.undo.push_back(std::move(history.redo.back()));
-                    history.redo.pop_back();
-                } else {
-                    history.redo.clear();
-                    history.undo.push_back({std::move(oldState), std::move(newState)});
-                }
-                constexpr std::size_t historyLimit = 50;
-                if (history.undo.size() > historyLimit) history.undo.erase(history.undo.begin());
-                if (history.redo.size() > historyLimit) history.redo.erase(history.redo.begin());
-
-                // Each step holds the whole playlist twice, so long playlists keep fewer
-                // steps. Other playlists and clients give up theirs first.
-                constexpr std::size_t rowLimit = 100'000;
-                const auto stepRows = [](const PlaylistUndoEntry &step) {
-                    return step.before.items.size() + step.after.items.size();
-                };
-                std::size_t rows = 0;
-                for (const auto &[owner, steps] : m_playlistHistory) {
-                    for (const auto &step : steps.undo) rows += stepRows(step);
-                    for (const auto &step : steps.redo) rows += stepRows(step);
-                }
-                const auto dropOldest = [&](std::vector<PlaylistUndoEntry> &steps, std::size_t keep) {
-                    std::size_t count = 0;
-                    while (rows > rowLimit && steps.size() - count > keep) rows -= stepRows(steps[count++]);
-                    steps.erase(steps.begin(), steps.begin() + static_cast<std::ptrdiff_t>(count));
-                };
-                for (auto it = m_playlistHistory.begin(); rows > rowLimit && it != m_playlistHistory.end();) {
-                    // An undo that is still being saved has yet to take its step from the list.
-                    const bool saving = it->first.first != key && m_playlistEditsPending.contains(it->first.first);
-                    if (&it->second == &history || saving) { ++it; continue; }
-                    dropOldest(it->second.undo, 0);
-                    dropOldest(it->second.redo, 0);
-                    it = it->second.undo.empty() && it->second.redo.empty() ? m_playlistHistory.erase(it) : std::next(it);
-                }
-                dropOldest(history.redo, undo ? 1 : 0);
-                dropOldest(history.undo, 1);
+                recordPlaylistStep(key, actor, std::move(oldState), std::move(newState), undo, redo);
             };
             if (undo || redo) response[undo ? "undone" : "redone"] = true;
             if (core) {
@@ -4593,7 +4753,8 @@ Json RuntimeIpcV2::handlePlaylistPlayOrEnqueue(const Json &args, bool play, cons
     }
 
     auto applyTracks = [this, play, activateRow, playNext, playIntent, effectiveActor](
-                           const Playlist &pl, std::vector<Track> tracks, int startIndex) -> Json {
+                           const Playlist &pl, std::vector<Track> tracks, int startIndex,
+                           const std::vector<std::string> &entries) -> Json {
         if (activateRow && startIndex < 0) {
             return makeError("This playlist item is missing or unresolved",
                              "unplayable-playlist-item");
@@ -4614,6 +4775,8 @@ Json RuntimeIpcV2::handlePlaylistPlayOrEnqueue(const Json &args, bool play, cons
                         mintUuidString(),
                         "playlist", pl.id, pl.name, pl.coreId);
                     m_core.m_queueSession->setPlaylistLinks(links);
+                    m_core.m_queueSession->setPlaylistLeftOut(
+                        entriesNotQueued(entries, links, m_core.m_player ? m_core.m_player->queue() : tracks));
                     m_core.m_queueSession->setBasePlaylistTracks(
                         m_core.m_player != nullptr
                             ? std::vector<Track>(m_core.m_player->queue().begin(), m_core.m_player->queue().end())
@@ -4642,8 +4805,7 @@ Json RuntimeIpcV2::handlePlaylistPlayOrEnqueue(const Json &args, bool play, cons
     };
 
     auto appendPlayable = [ordinal, play](const PlaylistItem &item, Track track, std::vector<Track> &tracks, int &startIndex) {
-        if (track.path.empty()
-            || (item.status != PlaylistItemStatus::Matched && item.status != PlaylistItemStatus::Approximate)) return;
+        if (track.path.empty() || !playableStatus(item)) return;
         if (item.ordinal == ordinal) startIndex = static_cast<int>(tracks.size());
         if (play) track.queueOccurrenceId = item.occurrenceId.empty() ? std::to_string(item.id) : item.occurrenceId;
         tracks.push_back(std::move(track));
@@ -4682,10 +4844,11 @@ Json RuntimeIpcV2::handlePlaylistPlayOrEnqueue(const Json &args, bool play, cons
                 }
                 std::vector<Track> tracks;
                 int startIndex = -1;
-                for (const PlaylistItem &it : mapValue(res.value->items, found->id)) {
+                const auto items = mapValue(res.value->items, found->id);
+                for (const PlaylistItem &it : items) {
                     appendPlayable(it, mapValue(res.value->tracks, it.occurrenceId), tracks, startIndex);
                 }
-                reply(applyTracks(*found, std::move(tracks), startIndex));
+                reply(applyTracks(*found, std::move(tracks), startIndex, entryIds(items)));
             });
         return Json::object();
     }
@@ -4717,7 +4880,7 @@ Json RuntimeIpcV2::handlePlaylistPlayOrEnqueue(const Json &args, bool play, cons
         }
         appendPlayable(items.at(i), std::move(t), playable, startIndex);
     }
-    return applyTracks(pl, std::move(playable), startIndex);
+    return applyTracks(pl, std::move(playable), startIndex, entryIds(items));
 }
 
 Json RuntimeIpcV2::handlePlaylistImportFile(const Json &args)

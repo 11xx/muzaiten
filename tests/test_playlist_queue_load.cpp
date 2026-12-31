@@ -79,11 +79,11 @@ private:
             {{"direction", "playlist_to_queue"}, {"playlist_id", playlistId}}), "ok"));
         NT_VERIFY(jBool(client.request("queue-append", {{"paths", Json::array({fx.track3Path})}}), "ok"));
 
-        const auto apply = [&](const std::string &op, const std::string &title) {
+        const auto apply = [&](const std::string &op) {
             const Json diff = client.request("queue-playlist-diff");
             Json hunks = Json::array();
             for (const auto &entry : jArr(diff, "entries"))
-                if (jStr(entry, "op") == op && (title.empty() || jStr(entry, "title") == title)) hunks.push_back(jVal(entry, "hunk_id"));
+                if (jStr(entry, "op") == op) hunks.push_back(jVal(entry, "hunk_id"));
             NT_VERIFY2(hunks.size() == 1, jDump(diff).c_str());
             const Json saved = client.request("queue-playlist-edit-diff",
                 {{"action", "apply"}, {"diff_token", jVal(diff, "diff_token")}, {"hunk_ids", std::move(hunks)}});
@@ -100,11 +100,14 @@ private:
         };
         const auto file = [](const std::string &path) { return std::filesystem::path(path).filename().string(); };
         // Only the new song was chosen, so the songs that wait for a file stay.
-        apply("add", {});
+        apply("add");
         NT_COMPARE(stored(), joinVec({file(fx.track1Path), "Never found", file(fx.track2Path), "Not yet found",
                                       file(fx.track3Path)}, ", "));
-        // One of them can still be removed on purpose.
-        apply("remove", "Never found");
+        // They never were in the queue, so the review has no removal of them. The playlist itself does.
+        NT_COMPARE(jBool(client.request("queue-playlist-diff"), "has_diff"), false);
+        const Json row = jArr(client.request("playlist-tracks", {{"id", playlistId}}), "items").at(1);
+        NT_VERIFY(jBool(client.request("playlist-remove-items",
+            {{"id", playlistId}, {"item_ids", Json::array({jVal(row, "item_id")})}}), "ok"));
         NT_COMPARE(stored(), joinVec({file(fx.track1Path), file(fx.track2Path), "Not yet found", file(fx.track3Path)}, ", "));
     }
 };
