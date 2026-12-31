@@ -197,8 +197,12 @@ FailureAction scrobbleFailureAction(const Response &response, bool networkError)
     case 13:
     case 26:
         return FailureAction::Disable;
-    default:
+    case 6:
+        // Last.fm refuses the content of the request itself.
         return FailureAction::DropSubmitted;
+    default:
+        // An unknown or missing code says nothing about the listens.
+        return FailureAction::RetryLater;
     }
 }
 

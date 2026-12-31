@@ -159,6 +159,11 @@ public:
         NT_COMPARE(LastFmApi::scrobbleFailureAction(response, false), LastFmApi::FailureAction::Reauthenticate);
         response.errorCode = 6;
         NT_COMPARE(LastFmApi::scrobbleFailureAction(response, false), LastFmApi::FailureAction::DropSubmitted);
+        // An answer that names no known reason keeps the listens.
+        for (const int code : {0, 2, 999}) {
+            response.errorCode = code;
+            NT_COMPARE(LastFmApi::scrobbleFailureAction(response, false), LastFmApi::FailureAction::RetryLater);
+        }
         NT_COMPARE(LastFmApi::scrobbleFailureAction(response, true), LastFmApi::FailureAction::RetryLater);
     }
 

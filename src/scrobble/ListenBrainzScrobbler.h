@@ -74,7 +74,8 @@ public:
     // service reflects what is playing now without waiting for the next track.
     void resendNowPlaying();
     // Drain unsent history listens in batches, respecting service limits. Listens
-    // the server refused are tried again only when nothing else is waiting.
+    // the server refused are tried again only when nothing else is waiting: here,
+    // and on the retry timer at growing intervals.
     void uploadBacklog();
     // Check a token against a server's validate-token endpoint and report the
     // username. Destination, URL, and token are all explicit so a single
@@ -93,7 +94,8 @@ public:
 private:
     void submitPendingTrackStartPlayingNow();
     void drainBacklog(bool retryRefused);
-    void handleRefusedListens(const std::vector<std::string> &submittedIds, int status);
+    void handleRefusedListens(const std::vector<std::string> &submittedIds, int status,
+                              const ScrobbleQueueEpoch &epoch);
     enum class SubmissionKind {
         PlayingNow,
         Listen,
@@ -209,4 +211,7 @@ private:
     int m_batchLimit = 0;
     int m_refusedInARow = 0;
     std::unordered_set<std::string> m_refusedIds;
+    ScrobbleQueueEpoch m_refusedEpoch;
+    muzaiten::native::Deadline m_refusedRetryAt{0};
+    int m_refusedRetryMs = 0;
 };

@@ -92,6 +92,7 @@ until you go back online. **Retry pending** tries again. **Clear backlog**
 discards pending deliveries and keeps local history. Last.fm limits how many
 scrobbles it takes in a day. The rest stay pending and are sent later. A listen
 that a ListenBrainz server refuses stays pending, and the others are still sent.
+The refused one is offered again after a while, at growing intervals.
 
 To bring history in, first check the service on the **Scrobblers** tab.
 **History > Backfill listening history** can start immediately. ListenBrainz
