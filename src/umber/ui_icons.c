@@ -3857,17 +3857,12 @@ uint32_t mzt_icon_bank_resolve_placeholder(mzt_icon_bank *bank, mzt_renderer *r,
             uint32_t slot_id = (uint32_t)MZT_IMG_PLACEHOLDER_BASE + i;
             if (mzt_renderer_get_image(r, slot_id, NULL, NULL, NULL)) {
                 ps->last_used = ++bank->placeholder_tick;
+                ps->last_frame = bank->frame_epoch;
                 return slot_id;
             }
             ps->used = false;
             break;
         }
-    }
-
-    uint8_t *rgba = NULL;
-    int w = 0, h_px = 0;
-    if (!mzt_placeholder1_decode_rgba(bytes, len, &rgba, &w, &h_px)) {
-        return 0U;
     }
 
     uint32_t victim = 0U;
@@ -3883,6 +3878,17 @@ uint32_t mzt_icon_bank_resolve_placeholder(mzt_icon_bank *bank, mzt_renderer *r,
         }
     }
 
+    /* A slot used in this frame is already part of a drawing. */
+    if (bank->placeholder_pool[victim].used && bank->placeholder_pool[victim].last_frame == bank->frame_epoch) {
+        return 0U;
+    }
+
+    uint8_t *rgba = NULL;
+    int w = 0, h_px = 0;
+    if (!mzt_placeholder1_decode_rgba(bytes, len, &rgba, &w, &h_px)) {
+        return 0U;
+    }
+
     uint32_t slot_id = (uint32_t)MZT_IMG_PLACEHOLDER_BASE + victim;
     bool ok = mzt_renderer_set_image_ex(r, slot_id, w, h_px, rgba,
                                         (uint32_t)UMBER_IMAGE_VOLATILE | (uint32_t)UMBER_IMAGE_OPAQUE);
@@ -3894,6 +3900,7 @@ uint32_t mzt_icon_bank_resolve_placeholder(mzt_icon_bank *bank, mzt_renderer *r,
     memcpy(ps->bytes, bytes, len);
     ps->len = (uint8_t)len;
     ps->last_used = ++bank->placeholder_tick;
+    ps->last_frame = bank->frame_epoch;
     ps->used = true;
     return slot_id;
 }
