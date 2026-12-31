@@ -25,6 +25,7 @@ namespace ExtensionCatalogue::Wire {
 inline constexpr std::size_t maxNavigations = 32;
 inline constexpr std::size_t maxPending = 8;
 inline constexpr int deadlineMs = 8000;
+inline constexpr std::size_t cursorBytes = 512;
 
 struct Request {
     std::string method;

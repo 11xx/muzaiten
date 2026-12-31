@@ -1416,7 +1416,8 @@ A native `actions.invoke` request carries `action`, `connection`,
 Echo the `connection` and `generation` at the top level. Return a `kind`
 equal to the declared outcome and a `binding` object echoing the action,
 route serial and subject from the request. A message outcome also returns `text`. A queue outcome
-uses the already checked subject. Invocation through the Extensions menu
+uses the already checked subject, or 1 to 5,000 `items` in its place. With `items`, an optional
+`next` holds a continuation token of up to 512 bytes, or null when nothing follows. Invocation through the Extensions menu
 or `muzaiten extensions invoke` uses the v1 action contract.
 
 ## Accounts and service lifecycle
