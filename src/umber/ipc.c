@@ -2917,7 +2917,7 @@ static bool set_scan_excluded_dirs_ptrs(mzt_ipc_state *s, const char *const *dir
     if (s == NULL) return false;
     if (count > 256U) count = 256U;
     if (count > s->scan_excluded_dir_cap) {
-        char (*buf)[256] = (char (*)[256])realloc(s->scan_excluded_dirs, count * sizeof(*buf));
+        char (*buf)[MZT_EXCLUDED_DIR_CAP] = realloc(s->scan_excluded_dirs, count * sizeof(*buf));
         if (buf == NULL) return false;
         s->scan_excluded_dirs = buf;
         s->scan_excluded_dir_cap = count;
@@ -2925,7 +2925,7 @@ static bool set_scan_excluded_dirs_ptrs(mzt_ipc_state *s, const char *const *dir
     size_t out_n = 0U;
     for (size_t i = 0U; i < count; ++i) {
         if (dirs != NULL && dirs[i] != NULL && dirs[i][0] != '\0') {
-            copy_str(s->scan_excluded_dirs[out_n++], 256U, dirs[i]);
+            copy_str(s->scan_excluded_dirs[out_n++], MZT_EXCLUDED_DIR_CAP, dirs[i]);
         }
     }
     s->scan_excluded_dir_count = out_n;
@@ -2934,11 +2934,11 @@ static bool set_scan_excluded_dirs_ptrs(mzt_ipc_state *s, const char *const *dir
     return true;
 }
 
-static bool set_scan_excluded_dirs_fixed(mzt_ipc_state *s, const char (*dirs)[256], size_t count, bool mark_loaded) {
+static bool set_scan_excluded_dirs_fixed(mzt_ipc_state *s, const char (*dirs)[MZT_EXCLUDED_DIR_CAP], size_t count, bool mark_loaded) {
     if (s == NULL) return false;
     if (count > 256U) count = 256U;
     if (count > s->scan_excluded_dir_cap) {
-        char (*buf)[256] = (char (*)[256])realloc(s->scan_excluded_dirs, count * sizeof(*buf));
+        char (*buf)[MZT_EXCLUDED_DIR_CAP] = realloc(s->scan_excluded_dirs, count * sizeof(*buf));
         if (buf == NULL) return false;
         s->scan_excluded_dirs = buf;
         s->scan_excluded_dir_cap = count;
@@ -2946,7 +2946,7 @@ static bool set_scan_excluded_dirs_fixed(mzt_ipc_state *s, const char (*dirs)[25
     size_t out_n = 0U;
     for (size_t i = 0U; i < count; ++i) {
         if (dirs != NULL && dirs[i][0] != '\0') {
-            copy_str(s->scan_excluded_dirs[out_n++], 256U, dirs[i]);
+            copy_str(s->scan_excluded_dirs[out_n++], MZT_EXCLUDED_DIR_CAP, dirs[i]);
         }
     }
     s->scan_excluded_dir_count = out_n;
@@ -3022,21 +3022,24 @@ static void apply_scan_config(mzt_ipc_state *s, const mzt_json *config) {
         size_t n = mzt_json_len(jexcl);
         if (n > 256U) n = 256U;
         if (n > s->scan_excluded_dir_cap) {
-            char (*buf)[256] = (char (*)[256])realloc(s->scan_excluded_dirs, n * sizeof(*buf));
+            char (*buf)[MZT_EXCLUDED_DIR_CAP] = realloc(s->scan_excluded_dirs, n * sizeof(*buf));
             if (buf != NULL) {
                 s->scan_excluded_dirs = buf;
                 s->scan_excluded_dir_cap = n;
             }
         }
+        /* A shortened list is never saved back over the whole one. */
+        bool whole = n <= s->scan_excluded_dir_cap;
         size_t out_n = 0U;
         for (size_t i = 0U; i < n && out_n < s->scan_excluded_dir_cap; ++i) {
             const char *val = mzt_json_str(mzt_json_at(jexcl, i), NULL);
             if (val != NULL && val[0] != '\0') {
-                copy_str(s->scan_excluded_dirs[out_n++], 256U, val);
+                whole = whole && strlen(val) < MZT_EXCLUDED_DIR_CAP;
+                copy_str(s->scan_excluded_dirs[out_n++], MZT_EXCLUDED_DIR_CAP, val);
             }
         }
         s->scan_excluded_dir_count = out_n;
-        s->scan_excluded_dirs_loaded = true;
+        s->scan_excluded_dirs_loaded = whole;
         s->scan_config_rev++;
         s->state_version++;
     }
@@ -19174,7 +19177,7 @@ bool mzt_ipc_library_roots_remove(mzt_ipc *c, int64_t id, const char *path) {
     return ok;
 }
 
-bool mzt_ipc_library_scan_set_excluded_dirs(mzt_ipc *c, const char (*dirs)[256], size_t count) {
+bool mzt_ipc_library_scan_set_excluded_dirs(mzt_ipc *c, const char (*dirs)[MZT_EXCLUDED_DIR_CAP], size_t count) {
     if (c == NULL) return false;
     if (count > 256U) count = 256U;
     if (c->st.conn == MZT_CONN_DEMO) {

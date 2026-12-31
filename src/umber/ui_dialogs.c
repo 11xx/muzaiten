@@ -10658,8 +10658,12 @@ static void dlg_src_excl_submit_add(mzt_ui *ui, mzt_ipc *ipc) {
         d->notice_is_error = true;
         return;
     }
-    if (len >= 256U) len = 255U;
-    char trimmed[256];
+    if (len >= MZT_EXCLUDED_DIR_CAP) {
+        cat_copy(d->notice, sizeof(d->notice), "That pattern is too long. The limit is 256 bytes.");
+        d->notice_is_error = true;
+        return;
+    }
+    char trimmed[MZT_EXCLUDED_DIR_CAP];
     memcpy(trimmed, raw, len);
     trimmed[len] = '\0';
 
@@ -10678,14 +10682,14 @@ static void dlg_src_excl_submit_add(mzt_ui *ui, mzt_ipc *ipc) {
         return;
     }
     size_t next_count = st->scan_excluded_dir_count + 1U;
-    char (*next_dirs)[256] = (char (*)[256])calloc(next_count, sizeof(*next_dirs));
+    char (*next_dirs)[MZT_EXCLUDED_DIR_CAP] = (char (*)[MZT_EXCLUDED_DIR_CAP])calloc(next_count, sizeof(*next_dirs));
     if (next_dirs == NULL) return;
     for (size_t i = 0U; i < st->scan_excluded_dir_count; ++i) {
-        cat_copy(next_dirs[i], 256U, st->scan_excluded_dirs[i]);
+        cat_copy(next_dirs[i], MZT_EXCLUDED_DIR_CAP, st->scan_excluded_dirs[i]);
     }
-    cat_copy(next_dirs[st->scan_excluded_dir_count], 256U, trimmed);
+    cat_copy(next_dirs[st->scan_excluded_dir_count], MZT_EXCLUDED_DIR_CAP, trimmed);
     d->notice_seen_rev = st->dialog_notice_rev;
-    if (mzt_ipc_library_scan_set_excluded_dirs(ipc, (const char (*)[256])next_dirs, next_count)) {
+    if (mzt_ipc_library_scan_set_excluded_dirs(ipc, (const char (*)[MZT_EXCLUDED_DIR_CAP])next_dirs, next_count)) {
         p6_text_input_reset(&d->inputs[1]);
         cat_copy(d->notice, sizeof(d->notice), "Updating excluded directories...");
         d->notice_is_error = false;
@@ -11095,17 +11099,17 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         if (ipc != NULL && st != NULL && h->index >= 0 && (size_t)h->index < st->scan_excluded_dir_count &&
             dlg_src_excl_ready(d, ipc, st)) {
             size_t next_count = st->scan_excluded_dir_count - 1U;
-            char (*next_dirs)[256] = next_count > 0U
-                ? (char (*)[256])calloc(next_count, sizeof(*next_dirs))
+            char (*next_dirs)[MZT_EXCLUDED_DIR_CAP] = next_count > 0U
+                ? (char (*)[MZT_EXCLUDED_DIR_CAP])calloc(next_count, sizeof(*next_dirs))
                 : NULL;
             if (next_count == 0U || next_dirs != NULL) {
                 size_t out_i = 0U;
                 for (size_t i = 0U; i < st->scan_excluded_dir_count; ++i) {
                     if ((int)i == h->index) continue;
-                    cat_copy(next_dirs[out_i++], 256U, st->scan_excluded_dirs[i]);
+                    cat_copy(next_dirs[out_i++], MZT_EXCLUDED_DIR_CAP, st->scan_excluded_dirs[i]);
                 }
                 d->notice_seen_rev = st->dialog_notice_rev;
-                if (mzt_ipc_library_scan_set_excluded_dirs(ipc, (const char (*)[256])next_dirs, out_i)) {
+                if (mzt_ipc_library_scan_set_excluded_dirs(ipc, (const char (*)[MZT_EXCLUDED_DIR_CAP])next_dirs, out_i)) {
                     cat_copy(d->notice, sizeof(d->notice), "Updating excluded directories...");
                     d->notice_is_error = false;
                 } else {

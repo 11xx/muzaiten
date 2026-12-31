@@ -1578,6 +1578,8 @@
 - Removing or changing many folders, links and preferred copies keeps the
   settings you had, and quick changes to excluded folders do not undo each
   other.
+  An excluded folder pattern of the full 256 bytes is saved whole, and a
+  longer one is refused with a message.
 - MPD imports keep every artist name, read very large libraries folder by
   folder, and place songs without an album artist under their artist.
 - On older libraries, excluded folders stay out of shuffle, Radio and genre

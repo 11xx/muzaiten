@@ -10,6 +10,9 @@
 #include <stdint.h>
 #include <string.h>
 
+/* The player accepts folder patterns of up to 256 bytes. */
+#define MZT_EXCLUDED_DIR_CAP 257U
+
 
 typedef enum mzt_conn_state {
     MZT_CONN_DISCONNECTED = 0,
@@ -1193,7 +1196,7 @@ typedef struct mzt_ipc_state {
     bool portable_annotations;
     bool scan_show_placeholders;
     char scan_power[16];
-    char (*scan_excluded_dirs)[256];
+    char (*scan_excluded_dirs)[MZT_EXCLUDED_DIR_CAP];
     size_t scan_excluded_dir_count;
     size_t scan_excluded_dir_cap;
     bool scan_excluded_dirs_loaded;
@@ -2190,7 +2193,7 @@ bool mzt_ipc_library_roots_add(mzt_ipc *c, const char *path);
 bool mzt_ipc_library_roots_update(mzt_ipc *c, int64_t id, const char *path,
                                   int scan_enabled, int library_enabled);
 bool mzt_ipc_library_roots_remove(mzt_ipc *c, int64_t id, const char *path);
-bool mzt_ipc_library_scan_set_excluded_dirs(mzt_ipc *c, const char (*dirs)[256], size_t count);
+bool mzt_ipc_library_scan_set_excluded_dirs(mzt_ipc *c, const char (*dirs)[MZT_EXCLUDED_DIR_CAP], size_t count);
 bool mzt_ipc_library_scan_reset_excluded_dirs(mzt_ipc *c);
 bool mzt_ipc_audio_profile_status(mzt_ipc *c);
 bool mzt_ipc_audio_profile_set(mzt_ipc *c, const char *device_id, bool exclusive_mode,

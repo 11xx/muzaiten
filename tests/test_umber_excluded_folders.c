@@ -125,6 +125,16 @@ static void test_waits_for_the_saved_list(fixture *fx) {
     draw(fx);
     press(fx, MZT_DHIT_BTN, "Remove");
     CHECK(sent_folders(fx, "three") == 1U);
+
+    /* The longest pattern that the player accepts goes back whole. */
+    char longest[257], body[400];
+    memset(longest, 'x', 256U);
+    longest[256] = '\0';
+    snprintf(body, sizeof(body), "\"excluded_directories\":[\"%s\",\"two\"]", longest);
+    CHECK(mzt_ipc_workflow_request(fx->ipc, MZT_WORKFLOW_SCAN_CONFIG, "library-scan-config", "{}"));
+    reply(fx, last_request(fx, "library-scan-config"), body);
+    draw(fx);
+    CHECK(st->scan_excluded_dir_count == 2U && strcmp(st->scan_excluded_dirs[0], longest) == 0);
     mzt_dialogs_close(fx->ui, NULL);
 }
 
