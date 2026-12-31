@@ -4217,6 +4217,7 @@ void PlayerCore::removeRows(const std::vector<int> &rows, const std::string &act
             presentTrack(m_queue.at(m_queueIndex));
         }
     } else {
+        m_sessionTracker->end(PlaybackSessionEvent::EndReason::Stopped);
         ++m_playbackCommandGeneration;
         m_currentTrack = {};
         m_pendingStagedStartPath.clear();
