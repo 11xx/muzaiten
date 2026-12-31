@@ -6024,7 +6024,13 @@ void PlayerCore::prepareNext()
         m_backend->prepareNext({});
         return;
     }
-    if (m_queueIndex < 0 || m_queueIndex >= std::ssize(m_queue) || m_repeatMode == RepeatMode::One) {
+    // A local song repeats without a gap by being its own successor. A service
+    // song opens again when it has ended.
+    const bool repeatsItself = m_repeatMode == RepeatMode::One && !stopGapless
+        && m_queueIndex >= 0 && m_queueIndex < std::ssize(m_queue)
+        && !m_queue.at(m_queueIndex).hasServiceSource();
+    if (m_queueIndex < 0 || m_queueIndex >= std::ssize(m_queue)
+        || (m_repeatMode == RepeatMode::One && !repeatsItself)) {
         const auto pending = std::exchange(m_prepareResolveRequest, 0);
         if (m_mediaResolver && pending) m_mediaResolver->cancel(pending);
         releasePreparedLease();
@@ -6098,7 +6104,8 @@ void PlayerCore::prepareNext()
     }
 
     const std::uint64_t beforeDecide = m_prepareNextGeneration;
-    const AutoNext target = reusedTarget ? *reusedTarget : decideAutoNext();
+    const AutoNext target = repeatsItself ? AutoNext{m_queueIndex, {}}
+        : reusedTarget ? *reusedTarget : decideAutoNext();
     if (m_prepareNextGeneration != beforeDecide) {
         return;
     }
@@ -6542,7 +6549,9 @@ PlayerCore::AutoNext PlayerCore::boundaryAutoNext()
     // The prepared advance already rolled this step's pull chance and asked
     // the provider. Deciding again would roll and ask a second time, raising
     // the pull rate and discarding the prepared pull.
-    const bool preparedApplies = m_preparedContext && *m_preparedContext == decisionContext();
+    // Repeat One prepares the song itself, which is no answer to Next.
+    const bool preparedApplies = m_repeatMode != RepeatMode::One
+        && m_preparedContext && *m_preparedContext == decisionContext();
     m_preparedContext.reset();
     if (!preparedApplies) {
         return validatedRadioAutoNext(decideAutoNext());
@@ -7245,6 +7254,8 @@ void PlayerCore::pushHistory(int index)
 
 void PlayerCore::recordForwardStep(int fromIndex, int toIndex)
 {
+    // Another round of a repeated song is no step.
+    if (m_repeatMode == RepeatMode::One && fromIndex == toIndex) return;
     pushHistory(fromIndex);
     // If the move matches the trail's top, it's a remembered Next: consume it.
     // Otherwise it's a fresh pick that diverges from the trail, which is no longer
@@ -7500,7 +7511,7 @@ void PlayerCore::onPreparedTrackStarted()
     const bool linearConsume = m_shuffleMode == ShuffleMode::Off && committedTarget == m_queueIndex + 1;
     recordForwardStep(m_queueIndex, committedTarget);
     m_queueIndex = committedTarget;
-    if (linearConsume) {
+    if (linearConsume || m_repeatMode == RepeatMode::One) {
         collapsePlayNextIfStale();
     } else {
         m_playNextInsertIndex = m_queueIndex + 1;
