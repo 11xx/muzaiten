@@ -294,6 +294,11 @@ public:
     bool visitListenText(const std::function<bool(std::int64_t id, const std::string &title,
                                                   const std::string &artist, const std::string &album)> &visit) const;
 
+    // Streams every listen, imported ones included, newest first. An imported
+    // copy of a local listen is left out. Rows carry no deliveries. Returns
+    // false when a read fails.
+    bool visitListens(const std::function<bool(const HistoryRow &)> &visit) const;
+
     // Records one finalized play event. Rejected (returns -1) if the store is
     // closed, the outcome/sessionId is empty, or the track has no path.
     std::int64_t recordPlayEvent(const PlayEvent &event);

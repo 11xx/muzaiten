@@ -73,6 +73,9 @@ public:
     void resendNowPlaying();
     // Drain unsent history listens in batches, respecting service limits.
     void uploadBacklog();
+
+    // One listen as ListenBrainz stores and accepts it.
+    static muzaiten::native::Json listenObject(const Track &track, std::int64_t listenedAt);
     // Check a token against a server's validate-token endpoint and report the
     // username. Destination, URL, and token are all explicit so a single
     // instance can test a destination that is not configured yet, or a URL the
@@ -151,9 +154,8 @@ private:
     bool submitPayload(const muzaiten::native::Json &payload, SubmissionKind kind,
                        const std::vector<std::string> &submittedIds = {},
                        ScrobbleQueueEpoch submittedEpoch = {});
-    muzaiten::native::Json listenObject(const Track &track, std::int64_t listenedAt) const;
-    muzaiten::native::Json metadataObject(const Track &track) const;
-    muzaiten::native::Json additionalInfoObject(const Track &track) const;
+    static muzaiten::native::Json metadataObject(const Track &track);
+    static muzaiten::native::Json additionalInfoObject(const Track &track);
     bool hasMinimumMetadata(const Track &track, bool warn = true) const;
     void handleSubmissionFinished(const muzaiten::native::HttpResponse &response, SubmissionKind kind,
                                   std::vector<std::string> submittedIds);

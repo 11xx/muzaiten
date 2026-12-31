@@ -3898,6 +3898,38 @@ bool ListenHistoryStore::visitListenText(const std::function<bool(std::int64_t, 
     }
 }
 
+bool ListenHistoryStore::visitListens(const std::function<bool(const HistoryRow &)> &visit) const
+{
+    MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::visitListens");
+    if (!m_db.isOpen()) return false;
+    auto stmt = prepareChecked(m_db,
+        "SELECT listened_at, id, track_json, NULL, NULL, NULL, NULL FROM listens"
+        " UNION ALL "
+        "SELECT i.listened_at, i.id, NULL, i.title, i.artist, i.album, i.mb_recording_id FROM imported_listens i"
+        " WHERE NOT EXISTS (SELECT 1 FROM listens l"
+        "  WHERE l.listened_at = i.listened_at AND l.artist = i.artist AND l.title = i.title)"
+        " ORDER BY 1 DESC, 2 DESC");
+    if (!stmt) return false;
+    while (true) {
+        auto step = stepChecked(*stmt);
+        if (!step) return false;
+        if (!*step) return true;
+        HistoryRow row;
+        row.listenedAtSecs = stmt->columnInt64(0);
+        row.id = stmt->columnInt64(1);
+        row.locallyRecorded = !stmt->columnTextView(2).empty();
+        if (row.locallyRecorded) {
+            row.track = trackFromJsonView(stmt->columnTextView(2));
+        } else {
+            row.track.title = stmt->columnTextView(3);
+            row.track.artistName = stmt->columnTextView(4);
+            row.track.albumTitle = stmt->columnTextView(5);
+            row.track.musicBrainz.recordingId = stmt->columnTextView(6);
+        }
+        if (!visit(row)) return true;
+    }
+}
+
 void ListenHistoryStore::readHistoryDeliveries(std::vector<HistoryRow> &rows) const
 {
     std::unordered_map<std::int64_t, std::size_t> rowByListenId;

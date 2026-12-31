@@ -84,6 +84,14 @@ configured service and a running player. Use `scrobble-backfill status`
 or `scrobble-backfill cancel`. After the job stops, `scrobble-backfill
 reset listenbrainz` lets the next import revisit older dates.
 
+`muzaiten export listens FILE` writes your whole listening history, one
+listen on each line. Use `-` for standard output. It works with the player
+open or closed and never replaces a file. Each line is JSON in the shape
+that [ListenBrainz](https://listenbrainz.org) uses for its own exports, so
+other scrobbling tools can read it. It holds the time and tags of each
+song, and no file paths. Imported listens are included. Play counts have
+no dates and are left out.
+
 ### Extensions
 
 Use `muzaiten extensions list` or `muzaiten extensions status ID` to

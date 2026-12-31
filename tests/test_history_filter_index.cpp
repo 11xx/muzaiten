@@ -335,6 +335,22 @@ public:
 
         reader.releaseIdleMemory();
         checkBothLanes(reader);
+
+        // An export streams the same listens, times and titles.
+        std::vector<std::string> streamed;
+        const auto visited = LibraryReader::visitListens(*historyPath, [&](const ListenHistoryStore::HistoryRow &row) {
+            streamed.push_back(describe(row));
+            return true;
+        });
+        NT_VERIFY2(visited.has_value(), visited ? "" : visited.error());
+        const auto shown = readNow(reader, [](LibraryReader::Stores &stores) {
+            std::vector<std::string> all;
+            for (const auto &row : stores.historyRows(0, 0)) all.push_back(describe(row));
+            return all;
+        });
+        NT_VERIFY(shown.has_value());
+        NT_VERIFY(!shown->empty());
+        NT_COMPARE(streamed, *shown);
     }
 
 private:
