@@ -373,13 +373,28 @@ std::string nativeHistory(const Database &sql, const HistoryInstallation &meta)
     return id;
 }
 
+std::mutex resumableMutex;
+std::map<fs::path, std::weak_ptr<GenerationLease>> resumableWriters;
+
+// SQLite keeps one shared memory handle per file and process. The connection
+// that opens it first decides whether every later one can write the WAL.
+bool writerMayResume(const fs::path &file)
+{
+    const std::scoped_lock lock(resumableMutex);
+    const auto found = resumableWriters.find(file);
+    if (found == resumableWriters.end()) return false;
+    if (!found->second.expired()) return true;
+    resumableWriters.erase(found);
+    return false;
+}
+
 }
 
 struct HistoryStore::Connection {
     Connection(const HistoryPath &selected, std::shared_ptr<GenerationLease> owner)
         : path(selected), lease(std::move(owner)),
           snapshot(lease ? nullptr : std::make_unique<LocalSnapshot>(path.core)),
-          sql(path.file, bool(lease), !lease,
+          sql(path.file, bool(lease), !lease && !writerMayResume(path.file),
               lease ? CacheProfile::WritableNoMmap : CacheProfile::TransientReader),
           thread(std::this_thread::get_id()), writable(bool(lease)) {}
     HistoryPath path;
@@ -395,6 +410,12 @@ HistoryStore::HistoryStore(std::unique_ptr<Connection> connection) : db(std::mov
 HistoryStore::~HistoryStore() = default;
 HistoryStore::HistoryStore(HistoryStore &&) noexcept = default;
 HistoryStore &HistoryStore::operator=(HistoryStore &&) noexcept = default;
+
+void HistoryStore::keepWriterResumable(const HistoryPath &path, const std::shared_ptr<GenerationLease> &lease)
+{
+    const std::scoped_lock lock(resumableMutex);
+    resumableWriters.insert_or_assign(path.file, lease);
+}
 
 void HistoryStore::shrinkMemory() const
 {
@@ -420,12 +441,16 @@ CoreResult<HistoryStore> HistoryStore::open(const HistoryPath &path, HistoryOpen
     return storeResult([&] {
         const bool fresh = mode == HistoryOpen::InitializePair;
         const bool owner = mode != HistoryOpen::ReadSnapshot;
+        const bool resumed = mode == HistoryOpen::ResumeWriter;
         if (owner != bool(lease) || (owner && (!lease->covers(path.core) || !partner)))
             fail(CoreErrorCode::WrongOwner, "History write requires the selected generation lease");
         checkedResult(path.recheck());
         if (owner && !path.core.isStaging())
             checkedResult(HistoryPath::checkNotUnpublishedRestoreStage(path.core.profile, path.core.generation));
-        const auto files = owner && !fresh ? std::optional(HistoryFiles::inspect(path.file)) : std::nullopt;
+        // The lease has excluded other writers since the first inspection. A
+        // resumed writer repeats the schema and witness checks on its own
+        // connection, because local snapshots can map the WAL index meanwhile.
+        const auto files = owner && !fresh && !resumed ? std::optional(HistoryFiles::inspect(path.file)) : std::nullopt;
         unsigned headerVersion = 0;
         if (!fresh) {
             const auto header = readDiskHeader(path.file);
@@ -516,7 +541,7 @@ CoreResult<HistoryStore> HistoryStore::open(const HistoryPath &path, HistoryOpen
                     path.core.generationId().text()});
             }
         } else {
-            const auto version = verify(sql, false);
+            const auto version = verify(sql, false, resumed);
             if (owner) {
                 sql.exec("COMMIT");
                 if (version < historySchemaVersion) {
