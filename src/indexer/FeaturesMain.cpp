@@ -927,6 +927,19 @@ std::vector<std::string> createStoreIndexes(SqliteDb &database)
     return missing;
 }
 
+// Older schemas are upgraded in place. A newer one belongs to a newer build,
+// whose tables this one would reshape and stamp with its own version.
+void refuseNewerSchema(const SqliteDb &database, const std::string &path)
+{
+    if (!database.hasTable("meta")) return;
+    auto version = prepareOrFail(database, "SELECT value FROM meta WHERE key = 'schema_version';");
+    int recorded = 0;
+    if (stepOrFail(version) && parseIntStrict(colQString(version, 0), recorded) && recorded > kSchemaVersion) {
+        failWithCode(4, std::format("feature store unsupported: {} has schema version {}, newer than this build's {}",
+                                    path, recorded, kSchemaVersion));
+    }
+}
+
 void initSchema(SqliteDb &database)
 {
     execSql(database, "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);");
@@ -3539,6 +3552,7 @@ Json runNativeRefresh(const RefreshOptions &options)
 
     const auto scanStarted = std::chrono::steady_clock::now();
     SqliteDb database = openFeaturesDatabase(options.featuresPath);
+    refuseNewerSchema(database, options.featuresPath);
     initSchema(database);
     retryUnverifiedFailures(database);
 

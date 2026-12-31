@@ -166,6 +166,7 @@ bliss-era `features` shape is dropped and recreated because no shipped database
 contains authoritative rows in that shape. Schema v3/v4 scalar rows are
 preserved. The v5 migration assigns a uniform known CLAP corpus to its current
 generation; mixed or unknown semantic rows become inactive and require refresh.
+Refresh refuses a store with a newer schema before it changes anything.
 `muzaiten features status` and `doctor` check schema 5 in `meta`, the
 seven tables in the sketch besides `meta`, the current `features` shape,
 the two `generation_id` columns and absence of v4 migration remnants.
