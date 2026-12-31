@@ -31,6 +31,9 @@ more unfamiliar music. For just this session, try **Radio > Adventurous
 Radio leaves room between songs by one artist and takes at most two songs
 from an album. When your library is too small for that, it relaxes these
 rules one at a time instead of running out of songs.
+**Same artist penalty** takes points from songs by the last 12 artists that
+Radio chose or played, so they come back less often. The artist you started
+from keeps its points. Set it to 0 to turn this off.
 
 **Batch size** sets how many songs Radio adds at a time. **Refill threshold**
 sets how many can be left when it starts looking for more. If your next

@@ -29,6 +29,7 @@
 #include <iomanip>
 #include <limits>
 #include <random>
+#include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -304,6 +305,7 @@ public:
         NT_CASE(setExplorationTakesEffectOnSubsequentPicks)
         NT_CASE(batchOfFifteenRespectsThrottlesAndIsDistinct)
         NT_CASE(movingBatchMatchesRepeatedSingles)
+        NT_CASE(sameArtistPenaltySpacesArtists)
         NT_CASE(movingPendingArtistThrottlePersistsAcrossCalls)
         NT_CASE(retainPendingPathsReportsNoOpRemovalAndReorder)
         NT_CASE(movingConfirmationReplacesPendingContext)
@@ -458,6 +460,7 @@ public:
     void setExplorationTakesEffectOnSubsequentPicks();
     void batchOfFifteenRespectsThrottlesAndIsDistinct();
     void movingBatchMatchesRepeatedSingles();
+    void sameArtistPenaltySpacesArtists();
     void movingPendingArtistThrottlePersistsAcrossCalls();
     void retainPendingPathsReportsNoOpRemovalAndReorder();
     void movingConfirmationReplacesPendingContext();
@@ -2605,6 +2608,60 @@ void RadioTest::movingBatchMatchesRepeatedSingles()
     NT_COMPARE(trackPaths(batchPicks), trackPaths(singlePicks));
     NT_COMPARE(muzaiten::native::dumpJson(batch.constraintState()),
                muzaiten::native::dumpJson(singles.constraintState()));
+}
+
+void RadioTest::sameArtistPenaltySpacesArtists()
+{
+    // Three favourites with many good songs and twenty other artists with one each.
+    std::vector<TrackScorer::Candidate> pool;
+    for (int i = 0; i < 30; ++i) {
+        const std::string number = std::to_string(i);
+        pool.push_back(makeCandidate("/favourite" + number, "favourite" + std::to_string(i % 3), {}, 2000,
+                                     100, true, "favourites\n" + number));
+    }
+    for (int i = 0; i < 20; ++i) {
+        const std::string number = std::to_string(i);
+        pool.push_back(makeCandidate("/other" + number, "other" + number, {}, 2000, -1, false, "others\n" + number));
+    }
+    std::unordered_map<std::string, std::string> artists;
+    for (const auto &candidate : pool) artists.emplace(candidate.path, candidate.artistFolded);
+
+    const auto repeats = [&](RadioSession::ContextMode mode, double penalty, const std::string &startArtist, bool restore) {
+        TrackScorer::Weights weights = TrackScorer::defaultWeights();
+        weights.sameArtistPenalty = penalty;
+        const std::vector<TrackScorer::Candidate> anchors{makeCandidate("/start", startArtist, {}, 2000)};
+        std::mt19937_64 rng(149u);
+        RadioSession session(pool, {}, {}, anchors, mode, 0, 1'000'000'000, &rng, weights);
+        auto picks = trackPaths(session.nextTracks(6, {}, resolvePathToTrack));
+        RadioSession restored(pool, {}, {}, anchors, mode, 0, 1'000'000'000, &rng, weights);
+        if (restore) restored.restoreConstraintState(session.constraintState());
+        const auto rest = trackPaths((restore ? restored : session).nextTracks(6, {}, resolvePathToTrack));
+        picks.insert(picks.end(), rest.begin(), rest.end());
+        std::set<std::string> distinct;
+        for (const auto &path : picks) distinct.insert(artists.at(path));
+        return static_cast<int>(picks.size() - distinct.size());
+    };
+    for (const auto mode : {RadioSession::ContextMode::PermanentAnchor, RadioSession::ContextMode::MovingContext}) {
+        for (const bool restore : {false, true}) {
+            NT_VERIFY(repeats(mode, 0.0, "nobody", restore) > 0);
+            NT_COMPARE(repeats(mode, -100.0, "nobody", restore), 0);
+            // The artist the session was started from keeps its points.
+            NT_VERIFY(repeats(mode, -100.0, "favourite0", restore) > 0);
+        }
+    }
+
+    // The penalty orders songs and never leaves one out, so a library with few
+    // artists plays as many songs as before.
+    const std::vector<TrackScorer::Candidate> few(pool.begin(), pool.begin() + 30);
+    for (const double penalty : {0.0, -100.0}) {
+        TrackScorer::Weights weights = TrackScorer::defaultWeights();
+        weights.sameArtistPenalty = penalty;
+        std::vector<TrackScorer::Candidate> four = few;
+        for (std::size_t i = 0; i < four.size(); ++i) four[i].artistFolded = "artist" + std::to_string(i % 4);
+        std::mt19937_64 rng(150u);
+        RadioSession session(four, {}, {}, 30, 1'000'000'000, &rng, weights);
+        NT_COMPARE(session.nextTracks(15, {}, resolvePathToTrack).size(), std::size_t{15});
+    }
 }
 
 void RadioTest::movingPendingArtistThrottlePersistsAcrossCalls()
@@ -5413,9 +5470,9 @@ void RadioTest::radioSessionPermanentAnchorBatchScoringMatchesSinglePicksAcrossD
     const std::vector<Track> batchPicks = batchSession.nextTracks(8, {}, resolve);
     NT_COMPARE(batchPicks.size(), 8);
 
-    // Reference: step one pick at a time while syncing only the batch-local artist window,
+    // Reference: step one pick at a time while syncing only the artists that lose points,
     // verifying every pick's exact score components match fresh TrackScorer::score().
-    std::vector<std::string> recentArtists{seed.artistFolded};
+    std::unordered_set<std::string> pickedArtists;
     for (std::size_t step = 0; step < batchPicks.size(); ++step) {
         const std::string &pickedPath = batchPicks.at(step).path;
         const auto candIt = std::find_if(pool.cbegin(), pool.cend(), [&](const auto &c) {
@@ -5430,6 +5487,7 @@ void RadioTest::radioSessionPermanentAnchorBatchScoringMatchesSinglePicksAcrossD
         ctx.exploration0To100 = 30;
         ctx.sessionTrackNumber = static_cast<int>(step) + 1;
         ctx.sessionDecay = decay;
+        ctx.recentArtistsFolded = pickedArtists;
         const TrackScorer::Scored fresh = TrackScorer::score(*candIt, mapVal(affinities, pickedPath), ctx);
         const auto recorded = batchSession.reasonComponentsFor(pickedPath);
         NT_COMPARE(recorded.size(), fresh.components.size());
@@ -5437,8 +5495,7 @@ void RadioTest::radioSessionPermanentAnchorBatchScoringMatchesSinglePicksAcrossD
             NT_COMPARE(recorded.at(ci).name, fresh.components.at(ci).name);
             NT_VERIFY(nt::fuzzyCompare(recorded.at(ci).value + 1.0, fresh.components.at(ci).value + 1.0));
         }
-        recentArtists.push_back(candIt->artistFolded);
-        while (recentArtists.size() > 3) recentArtists.erase(recentArtists.begin());
+        if (candIt->artistFolded != seed.artistFolded) pickedArtists.insert(candIt->artistFolded);
     }
 }
 

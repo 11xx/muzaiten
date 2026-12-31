@@ -166,6 +166,9 @@ private:
     const TrackScorer::Candidate *nextAnchor();
     void consumeAnchor();
     std::vector<std::string> pendingArtists() const;
+    // Artists whose songs lose points because one was picked or played lately.
+    // The artists the session was started from never do.
+    std::unordered_set<std::string> penalizedArtists() const;
     bool anchorExcluded(const TrackScorer::Candidate &candidate) const;
     double drawRandomDouble();
     std::uint64_t nextOwnedRandom();
@@ -213,6 +216,7 @@ private:
     std::mt19937_64 *m_rng = nullptr;
 
     std::vector<std::string> m_recentArtists;              // last 3 played/picked (folded, consecutive-deduped)
+    std::vector<std::string> m_artistTrail;                // last 12 picked or played, in pick order, for the soft penalty
     std::vector<std::vector<std::string>> m_playedGenres;  // last 3 played tracks' folded genres
     std::vector<PlayedScalars> m_playedScalars;            // last 3 played tracks' known acoustic scalars
     std::vector<std::int64_t> m_playedContentGroups;       // last 3 played tracks' feature groups (-1 = unknown)
