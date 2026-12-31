@@ -1141,6 +1141,14 @@ Json AppCore::ipcStatus() const
                 playbackObj["duration"] = curDurationSec;
                 playbackObj["can_seek"] = true;
                 status["playback"] = std::move(playbackObj);
+            } else if (m_playback != nullptr && !m_inCurrentTrackChanged) {
+                // MprisService bounds elapsed time by the length, which nobody
+                // knows here. During a song change the position may still be
+                // the outgoing song's.
+                Json playbackObj = nj::getObjectOrEmpty(status, "playback");
+                const std::int64_t elapsedMs = std::max<std::int64_t>(0, m_playback->position());
+                playbackObj["elapsed"] = std::round(static_cast<double>(elapsedMs) / 10.0) / 100.0;
+                status["playback"] = std::move(playbackObj);
             }
         }
 
