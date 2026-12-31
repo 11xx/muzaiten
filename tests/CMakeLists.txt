@@ -1261,6 +1261,13 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_core_tag_id_batches
+    SOURCES test_core_tag_id_batches.cpp
+    LIBS testlib::runtime testlib::domain PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET}
+    TIMEOUT 120
+)
+
+muzaiten_add_native_test(
     TARGET test_radio_start_preparation
     SOURCES test_radio_start_preparation.cpp
     LIBS testlib::runtime

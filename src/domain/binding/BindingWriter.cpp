@@ -504,7 +504,7 @@ bool refusedWork(std::string_view reason)
 
 template<class Plan>
 WorkOutcome planWork(const Database &db, std::string_view scope, std::size_t limit,
-    const std::vector<std::string> *selected, Plan plan, std::vector<Action> &actions)
+    const std::vector<std::string> *selected, Plan plan, std::vector<Action> &actions, bool inBatches = false)
 {
     std::map<std::string, PlannedWork> planned;
     const auto evaluate = [&](const std::string &subject) -> PlannedWork & {
@@ -514,6 +514,7 @@ WorkOutcome planWork(const Database &db, std::string_view scope, std::size_t lim
     };
 
     std::vector<std::string> effects;
+    std::size_t staged = 0;
     if (selected) {
         for (const auto &key : *selected) {
             if (!Query(db, "SELECT 1 FROM ops_binding_work WHERE scope=?1 AND subject=?2", scope, key).next())
@@ -532,8 +533,33 @@ WorkOutcome planWork(const Database &db, std::string_view scope, std::size_t lim
 
         effects = jobs(db, scope, Work::Staged, maxBindingRunChanges + 1);
         if (effects.empty() && page.empty()) return {};
+        staged = effects.size();
         const auto withheld = jobs(db, scope, Work::Withheld, maxBindingRunChanges + 1 - effects.size());
         effects.append_range(withheld);
+    }
+
+    // The limit holds for each commit. Jobs that do not fit stay staged for the
+    // next one, and only a job over the limit by itself waits.
+    if (!selected && inBatches) {
+        const auto start = actions.size();
+        bool limited = false, more = staged > maxBindingRunChanges;
+        for (const auto &subject : effects) {
+            auto &work = evaluate(subject);
+            const auto added = actions.size() - start;
+            if (!refusedWork(work.reason) && work.actions.size() <= limit && added + work.actions.size() > limit) {
+                more = true;
+                break;
+            }
+            if (refusedWork(work.reason) || work.actions.size() > limit) {
+                limited = true;
+                mark(db, scope, subject, Work::Withheld,
+                    refusedWork(work.reason) ? work.reason : reasonName(Reason::ChangeLimit));
+                continue;
+            }
+            actions.append_range(work.actions | std::views::as_rvalue);
+            mark(db, scope, subject, Work::Settled, work.reason);
+        }
+        return {.more = more, .limited = limited};
     }
 
     if (effects.size() <= maxBindingRunChanges) {
@@ -1944,7 +1970,7 @@ CoreCommandOutcome applyFileBindings(const Database &db, std::string_view id, co
     WorkOutcome tags, recordings;
     if (command.fileTags)
         tags = planWork(db, fileJob, command.changeLimit, selection ? &selection->fileClaims : nullptr,
-            [&](const auto &claim, auto &planned) { return planTag(db, claim, budget, planned); }, actions);
+            [&](const auto &claim, auto &planned) { return planTag(db, claim, budget, planned); }, actions, true);
     if (command.recordingMbids)
         recordings = planWork(db, bucketJob, command.changeLimit, selection ? &selection->recordingKeys : nullptr,
             [&](const auto &key, auto &planned) { return planBucket(db, key, coverage, budget, planned, cancelled); }, actions);

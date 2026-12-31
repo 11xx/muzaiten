@@ -10936,11 +10936,12 @@ int qualifyBindings(const char *bridge)
             const auto cut = take(d::CoreStore::open(corePath));
             for (const auto *file : {&first, &second, &third}) {
                 require(take(cut.linkHeads({file->capture.recording, "identified-by",
-                    d::LiteralTarget{identifier}})).state == d::LinkState::Inactive, "Over-budget tag policy wrote a subset");
+                    d::LiteralTarget{identifier}})).state == d::LinkState::Accepted,
+                    "Tag claims over one commit did not follow in the next one");
             }
         }
-        require(std::ranges::contains(runtime.notices, "File binding change limit exceeded"s),
-            "The breaker did not explain the withheld plan: " + joinStrings(runtime.notices, " / "));
+        require(!std::ranges::contains(runtime.notices, "File binding change limit exceeded"s),
+            "Tag claims in several commits reported the limit");
         runtime.stop();
     }
     owner = open(path, d::DomainOpen::ExistingPair);
@@ -10950,16 +10951,15 @@ int qualifyBindings(const char *bridge)
     plan.selection = d::ApplyFileBindings::Selection{{second.capture.recording + ' ' + identifier}, {}};
     const auto applied = take(submit<d::CoreCommandOutcome>(*owner, selected));
     const auto replay = take(submit<d::CoreCommandOutcome>(*owner, selected));
-    require(applied.bindings && applied.bindings->pending && applied.bindings->additions == 1
+    require(applied.bindings && applied.bindings->pending && applied.bindings->additions == 0
         && replay.replayed && applied.revisions == replay.revisions,
-        "An explicit below-budget selection did not settle independently of the withheld plan");
+        "An explicit selection of an accepted claim changed it or did not replay");
     {
         const auto core = take(d::CoreStore::open(corePath));
         require(take(core.linkHeads({second.capture.recording, "identified-by", d::LiteralTarget{identifier}})).state
                 == d::LinkState::Accepted
-            && take(core.linkHeads({first.capture.recording, "identified-by", d::LiteralTarget{identifier}})).state
-                == d::LinkState::Inactive,
-            "The selection authorized an unselected identifier");
+            && take(core.canonical(d::AliasRelation::SameAs, second.capture.recording)).members.size() == 1,
+            "The selection withdrew or joined the identified recording");
     }
     owner.reset();
     {
