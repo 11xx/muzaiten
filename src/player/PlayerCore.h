@@ -564,7 +564,7 @@ private:
     // Whether a row has a file or a source that is not switched off for now.
     bool rowCanStart(int index) const;
     void stepBack(int position, std::uint64_t attempt, std::uint64_t search);
-    std::uint64_t m_previousSearch = 0;
+    std::uint64_t m_previousSearch = 0; // Every later transport request ends a search that still runs.
     void skipCurrentTrack(const std::string &excludePath = {});
     // Passes over a local song that cannot be opened or decoded.
     void skipBrokenSong(const std::string &code, const std::string &reason);

@@ -332,6 +332,7 @@ public:
         NT_CASE(radioJitCommitsOnlyPlayedPicks)
         NT_CASE(radioJitDeclinedPickIsReplacedByFreshPick)
         NT_CASE(previousPassesMissingFiles)
+        NT_CASE(laterRequestEndsTheSearchForAnEarlierSong)
         NT_CASE(radioProviderReplacementDropsPreparedPick)
         NT_CASE(radioEmptyProviderFallsBackToEndOfQueue)
         NT_CASE(radioInactiveLeavesShuffleUntouched)
@@ -482,6 +483,7 @@ public:
     void radioJitCommitsOnlyPlayedPicks();
     void radioJitDeclinedPickIsReplacedByFreshPick();
     void previousPassesMissingFiles();
+    void laterRequestEndsTheSearchForAnEarlierSong();
     void radioProviderReplacementDropsPreparedPick();
     void radioEmptyProviderFallsBackToEndOfQueue();
     void radioInactiveLeavesShuffleUntouched();
@@ -2992,6 +2994,39 @@ void PlayerCoreTest::radioProviderReplacementDropsPreparedPick()
     });
     m_core->setRadioActive(true);
     m_core->playAt(0);
+void PlayerCoreTest::laterRequestEndsTheSearchForAnEarlierSong()
+{
+    // Previous looks past more missing songs than it does in one go.
+    std::vector<std::string> paths{"/first"};
+    for (int i = 0; i < 40; ++i) paths.push_back("/gone" + std::to_string(i));
+    paths.push_back("/last");
+    bool missing = false;
+    m_core->setPathResolver([&missing](const Track &track) {
+        return missing && track.path.starts_with("/gone") ? std::string() : track.path;
+    });
+    const int last = static_cast<int>(paths.size()) - 1;
+    const std::vector<std::pair<std::string, std::function<void()>>> requests{
+        {"pause", [&] { m_core->pause(); }}, {"seek", [&] { m_core->seekTo(1000); }}, {"stop", [&] { m_core->stop(); }}};
+    for (const auto &[name, request] : requests) {
+        missing = false;
+        m_core->resetQueue(makeTracks(paths));
+        m_core->playAt(last);
+        missing = true;
+        const auto played = m_backend->playedUrls.size();
+        m_core->previous();
+        request();
+        NT_WAIT(50);
+        NT_VERIFY2(m_backend->playedUrls.size() == played, name);
+    }
+
+    missing = false;
+    m_core->resetQueue(makeTracks(paths));
+    m_core->playAt(last);
+    missing = true;
+    m_core->previous();
+    NT_TRY_COMPARE(m_core->currentTrack().path, std::string("/first"));
+}
+
     m_core->setRadioProvider([](int, const std::unordered_set<std::string> &) {
         return std::vector<Track>{makeTrack(std::string("/new-session"))};
     });
