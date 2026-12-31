@@ -3998,8 +3998,16 @@ void PlayerCore::removeRows(const std::vector<int> &rows, const std::string &act
     // the (now-removed) audio playing. Only attribute playback when the removed
     // row actually owns active playback, never from a stale prior-queue source.
     const bool hadActiveCurrent = hasActivePlayback();
-    const bool wasPlaying = hadActiveCurrent && m_backend->state() == PlaybackBackend::State::Playing;
-    const bool hadSource = hadActiveCurrent && m_backend->hasSource();
+    const auto transport = m_backend->state();
+    // A song that is still being fetched has no source yet, but it already
+    // holds the listener's wish to play or to stay paused.
+    const bool fetching = m_pendingServiceStart || m_pendingServiceResume;
+    const bool fetchingToPlay = (m_pendingServiceStart && !m_pendingServiceStart->startPaused)
+        || (m_pendingServiceResume && m_pendingServiceResume->playing);
+    const bool wasPlaying = fetchingToPlay
+        || (hadActiveCurrent && (transport == PlaybackBackend::State::Playing
+                                 || transport == PlaybackBackend::State::Buffering));
+    const bool hadSource = fetching || (hadActiveCurrent && m_backend->hasSource());
 
     std::vector<int> sortedRows = rows;
     std::sort(sortedRows.begin(), sortedRows.end());
