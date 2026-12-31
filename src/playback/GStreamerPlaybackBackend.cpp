@@ -730,6 +730,7 @@ void GStreamerPlaybackBackend::startSource(const std::string &url, State target)
 {
     m_waitingStart.reset();
     assertRuntimeEntry();
+    const auto startMs = std::exchange(m_nextStartMs, 0);
     clearFailureState();
     m_timing.reset();
     if (url.empty()) {
@@ -797,7 +798,7 @@ void GStreamerPlaybackBackend::startSource(const std::string &url, State target)
         PlaybackTiming::mark(m_nextTimingAttempt, "pipeline-ready");
     }
 
-    if (!waitForRetirement(url, target, false)) openPlaybin(url, target);
+    if (!waitForRetirement(url, target, false)) openPlaybin(url, target, startMs);
 }
 
 void GStreamerPlaybackBackend::openPlaybin(const std::string &url, State target, std::int64_t positionMs,

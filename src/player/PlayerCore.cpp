@@ -2952,6 +2952,9 @@ void PlayerCore::startResolvedTrack(Track track, PlayableSource source, bool not
     }
     m_startInProgress = true;
     m_playRequested = !startPaused;
+    if (m_activeSource.local && restoredPositionMs > 0
+        && (m_currentTrack.durationMs <= 0 || restoredPositionMs < m_currentTrack.durationMs))
+        m_backend->setStartPosition(restoredPositionMs);
     if (startPaused) {
         m_backend->loadPaused(toStd(m_activeSource.url));
     } else {

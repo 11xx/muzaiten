@@ -379,6 +379,7 @@ public:
         NT_CASE(completeStreamOpeningIsNotCopiedAgain)
         NT_DATA_CASE(serviceSeekBetweenPrerollAndPlayingIsKept)
         NT_CASE(localRestoreSeekRoutesThroughIssueSeekAndCoalescesScrubs)
+        NT_CASE(startPositionHoldsTheOpening)
         NT_DATA_CASE(seekRightAfterAStartIsKept)
         NT_CASE(gstreamerInitUsesPrivateAudioPluginRegistry)
         NT_CASE(startWithoutPipeWireDoesNotHang)
@@ -3757,6 +3758,36 @@ public:
                                      && backend.position() <= 4500,
                                  5000);
         NT_COMPARE(errors.count(), std::size_t{0});
+        backend.stop();
+    }
+
+    // The audio threads may run before the player gets to its seek. The song
+    // waits at its saved position by itself, and only for one start.
+    void startPositionHoldsTheOpening()
+    {
+        nt::TempDir dir;
+        const std::string wavPath = dir.filePathString("saved-place.wav");
+        NT_VERIFY(writeToneWav(wavPath, 440.0, 6000));
+        GStreamerPlaybackBackend backend;
+        std::vector<std::int64_t> positions;
+        backend.positionChanged.connect([&positions](std::int64_t position) { positions.push_back(position); });
+        backend.setStartPosition(3000);
+        backend.play(fileUrlStd(wavPath));
+        GstState current = GST_STATE_NULL, pending = GST_STATE_NULL;
+        gst_element_get_state(backend.m_playbin, &current, &pending, 0);
+        NT_VERIFY(current != GST_STATE_PLAYING && pending != GST_STATE_PLAYING);
+        NT_COMPARE(backend.resumePosition(), std::int64_t{3000});
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        backend.seek(3000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.state() == PlaybackBackend::State::Playing
+                                     && backend.position() > 3200, 5000);
+        for (const auto position : positions) NT_VERIFY(position == 0 || position >= 2900);
+
+        positions.clear();
+        backend.play(fileUrlStd(wavPath));
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.state() == PlaybackBackend::State::Playing
+                                     && backend.position() > 100, 5000);
+        NT_VERIFY(backend.position() < 2900);
         backend.stop();
     }
 
