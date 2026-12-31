@@ -1468,6 +1468,13 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_media_key_capabilities
+    SOURCES test_media_key_capabilities.cpp
+    LIBS testlib::runtime
+    TIMEOUT 60
+)
+
+muzaiten_add_native_test(
     TARGET test_radio_start_preparation
     SOURCES test_radio_start_preparation.cpp
     LIBS testlib::runtime
