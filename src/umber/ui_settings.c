@@ -102,6 +102,12 @@ static mzt_appearance appearance(const mzt_layout_config *cfg) {
                             cfg->player_bar_bottom, cfg->ti_overflow_scroll};
 }
 
+const char *mzt_settings_page_name(int page, const char **keywords) {
+    if (page < 0 || page >= MZT_SETTINGS_PAGES) return NULL;
+    *keywords = pages[page].keywords;
+    return pages[page].title;
+}
+
 void mzt_settings_begin(mzt_ui *ui) {
     ui->hub = (mzt_settings_hub){.open = true, .page = MZT_SETTINGS_APPEARANCE, .keyboard = -1};
 }

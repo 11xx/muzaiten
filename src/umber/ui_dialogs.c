@@ -157,6 +157,7 @@ enum {
     /* 11. Semantic Search */
     DACT_SEMANTIC_RUN,
     DACT_SEMANTIC_SELECT,
+    DACT_COMMAND_RUN,
     DACT_SEMANTIC_PLAY,
     DACT_SEMANTIC_PLAY_NEXT,
     DACT_SEMANTIC_ENQUEUE,
@@ -929,6 +930,7 @@ const char *mzt_dialog_title(mzt_dialog_id id) {
     case MZT_DLG_EXTENSION_WORKFLOW:return "Extension Management";
     case MZT_DLG_REMOTE_PUSH:        return "Review upstream changes";
     case MZT_DLG_OBSERVED_EDIT:      return "Edit playlist";
+    case MZT_DLG_COMMANDS:           return "Find a command";
     default:                         return "";
     }
 }
@@ -963,6 +965,7 @@ bool mzt_dialog_from_name(const char *name, mzt_dialog_id *out) {
         {"playlist-add",       "playlist_add",              MZT_DLG_PLAYLIST_ADD},
         {"semantic-search",    "semantic_search",           MZT_DLG_SEMANTIC_SEARCH},
         {"audio-analysis",     "audio_analysis_status",     MZT_DLG_AUDIO_ANALYSIS},
+        {"commands",           "command-finder",            MZT_DLG_COMMANDS},
     };
     for (size_t i = 0U; i < sizeof(MAP) / sizeof(MAP[0]); ++i) {
         if (strcasecmp(name, MAP[i].slug) == 0 || strcasecmp(name, MAP[i].alt) == 0) {
@@ -1556,6 +1559,12 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
             (void)mzt_ipc_analysis_status(ipc);
             (void)mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_SEMANTIC_CONFIG, "analysis-semantic-config", "{}");
         }
+        break;
+    case MZT_DLG_COMMANDS:
+        d->cmd_selected = 0;
+        d->cmd_query[0] = d->cmd_label[0] = '\0';
+        d->cmd_group = NULL;
+        dlg_focus_input(ui, 0, win);
         break;
     case MZT_DLG_SEMANTIC_SEARCH:
         if (ipc != NULL) (void)mzt_ipc_semantic_search_status(ipc);
@@ -4160,6 +4169,119 @@ static float dlg_props_emit_tags_card(mzt_ui *ui, const mzt_track_details *td, u
     return y + card_h + 10.0f;
 }
 
+static gishur_box playlist_box(float x, float y, float w, float h) {
+    return (gishur_box){x, y, w, h, gishur_attach_idx_invalid(), 0U};
+}
+
+static const mzt_command_list *dlg_commands(mzt_ui *ui, const mzt_ipc_state *ipc) {
+    static mzt_command_list list;
+    mzt_dialog_state *d = &ui->dlg;
+    const char *query = p6_text_input_text(&d->inputs[0]);
+    mzt_commands_find(ui, ipc, query, &list);
+    if (strncmp(query, d->cmd_query, sizeof(d->cmd_query) - 1U) != 0) {
+        cat_copy(d->cmd_query, sizeof(d->cmd_query), query);
+        d->cmd_selected = 0;
+        d->cmd_label[0] = '\0';
+        d->scroll_y = 0.0;
+    }
+    /* A job that ends can enable a command and move the rows. Follow the one that was chosen. */
+    for (int i = 0; d->cmd_label[0] && i < list.count; ++i) {
+        if (strcmp(list.rows[i].label, d->cmd_label) || list.rows[i].group != d->cmd_group) continue;
+        d->cmd_selected = i;
+        break;
+    }
+    if (d->cmd_selected >= list.count) d->cmd_selected = list.count > 0 ? list.count - 1 : 0;
+    return &list;
+}
+
+static void dlg_command_select(mzt_dialog_state *d, const mzt_command_list *list, int row) {
+    if (list->count == 0) return;
+    d->cmd_selected = row < 0 ? 0 : row >= list->count ? list->count - 1 : row;
+    cat_copy(d->cmd_label, sizeof(d->cmd_label), list->rows[d->cmd_selected].label);
+    d->cmd_group = list->rows[d->cmd_selected].group;
+    d->cmd_reveal = true;
+}
+
+static bool dlg_command_run(mzt_ui *ui, int row, mzt_ipc *ipc, SDL_Window *win) {
+    const mzt_command_list *list = dlg_commands(ui, ipc != NULL ? mzt_ipc_get_state(ipc) : NULL);
+    if (row < 0 || row >= list->count || !list->rows[row].enabled) return true;
+    const mzt_command command = list->rows[row];
+    mzt_dialogs_close(ui, win);
+    mzt_command_run(ui, &command, ipc, win);
+    return true;
+}
+
+static bool dlg_command_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc *ipc, SDL_Window *win) {
+    mzt_dialog_state *d = &ui->dlg;
+    if (d->inputs[0].preedit_len > 0U) return false;
+    const mzt_command_list *list = dlg_commands(ui, ipc != NULL ? mzt_ipc_get_state(ipc) : NULL);
+    const bool ctrl = (mod & SDL_KMOD_CTRL) != 0;
+    if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
+        ui->menu_release = key; /* a held Enter stops here, not in the workspace */
+        return dlg_command_run(ui, d->cmd_selected, ipc, win);
+    }
+    if (key == SDLK_UP || (ctrl && key == SDLK_P)) dlg_command_select(d, list, d->cmd_selected - 1);
+    else if (key == SDLK_DOWN || (ctrl && key == SDLK_N)) dlg_command_select(d, list, d->cmd_selected + 1);
+    else if (key == SDLK_PAGEUP) dlg_command_select(d, list, d->cmd_selected - 10);
+    else if (key == SDLK_PAGEDOWN) dlg_command_select(d, list, d->cmd_selected + 10);
+    else return false;
+    return true;
+}
+
+/* The query stays on top and the rows scroll under it. Returns the end of the rows. */
+static float dlg_emit_commands(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t *elem,
+                               float bx, float by, float bw, float bh, uint16_t clip) {
+    enum { ROW = 28, TOP = 36 };
+    mzt_dialog_state *d = &ui->dlg;
+    const mzt_theme *th = ui->theme;
+    const mzt_command_list *list = dlg_commands(ui, ipc);
+    gishur_box query = playlist_box(bx, by, bw, 28.0f);
+    dlg_emit_input_field(ui, (*elem)++, &query, 0, "Type a command, a view or a setting", clip);
+    gishur_box area = playlist_box(bx, by + TOP, bw, bh - TOP);
+    uint16_t rows = mzt_push_clip_intersect(ui, &area, clip);
+    if (d->cmd_reveal) {
+        const double top = (double)d->cmd_selected * ROW, bottom = top + ROW - (double)area.height;
+        if (d->scroll_y > top) d->scroll_y = top;
+        if (d->scroll_y < bottom) d->scroll_y = bottom;
+        mzt_smooth_cancel(&d->smooth);
+        d->cmd_reveal = false;
+    }
+    float y = by + TOP - (float)d->scroll_y;
+    if (list->count == 0) {
+        gishur_box none = playlist_box(bx + 10.0f, y, bw - 20.0f, 28.0f);
+        mzt_emit_text(ui, (*elem)++, &none, "No command has that name.", STYLE_SMALL, th->text_secondary,
+                      false, false, rows);
+    }
+    for (int i = 0; i < list->count; ++i, y += ROW) {
+        if (y + ROW <= area.y || y >= area.y + area.height) continue;
+        const mzt_command *c = &list->rows[i];
+        const bool sel = i == d->cmd_selected;
+        gishur_box row = playlist_box(bx, y, bw, (float)ROW);
+        if (sel) mzt_emit_fill(ui, *elem, &row, 6.0f, th->accent, rows);
+        const uint32_t ink = sel ? th->text_on_accent : c->enabled ? th->text_primary : th->text_muted;
+        const uint32_t side = sel ? th->text_on_accent : th->text_secondary;
+        float right = bx + bw - 10.0f;
+        if (c->keys) {
+            float kw = mzt_measure_text_w(ui, c->keys, STYLE_SMALL) + 4.0f;
+            gishur_box keys = playlist_box(right - kw, y, kw, (float)ROW);
+            mzt_emit_text(ui, *elem, &keys, c->keys, STYLE_SMALL, side, false, true, rows);
+            right -= kw + 12.0f;
+        }
+        float x = bx + 10.0f;
+        gishur_box group = playlist_box(x, y, 104.0f, (float)ROW);
+        mzt_emit_text(ui, *elem, &group, c->group, STYLE_SMALL, side, false, false, rows);
+        x += 108.0f;
+        const char *text = c->checked ? mzt_arena_printf(ui, "%s (on)", c->label)
+            : c->enabled ? c->label : mzt_arena_printf(ui, "%s (not now)", c->label);
+        gishur_box label = playlist_box(x, y, right - x, (float)ROW);
+        mzt_emit_text(ui, (*elem)++, &label, mzt_arena_ellipsize(ui, text, label.width, STYLE_BODY),
+                      STYLE_BODY, ink, false, false, rows);
+        (void)dlg_hits_push_clipped_to(d, MZT_DHIT_ROW, &row, &area, DACT_COMMAND_RUN, i, 0,
+                                       mzt_arena_printf(ui, "%s, %s", c->label, c->group), sel, c->enabled);
+    }
+    return y;
+}
+
 static void dlg_desired_size(const mzt_ui *ui, const mzt_ipc_state *ipc, float *out_w, float *out_h) {
     const mzt_dialog_state *d = &ui->dlg;
     float w = 600.0f;
@@ -4184,6 +4306,8 @@ static void dlg_desired_size(const mzt_ui *ui, const mzt_ipc_state *ipc, float *
             w = 440.0f; h = 176.0f;
         }
         break;
+    case MZT_DLG_COMMANDS:
+        w = 560.0f; h = 480.0f; break;
     case MZT_DLG_PLAYLIST_METADATA:
         w = 480.0f; h = 250.0f; break;
     case MZT_DLG_PANEL_ORDER:
@@ -4244,10 +4368,6 @@ static void dlg_desired_size(const mzt_ui *ui, const mzt_ipc_state *ipc, float *
 }
 
 /* ==================== Dialog Frame Builder (All 21 Dialogs) ==================== */
-
-static gishur_box playlist_box(float x, float y, float w, float h) {
-    return (gishur_box){x, y, w, h, gishur_attach_idx_invalid(), 0U};
-}
 
 static float dlg_emit_delete_playlist_body(mzt_ui *ui, uint32_t *elem, float bx, float y,
                                            float bw, uint16_t clip) {
@@ -7933,6 +8053,11 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         y = rdlg_emit_audio_analysis(ui, ipc, bx, y, bw, bclip, &elem);
         break;
 
+    case MZT_DLG_COMMANDS:
+        y = dlg_emit_commands(ui, ipc, &elem, bx, by, bw, bh, bclip);
+        start_y = by - (float)d->scroll_y; /* bringing a row into view scrolls */
+        break;
+
     case MZT_DLG_SEMANTIC_SEARCH: {
         allow_body_scroll = false;
         const mzt_semantic_state *sm = ipc != NULL ? &ipc->semantic : NULL;
@@ -8795,6 +8920,9 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         dlg_footer_emit_close_right(ui, &fb, &elem, "Close", DLG_BTN_SECONDARY);
         break;
     }
+    case MZT_DLG_COMMANDS:
+        dlg_footer_emit_close_right(ui, &fb, &elem, "Close", DLG_BTN_SECONDARY);
+        break;
     case MZT_DLG_SEMANTIC_SEARCH: {
         bool has_res = (ipc != NULL && ipc->semantic.result_count > 0U);
         const dlg_footer_item left[] = {
@@ -8906,6 +9034,9 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         : ((ipc != NULL && ipc->dialog_notice[0] != '\0') ? ipc->dialog_notice : "");
     if (d->active == MZT_DLG_PLAYLIST_METADATA) {
         f_notice = "";
+    }
+    if (d->active == MZT_DLG_COMMANDS) {
+        f_notice = "Up and Down choose, Enter runs.";
     }
     const bool playlist_dialog = d->active == MZT_DLG_PLAYLIST_ADD || d->active == MZT_DLG_PLAYLIST_ACTION;
     if (playlist_dialog && !d->notice[0] && ipc != NULL) {
@@ -11433,6 +11564,8 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         if (q[0] != '\0' && ipc != NULL) (void)mzt_ipc_semantic_search_query(ipc, q, 0);
         return true;
     }
+    case DACT_COMMAND_RUN:
+        return dlg_command_run(ui, h->index, ipc, win);
     case DACT_SEMANTIC_SELECT:
         d->sem_selected_idx = h->index;
         return true;
@@ -12849,6 +12982,8 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
         if (d->active == MZT_DLG_PLAYLIST_ADD) return dlg_playlist_choose(ui, ipc, win, false);
         if (d->active == MZT_DLG_PLAYLIST_ACTION) return dlg_playlist_operation(ui, ipc, win);
     }
+
+    if (d->active == MZT_DLG_COMMANDS && d->inputs[0].focused && dlg_command_key(ui, key, mod, ipc, win)) return true;
 
     /* Active plain p6_text_input keyboard handling */
     for (int i = 0; i < 3; ++i) {

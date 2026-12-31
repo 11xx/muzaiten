@@ -51,6 +51,7 @@ typedef enum mzt_dialog_id {
     MZT_DLG_ANNOTATION_DETAILS,
     MZT_DLG_PLAYLIST_METADATA,
     MZT_DLG_OBSERVED_EDIT,
+    MZT_DLG_COMMANDS,
     MZT_DLG_COUNT
 } mzt_dialog_id;
 
@@ -389,6 +390,11 @@ typedef struct mzt_dialog_state {
     uint64_t pl_notice_seen;
     int rank_selected_idx;
     int sem_selected_idx;
+    int cmd_selected;
+    bool cmd_reveal; /* bring the selected command into view */
+    char cmd_query[256];
+    char cmd_label[256]; /* the selected command, by the name that was drawn */
+    const char *cmd_group;
 } mzt_dialog_state;
 
 void mzt_dialogs_init(mzt_ui *ui);

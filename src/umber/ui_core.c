@@ -236,6 +236,8 @@ static const mzt_menu_entry MENU_SETTINGS_ITEMS[] = {
 };
 
 static const mzt_menu_entry MENU_HELP_ITEMS[] = {
+    {"Find a command...", "Ctrl+K", false, false, false, MZT_ACT_HELP_COMMANDS},
+    {.is_sep = true},
     {"Runtime Diagnostics...", NULL, false, false, false, MZT_ACT_HELP_DIAG},
     {"About muzaiten...", NULL, false, false, false, MZT_ACT_HELP_ABOUT},
     {.is_sep = true},
@@ -11887,6 +11889,7 @@ static const char *pin_dialog_slug(mzt_dialog_id id) {
     case MZT_DLG_ANNOTATION_DETAILS:  return "annotation-details";
     case MZT_DLG_PLAYLIST_METADATA:   return "playlist-metadata";
     case MZT_DLG_OBSERVED_EDIT:       return "observed-edit";
+    case MZT_DLG_COMMANDS:            return "commands";
     case MZT_DLG_NONE:
     case MZT_DLG_COUNT:
         break;
