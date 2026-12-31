@@ -647,6 +647,7 @@ typedef struct mzt_semantic_state {
 
 typedef struct mzt_checkpoint_entry {
     char id[128];
+    char generation[64];
     char path[PATH_MAX];
     char timestamp[64];
     char label[192];
@@ -669,6 +670,7 @@ typedef struct mzt_recovery_status {
     bool canceled;
     bool busy;
     bool newer;
+    char last[64]; /* The generation of the last finished copy. */
     char error[384];
     char discovery_error[384];
 } mzt_recovery_status;
@@ -1587,6 +1589,8 @@ typedef struct mzt_ipc_state {
     size_t checkpoint_count;
     size_t checkpoint_cap;
     bool checkpoints_loaded;
+    uint64_t checkpoints_rev; /* One more for each list that arrived. */
+    char checkpoints_asked[64]; /* recovery_status.last when the list was asked for. */
     mzt_recovery_status recovery_status;
     char recovery_folder[PATH_MAX];
 
@@ -2237,6 +2241,8 @@ bool mzt_ipc_analysis_cancel(mzt_ipc *c);
 bool mzt_ipc_semantic_search_status(mzt_ipc *c);
 bool mzt_ipc_semantic_search_query(mzt_ipc *c, const char *query, int limit);
 bool mzt_ipc_checkpoints_list(mzt_ipc *c);
+/* The list lacks the last copy, and none was asked for since that copy ended. */
+bool mzt_ipc_checkpoints_behind(const mzt_ipc_state *st);
 bool mzt_ipc_older_library_status(mzt_ipc *c);
 bool mzt_ipc_older_library_remove(mzt_ipc *c);
 bool mzt_ipc_recovery_folder_set(mzt_ipc *c, const char *path);

@@ -257,6 +257,8 @@
 - **Recovery & checkpoints...** says that a file of the last copy is damaged,
   missing or changed when it finds that while it lists the points. It went on to
   say **Current work protected** where the system reports no changes of files.
+- An open **Recovery & checkpoints...** lists a copy as soon as it is finished and
+  keeps the point that you selected.
 - Recovery copies go on after a recovery folder did not answer for a moment, and
   no sleep or change of the clock makes the wait for the next copy longer.
 - On the older storage, a finished listen that cannot be saved at once, because

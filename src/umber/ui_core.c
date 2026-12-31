@@ -9266,6 +9266,7 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
     if (ui->dlg.active == MZT_DLG_AUDIO_ANALYSIS && ui->dlg.analysis_seen_rev != st->analysis_push_rev) {
         if (mzt_ipc_analysis_status(ipc)) ui->dlg.analysis_seen_rev = st->analysis_push_rev;
     }
+    if (ui->dlg.active == MZT_DLG_CHECKPOINT_RESTORE && mzt_ipc_checkpoints_behind(st)) (void)mzt_ipc_checkpoints_list(ipc);
     /* Mark stale GPU cover textures whenever artwork_updated invalidation pushes arrive,
      * draining every queued path from the bounded ring so bursts never wipe the cache. */
     if (ui->live_seen_art_inval_rev != st->artwork_invalidation_rev) {

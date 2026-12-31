@@ -7939,6 +7939,8 @@ static void apply_recovery_status(mzt_recovery_status *recovery, const mzt_json 
     recovery->canceled = mzt_json_bool(mzt_json_get(status, "cancelled"), false);
     recovery->busy = mzt_json_bool(mzt_json_get(status, "busy"), false);
     recovery->newer = mzt_json_bool(mzt_json_get(status, "newer"), false);
+    copy_str(recovery->last, sizeof(recovery->last),
+             mzt_json_str(mzt_json_get(mzt_json_get(status, "last"), "generation"), ""));
     copy_str(recovery->error, sizeof(recovery->error), mzt_json_str(mzt_json_get(status, "error"), ""));
 }
 
@@ -7974,6 +7976,7 @@ static void apply_checkpoints_reply(mzt_ipc *c, const mzt_json *msg) {
         return;
     }
     s->checkpoints_loaded = true;
+    s->checkpoints_rev++;
     copy_str(recovery->discovery_error, sizeof(recovery->discovery_error),
              mzt_json_str(mzt_json_get(msg, "message"), ""));
     const char *rf = mzt_json_str(mzt_json_get(msg, "recovery_folder"), NULL);
@@ -7997,6 +8000,7 @@ static void apply_checkpoints_reply(mzt_ipc *c, const mzt_json *msg) {
             mzt_checkpoint_entry *ce = &s->checkpoints[s->checkpoint_count++];
             memset(ce, 0, sizeof(*ce));
             copy_str(ce->id, sizeof(ce->id), mzt_json_str(mzt_json_get(co, "id"), mzt_json_str(mzt_json_get(co, "name"), "")));
+            copy_str(ce->generation, sizeof(ce->generation), mzt_json_str(mzt_json_get(co, "generation"), ""));
             copy_str(ce->path, sizeof(ce->path), mzt_json_str(mzt_json_get(co, "path"), ""));
             copy_str(ce->timestamp, sizeof(ce->timestamp), mzt_json_str(mzt_json_get(co, "timestamp"),
                                                                         mzt_json_str(mzt_json_get(co, "created_at_iso"), "")));
@@ -20045,7 +20049,17 @@ bool mzt_ipc_checkpoints_list(mzt_ipc *c) {
         return true;
     }
     if (c->st.conn != MZT_CONN_CONNECTED) return false;
+    copy_str(c->st.checkpoints_asked, sizeof(c->st.checkpoints_asked), c->st.recovery_status.last);
     return send_json_line(c, "{\"command\":\"checkpoints-list\",\"args\":{}}", REQ_CHECKPOINTS_LIST, 0, 0);
+}
+
+bool mzt_ipc_checkpoints_behind(const mzt_ipc_state *st) {
+    const char *last = st->recovery_status.last;
+    if (!st->checkpoints_loaded || last[0] == '\0' || strcmp(last, st->checkpoints_asked) == 0) return false;
+    for (size_t i = 0U; i < st->checkpoint_count; ++i) {
+        if (strcmp(st->checkpoints[i].generation, last) == 0) return false;
+    }
+    return true;
 }
 
 bool mzt_ipc_recovery_folder_set(mzt_ipc *c, const char *path) {

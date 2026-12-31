@@ -1377,6 +1377,21 @@ static void dlg_sync_drafts_from_ipc(mzt_dialog_state *d, const mzt_ipc_state *s
         d->ckpt_selected_idx = 0;
         d->ckpt_accept_prefix = false;
     }
+    if (d->active == MZT_DLG_CHECKPOINT_RESTORE && d->ckpt_seen_rev != st->checkpoints_rev) {
+        /* A new list can hold the same point at another place. */
+        d->ckpt_seen_rev = st->checkpoints_rev;
+        for (size_t i = 0U; i < st->checkpoint_count; ++i) {
+            if (strcmp(st->checkpoints[i].id, d->ckpt_drawn_id) == 0) {
+                d->ckpt_selected_idx = (int)i;
+                break;
+            }
+            d->ckpt_selected_idx = 0;
+        }
+        if (d->combo.open && d->combo.combo_id == DCOMBO_CKPT_POINT) {
+            mzt_smooth_cancel(&d->combo.smooth);
+            d->combo.open = false;
+        }
+    }
     if (d->active == MZT_DLG_CHECKPOINT_RESTORE && !d->ckpt_folder_loaded &&
         st->checkpoints_loaded && st->recovery_folder[0] != '\0') {
         d->ckpt_folder_loaded = true;
