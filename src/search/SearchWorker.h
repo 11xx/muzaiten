@@ -149,6 +149,8 @@ private:
     CacheSignature currentLiveSignature();
     void scheduleRefresh(std::uint64_t generation);
     void emitBuildError(Async::Error error);
+    void applyStoredRatings(const StoredRatings &ratings, bool persist);
+    void persistRatings();
     void cancelCacheWrite();
     void startCacheWrite();
 

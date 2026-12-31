@@ -54,6 +54,10 @@ public:
 
     bool updateTrackRating(std::string_view path, int rating0To100, std::string_view recordingSubject = {});
 
+    // Brings the shown ratings in line with the store. Rows without a stored
+    // rating keep the one they were built with.
+    bool applyStoredRatings(const StoredRatings &ratings);
+
     std::vector<ScoredResult> match(const SearchQuery &query, bool fuzzyMode,
                                     const ExclusionSet &excludes = {},
                                     int *totalMatches = nullptr,

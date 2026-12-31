@@ -310,4 +310,18 @@ CacheSignature liveSignature(Database &profile, const CorePath *path)
     }
 }
 
+StoredRatings readStoredRatings(const CoreStore &core, const std::function<bool()> &cancelled)
+{
+    const auto install = core.installation();
+    if (!install) throw AsyncStoreRejection(Async::errorFromCore(install.error(), "search_index"));
+    const auto active = core.allActiveRatings(install->listener, {}, {{}, cancelled});
+    if (!active) throw AsyncStoreRejection(Async::errorFromCore(active.error(), "search_index"));
+    StoredRatings out;
+    for (const auto &[recording, rating] : *active) {
+        if (rating.state != PersonalState::Set && rating.state != PersonalState::Cleared) continue;
+        out.emplace(recording, rating.score ? static_cast<int>(*rating.score) : Rating::unset);
+    }
+    return out;
+}
+
 } // namespace Search
