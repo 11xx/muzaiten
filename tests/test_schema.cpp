@@ -12,6 +12,8 @@
 #include "search/IndexCache.h"
 #include "search/SearchRecord.h"
 
+#include <sqlite3.h>
+
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -63,6 +65,7 @@ public:
         NT_CASE(mpdTracksRoundTrip)
         NT_CASE(searchCacheRoundTrips)
         NT_CASE(searchCacheSignatureDetectsChange)
+        NT_CASE(narrowQueriesReadOnlyTheirRows)
         NT_CASE(databaseCacheMemoryCanBeReleasedAndRestored)
         NT_CASE(trackGenresPopulatedOnUpsert)
         NT_CASE(trackGenresBackfillOnceFromBlobs)
@@ -110,6 +113,7 @@ public:
     void mpdTracksRoundTrip();
     void searchCacheRoundTrips();
     void searchCacheSignatureDetectsChange();
+    void narrowQueriesReadOnlyTheirRows();
     void databaseCacheMemoryCanBeReleasedAndRestored();
     void trackGenresPopulatedOnUpsert();
     void trackGenresBackfillOnceFromBlobs();
@@ -212,6 +216,72 @@ void SchemaTest::migratesFreshDatabase()
     NT_VERIFY(database.sqliteDb().prepare("SELECT 1 FROM radio_ignored_genres LIMIT 1").has_value());
     NT_VERIFY(database.sqliteDb().prepare("SELECT 1 FROM radio_weight_profiles LIMIT 1").has_value());
     NT_VERIFY(database.sqliteDb().prepare("SELECT 1 FROM content_group_pins LIMIT 1").has_value());
+}
+
+// Claim: opening one artist, folder or song costs the rows it shows, whatever
+// the size of the library. Rejects a plan that walks every present or scanned
+// track through the index on that flag.
+void SchemaTest::narrowQueriesReadOnlyTheirRows()
+{
+    nt::TempDir temp;
+    NT_VERIFY(temp.isValid());
+    NT_VERIFY(mkpath(temp.filePath("music")));
+
+    Database database(uniqueConn("schema-narrow-queries-"));
+    NT_VERIFY2(database.open(temp.filePathString("library.sqlite")), database.lastError());
+    ScanRoot root;
+    root.path = temp.filePathString("music");
+    NT_VERIFY2(database.saveScanRoot(root), database.lastError());
+
+    MetadataBlob::FullMetadata meta;
+    meta.tags["GENRE"] = {"Ambient"};
+    const MetadataBlob::Encoded encoded = MetadataBlob::encode(meta);
+    Track wanted;
+    NT_VERIFY2(database.beginTransaction(), database.lastError());
+    for (int i = 0; i < 1000; ++i) {
+        const std::string number = std::to_string(i);
+        Track track = makeTrack(temp, number + ".flac", -1);
+        track.parentDir = temp.filePathString("music/" + number);
+        track.path = track.parentDir + "/" + track.filename;
+        track.artistName = track.albumArtistName = "Artist " + number;
+        track.musicBrainz.recordingId = i % 2 == 0 ? "recording-" + number : std::string();
+        if (i == 500) {
+            track.fullMetadataBlob = encoded.data;
+            track.fullMetadataRawSize = encoded.rawSize;
+            wanted = track;
+        }
+        NT_VERIFY2(database.upsertTrack(track), database.lastError());
+    }
+    NT_VERIFY2(database.commitTransaction(), database.lastError());
+
+    // Each finished statement adds the virtual machine steps it took. One pass
+    // over 1,000 rows takes several thousand.
+    std::int64_t steps = 0;
+    const auto count = [](unsigned, void *context, void *statement, void *) {
+        *static_cast<std::int64_t *>(context)
+            += sqlite3_stmt_status(static_cast<sqlite3_stmt *>(statement), SQLITE_STMTSTATUS_VM_STEP, 1);
+        return 0;
+    };
+    NT_COMPARE(sqlite3_trace_v2(database.sqliteDb().raw(), SQLITE_TRACE_PROFILE, count, &steps), SQLITE_OK);
+    const auto expectNarrow = [&](const char *name, std::size_t rows) {
+        NT_VERIFY2(rows == 1, std::string(name) + " returned " + std::to_string(rows) + " rows");
+        NT_VERIFY2(steps > 0 && steps < 1000, std::string(name) + " took " + std::to_string(steps) + " steps");
+        steps = 0;
+    };
+    expectNarrow("tracksForArtist", database.tracksForArtist(wanted.albumArtistName).size());
+    expectNarrow("albumsForArtist", database.albumsForArtist(wanted.albumArtistName).size());
+    expectNarrow("genreCountsForArtist", database.genreCountsForArtist(wanted.albumArtistName).size());
+    expectNarrow("tracksForDirectory", database.tracksForDirectory(wanted.parentDir).size());
+    std::size_t visited = 0;
+    NT_VERIFY(database.visitDirectoryTree(wanted.parentDir, 10, [&](const std::string &) { ++visited; }));
+    expectNarrow("visitDirectoryTree", visited);
+    expectNarrow("trackMatchRowsForIdentityKeys by recording",
+                 database.trackMatchRowsForIdentityKeys({}, {wanted.musicBrainz.recordingId}, {}).size());
+    expectNarrow("trackMatchRowsForIdentityKeys by name",
+                 database.trackMatchRowsForIdentityKeys({}, {}, {"at:artist 501\n501.flac"}).size());
+    expectNarrow("radioCandidatesForPaths", database.radioCandidatesForPaths({wanted.path}).size());
+    expectNarrow("radioCandidates", database.radioCandidates({GenreTags::folded("Ambient")}).size());
+    sqlite3_trace_v2(database.sqliteDb().raw(), 0, nullptr, nullptr);
 }
 
 void SchemaTest::databaseCacheMemoryCanBeReleasedAndRestored()
