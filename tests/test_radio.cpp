@@ -4500,6 +4500,13 @@ void RadioTest::artistMedianYearIgnoresUnknowns()
     std::vector<Track> unknownOnly(1);
     unknownOnly[0].date = "xxxx";
     NT_COMPARE(ArtistRadio::medianTrackYear(unknownOnly), 0);
+
+    std::vector<Track> unreadableOriginal(2);
+    unreadableOriginal[0].originalDate = "0000";
+    unreadableOriginal[0].date = "2004";
+    unreadableOriginal[1].originalDate = "ca. 1972";
+    unreadableOriginal[1].date = "2004-03-01";
+    NT_COMPARE(ArtistRadio::medianTrackYear(unreadableOriginal), 2004);
 }
 
 void RadioTest::artistRepresentativeTrackUsesRatingThenAffinity()
