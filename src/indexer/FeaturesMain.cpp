@@ -161,6 +161,8 @@ struct RefreshOptions {
     bool json = false;
     bool progress = false;
     bool verbose = false;
+    // Measures every listed song again, stored results and failures included.
+    bool force = false;
     std::optional<bool> semantic;
 };
 
@@ -1172,7 +1174,7 @@ std::vector<Candidate> loadCoreCandidates(const muzaiten::domain::CorePath &core
 }
 
 std::pair<std::vector<Candidate>, int> splitPending(const SqliteDb &database,
-                                                    const std::vector<Candidate> &candidates)
+                                                    const std::vector<Candidate> &candidates, bool force)
 {
     struct KnownFile {
         std::int64_t mtime = 0;
@@ -1200,7 +1202,7 @@ std::pair<std::vector<Candidate>, int> splitPending(const SqliteDb &database,
     int skipped = 0;
     for (const Candidate &candidate : candidates) {
         const auto it = known.find(candidate.path);
-        if (it != known.cend() && it->second.mtime == candidate.mtime && it->second.size == candidate.size) {
+        if (!force && it != known.cend() && it->second.mtime == candidate.mtime && it->second.size == candidate.size) {
             const auto current = AnalysisSource::observe(toStdString(candidate.path));
             if (!it->second.ok || (current && AnalysisSource::versionMatchesPersisted(toStdString(it->second.version), AnalysisSource::version(*current)))) {
                 ++skipped;
@@ -3635,7 +3637,7 @@ Json runNativeRefresh(const RefreshOptions &options)
     const std::vector<Candidate> candidates = options.corePath
         ? loadCoreCandidates(*options.corePath, options.libraryPath, options.limit)
         : loadCandidates(options.libraryPath, options.limit);
-    const auto [pending, skipped] = splitPending(database, candidates);
+    const auto [pending, skipped] = splitPending(database, candidates, options.force);
     // Ungrouped successful rows that predate this process (for example after
     // canceling between file analysis and grouping) have lost their previous
     // group-id context. Preserve exact split semantics by taking the full
@@ -3694,6 +3696,10 @@ Json runNativeRefresh(const RefreshOptions &options)
 
     auto fileFeaturesUpsert = prepareFileFeaturesUpsert(database);
     auto fileFeaturesDelete = prepareOrFail(database, "DELETE FROM file_features WHERE path = ?;");
+    // A current group row counts as known, so a forced measurement removes it
+    // and the feature phase writes it again.
+    auto groupFeaturesDelete = prepareOrFail(
+        database, "DELETE FROM features WHERE content_group_id = (SELECT content_group_id FROM files WHERE path = ?);");
     beginTransaction(database);
     int uncommitted = 0;
     auto lastCommit = std::chrono::steady_clock::now();
@@ -3742,6 +3748,11 @@ Json runNativeRefresh(const RefreshOptions &options)
         if (analysis.status == "ok") {
             upsertFileFeatures(fileFeaturesUpsert, analysis.candidate.path, analysis.scalars);
             writeAnalysisSource(database, analysis);
+            if (options.force) {
+                groupFeaturesDelete.resetAndClear();
+                bindQText(groupFeaturesDelete, 1, analysis.candidate.path);
+                execPrepared(groupFeaturesDelete);
+            }
         } else {
             fileFeaturesDelete.resetAndClear();
             bindQText(fileFeaturesDelete, 1, analysis.candidate.path);
@@ -4477,7 +4488,7 @@ void printUsage()
         "       muzaiten features --version\n"
         "\n"
         "refresh [--library PATH] [--features PATH] [--state PATH] [--semantic|--no-semantic] [--provider PATH]\n"
-        "        [--stage identity|features|all]\n"
+        "        [--stage identity|features|all] [--force]\n"
         "        [--limit N] [--jobs N] [--staging-bytes N] [--semantic-decode-workers N] [--power background|balanced|turbo]\n"
         "        [--decode-budget N] [--decode-ceiling N]\n"
         "        [--json|--progress=jsonl] [--verbose]\n"
@@ -4626,12 +4637,17 @@ RefreshOptions parseRefresh(std::vector<std::string> arguments)
             options.semantic = false;
         } else if (word == "--verbose") {
             options.verbose = true;
+        } else if (word == "--force") {
+            options.force = true;
         } else {
             failWithCode(2, std::format("unknown refresh option \"{}\"", word));
         }
     }
     if (options.json && options.progress) {
         failWithCode(2, "refresh accepts only one of --json and --progress=jsonl");
+    }
+    if (options.force && options.stage == Stage::Features) {
+        failWithCode(2, "refresh --force measures songs again, which --stage features never does");
     }
     const auto generation = StoreGeneration::process(
         {toStdString(options.featuresPath), toStdString(libraryPath), toStdString(statePath)});

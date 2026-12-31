@@ -36,7 +36,8 @@ public:
     bool modelRunning() const;
     bool idle() const;
     AnalysisStatus status() const;
-    void start(const std::string &binary, int power = 0);
+    // force measures every song again instead of only new and changed ones.
+    void start(const std::string &binary, int power = 0, bool force = false);
     void cancel();
     void restartWithPower(int power);
     void setIndexMaintenanceRunning(bool running);
@@ -70,6 +71,7 @@ private:
     std::string m_featuresPath;
     std::string m_binary;
     int m_power = 0;
+    bool m_force = false;
     SemanticStatusProcess *m_process = nullptr;
     SemanticStatusProcess *m_model = nullptr;
     SemanticStatusProcess *m_semantic = nullptr;
