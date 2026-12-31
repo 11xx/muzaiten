@@ -527,8 +527,7 @@ void rehashBundleSections(TransformRecords &records, TransformContext &context)
 void addSections(const Database &core, TransformRecords &records, TransformContext &context)
 {
     Query playlists(core, R"(SELECT p.playlist_rid,p.retired,p.header FROM playlist p JOIN identity i ON i.rid=p.playlist_rid
-        WHERE NOT EXISTS (SELECT 1 FROM ops_queue_doc q WHERE q.playlist_rid=p.playlist_rid
-            AND (q.role IN ('auto','radio') OR (q.role='current' AND q.retired=1)))
+        WHERE NOT EXISTS (SELECT 1 FROM ops_queue_doc q WHERE q.playlist_rid=p.playlist_rid AND q.role IN ('auto','radio'))
         ORDER BY i.public_id)");
     while (playlists.next()) {
         context.checkpoint();
