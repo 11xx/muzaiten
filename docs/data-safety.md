@@ -48,6 +48,30 @@ missing artwork** to try again. The cache includes `artwork-v2.sqlite` and
 `artwork-v2/`. Clearing cached artwork can cost time or network traffic
 when you next browse. Deleting the model cache requires another download.
 
+## Back up while the player runs
+
+```sh
+muzaiten backup create /path/to/folder
+muzaiten backup verify /path/to/folder/muzaiten-backup-20260102-030405
+```
+
+This copies the library, playlists, history, settings, layouts and skins
+into a new private directory and checks the result. You can keep playing
+and editing. The folder must exist outside muzaiten's own directories,
+preferably on another drive. The command names what a backup leaves out,
+such as music, sound analysis, extensions and sign-ins in the desktop
+keyring. A backup can hold listening habits, file paths and older sign-ins,
+so keep it private.
+
+To restore on a new computer or into an empty profile, close the player
+and run `muzaiten backup restore` with the backup directory. It never
+replaces an existing file, and you can run it again if it was interrupted.
+Sending listens starts switched off, because the services may already have
+the listens that were waiting when the backup was made.
+
+A library on Core storage uses [recovery points](#recovery-points) instead,
+and `backup create` says so.
+
 ## Back up the whole profile
 
 1. Use **Help > Quit** and wait for the player to exit. If you started

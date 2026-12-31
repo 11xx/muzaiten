@@ -19,6 +19,7 @@
 #include "cli/CheckpointSurvivorCli.h"
 #include "cli/IdentityCli.h"
 #include "cli/AuthorityCli.h"
+#include "cli/BackupCli.h"
 #include "cli/LegacyBridgeCli.h"
 #include "app/LegacySource.h"
 #include "app/RuntimeMain.h"
@@ -397,6 +398,9 @@ void printUsage()
         "  runtime start|status|stop  start, inspect, or cleanly stop the standalone runtime\n"
         "  telemetry-query status|enable|disable|artwork [--missing] [--limit N] [--view queue|current] [--json]\n"
         "                          inspect or toggle debug telemetry and explain artwork resolution\n"
+        "  backup create FOLDER    back up library, playlists, history and settings while the player runs\n"
+        "  backup verify BACKUP    read a backup again and check every file\n"
+        "  backup restore BACKUP   restore into an empty profile with the player closed\n"
         "  import FILE [--base FILE ...]  import portable data into the selected library\n"
         "  export playlist ID FILE | history LISTENER FILE | library FILE\n"
         "  proposals PLAYLIST [DIGEST [FIRST]]  inspect imported order proposals\n"
@@ -4007,6 +4011,7 @@ int main(int argc, char **argv) try
     if (command == "proposals") return runPortableProposals(arguments, json);
     if (command == "identity") return runIdentityCli(arguments, json);
     if (command == "authority") return runAuthorityCli(arguments, json);
+    if (command == "backup") return runBackupCli(arguments, json);
     Json args = Json::object();
 
     if (command == "toggle") {
