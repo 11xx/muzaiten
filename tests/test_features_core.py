@@ -142,6 +142,15 @@ print(json.dumps({{"protocol_version": 1, "request_id": request["request_id"], "
             db.execute("INSERT INTO tracks VALUES(?,?,?,0,NULL,4000)", (str(other), int(stat.st_mtime), stat.st_size))
         self.assertEqual(refresh(self.env, "--library", library)["scanned"], 1)
         self.assertEqual(list(rows(self.store)), [str(other)])
+        # A database that is read is never the one that is written.
+        state = self.profile / "other-state.sqlite"
+        state.write_bytes(library.read_bytes())
+        for read in (("--library", library), ("--library", library, "--state", state)):
+            before = read[-1].read_bytes()
+            result = subprocess.run([str(FEATURES), "features", "refresh", "--no-semantic", *map(str, read),
+                                     "--features", str(read[-1])], env=self.env, capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(result.returncode, 0, result)
+            self.assertEqual(read[-1].read_bytes(), before)
 
     def test_pack_exchange(self):
         tone(self.media / "Glass orchard.wav", 280)
