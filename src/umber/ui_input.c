@@ -6372,6 +6372,14 @@ static bool exec_ctx_item(mzt_ui *ui, const mzt_ctx_item *item_ptr, mzt_ipc *ipc
         }
     }
 
+    /* These entries read the playing song, which can change while the menu is open. */
+    if ((it.action_id == CTX_PB_GO_TO_ARTIST || it.action_id == CTX_PB_GO_TO_ALBUM ||
+         it.action_id == CTX_PB_RATING_PREF || it.action_id == CTX_PB_PROPERTIES) &&
+        st != NULL && strcmp(t_occ, st->current_occurrence_id) != 0) {
+        mzt_ui_set_notice(ui, "Menu item changed. Open the menu again.");
+        return true;
+    }
+
     if (it.action_id >= CTX_EXT_PLAY && it.action_id <= CTX_EXT_RATE_DETAIL &&
         st && (ui->ext_menu_content != st->ext_content_id || ui->ext_menu_cached != st->ext_cached ||
                ui->ext_menu_items_rev != st->ext_items_rev)) {
