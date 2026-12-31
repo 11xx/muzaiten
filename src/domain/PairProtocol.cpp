@@ -692,6 +692,19 @@ void baseline(const Database &db, const WitnessState &state, const WriteWitness 
     tx.commit();
 }
 
+// A reader that opened during an import can keep a store in rollback mode. The
+// store stays correct there, but its readers and writer then block each other.
+void resumeWal(const Database &db)
+{
+    {
+        Query mode(db, "PRAGMA journal_mode");
+        if (mode.next() && mode.text(0) == "wal") return;
+    }
+    db.check(sqlite3_busy_timeout(db.get(), 0));
+    (void)storeResult([&] { db.configureWal(true); });
+    db.check(sqlite3_busy_timeout(db.get(), 1500));
+}
+
 std::vector<EventRef> checkedWatermarks(const Database &core, RowId settled, RowId admitted, RowId applied)
 {
     auto tips = watermarkEvents(core, admitted, settled, applied);
@@ -826,10 +839,12 @@ void PairProtocol::flushWitnesses(CoreStore &core, const HistoryCall &history)
 void PairProtocol::recover(CoreStore &core, const HistoryCall &history, const Stop &cancelled, bool restoring)
 {
     const auto &db = sql(core);
+    resumeWal(db);
     const auto admitted = lastEvent(db);
     std::string historyOrigin;
     RowId applied = 0;
     history([&](HistoryStore &store) {
+        resumeWal(sql(store));
         historyOrigin = checkedResult(store.installation()).writerOrigin;
         applied = lastReceipt(sql(store));
     });
@@ -962,38 +977,19 @@ PortableImportOutcome PairProtocol::importPortable(CoreStore &core, const Histor
         readers.emplace(mainFile ? std::string(mainFile) : std::string{});
     }
     bool historyRollback = false, coreRollback = false, attached = false;
-    const auto restore = [&](bool preserveOuterException) {
-        std::exception_ptr firstError;
-        const auto runStep = [&](auto &&fn) {
+    // The transaction has already ended either way, so the result does not
+    // depend on this. Recovery retries a switch that a reader has blocked.
+    const auto restore = [&] {
+        const auto runStep = [](auto &&step) {
             try {
-                fn();
+                step();
             } catch (...) {
-                if (!preserveOuterException && !firstError) {
-                    firstError = std::current_exception();
-                }
             }
         };
-        if (attached) {
-            runStep([&] {
-                db.exec("DETACH DATABASE imported_history");
-                attached = false;
-            });
-        }
-        if (coreRollback) {
-            runStep([&] {
-                db.configureWal(true);
-                coreRollback = false;
-            });
-        }
-        if (historyRollback) {
-            runStep([&] {
-                history([](HistoryStore &other) { sql(other).configureWal(true); });
-                historyRollback = false;
-            });
-        }
-        if (firstError) {
-            std::rethrow_exception(firstError);
-        }
+        if (attached) runStep([&] { db.exec("DETACH DATABASE imported_history"); });
+        if (coreRollback) runStep([&] { db.configureWal(true); });
+        if (historyRollback)
+            runStep([&] { history([](HistoryStore &other) { sql(other).configureWal(true); }); });
     };
     PortableImportOutcome outcome;
     try {
@@ -1018,11 +1014,14 @@ PortableImportOutcome PairProtocol::importPortable(CoreStore &core, const Histor
         checkCancelled(stop);
         core.commitSources(tx, catalogue, stop);
     } catch (...) {
-        restore(true);
+        restore();
         throw;
     }
-    restore(false);
-    recover(core, history, {}, choice != nullptr);
+    restore();
+    // The import is durable. A reader that blocks settlement in rollback mode
+    // leaves it to the next recovery.
+    const auto settled = storeResult([&] { recover(core, history, {}, choice != nullptr); });
+    if (!settled && settled.error().code != CoreErrorCode::Busy) throw Failure{settled.error()};
     return outcome;
 }
 
