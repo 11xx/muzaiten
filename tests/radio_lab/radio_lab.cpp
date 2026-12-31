@@ -289,6 +289,13 @@ bool tellSkipped(Session &session, const Track &track)
     return false;
 }
 
+// The runtime asks for this where a build has it.
+template <class Session>
+void letThrottlesGiveWay(Session &session)
+{
+    if constexpr (requires { session.setThrottlesGiveWay(true); }) session.setThrottlesGiveWay(true);
+}
+
 // Gives songs that wait unheard in the queue back to the session.
 template <class Session>
 void returnPicks(Session &session, const std::vector<std::string> &paths)
@@ -352,6 +359,7 @@ Totals playWorld(std::uint64_t seed, World &world, const Options &options)
                                 options.exploration, now, &engine, options.weights, world.embeddings, decay);
         }
         RadioSession &session = holder.front();
+        letThrottlesGiveWay(session);
         session.notePlayed(seedSong.track);
 
         std::vector<int> queue;
