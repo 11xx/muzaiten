@@ -100,6 +100,19 @@ static void test_late_folder_keeps_draft(fixture *fx) {
     mzt_dialogs_close(fx->ui, NULL);
 }
 
+/* A library without automatic copies says so instead of only keeping the folder. */
+static void test_library_without_copies(fixture *fx) {
+    mzt_dialogs_open(fx->ui, MZT_DLG_CHECKPOINT_RESTORE, fx->ipc, NULL);
+    reply(fx, last_request(fx, "checkpoints-list"),
+          "\"recovery_folder\":\"/new/recovery\",\"checkpoints\":[],"
+          "\"recovery_status\":{\"no_copies\":true,\"error\":\"Back up your data folder.\"}");
+    draw(fx);
+    const mzt_recovery_status *status = &mzt_ipc_get_state(fx->ipc)->recovery_status;
+    CHECK(status->known && status->no_copies && !status->current);
+    CHECK(strcmp(status->error, "Back up your data folder.") == 0);
+    mzt_dialogs_close(fx->ui, NULL);
+}
+
 int main(void) {
     mzt_paths paths = {0};
     CHECK(getenv("MUZAITEN_STATE_ROOT") != NULL && mzt_paths_resolve(&(mzt_paths_cli){0}, &paths));
@@ -123,6 +136,7 @@ int main(void) {
 
     test_folder_can_be_emptied(&fx);
     test_late_folder_keeps_draft(&fx);
+    test_library_without_copies(&fx);
 
     mzt_ipc_destroy(fx.ipc);
     close(fx.peer);

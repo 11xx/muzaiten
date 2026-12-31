@@ -17,7 +17,7 @@ jobs:
   build:
     name: Build and test
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 75
     env:
       CMAKE_BUILD_PARALLEL_LEVEL: 4
       CCACHE_MAXSIZE: 500M

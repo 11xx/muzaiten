@@ -699,7 +699,8 @@ static uint32_t dlg_emit_ckpt_folder_card(mzt_ui *ui, const mzt_ipc_state *ipc, 
     if (show_status) {
         bool is_bad = status->unavailable || status->error[0] != '\0';
         bool is_ok = !is_bad && !status->canceled && status->current && !status->newer;
-        const char *freshness = status->unavailable ? "Recovery folder unavailable"
+        const char *freshness = status->no_copies ? "No automatic copies of this library"
+            : status->unavailable ? "Recovery folder unavailable"
             : status->error[0] != '\0' ? "Checkpoint update failed"
             : status->canceled ? "Checkpoint update canceled"
             : status->current ? "Current work protected"

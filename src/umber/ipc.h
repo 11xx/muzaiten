@@ -660,6 +660,7 @@ typedef struct mzt_checkpoint_entry {
 
 typedef struct mzt_recovery_status {
     bool known;
+    bool no_copies; /* The open library has no automatic recovery copies. */
     bool current;
     bool unavailable;
     bool canceled;

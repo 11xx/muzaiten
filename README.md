@@ -104,6 +104,8 @@ Run `muzaiten search` on its own to open [fzf](https://github.com/junegunn/fzf) 
 
 For scripts and automation, give `muzaiten search` a search term. It prints tab-separated results even when the player is closed. You can bind `muzaiten play-pause` to a key. Run `muzaiten --help` for the other [commands](docs/cli.md).
 
+The [known issues](docs/known-issues.md) list what is not repaired yet, with a way around it where there is one.
+
 ## Licence
 
 Public domain under the [Unlicense](UNLICENSE). The tables for reading Chinese characters have [their own terms](third_party/libfold/data/tables/han/NOTICE).

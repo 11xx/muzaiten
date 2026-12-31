@@ -5208,6 +5208,12 @@ void RuntimeIpcV2::replyWithCheckpointsList(const std::string &folderOverride, I
         if (folder.empty()) {
             folder = nj::getString(recoveryStatus, "folder");
         }
+    } else if (!m_core.selectedCorePath()) {
+        // The folder can still hold points of another library, so it stays selectable.
+        recoveryStatus = Json{
+            {"no_copies", true},
+            {"error", "This library is on the older storage. Back up your data folder while the player is closed."},
+        };
     }
     if (folder.empty() && m_core.m_database != nullptr) {
         folder = muzaiten::native::trimUnicode(m_core.m_database->setting("recovery.folder"));

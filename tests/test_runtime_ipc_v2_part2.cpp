@@ -1272,6 +1272,7 @@ void RuntimeIpcV2Test::slice5DialogsAndScrobblers()
         NT_VERIFY2(jBool(rfSet, std::string("ok")),
                  std::string(jDump(rfSet)).c_str());
         NT_COMPARE(jStr(rfSet, std::string("recovery_folder")), recoveryDir);
+        NT_VERIFY(jBool(jVal(rfSet, std::string("recovery_status")), std::string("no_copies")));
 
         const Json cpRestoreMiss = admin.request(std::string("checkpoint-restore"), {
             {std::string("id"), std::string("nonexistent-checkpoint")},

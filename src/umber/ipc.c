@@ -7934,6 +7934,7 @@ static void apply_checkpoints_reply(mzt_ipc *c, const mzt_json *msg) {
     mzt_recovery_status *recovery = &s->recovery_status;
     *recovery = (mzt_recovery_status){
         .known = status != NULL && status->type == MZT_JSON_OBJECT,
+        .no_copies = mzt_json_bool(mzt_json_get(status, "no_copies"), false),
         .current = mzt_json_bool(mzt_json_get(status, "current"), false),
         .unavailable = mzt_json_bool(mzt_json_get(status, "unavailable"), false),
         .canceled = mzt_json_bool(mzt_json_get(status, "cancelled"), false),
