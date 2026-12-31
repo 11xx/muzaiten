@@ -368,6 +368,7 @@ public:
         NT_CASE(nonServiceGaplessBoundaryNeverEmitsSpuriousSeek)
         NT_CASE(profileFlagsControlSoftVolumeAndReplayGain)
         NT_CASE(dsdSongKeepsItsPlaceWhileTheDeviceIsMissing)
+        NT_CASE(completeStreamOpeningIsNotCopiedAgain)
         NT_CASE(localRestoreSeekRoutesThroughIssueSeekAndCoalescesScrubs)
         NT_CASE(gstreamerInitUsesPrivateAudioPluginRegistry)
     NT_END_SUITE()
@@ -3347,6 +3348,47 @@ public:
         NT_VERIFY(!positions.empty());
         for (const auto position : positions) NT_VERIFY(position == 0 || position >= 4'000);
         backend.stop();
+    }
+
+    // The opening is stored from a timer that runs while the stream is open.
+    void completeStreamOpeningIsNotCopiedAgain()
+    {
+        nt::TempDir dir;
+        const std::string path = dir.filePathString("tone.wav");
+        NT_VERIFY(writeToneWav(path, 440.0, 20000));
+        const std::string wav = nt::readFile(path).value();
+        OwnedTcpServer server;
+        NT_VERIFY(server.listen());
+        server.onNewConnection([&] {
+            auto *socket = server.nextPendingConnection();
+            socket->onReadyRead([&, socket] {
+                if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
+                (void)socket->readAll();
+                socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nETag: \"v1\"\r\nContent-Length: "
+                              + std::to_string(wav.size()) + "\r\nConnection: close\r\n\r\n" + wav);
+                socket->disconnectFromHost();
+            });
+        });
+        GStreamerPlaybackBackend backend;
+        backend.setStreamFetcherModeOverride(StreamFetcherMode::Host);
+        const std::string url = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/whole";
+        PlaybackBackend::ServiceStreamInfo info;
+        info.deliveryKind = "loopback-gateway";
+        info.openingKey = "whole";
+        info.extensionId = "example.opening";
+        info.durationMs = 20000;
+        info.representation.mode = StreamRepresentation::Mode::Ranged;
+        info.representation.contentLength = static_cast<std::int64_t>(wav.size());
+        info.representation.etag = "\"v1\"";
+        backend.prepareServiceOpening(url, info, true);
+        NT_TRY_COMPARE_WITH_TIMEOUT(backend.serviceOpeningCacheBytes(), static_cast<std::int64_t>(wav.size()), 5000);
+        const void *const stored = backend.m_openings.m_entries.at("whole").bytes.data();
+        for (int i = 0; i < 6; ++i) {
+            NT_WAIT(110);
+            NT_VERIFY(backend.m_openingTimer.isActive());
+            NT_COMPARE(static_cast<const void *>(backend.m_openings.m_entries.at("whole").bytes.data()), stored);
+        }
+        backend.discardPreparedServiceOpening();
     }
 
     void localRestoreSeekRoutesThroughIssueSeekAndCoalescesScrubs()

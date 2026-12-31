@@ -50,6 +50,14 @@ public:
         evict();
     }
 
+    // Whether at least this much of the opening is stored for the same lease.
+    bool holds(std::string_view key, std::int64_t bytes, std::string_view leaseId) const
+    {
+        const auto it = m_entries.find(std::string(key));
+        return it != m_entries.end() && it->second.leaseId == leaseId
+            && static_cast<std::int64_t>(it->second.bytes.size()) >= bytes;
+    }
+
     std::optional<std::string> get(std::string_view key)
     {
         auto it = m_entries.find(std::string(key));
