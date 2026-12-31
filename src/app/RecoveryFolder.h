@@ -37,6 +37,8 @@ public:
                                         std::string *error = nullptr);
 
     muzaiten::native::Signal<> changed;
+    // Copies keep failing. The text is for the listener.
+    muzaiten::native::Signal<std::string> warning;
 
 private:
     void prepareForSleep(bool sleeping);
@@ -53,6 +55,12 @@ private:
     void destinationChanged();
     void markDirty(bool immediate = false);
     void resetFailureBackoff();
+    // Accepts the point of an earlier run when neither its files nor the
+    // library changed since it was verified.
+    bool acceptSavedPoint();
+    void restoreFailures();
+    void recordFailure(const muzaiten::domain::CoreError &error, bool temporary);
+    std::string failureText() const;
     void schedule();
     void start();
     void finish(muzaiten::domain::CoreResult<muzaiten::domain::CheckpointOutcome> result);
@@ -74,7 +82,7 @@ private:
     bool m_cancelled = false;
     bool m_cancelRequested = false;
     bool m_unavailable = false;
-    bool m_pausedOnFailure = false;
+    bool m_savedPointUsable = false;
     bool m_bulkActive = false;
     bool m_stopped = false;
     int m_consecutiveFailures = 0;

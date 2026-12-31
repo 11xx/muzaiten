@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <thread>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -25,12 +26,12 @@ std::atomic<long> skippedSeconds = 0;
 }
 
 // The delays before another attempt are minutes long. The event loop and the
-// recovery folder read the monotonic clock through this definition, so a test
-// can move past a delay at once.
+// recovery folder read their clocks through this definition, so a test can move
+// past a delay at once.
 extern "C" int clock_gettime(clockid_t clock, struct timespec *now)
 {
     const auto status = static_cast<int>(::syscall(SYS_clock_gettime, clock, now));
-    if (status == 0 && clock == CLOCK_MONOTONIC) now->tv_sec += skippedSeconds.load();
+    if (status == 0 && (clock == CLOCK_MONOTONIC || clock == CLOCK_REALTIME)) now->tv_sec += skippedSeconds.load();
     return status;
 }
 
@@ -61,6 +62,9 @@ public:
     NT_SUITE(RecoveryRetryTest)
         NT_DATA_CASE(copiesAgainOnceTheDiskHasRoom)
         NT_CASE(copiesAgainOnceTheDriveIsBack)
+        NT_CASE(answersOtherReadsDuringACopy)
+        NT_CASE(startsWithTheVerifiedCopy)
+        NT_CASE(failuresGetRarerAcrossStarts)
     NT_END_SUITE()
 
     void initTestCase()
@@ -114,7 +118,7 @@ public:
                     "attempt " + std::to_string(attempt) + " did not run");
                 NT_VERIFY(!nj::getBool(recovery.status(), "current"));
                 NT_VERIFY(!nj::getString(recovery.status(), "error").empty());
-                skippedSeconds += 1800;
+                skippedSeconds += 86400;
             }
         }
         NT_VERIFY(nt::waitFor([&] { return nj::getBool(recovery.status(), "current"); }, 15000));
@@ -144,7 +148,118 @@ public:
         NT_VERIFY(nt::waitFor([&] { return nj::getBool(recovery.status(), "current"); }, 15000));
     }
 
+    // A copy gives way to a read that a listener waits for, and so does its thread.
+    void answersOtherReadsDuringACopy()
+    {
+        std::atomic_bool copying = false, release = false, copied = false, answered = false;
+        std::atomic_int priority = 0;
+        const auto finished = [](std::atomic_bool &flag) {
+            return [&flag](CoreResult<PairedCut> cut) { NT_VERIFY(cut.has_value()); flag = true; };
+        };
+        for (int copy = 0; copy < 2; ++copy) {
+            copying = release = copied = answered = false;
+            NT_VERIFY(owner->readPair(owner->aliveToken(), [&](const PairedRead &, const auto &) -> CoreResult<void> {
+                priority = ::getpriority(PRIO_PROCESS, 0);
+                copying = true;
+                while (!release) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                return {};
+            }, finished(copied), {}, PairReadAccounting::WalGrowth).has_value());
+            NT_VERIFY(nt::waitFor([&] { return copying.load(); }, 10000));
+            NT_VERIFY(owner->readPair(owner->aliveToken(), [](const PairedRead &, const auto &) -> CoreResult<void> {
+                return {};
+            }, finished(answered)).has_value());
+            NT_VERIFY(nt::waitFor([&] { return answered.load(); }, 10000));
+            NT_VERIFY(!copied);
+            NT_COMPARE(priority.load(), 19);
+            release = true;
+            NT_VERIFY(nt::waitFor([&] { return copied.load(); }, 10000));
+        }
+    }
+
+    // The files of the last copy and the library are as they were, so the next
+    // start reads neither. A file that was touched is copied over at once.
+    void startsWithTheVerifiedCopy()
+    {
+        const auto drive = root / "kept";
+        NT_COMPARE(::mkdir(drive.c_str(), 0700), 0);
+        {
+            RecoveryFolder first(*owner, profile);
+            const auto chosen = first.choose(drive.string());
+            NT_VERIFY2(chosen.empty(), chosen);
+            NT_VERIFY(nt::waitFor([&] { return nj::getBool(first.status(), "current"); }, 15000));
+        }
+        {
+            RecoveryFolder second(*owner, profile);
+            NT_VERIFY(nj::getBool(second.status(), "current"));
+            NT_COMPARE(copiesWithin(second, 60), 0);
+        }
+        for (const auto &entry : fs::recursive_directory_iterator(drive))
+            if (entry.path().extension() == ".mlb") fs::last_write_time(entry.path(), fs::file_time_type::clock::now());
+        RecoveryFolder third(*owner, profile);
+        NT_VERIFY(!nj::getBool(third.status(), "current"));
+        NT_COMPARE(copiesWithin(third, 60), 1);
+        NT_VERIFY(nj::getBool(third.status(), "current"));
+    }
+
+    // Half an hour with a refused copy costs a few attempts, however often the
+    // player starts, and the listener hears of it once.
+    void failuresGetRarerAcrossStarts()
+    {
+        const auto drive = root / "full";
+        NT_COMPARE(::mkdir(drive.c_str(), 0700), 0);
+        // The last copy cannot be read while the choice can be saved.
+        const auto refuse = [&](bool refused) {
+            for (const auto &entry : fs::recursive_directory_iterator(drive))
+                if (entry.path().extension() == ".mlb")
+                    NT_COMPARE(::chmod(entry.path().c_str(), refused ? 0 : 0600), 0);
+        };
+        {
+            RecoveryFolder recovery(*owner, profile);
+            const auto chosen = recovery.choose(drive.string());
+            NT_VERIFY2(chosen.empty(), chosen);
+            NT_VERIFY(nt::waitFor([&] { return nj::getBool(recovery.status(), "current"); }, 15000));
+        }
+        refuse(true);
+        int attempts = 0, warnings = 0;
+        std::string told;
+        for (int start = 0; start < 4; ++start) {
+            RecoveryFolder recovery(*owner, profile);
+            auto connection = recovery.warning.connectScoped([&](const std::string &text) { ++warnings; told = text; });
+            attempts += copiesWithin(recovery, 6 * 60);
+            const auto status = recovery.status();
+            NT_VERIFY(!nj::getBool(status, "current"));
+            NT_VERIFY(nj::getString(status, "error").contains("The last good copy is from "));
+        }
+        NT_VERIFY2(attempts >= 3 && attempts <= 4, std::to_string(attempts));
+        NT_COMPARE(warnings, 1);
+        NT_VERIFY(told.contains("3 attempts have failed since "));
+        refuse(false);
+        RecoveryFolder recovery(*owner, profile);
+        recovery.retry();
+        NT_VERIFY(nt::waitFor([&] { return nj::getBool(recovery.status(), "current"); }, 15000));
+        NT_COMPARE(nj::getInt64(recovery.status(), "failures", -1), std::int64_t(0));
+        NT_COMPARE(nj::getString(recovery.status(), "error"), std::string());
+    }
+
 private:
+    // Moves the clock on in steps of ten seconds and counts the copies that start.
+    int copiesWithin(RecoveryFolder &recovery, int seconds)
+    {
+        int copies = 0;
+        bool busy = false;
+        auto connection = recovery.changed.connectScoped([&] {
+            const bool now = nj::getBool(recovery.status(), "busy");
+            copies += now && !busy;
+            busy = now;
+        });
+        for (int passed = 0; passed < seconds; passed += 10) {
+            skippedSeconds += 10;
+            NT_WAIT(20);
+            NT_VERIFY(nt::waitFor([&] { return !busy; }, 15000));
+        }
+        return copies;
+    }
+
     const nt::TempDir fixture;
     fs::path root;
     AppPaths::Profile profile;

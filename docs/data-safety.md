@@ -199,8 +199,10 @@ hand.
 ## Recovery points
 
 Muzaiten can copy library records and history to a recovery folder by itself. A
-copy starts shortly after a change. With a large library, each copy is followed
-by a pause of up to 10 minutes, so new changes can take that long to be covered.
+copy starts shortly after a change and gives way to everything else the computer
+does. With a large library, each copy is followed by a pause of up to 30 minutes,
+so new changes can take that long to be covered. If nothing changed since the last
+copy, a new start of the player keeps it and reads it again once a week.
 
 Automatic copies need a library that was [upgraded](#after-an-upgrade-of-the-library).
 For the older databases the page says **No automatic copies of this library**.
@@ -211,8 +213,14 @@ Recovery & checkpoints...**. Enter an existing folder you own outside the
 profile, preferably on another drive. **Save folder** creates a private
 **Muzaiten Recovery** directory inside it. **Current work protected**
 means the last verified point covers the current library and history.
-After a full disk or a drive error the next copy starts by itself, first
-after a minute and later every 30 minutes until one succeeds.
+
+A copy that fails is tried again by itself: after 1, 5 and 30 minutes, then
+after 2 and 6 hours, then once a day. A failure that does not pass by itself,
+such as a damaged file in the recovery folder, is tried again after 6 hours and
+then once a day. The first attempt with another version of Muzaiten starts at
+once. When copies keep failing, the window says so, and **Recovery &
+checkpoints...** shows the reason, the number of attempts and the date of the
+last good copy.
 
 Select a point and leave **Destination directory** blank to **Verify
 selected**. To restore, enter a new directory name under a private parent

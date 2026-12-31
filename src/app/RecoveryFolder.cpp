@@ -7,6 +7,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include "core/ScanReadWitness.h"
+#include "core/Version.h"
 
 #include "app/StorePathChecks.h"
 #include "native/Json.h"
@@ -21,6 +22,9 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
+#include <ctime>
+#include <sstream>
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
@@ -46,12 +50,78 @@ namespace {
 // stay a small part of the running time.
 constexpr std::int64_t quickCopyMs = 1000;
 constexpr std::int64_t pausePerCopyMs = 50;
-constexpr std::int64_t maximumPauseMs = 600000;
+constexpr std::int64_t maximumPauseMs = 1800000;
 
 constexpr std::int64_t quietMs = 2000;
 constexpr std::int64_t startupDelayMs = 15000;
 constexpr std::int64_t maximumDelayMs = 60000;
 constexpr std::int64_t retryDelayMs = 30000;
+
+// Each attempt can read the whole library, so attempts that keep failing get
+// rarer. The last delay repeats. A failure that does not pass by itself starts
+// at a later step.
+constexpr std::int64_t minuteMs = 60000, hourMs = 60 * minuteMs, dayMs = 24 * hourMs;
+constexpr std::array<std::int64_t, 6> backoffMs{minuteMs, 5 * minuteMs, 30 * minuteMs, 2 * hourMs, 6 * hourMs, dayMs};
+constexpr std::size_t lastingFailureStep = 4;
+// The listener learns about temporary failures from this attempt on.
+constexpr int recurringFailures = 3;
+constexpr std::int64_t warningIntervalMs = 7 * dayMs;
+// A point whose files look unchanged is still read again after this time, which
+// finds damage that leaves no trace in the file system.
+constexpr std::int64_t savedPointMs = 7 * dayMs;
+
+std::int64_t wallMs()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+std::string dayText(std::int64_t ms)
+{
+    const auto seconds = static_cast<std::time_t>(ms / 1000);
+    std::tm local{};
+    if (!::localtime_r(&seconds, &local)) return {};
+    static constexpr std::array months{"January", "February", "March", "April", "May", "June", "July", "August",
+        "September", "October", "November", "December"};
+    return std::format("{} {} {}", local.tm_mday, months.at(static_cast<std::size_t>(local.tm_mon)), local.tm_year + 1900);
+}
+
+// The words for the listener. The log has the technical detail.
+std::string plainReason(CoreErrorCode code, const std::string &detail)
+{
+    switch (code) {
+    case CoreErrorCode::Storage:
+        return "The recovery folder or the cache folder cannot be read or written.";
+    case CoreErrorCode::ResourceRefused:
+        return "There is not enough disk space or memory for the copy.";
+    case CoreErrorCode::RecoveryRequired:
+        return "A file of the last copy is damaged, missing or changed.";
+    case CoreErrorCode::UnsafePath:
+        return detail;
+    default:
+        return "The copy cannot hold a part of this library.";
+    }
+}
+
+std::string witnessText(const ScanReadWitness &version)
+{
+    const auto &signature = version.signature;
+    return std::format("{} {} {} {} {} {} {}", signature.size, signature.mtimeSeconds, signature.mtimeNanoseconds.value_or(-1),
+        version.device, version.inode, version.ctimeSeconds, version.ctimeNanoseconds);
+}
+
+std::optional<ScanReadWitness> witnessFrom(const std::string &text)
+{
+    std::istringstream input(text);
+    ScanReadWitness version{};
+    auto &signature = version.signature;
+    int nanoseconds = 0;
+    if (!(input >> signature.size >> signature.mtimeSeconds >> nanoseconds
+        >> version.device >> version.inode >> version.ctimeSeconds >> version.ctimeNanoseconds))
+        return {};
+    if (nanoseconds >= 0) signature.mtimeNanoseconds = nanoseconds;
+    return version;
+}
 
 // A full disk, a drive that stops answering and a busy store can all recover
 // without a new choice from the listener. A full disk and an exceeded limit
@@ -908,7 +978,7 @@ RecoveryFolder::RecoveryFolder(DomainCoordinator &owner, AppPaths::Profile profi
     }
     try {
         if (StorePaths::privateFile(StorePaths::absolute(m_choiceFile))) {
-            const auto content = muzaiten::native::readFile(fs::path(m_choiceFile), 16384);
+            const auto content = muzaiten::native::readFile(fs::path(m_choiceFile), 65536);
             if (!content)
                 throw StorePaths::Refusal(m_choiceFile, "Cannot read the saved recovery choice.");
             m_choice = nj::parseJsonObject(std::string(reinterpret_cast<const char *>(content->data()),
@@ -931,11 +1001,15 @@ RecoveryFolder::RecoveryFolder(DomainCoordinator &owner, AppPaths::Profile profi
         m_owner.observeDurableFrontiers(m_alive.token(), [this](const Cut &cut) { observe(cut); });
         // Defer the initial launch check so startup UI and store initialization
         // do not immediately compete with a background checkpoint rollover.
-        const auto now = m_clock.elapsedMs();
-        m_firstDirty = now;
-        m_latestDirty = now;
-        m_retryAfter = now + startupDelayMs;
-        schedule();
+        m_savedPointUsable = true;
+        if (!acceptSavedPoint()) {
+            const auto now = m_clock.elapsedMs();
+            m_firstDirty = now;
+            m_latestDirty = now;
+            m_retryAfter = now + startupDelayMs;
+            restoreFailures();
+            schedule();
+        }
     }
 }
 
@@ -952,6 +1026,7 @@ Json RecoveryFolder::status() const
         {"unavailable", m_unavailable},
         {"cancelled", m_cancelled},
         {"error", m_error},
+        {"failures", m_consecutiveFailures},
         {"last", m_lastPoint},
         {"exporting", m_exporting},
         {"exportMessage", m_exportMessage},
@@ -1206,6 +1281,7 @@ void RecoveryFolder::destinationChanged()
         watchDestination();
         if (!changedFiles && !m_unavailable) return;
         m_verified.reset();
+        m_savedPointUsable = false;
         m_unavailable = false;
         m_error.clear();
         resetFailureBackoff();
@@ -1227,7 +1303,10 @@ void RecoveryFolder::prepareForSleep(bool sleeping)
 {
     if (sleeping || m_stopped || pathOf(m_choice).empty()) return;
     destinationChanged();
-    if (!m_unavailable && !current() && !m_cancelled && !m_pausedOnFailure) markDirty(true);
+    if (m_unavailable || current() || m_cancelled) return;
+    // The clock of the timer can stand still during the sleep.
+    if (m_consecutiveFailures > 0) restoreFailures();
+    markDirty(m_consecutiveFailures == 0);
 }
 
 bool RecoveryFolder::current() const
@@ -1241,15 +1320,89 @@ void RecoveryFolder::observe(const Cut &cut)
     const auto hadNewer = m_live && !meetsCut(m_lastPoint, *m_live);
     m_live = cut;
     if (pathOf(m_choice).empty() || m_stopped) return;
-    if (!current() && !m_pausedOnFailure) markDirty();
+    if (!current() && !acceptSavedPoint()) markDirty();
     if (wasCurrent != current() || hadNewer != !meetsCut(m_lastPoint, cut)) changed();
 }
 
 void RecoveryFolder::resetFailureBackoff()
 {
     m_consecutiveFailures = 0;
-    m_pausedOnFailure = false;
     m_retryAfter = 0;
+}
+
+bool RecoveryFolder::acceptSavedPoint()
+{
+    if (!m_savedPointUsable || !m_live) return false;
+    m_savedPointUsable = false;
+    const auto files = nj::getObjectOrEmpty(m_choice, "files");
+    const auto age = wallMs() - nj::getInt64(m_choice, "verified", 0);
+    if (files.empty() || age < 0 || age > savedPointMs || !meetsCut(m_lastPoint, *m_live) || !destination())
+        return false;
+    decltype(m_fileVersions) versions;
+    for (const auto &[path, text] : files.items()) {
+        const auto observed = scanPathWitness(path);
+        if (!scanWitnessMatchesPersisted(witnessFrom(nj::getStringOr(text)), observed)) return false;
+        versions.emplace(path, observed);
+    }
+    m_fileVersions = std::move(versions);
+    m_verified = m_live;
+    m_firstDirty.reset();
+    m_timer.stop();
+    watchDestination();
+    return true;
+}
+
+void RecoveryFolder::restoreFailures()
+{
+    const auto failures = nj::getObjectOrEmpty(m_choice, "failures");
+    const auto wait = std::clamp<std::int64_t>(nj::getInt64(m_choice, "nextCopy", 0) - wallMs(), 0,
+        failures.empty() ? maximumPauseMs : dayMs);
+    // Another version can be able to copy what this one could not.
+    if (!failures.empty() && nj::getString(failures, "version") != muzaiten::buildVersion) {
+        m_consecutiveFailures = 0;
+        return;
+    }
+    m_consecutiveFailures = static_cast<int>(std::clamp<std::int64_t>(nj::getInt64(failures, "count", 0), 0, 1000000));
+    if (m_consecutiveFailures > 0) m_error = failureText();
+    m_retryAfter = std::max(m_retryAfter, m_clock.elapsedMs() + wait);
+}
+
+std::string RecoveryFolder::failureText() const
+{
+    const auto failures = nj::getObjectOrEmpty(m_choice, "failures");
+    auto text = nj::getString(failures, "reason");
+    if (m_consecutiveFailures > 1)
+        text += std::format(" {} attempts have failed since {}.", m_consecutiveFailures, dayText(nj::getInt64(failures, "since", 0)));
+    std::int64_t completed = 0;
+    const auto last = nj::getString(m_lastPoint, "completed");
+    (void)std::from_chars(last.data(), last.data() + last.size(), completed);
+    return text + (completed > 0 ? std::format(" The last good copy is from {}.", dayText(completed))
+                                 : std::string(" No copy has been finished yet."));
+}
+
+void RecoveryFolder::recordFailure(const CoreError &error, bool temporary)
+{
+    const auto now = wallMs();
+    auto failures = nj::getObjectOrEmpty(m_choice, "failures");
+    if (m_consecutiveFailures == 0) failures = Json::object();
+    ++m_consecutiveFailures;
+    const auto step = std::min(static_cast<std::size_t>(m_consecutiveFailures) - 1 + (temporary ? 0 : lastingFailureStep),
+        backoffMs.size() - 1);
+    m_retryAfter = m_clock.elapsedMs() + backoffMs[step];
+    if (!failures.contains("since")) failures["since"] = now;
+    failures["count"] = m_consecutiveFailures;
+    failures["version"] = std::string(muzaiten::buildVersion);
+    failures["reason"] = plainReason(error.code, error.detail);
+    const bool tell = (!temporary || m_consecutiveFailures >= recurringFailures)
+        && now - nj::getInt64(failures, "told", 0) >= warningIntervalMs;
+    if (tell) failures["told"] = now;
+    m_choice["failures"] = std::move(failures);
+    m_choice["nextCopy"] = now + backoffMs[step];
+    // A full disk can refuse this file too. The attempts of this run still get rarer.
+    (void)save(m_choice);
+    m_error = failureText();
+    muzaiten::native::logWarnf("RecoveryFolder: copy failed (attempt %d): %s", m_consecutiveFailures, error.detail.c_str());
+    if (tell) warning("The automatic copy of your library failed. " + m_error + " See Settings > Recovery & checkpoints...");
 }
 
 void RecoveryFolder::markDirty(bool immediate)
@@ -1266,7 +1419,7 @@ void RecoveryFolder::markDirty(bool immediate)
 
 void RecoveryFolder::schedule()
 {
-    if (m_stopped || m_job || m_unavailable || m_pausedOnFailure || m_bulkActive || !m_firstDirty) return;
+    if (m_stopped || m_job || m_unavailable || m_bulkActive || !m_firstDirty) return;
     const auto deadline = std::max(m_retryAfter, std::min(m_latestDirty + quietMs, *m_firstDirty + maximumDelayMs));
     m_timer.start(static_cast<int>(std::max<std::int64_t>(0, deadline - m_clock.elapsedMs())));
 }
@@ -1318,7 +1471,15 @@ void RecoveryFolder::finish(CoreResult<CheckpointOutcome> result)
         resetFailureBackoff();
         const auto now = m_clock.elapsedMs();
         const auto slow = std::max<std::int64_t>(0, now - m_startedAt - quickCopyMs);
-        m_retryAfter = now + std::min(slow * pausePerCopyMs, maximumPauseMs);
+        const auto pause = std::min(slow * pausePerCopyMs, maximumPauseMs);
+        m_retryAfter = now + pause;
+        m_choice.erase("failures");
+        m_choice["nextCopy"] = wallMs() + pause;
+        m_choice["verified"] = wallMs();
+        auto files = Json::object();
+        for (const auto &[file, version] : m_fileVersions)
+            if (version) files[file.string()] = witnessText(*version);
+        m_choice["files"] = std::move(files);
         m_verified = result->manifest.cut;
         m_lastPoint = pointStatus(result->manifest);
         m_choice["last"] = m_lastPoint;
@@ -1334,32 +1495,19 @@ void RecoveryFolder::finish(CoreResult<CheckpointOutcome> result)
         const auto code = result.error().code;
         if (code == CoreErrorCode::RecoveryRequired) m_verified.reset();
         m_cancelled = code == CoreErrorCode::Cancelled && m_cancelRequested;
-        if (code != CoreErrorCode::Cancelled && !m_unavailable) m_error = result.error().detail;
         if (m_cancelled) {
             m_firstDirty.reset();
         } else if (code == CoreErrorCode::Cancelled) {
             // The destination went away while the job ran. A destination that
             // is back has already asked for the next one.
         } else if (code == CoreErrorCode::Busy) {
-            // Another paired reader can briefly occupy the only read lane.
-            ++m_consecutiveFailures;
-            const int shift = std::min(m_consecutiveFailures - 1, 3);
-            m_retryAfter = m_clock.elapsedMs() + (retryDelayMs << shift);
+            // Another reader or another writer of this folder is at work. The
+            // attempt ended before it read the library.
+            m_retryAfter = m_clock.elapsedMs() + retryDelayMs;
             if (!m_firstDirty) markDirty();
-        } else if (modifiedAfterVerify || isTemporaryFailure(result.error())) {
-            // The last delay repeats. A copy that succeeds runs after every
-            // change, so one attempt in each interval costs less than that.
-            ++m_consecutiveFailures;
-            static constexpr std::array<std::int64_t, 3> backoffMs{60000, 300000, 1800000};
-            const auto step = std::min(static_cast<std::size_t>(m_consecutiveFailures), backoffMs.size()) - 1;
-            m_retryAfter = m_clock.elapsedMs() + backoffMs[step];
+        } else if (!m_unavailable) {
+            recordFailure(result.error(), modifiedAfterVerify || isTemporaryFailure(result.error()));
             if (!m_firstDirty) markDirty();
-        } else {
-            // Structural refusals repeat identically until the destination
-            // changes or the user explicitly requests a retry.
-            m_pausedOnFailure = true;
-            m_firstDirty.reset();
-            m_timer.stop();
         }
     }
     changed();
@@ -1372,6 +1520,7 @@ void RecoveryFolder::retry()
     m_cancelled = false;
     resetFailureBackoff();
     m_verified.reset();
+    m_savedPointUsable = false;
     destinationChanged();
     if (!m_unavailable) markDirty(true);
     changed();

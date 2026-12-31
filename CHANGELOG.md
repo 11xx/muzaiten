@@ -239,6 +239,13 @@
 
 ### Reliability
 
+- A large library gets its second and every later recovery copy. The check of a
+  copy that builds on an earlier one needed more memory than it may use, so only
+  the first copy could finish.
+- When recovery copies keep failing, the window says so, and **Settings >
+  Recovery & checkpoints...** names the reason in plain words with the date of the
+  last good copy. The attempts get rarer, down to one a day, also across
+  restarts of the player.
 - A stop after the album or at the end of the queue, asked for by a script or an
   extension, stays correct after a skip or a change of the queue. With shuffle
   it waits until every song was heard, and Repeat One waits until it is over.
@@ -497,6 +504,11 @@
 
 ### Performance
 
+- The automatic copy to the recovery folder reads and writes far less. It
+  writes nothing when nothing changed, a third of the temporary data after a
+  small change, and it leaves the processor and the disk to the player and all
+  other programs. Saved queues and ratings no longer wait for it. If nothing
+  changed since the last copy, a new start of the player makes none.
 - Browse large or slow folders in Files without interrupting playback. Later
   pages reuse the listing already read. When a drive or network share cannot
   be read, Files shows the tracks the library has recorded there.
