@@ -188,6 +188,9 @@ OutputStage::OutputStage(const std::filesystem::path &target, TransformContext &
         } else {
             temporary = pattern;
         }
+        const auto created = descriptorIdentity();
+        createdOwner = created.owner;
+        createdMode = created.mode;
     } catch (...) {
         if (file)
             std::fclose(file);
@@ -264,12 +267,15 @@ OutputStage::DescriptorIdentity OutputStage::descriptorIdentity() const
     struct stat info{};
     requireRule(::fstat(::fileno(file), &info) == 0, "TRANSFORM-IO");
     // vfat, exFAT and SMB mounts report the owner and mode chosen at mount time,
-    // whatever the stage was created with. The open descriptor identifies the file.
+    // whatever the stage was created with. The open descriptor identifies the file,
+    // and publishing requires the owner and mode that it had from the beginning.
     requireRule(S_ISREG(info.st_mode) && info.st_size >= 0, "TRANSFORM-IO");
     return {
         static_cast<std::uint64_t>(info.st_dev),
         static_cast<std::uint64_t>(info.st_ino),
         static_cast<std::uint64_t>(info.st_size),
+        static_cast<std::uint64_t>(info.st_uid),
+        static_cast<std::uint64_t>(info.st_mode),
     };
 }
 
@@ -283,13 +289,16 @@ void OutputStage::publish(std::ostream *destinationStream)
     if (!destinationStream) {
         checkOutputIo(::fsync(::fileno(file)) == 0);
         const auto fdIdentity = descriptorIdentity();
-        requireRule(fdIdentity.size == bytes, "STAGE-REPLACED");
+        requireRule(fdIdentity.size == bytes && fdIdentity.owner == createdOwner
+            && fdIdentity.mode == createdMode, "STAGE-REPLACED");
         struct stat pathInfo{};
         requireRule(::lstat(temporary.c_str(), &pathInfo) == 0
             && S_ISREG(pathInfo.st_mode) && pathInfo.st_size >= 0
             && static_cast<std::uint64_t>(pathInfo.st_dev) == fdIdentity.device
             && static_cast<std::uint64_t>(pathInfo.st_ino) == fdIdentity.inode
-            && static_cast<std::uint64_t>(pathInfo.st_size) == fdIdentity.size,
+            && static_cast<std::uint64_t>(pathInfo.st_size) == fdIdentity.size
+            && static_cast<std::uint64_t>(pathInfo.st_uid) == createdOwner
+            && static_cast<std::uint64_t>(pathInfo.st_mode) == createdMode,
             "STAGE-REPLACED");
     }
     if (destinationStream) {

@@ -1682,6 +1682,8 @@
 - A recovery point with large records can be restored, holds the latest song
   paths, and still plays and scrobbles songs known only from History.
 - Two starts at the same time open the library once.
+- An export is not completed when its owner or permissions change while it is
+  written.
 
 ### Fixed: command line
 

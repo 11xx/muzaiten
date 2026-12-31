@@ -57,6 +57,8 @@ public:
         std::uint64_t device = 0;
         std::uint64_t inode = 0;
         std::uint64_t size = 0;
+        std::uint64_t owner = 0;
+        std::uint64_t mode = 0;
 
         bool operator==(const DescriptorIdentity &) const = default;
     };
@@ -80,6 +82,9 @@ private:
     std::ostream stream{this};
     std::istream staged{this};
     bool sealed = false;
+    // Owner and permissions that the filesystem gave the stage.
+    std::uint64_t createdOwner = 0;
+    std::uint64_t createdMode = 0;
     std::uint64_t ownStagedBytes = 0;
     std::array<char, 16384> buffer;
 };
