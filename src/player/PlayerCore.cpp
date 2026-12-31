@@ -3869,6 +3869,14 @@ void PlayerCore::playTracksNext(const std::vector<Track> &tracks, const std::str
     queueChanged();
 }
 
+bool PlayerCore::appendChangesSuccessor() const
+{
+    if (m_preparedOccurrenceId.empty() || m_queueIndex < 0) return true;
+    // In queue order an added song follows the last row, where Repeat All had
+    // prepared the first row again.
+    return m_queueIndex + 1 >= std::ssize(m_queue) && (m_shuffleMode == ShuffleMode::Off || m_radioActive);
+}
+
 void PlayerCore::appendTracks(const std::vector<Track> &tracks, const std::string &actorId)
 {
     std::vector<Track> accepted;
@@ -3882,7 +3890,7 @@ void PlayerCore::appendTracks(const std::vector<Track> &tracks, const std::strin
     cancelPendingInjectedServiceStart();
     // Keep an armed in-queue successor across a tail append, and publish
     // a successor already claimed by the pipeline before editing the queue.
-    if (m_preparedOccurrenceId.empty() || m_queueIndex < 0) {
+    if (appendChangesSuccessor()) {
         m_backend->stabilizeGaplessHandoff();
     } else {
         m_backend->commitClaimedServiceHandoff();
@@ -3938,8 +3946,7 @@ void PlayerCore::restoreEnqueuedTracks(const std::vector<std::pair<std::ptrdiff_
 void PlayerCore::injectTracks(const std::vector<Track> &tracks)
 {
     // Runtime-internal injections append at the tail and never push undo entries.
-    const bool mayChangeSuccessor = m_preparedOccurrenceId.empty() || m_queueIndex < 0;
-    if (mayChangeSuccessor) {
+    if (appendChangesSuccessor()) {
         m_backend->stabilizeGaplessHandoff();
     }
     std::vector<std::string> ids;

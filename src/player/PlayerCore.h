@@ -416,6 +416,8 @@ private:
         bool operator==(const DecisionContext &) const = default;
     };
     DecisionContext decisionContext() const;
+    // Whether songs added at the end of the queue replace the prepared one.
+    bool appendChangesSuccessor() const;
     std::string effectiveNextOccurrenceId() const;
     // Whether an advance rolls the Library or Radio shuffle pull chance, keeps
     // to the queue because the roll came up empty, or keeps a positive roll

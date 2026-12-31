@@ -269,6 +269,9 @@
   before the restart counted too early, and a jump back lost what was heard.
 - A pause right after the player started and went on with the last song is
   remembered when you quit at once. The song played again at the next start.
+- With **Repeat all**, a song added in the last seconds of the last song plays
+  next. The first song played again while the player showed the added one and
+  counted its listen.
 - Radio goes on in a library with few artists or albums. It stopped after a
   handful of songs although others had not been played. When no song is left
   under its rules, it first takes more than two songs from an album and then
