@@ -284,6 +284,7 @@ public:
         NT_CASE(nextAtEndDoesNotRestartCurrent)
         NT_CASE(playControlsRestartCurrentAfterBackendError)
         NT_CASE(toggleWhileWaitingForOutputPauses)
+        NT_CASE(playPauseWhileSongIsFetched)
         NT_CASE(gaplessAdvanceMovesIndexWithoutReveal)
         NT_CASE(finishedAtEndOfQueueStops)
         NT_CASE(trackFinishedEmittedOnBackendFinish)
@@ -420,6 +421,7 @@ public:
     void nextAtEndDoesNotRestartCurrent();
     void playControlsRestartCurrentAfterBackendError();
     void toggleWhileWaitingForOutputPauses();
+    void playPauseWhileSongIsFetched();
     void gaplessAdvanceMovesIndexWithoutReveal();
     void finishedAtEndOfQueueStops();
     void trackFinishedEmittedOnBackendFinish();
@@ -795,6 +797,87 @@ void PlayerCoreTest::toggleWhileWaitingForOutputPauses()
     NT_COMPARE(m_backend->pauseCalls, 1);
     NT_COMPARE(m_backend->state(), PlaybackBackend::State::Paused);
     NT_COMPARE(m_backend->playedUrls.size(), 1);
+}
+
+void PlayerCoreTest::playPauseWhileSongIsFetched()
+{
+    class Resolver final : public MediaResolver {
+    public:
+        std::vector<Done> pending;
+        bool loading = false;
+        std::optional<ServiceRouteResult> trackRoute(
+            const Track &track, ServiceRoutingTable::TrackUse = ServiceRoutingTable::TrackUse::Playback) const override
+        {
+            return ServiceRouteResult{loading ? ServiceRouteResult::Status::ConnectionsLoading
+                                              : ServiceRouteResult::Status::Routed,
+                                      "ext.demo", {}, "svc", track.path, {}, {}};
+        }
+        std::string playbackWaitReason(const Track &, const ServiceRouteResult &) const override
+        {
+            return loading ? "Waiting for accounts to load" : std::string();
+        }
+        Async::RequestId resolve(const Track &, ResolvePurpose, Done done) override
+        {
+            pending.push_back(std::move(done));
+            return pending.size();
+        }
+        void cancel(Async::RequestId) override {}
+        void finish()
+        {
+            Async::Result<PlayableSource> result;
+            result.status = Async::Status::Ok;
+            PlayableSource source;
+            source.url = "https://example.invalid/stream";
+            source.extensionId = "ext.demo";
+            result.value = std::move(source);
+            auto done = std::move(pending.back());
+            pending.pop_back();
+            done(std::move(result));
+        }
+    } resolver;
+    m_core->setMediaResolver(&resolver);
+    const auto clearResolver = nt::makeScopeGuard([this] { m_core->setMediaResolver(nullptr); });
+    const Track local = makeTrack("/before");
+    const Track service = makeTrack(MediaRef{"ext.demo", "fetched"}.toUri());
+
+    // A queued song that is being fetched.
+    m_core->resetQueue({service});
+    m_core->playAt(0);
+    m_core->togglePlayPause();
+    resolver.finish();
+    NT_COMPARE(m_backend->state(), PlaybackBackend::State::Paused);
+    m_core->playAt(0);
+    m_core->togglePlayPause();
+    m_core->togglePlayPause();
+    resolver.finish();
+    NT_COMPARE(m_backend->state(), PlaybackBackend::State::Playing);
+
+    // A chosen song that waits for its accounts. The song before it stays out of the way.
+    m_core->resetQueue({local, service}, 0, 1);
+    m_core->playAt(0);
+    const auto played = m_backend->playedUrls.size();
+    resolver.loading = true;
+    m_core->playAt(1, true, false, /*explicitJump=*/true);
+    m_core->togglePlayPause();
+    m_core->play();
+    NT_COMPARE(m_backend->playedUrls.size(), played);
+    m_core->togglePlayPause();
+    resolver.loading = false;
+    m_core->serviceRoutingChanged();
+    resolver.finish();
+    NT_COMPARE(m_core->queueIndex(), 1);
+    NT_COMPARE(m_backend->state(), PlaybackBackend::State::Paused);
+
+    // A Radio pick that is not in the queue yet.
+    m_core->setRadioProvider([&](int, const std::unordered_set<std::string> &) { return std::vector<Track>{service}; });
+    m_core->setRadioActive(true);
+    m_core->resetQueue({local}, 0, 1);
+    m_core->playAt(0);
+    m_core->next();
+    m_core->togglePlayPause();
+    resolver.finish();
+    NT_COMPARE(m_core->queueIndex(), 1);
+    NT_COMPARE(m_backend->state(), PlaybackBackend::State::Paused);
 }
 
 void PlayerCoreTest::gaplessAdvanceMovesIndexWithoutReveal()
