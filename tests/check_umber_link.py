@@ -32,6 +32,11 @@ except ImportError as missing:
 WATCHER = "org.kde.StatusNotifierWatcher"
 
 
+def owner(connection, sender):
+    return connection.call_blocking(dbus.BUS_DAEMON_NAME, dbus.BUS_DAEMON_PATH, dbus.BUS_DAEMON_IFACE,
+                                    "GetConnectionUnixProcessID", "s", (sender,))
+
+
 class Watcher(dbus.service.Object):
     @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="ss", out_signature="v")
     def Get(self, interface, name):
@@ -41,9 +46,7 @@ class Watcher(dbus.service.Object):
     def RegisterStatusNotifierItem(self, item, sender=None):
         # An earlier window's request can still wait here when the next one starts.
         try:
-            self.owners.add(self.connection.call_blocking(
-                dbus.BUS_DAEMON_NAME, dbus.BUS_DAEMON_PATH, dbus.BUS_DAEMON_IFACE,
-                "GetConnectionUnixProcessID", "s", (sender,)))
+            self.owners.add(owner(self.connection, sender))
         except dbus.DBusException:
             pass  # That window is gone.
 
