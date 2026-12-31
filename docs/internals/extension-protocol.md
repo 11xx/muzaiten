@@ -1382,6 +1382,9 @@ header entries are refused. Every file digest is checked before extraction.
 Installed files are private to the profile owner. The declared helper receives
 execute permission.
 
+A download may take ten minutes in total and fails when the server sends
+nothing for 12 seconds. Update checks and local installs have one minute.
+
 The first-party public key slot is `FIRST_PARTY_KEY` (base64 binary
 certificate) and `FIRST_PARTY_FINGERPRINT` in
 `src/extensions/release_worker.py`, embedded in the runtime. Both must
