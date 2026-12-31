@@ -2182,6 +2182,23 @@ std::optional<Json> RuntimeIpcV2::dispatch(const std::string &command, const Jso
 // 1. Library
 // ============================================================================
 
+namespace {
+
+// Lets one read list songs whose tags are not read yet, by the names guessed
+// from their path. The connection is shared, so the choice ends with the read.
+class GuessedSongs final {
+public:
+    GuessedSongs(Database &library, bool visible) : m_library(library) { m_library.setGuessedPlaceholdersVisible(visible); }
+    ~GuessedSongs() { m_library.setGuessedPlaceholdersVisible(false); }
+    GuessedSongs(const GuessedSongs &) = delete;
+    GuessedSongs &operator=(const GuessedSongs &) = delete;
+
+private:
+    Database &m_library;
+};
+
+} // namespace
+
 Json RuntimeIpcV2::handleLibraryArtists(const Json &args)
 {
     auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
@@ -2194,6 +2211,8 @@ Json RuntimeIpcV2::handleLibraryArtists(const Json &args)
     const std::string filter = muzaiten::native::trimUnicode(nj::getString(args, "filter"));
     const std::string sortKey = muzaiten::native::toLowerAscii(muzaiten::native::trimUnicode(nj::getString(args, "sort")));
     const bool descending = parseSortDescending(args);
+    const bool showPlaceholders = nj::getBool(args, "show_placeholders",
+        m_core.m_state->setting("scan.guessedPlaceholders", "0") == "1");
     const int offset = parseClampedInt(args, "offset", 0, 0, kMaxCollectionLimit);
     const int limit = parseClampedInt(args, "limit", kDefaultListLimit, 0, kMaxCollectionLimit);
 
@@ -2254,8 +2273,7 @@ Json RuntimeIpcV2::handleLibraryArtists(const Json &args)
         LibraryReader::CatalogueQuery query;
         query.page = LibraryReader::CatalogueQuery::Page::Artists;
         query.groupMode = mode;
-        query.showPlaceholders = nj::getBool(args, "show_placeholders",
-            m_core.m_state->setting("scan.guessedPlaceholders", "0") == "1");
+        query.showPlaceholders = showPlaceholders;
         reader->localCatalogue(ctx, readRevision, std::move(query),
             [finish = std::move(finish), sharedReply](Async::Result<LibraryReader::CatalogueRows> res) mutable {
                 if (res.status == Async::Status::Superseded) {
@@ -2272,7 +2290,8 @@ Json RuntimeIpcV2::handleLibraryArtists(const Json &args)
     }
 
     reader->read(ctx, readRevision,
-        [mode](LibraryReader::Stores &stores) -> std::vector<Artist> {
+        [mode, showPlaceholders](LibraryReader::Stores &stores) -> std::vector<Artist> {
+            const GuessedSongs guessed(stores.library, showPlaceholders);
             if (mode == BrowseGroupMode::AlbumArtist || mode == BrowseGroupMode::AlbumArtistCombined) {
                 const auto v = stores.library.albumArtists();
                 return std::vector<Artist>(v.begin(), v.end());
@@ -2329,6 +2348,8 @@ Json RuntimeIpcV2::handleLibraryAlbums(const Json &args)
     const std::string sortKey = muzaiten::native::toLowerAscii(muzaiten::native::trimUnicode(nj::getString(args, "sort")));
     const bool descending = parseSortDescending(args);
     const bool reverseGroups = nj::getBool(args, "reverse_groups", false);
+    const bool showPlaceholders = nj::getBool(args, "show_placeholders",
+        m_core.m_state->setting("scan.guessedPlaceholders", "0") == "1");
     const int offset = parseClampedInt(args, "offset", 0, 0, kMaxCollectionLimit);
     const int limit = parseClampedInt(args, "limit", kDefaultListLimit, 0, kMaxCollectionLimit);
 
@@ -2387,8 +2408,7 @@ Json RuntimeIpcV2::handleLibraryAlbums(const Json &args)
         query.page = LibraryReader::CatalogueQuery::Page::Albums;
         query.artist = artist;
         query.groupMode = mode;
-        query.showPlaceholders = nj::getBool(args, "show_placeholders",
-            m_core.m_state->setting("scan.guessedPlaceholders", "0") == "1");
+        query.showPlaceholders = showPlaceholders;
         query.allArtists = artist.empty();
         query.applySlice = true;
         query.sliceOffset = offset;
@@ -2445,7 +2465,8 @@ Json RuntimeIpcV2::handleLibraryAlbums(const Json &args)
     }
 
     reader->read(ctx, readRevision,
-        [artist, mode](LibraryReader::Stores &stores) -> std::vector<AlbumRow> {
+        [artist, mode, showPlaceholders](LibraryReader::Stores &stores) -> std::vector<AlbumRow> {
+            const GuessedSongs guessed(stores.library, showPlaceholders);
             std::vector<AlbumRow> rows;
             if (artist.empty()) {
                 const std::vector<Database::AlbumWithPath> all = stores.library.allAlbumsWithRepresentativePath();
@@ -2545,6 +2566,8 @@ Json RuntimeIpcV2::handleLibraryTracks(const Json &args)
     const std::string filter = muzaiten::native::trimUnicode(nj::getString(args, "filter"));
     const std::string sortKey = muzaiten::native::toLowerAscii(muzaiten::native::trimUnicode(nj::getString(args, "sort")));
     const bool descending = parseSortDescending(args);
+    const bool showPlaceholders = nj::getBool(args, "show_placeholders",
+        m_core.m_state->setting("scan.guessedPlaceholders", "0") == "1");
     const int offset = parseClampedInt(args, "offset", 0, 0, kMaxCollectionLimit);
     const int limit = parseClampedInt(args, "limit", kDefaultListLimit, 0, kMaxCollectionLimit);
 
@@ -2619,8 +2642,7 @@ Json RuntimeIpcV2::handleLibraryTracks(const Json &args)
         query.artist = artist;
         query.albums = albums;
         query.groupMode = mode;
-        query.showPlaceholders = nj::getBool(args, "show_placeholders",
-            m_core.m_state->setting("scan.guessedPlaceholders", "0") == "1");
+        query.showPlaceholders = showPlaceholders;
         query.allArtists = artist.empty();
         query.applySlice = true;
         query.sliceOffset = offset;
@@ -2668,7 +2690,8 @@ Json RuntimeIpcV2::handleLibraryTracks(const Json &args)
     }
 
     reader->read(reqCtx, readRevision,
-        [artist, albums, mode](LibraryReader::Stores &stores) -> TrackPage {
+        [artist, albums, mode, showPlaceholders](LibraryReader::Stores &stores) -> TrackPage {
+            const GuessedSongs guessed(stores.library, showPlaceholders);
             TrackPage page;
             const std::vector<std::string> albumsStd = albums;
             if (artist.empty()) {
@@ -3751,6 +3774,8 @@ Json RuntimeIpcV2::handleLibraryScanConfig(const Json &args)
     const std::string guessedKey = "scan.guessedPlaceholders";
     const bool doResetExcluded = resetExcluded != nullptr && resetExcluded->get<bool>();
     const bool exclusionsUpdated = doResetExcluded || excludedDirs != nullptr;
+    const bool guessedChanged = placeholders != nullptr
+        && placeholders->get<bool>() != (m_core.m_state->setting(guessedKey, "0") == "1");
     if (profile != nullptr) m_core.m_state->setSetting(profileKey, nj::getStringOr(*profile));
     if (placeholders != nullptr) m_core.m_state->setSetting(guessedKey, placeholders->get<bool>() ? "1" : "0");
     if (doResetExcluded) {
@@ -3767,7 +3792,7 @@ Json RuntimeIpcV2::handleLibraryScanConfig(const Json &args)
         publishDomainEvent("library", {"scan_config"},
                            Json{{"scan_config", config}});
     }
-    if (exclusionsUpdated) {
+    if (exclusionsUpdated || guessedChanged) {
         flushLibraryChanged();
     }
     return config;
