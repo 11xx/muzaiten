@@ -3026,6 +3026,19 @@ static void record_and_emit_splitters(mzt_ui *ui, const gishur_frame *gf) {
     }
 }
 
+/* Width of the player bar's time labels. It changes only when the number of
+ * digits does, so the seek bar stays put while a song plays. */
+static float time_label_w(mzt_ui *ui, const mzt_ipc_state *ipc) {
+    const double longest = fmax(ipc->duration_sec, mzt_ipc_interpolated_elapsed_sec(ipc, mzt_now_ms()));
+    if (longest < 3599.5) return 36.0f;
+    char text[32];
+    mzt_format_duration(longest, text);
+    for (char *c = text; *c != '\0'; ++c) {
+        if (*c != ':') *c = '0';
+    }
+    return fmaxf(36.0f, ceilf(mzt_measure_text_w(ui, text, STYLE_CAPTION)) + 2.0f);
+}
+
 static void push_player_bar_nodes(mzt_ui *ui, const mzt_ipc_state *ipc, gishur_node_idx n_root) {
     float pb_h = mzt_ui_player_height(ui);
     float cov_sz = (ui->layout.player_cover_size >= 32.0f && ui->layout.player_cover_size <= 80.0f
@@ -3119,7 +3132,7 @@ static void push_player_bar_nodes(mzt_ui *ui, const mzt_ipc_state *ipc, gishur_n
     gishur_node_idx n_tl = mzt_push_node(ui->gctx, &tl);
 
     gishur_decl tel = gishur_decl_default(gishur_id_make(ID_TIME_ELAPSED), n_tl);
-    tel.width = gishur_size_fixed(36.0f);
+    tel.width = gishur_size_fixed(time_label_w(ui, ipc));
     tel.height = gishur_size_fixed(15.0f);
     mzt_push_node(ui->gctx, &tel);
 
@@ -3129,7 +3142,7 @@ static void push_player_bar_nodes(mzt_ui *ui, const mzt_ipc_state *ipc, gishur_n
     mzt_push_node(ui->gctx, &sk);
 
     gishur_decl ttot = gishur_decl_default(gishur_id_make(ID_TIME_TOTAL), n_tl);
-    ttot.width = gishur_size_fixed(36.0f);
+    ttot.width = gishur_size_fixed(time_label_w(ui, ipc));
     ttot.height = gishur_size_fixed(15.0f);
     mzt_push_node(ui->gctx, &ttot);
 
@@ -7771,8 +7784,13 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             if (cfg->ti_field_visible[i] && info_lines[i][0]) info_mask |= 1U << i;
     }
 
+    /* The kept layout must have room for the current times. */
+    gishur_box times = {0};
+    const bool times_fit = !ui->has_gframe || !mzt_find_box(&ui->last_gframe, ID_TIME_TOTAL, &times) ||
+                           fabsf(times.width - time_label_w(ui, ipc)) < 1.5f;
+
     const mzt_gishur_scroll_cache *gsc = &ui->gishur_scroll_cache;
-    bool gishur_scroll_hit = can_scroll_reposition &&
+    bool gishur_scroll_hit = can_scroll_reposition && times_fit &&
                              ui->has_gframe &&
                              gsc->valid &&
                              gsc->skin_rev == ui->skin_rev &&
