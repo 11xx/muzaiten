@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "preset": "queue-focus",
+  "theme": "light",
+  "skin": "classic",
+  "default_view": "queue",
+  "show_menu_bar": true,
+  "show_nav_bar": true,
+  "show_artist_sidebar": false,
+  "show_album_grid": false,
+  "show_right_sidebar": true,
+  "show_right_queue": false,
+  "show_right_track_info": true,
+  "show_right_album_art": true,
+  "show_status_bar": false,
+  "player_bar_bottom": false,
+  "artist_sidebar_width": 197.0,
+  "right_sidebar_width": 298.0,
+  "album_grid_ratio": 0.5567,
+  "tab_order": ["queue","library","playlists","search","files","history","extensions"],
+  "tab_visible": {"queue":true,"library":true,"playlists":true,"search":true,"files":true,"history":true,"extensions":true},
+  "columns": {
+    "index": true,
+    "title": true,
+    "artist": true,
+    "album": true,
+    "rating": true,
+    "duration": true
+  }
+}

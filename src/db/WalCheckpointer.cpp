@@ -446,8 +446,9 @@ private:
                 struct inotify_event ev{};
                 std::memcpy(&ev, buffer + offset, sizeof(ev));
                 if ((ev.mask & IN_IGNORED) != 0) {
-                    std::erase_if(m_fileWatches, [&](const auto &entry) { return entry.second == ev.wd; });
-                    std::erase_if(m_dirWatches, [&](const auto &entry) { return entry.second == ev.wd; });
+                    const auto ignored = [watch = ev.wd](const auto &entry) { return entry.second == watch; };
+                    std::erase_if(m_fileWatches, ignored);
+                    std::erase_if(m_dirWatches, ignored);
                 }
                 offset += sizeof(struct inotify_event) + ev.len;
             }

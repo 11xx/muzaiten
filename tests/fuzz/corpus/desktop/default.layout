@@ -1,0 +1,81 @@
+# Muzaiten workspace layout
+layout version=1 preset=queue-focus theme=light skin=classic default-view=queue status-bar=no art-resolution=512
+  chrome
+    menu-bar visible=yes compact=no
+    player-bar dock=top height=62
+      cover size=50
+      controls prev play next
+      track-info
+      rating stars=5 half=yes
+      preference split=yes
+      volume popover
+  tabs position=top width=186 visible=yes
+    tab queue icon=queue visible=yes row-height=20
+    tab library icon=library visible=yes mode=panels panel-order=0,1,2,3
+      split horizontal sizes=197,1296,298 mins=180,500,220
+        panel artists row-height=18 show-counts=yes group-by=album_artist visible=no
+        split vertical sizes=540,430 mins=140,140
+          panel albums art-size=176 sort=year desc=yes reverse-groups=no align=center visible=no
+          panel tracks row-height=20 art-mode=separate art-fit=fit visible=yes
+            columns
+              drop-order date,year,track,rating,duration,album,artist,cover,title
+              col track width=48 min=36 priority=hide-early visible=yes
+              col cover width=36 min=28 priority=normal visible=yes
+              col title width=360 min=120 priority=keep absorber=yes art=none visible=yes
+              col album width=180 min=84 priority=normal visible=yes
+              col artist width=160 min=84 priority=normal visible=yes
+              col duration width=70 min=52 priority=hide-early visible=yes
+              col year width=58 min=44 priority=hide-early visible=yes
+              col date width=96 min=68 priority=hide-early visible=no
+              col rating width=96 min=92 priority=hide-early visible=yes
+        panel right-sidebar show-track-info=yes show-queue=no show-art=yes visible=yes queue-row-height=18 split=519,152,286 ti-align=left ti-vert=top ti-line-spacing=2 ti-line-mode=fixed ti-overflow=scroll ti-sep=hex:20c2b720 ti-item-spacing=1 ti-order=0,1,2,3,4,5 ti-visible=1,1,1,1,1,1 ti-opacity=90,55,55,42,42,36 ti-size=1,0,0,0,0,-1 ti-meta-visible=1,1,1,0,0,0,0,0 ti-meta-when=0,0,0,0,0,0,0,0 ti-meta-order=format,duration,size,bitrate,sampleRate,bitDepth,channels,codec
+    tab playlists icon=playlists visible=yes split=269,331 list-row-height=18 row-height=20
+    tab search icon=search visible=yes row-pad=16
+    tab files icon=files visible=yes mode=library layout=places row-height=18 sort=name desc=no reverse-groups=no
+    tab history icon=history visible=yes row-height=18
+    tab extensions icon=radio visible=yes grid-cover=152 list-row-height=48
+  columns queue
+    drop-order year,position,rating,duration,album,artist,cover,title
+    col cover width=36 min=28 priority=normal visible=yes
+    col artist width=210 min=84 priority=normal visible=yes
+    col title width=360 min=120 priority=keep absorber=yes visible=yes
+    col album width=220 min=84 priority=normal visible=yes
+    col duration width=64 min=52 priority=hide-early visible=yes
+    col year width=54 min=44 priority=hide-early visible=yes
+    col position width=40 min=28 priority=hide-early visible=yes
+    col rating width=104 min=92 priority=hide-early visible=yes
+  columns playlists
+    drop-order position,rating,duration,album,artist,cover,title
+    col position width=40 min=28 priority=hide-early visible=yes
+    col cover width=36 min=28 priority=normal visible=yes
+    col title width=340 min=120 priority=keep absorber=yes visible=yes
+    col album width=200 min=84 priority=normal visible=yes
+    col artist width=180 min=84 priority=normal visible=yes
+    col duration width=64 min=52 priority=hide-early visible=yes
+    col rating width=104 min=92 priority=hide-early visible=yes
+  columns files
+    drop-order size,rating,duration,album,artist,title
+    col title width=360 min=120 priority=keep absorber=yes visible=yes
+    col artist width=190 min=84 priority=normal visible=yes
+    col album width=190 min=84 priority=normal visible=yes
+    col duration width=64 min=52 priority=hide-early visible=yes
+    col rating width=104 min=92 priority=hide-early visible=yes
+    col size width=74 min=60 priority=hide-early visible=yes
+  columns history
+    drop-order scrobbled,duration,album,artist,listened,title
+    col listened width=128 min=100 priority=normal visible=yes
+    col title width=320 min=120 priority=keep absorber=yes visible=yes
+    col artist width=220 min=84 priority=normal visible=yes
+    col album width=220 min=84 priority=normal visible=yes
+    col duration width=62 min=52 priority=hide-early visible=yes
+    col scrobbled width=104 min=76 priority=hide-early visible=yes
+  columns extensions
+    drop-order date,album,rating,position,duration,cover,artist,title
+    col position width=40 min=28 priority=hide-early visible=yes
+    col cover width=44 min=20 priority=normal visible=yes
+    col title width=320 min=140 priority=keep absorber=yes visible=yes
+    col artist width=200 min=90 priority=normal visible=yes
+    col album width=180 min=80 priority=hide-early visible=yes
+    col date width=96 min=60 priority=hide-early visible=yes
+    col rating width=96 min=56 priority=hide-early visible=yes
+    col duration width=64 min=44 priority=normal visible=yes
