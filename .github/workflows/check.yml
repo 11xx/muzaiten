@@ -76,4 +76,4 @@ jobs:
         run: tools/cloud/run make test
 
       - name: Full suite
-        run: tools/cloud/run make test-all TEST_JOBS=3
+        run: tools/cloud/run make test-all TEST_JOBS=4

@@ -26,7 +26,6 @@ class MakeGoalsTest(unittest.TestCase):
             root = Path(scratch)
             shutil.copy(ROOT / "Makefile", root / "Makefile")
             (root / "tools").mkdir()
-            (root / "out").mkdir()
             for path, body in ((root / "cmake", CMAKE), (root / "tools/test-session", SESSION)):
                 path.write_text(body)
                 path.chmod(0o755)
@@ -36,10 +35,10 @@ class MakeGoalsTest(unittest.TestCase):
         return [line.strip() for line in output.splitlines() if line.startswith(("build testing", "check testing"))]
 
     def test_checks_after_a_build_use_a_test_build(self):
-        for goal, sessions in (("test-all", 2), ("test-release", 1)):
+        for goal in ("test-all", "test-release"):
             with self.subTest(goal):
                 self.assertEqual(self.run_goals("build", goal),
-                                 ["build testing=OFF", "build testing=ON"] + ["check testing=ON"] * sessions)
+                                 ["build testing=OFF", "build testing=ON", "check testing=ON"])
         self.assertEqual(self.run_goals("build", "test"),
                          ["build testing=OFF", "build testing=ON landing-inputs", "check testing=ON"])
 
