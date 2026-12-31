@@ -1327,7 +1327,7 @@ add_test(NAME test_umber_control COMMAND ${umber_display} "${Python3_EXECUTABLE}
     "${CMAKE_CURRENT_SOURCE_DIR}/check_umber_control.py" "$<TARGET_FILE:muzaiten>")
 add_test(NAME test_umber_link COMMAND ${umber_display} "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/check_umber_link.py" "$<TARGET_FILE:muzaiten>")
-set_tests_properties(test_umber_link PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 240)
+set_tests_properties(test_umber_link PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 240)
 add_test(NAME test_umber_slow_tray COMMAND ${umber_display} "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/check_umber_slow_tray.py" "$<TARGET_FILE:muzaiten>")
 set_tests_properties(test_umber_slow_tray PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 240)
@@ -2144,8 +2144,11 @@ set_tests_properties(test_version test_cli_version test_han_notices test_arch_pr
 
 # Tests that claim the singleton MPRIS bus name in a shared test-session or
 # assert real-time GStreamer/PipeWire playback timing windows must not contend
-# with sibling CTest jobs.
-set_tests_properties(
+# with sibling CTest jobs. They mostly wait, so the "serial" label lets a second
+# private session run them one by one beside everything else.
+set(_muzaiten_serial_tests
+    test_extension_service_gapless_core
+    test_extension_service_gapless_leases
     test_mpris_service
     test_gstreamer_playback
     test_shared_output_routing
@@ -2154,8 +2157,10 @@ set_tests_properties(
     test_extension_switch_boot-mid
     test_extension_switch_boot-paused-zero
     test_queue_autoplay
-    PROPERTIES RUN_SERIAL TRUE
+    test_umber_link
 )
+set_tests_properties(${_muzaiten_serial_tests} PROPERTIES RUN_SERIAL TRUE)
+set_property(TEST ${_muzaiten_serial_tests} APPEND PROPERTY LABELS serial)
 
 # Sanitizer exclusions (label: no-sanitizer). Only tests incompatible with
 # ASan/UBSan runtime mechanics belong here; preserve any existing labels via

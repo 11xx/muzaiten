@@ -35,6 +35,7 @@ BUILD_DIR                  ?= build
 RELEASE_BUILD_DIR          ?= build-release
 ASAN_BUILD_DIR             ?= build-asan
 ASAN_JOBS                  ?= 2
+TEST_JOBS                  ?= $(default_landing_parallel)
 CTEST_REGEX                ?=
 ASAN_OPTIONS               ?= detect_leaks=0:halt_on_error=1:detect_stack_use_after_return=1
 UBSAN_OPTIONS              ?= print_stacktrace=1:halt_on_error=1
@@ -106,6 +107,7 @@ help:
 		'  MUZAITEN_FAST_DEV=ON|OFF     (RelWithDebInfo -O1 -g1 dev preset; default ON for RelWithDebInfo)' \
 		'  RELEASE_BUILD_DIR=build-release  (separate build directory for make build-release)' \
 		'  ASAN_BUILD_DIR=build-asan    (separate build directory for make test-asan)' \
+		'  TEST_JOBS=3                  (CTest parallelism for make test-all, beside one serial session)' \
 		'  ASAN_JOBS=2                  (CTest parallelism for make test-asan)' \
 		'  CTEST_REGEX=...              (optional test filter regex for make test-asan)' \
 		'  MUZAITEN_LASTFM_API_KEY=...     (set in .env or environment; passed via env, not CMake cache)' \
@@ -183,9 +185,18 @@ test-release:
 	@$(MAKE) --no-print-directory build BUILD_TESTING=ON
 	tools/test-session "$(BUILD_DIR)" $(CTEST) --test-dir "$(BUILD_DIR)" -L '^publication$$' -j1 --no-tests=error --output-on-failure
 
+# Checks labelled "serial" mostly wait for real time to pass. They run one by
+# one in a private session of their own while the others share the processors.
 test-all:
 	@$(MAKE) --no-print-directory build BUILD_TESTING=ON
-	tools/test-session "$(BUILD_DIR)" $(CTEST) --test-dir "$(BUILD_DIR)" -j1 --no-tests=error --output-on-failure
+	@tools/test-session "$(BUILD_DIR)" $(CTEST) --test-dir "$(BUILD_DIR)" \
+		-L '^serial$$' -j1 --no-tests=error --output-on-failure \
+		> "$(BUILD_DIR)/serial-tests.log" 2>&1 & serial=$$!; status=0; \
+	tools/test-session "$(BUILD_DIR)" $(CTEST) --test-dir "$(BUILD_DIR)" \
+		-LE '^serial$$' -j"$(TEST_JOBS)" --no-tests=error --output-on-failure || status=$$?; \
+	wait $$serial || status=$$?; \
+	cat "$(BUILD_DIR)/serial-tests.log"; \
+	exit $$status
 
 test-asan:
 	@$(MAKE) --no-print-directory build \
