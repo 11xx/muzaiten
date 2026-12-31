@@ -6154,7 +6154,9 @@ ActiveRating decodeSingleRatingHead(musicdata::ByteView bodyBytes)
         if (const auto *number = musicdata::get<std::uint64_t>(value))
             score = static_cast<unsigned>(*number);
     }
-    return ActiveRating{state, score, std::string(musicdata::textMember(body, "id")), RatingReason::Causal};
+    const auto at = musicdata::ViewTime::read(musicdata::member(body, "at"));
+    return ActiveRating{state, score, std::string(musicdata::textMember(body, "id")), RatingReason::Causal,
+        at.nonnegative ? at.order : 0};
 }
 
 ActivePreference decodeSinglePreferenceHead(musicdata::ByteView bodyBytes)
@@ -6408,7 +6410,7 @@ CoreResult<std::vector<ActivePreference>> CoreStore::activePreferences(std::stri
 }
 
 CoreResult<std::map<std::string, ActiveRating, std::less<>>> CoreStore::allActiveRatings(std::string_view listener,
-    const ActiveRatingPolicy &selection, const CoreViewOptions &options) const
+    const ActiveRatingPolicy &selection, const CoreViewOptions &options, std::string_view subjectKind) const
 {
     return storeResult([&] {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
@@ -6436,6 +6438,10 @@ CoreResult<std::map<std::string, ActiveRating, std::less<>>> CoreStore::allActiv
             return *fallbackView;
         };
 
+        const auto wanted = [&](std::string_view subject) {
+            const auto kind = musicdata::prefix(subject);
+            return coreCatalogueOwnerKind(kind) && (subjectKind.empty() || kind == subjectKind);
+        };
         if (options.trust.scope != AssertionTrust::Scope::Installation) {
             Query subjects(db->sql, R"(SELECT DISTINCT s.public_id
                 FROM annotation_key k JOIN identity s ON s.rid=k.subject_rid
@@ -6444,7 +6450,7 @@ CoreResult<std::map<std::string, ActiveRating, std::less<>>> CoreStore::allActiv
             while (subjects.next()) {
                 cancel.check();
                 const std::string id(subjects.text(0));
-                if (!coreCatalogueOwnerKind(musicdata::prefix(id)) || seen.contains(id)) continue;
+                if (!wanted(id) || seen.contains(id)) continue;
                 auto &view = ensureView();
                 const auto group = readCanonical(db->sql, AliasRelation::SameAs, id, GraphTrust(options.trust), view.budget);
                 for (const auto &member : group.members) seen.insert(member);
@@ -6487,7 +6493,7 @@ CoreResult<std::map<std::string, ActiveRating, std::less<>>> CoreStore::allActiv
             while (scan.next()) {
                 cancel.check();
                 const auto subjectId = scan.text(2);
-                if (!coreCatalogueOwnerKind(musicdata::prefix(subjectId))) continue;
+                if (!wanted(subjectId)) continue;
                 const RowId keyId = scan.integer(0);
                 const RowId subjectRid = scan.integer(1);
                 const bool hasAlias = !scan.null(3);

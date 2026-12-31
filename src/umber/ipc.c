@@ -16275,7 +16275,7 @@ bool mzt_ipc_prefer_track(mzt_ipc *c, const char *path, const char *preference) 
     return mzt_ipc_prefer_track_ex(c, path, NULL, preference);
 }
 
-bool mzt_ipc_rate_album(mzt_ipc *c, const char *album_artist, const char *album_title,
+bool mzt_ipc_rate_album(mzt_ipc *c, const char *album_artist, const char *album_title, const char *album_key,
                         int rating0to100, bool clear) {
     if (c == NULL || album_artist == NULL || album_title == NULL) return false;
     if (refuse_offline(c)) return false;
@@ -16283,15 +16283,17 @@ bool mzt_ipc_rate_album(mzt_ipc *c, const char *album_artist, const char *album_
     if (rating0to100 > 100) rating0to100 = 100;
     if (c->st.conn == MZT_CONN_DEMO) return true;
 
-    char qaa[512], qat[512];
+    char qaa[512], qat[512], qkey[512];
     if (mzt_json_quote(album_artist, qaa, sizeof(qaa)) == 0U) return false;
     if (mzt_json_quote(album_title, qat, sizeof(qat)) == 0U) return false;
-    char args[1200];
+    if (mzt_json_quote(album_key != NULL ? album_key : "", qkey, sizeof(qkey)) == 0U) return false;
+    char args[1700];
     if (clear) {
-        snprintf(args, sizeof(args), "{\"album_artist\":%s,\"album_title\":%s,\"clear\":true}", qaa, qat);
+        snprintf(args, sizeof(args), "{\"album_artist\":%s,\"album_title\":%s,\"release\":%s,\"clear\":true}",
+                 qaa, qat, qkey);
     } else {
-        snprintf(args, sizeof(args), "{\"album_artist\":%s,\"album_title\":%s,\"rating\":%d}",
-                 qaa, qat, rating0to100);
+        snprintf(args, sizeof(args), "{\"album_artist\":%s,\"album_title\":%s,\"release\":%s,\"rating\":%d}",
+                 qaa, qat, qkey, rating0to100);
     }
     return send_simple_action(c, "rate-album", args, REQ_ACTION);
 }

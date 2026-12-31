@@ -61,6 +61,15 @@ struct EditAnnotation {
     std::optional<std::vector<std::string>> expectedHeads = {};
 };
 
+// Rates one album. Every song that was scanned states a release of its own, so
+// an album is the set of releases of its songs. All of them get the same act.
+struct RateReleases {
+    std::string listener;
+    std::vector<std::string> releases;
+    std::int64_t at;
+    RatingEdit rating;
+};
+
 enum class RadioAnnotation { NeverRadio, NoLearn, ContentPin };
 std::string_view radioAnnotationKind(RadioAnnotation key);
 
@@ -442,7 +451,7 @@ struct CoreCommand {
     std::string id;
     std::variant<AdmitCatalogue, SetOriginTrust, EditAnnotation, AdmitObservation, AdmitObservationAnnotation,
         BeginFileScan, UpdateFilePlacements, CompleteFileCapture, DeferFileCapture, ClearPendingFileCaptures, FinishFileScan, ApplyFileBindings, StageFileBindingRestore,
-        EditLocalRating, ChangeRatingIntent, ResolveRatingDifference, SplitRatingBinding, PlaylistCommand, QueueCommand, EditRadioAnnotations,
+        EditLocalRating, ChangeRatingIntent, ResolveRatingDifference, SplitRatingBinding, PlaylistCommand, QueueCommand, EditRadioAnnotations, RateReleases,
         ProposeListingLink, ReconcileLegacyIdentities, AdmitAdHocLocalFile, AdmitFileChromaprint, AdmitAudioMatch, ResolveAudioMatch,
         AdmitAuthorityResolution, AdmitAcoustIdCandidates, AdmitArtworkObservation, AdmitArtworkObservations, AdmitListingChromaprint,
         ConvertExtensionObservations> body;

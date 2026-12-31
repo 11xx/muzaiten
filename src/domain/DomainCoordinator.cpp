@@ -342,6 +342,13 @@ std::size_t boundedBytes(const CoreCommand &command)
         for (const auto &[subject, value] : radio->values) boundedCoordinate(subject);
         return 0;
     }
+    if (const auto *album = std::get_if<RateReleases>(&command.body)) {
+        boundedCoordinate(album->listener);
+        if (album->releases.empty() || album->releases.size() > CatalogueBatch::maxRecords)
+            detail::fail(CoreErrorCode::ResourceRefused, "Invalid release count for an album rating");
+        for (const auto &release : album->releases) boundedCoordinate(release);
+        return 0;
+    }
     if (const auto *edit = std::get_if<EditAnnotation>(&command.body)) {
         boundedCoordinate(edit->listener);
         boundedCoordinate(edit->subject);
@@ -1160,6 +1167,7 @@ CoreResult<DomainRequest> DomainCoordinator::submit(muzaiten::native::AliveToken
         || std::holds_alternative<AdmitArtworkObservations>(command.body)
         || std::holds_alternative<AdmitListingChromaprint>(command.body);
     const bool affectsRatings = std::holds_alternative<EditLocalRating>(command.body)
+        || std::holds_alternative<RateReleases>(command.body)
         || (observationEdit && std::holds_alternative<RatingEdit>(observationEdit->value))
         || (std::holds_alternative<EditAnnotation>(command.body)
             && std::holds_alternative<RatingEdit>(std::get<EditAnnotation>(command.body).value));
