@@ -11,6 +11,8 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -140,6 +142,12 @@ public:
             if (step != target) return;
             if (action == "kill") ::raise(SIGKILL);
             if (action == "fail") throw std::runtime_error("injected failure");
+            if (action == "wait") {
+                const std::filesystem::path gate = envValue("MUZAITEN_RETURN_GATE");
+                std::ofstream(gate.string() + ".reached").flush();
+                while (!std::filesystem::exists(gate)) ::usleep(20'000);
+                return;
+            }
             // Every further write of more than a page fails, as on a full disk.
             std::signal(SIGXFSZ, SIG_IGN);
             const rlimit limit{4096, 4096};

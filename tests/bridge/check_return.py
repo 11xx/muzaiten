@@ -794,7 +794,8 @@ class LegacyReturnExchange(unittest.TestCase):
         case.check_originals(self)
         data, state = case.archive()
         self.assertEqual(older_ratings(case)[case.songs[0]], 80)
-        self.assertEqual({path.name for path in data.iterdir()}, {"originals", "generations", "legacy-return.json"})
+        self.assertEqual({path.name for path in data.iterdir()},
+                         {"originals", "generations", "legacy-return.json", "report.json"})
         self.assertEqual({path.name for path in state.iterdir()}, {"originals"})
         self.assertFalse((case.data / "generations").exists())
         for store in STORES:
@@ -888,6 +889,108 @@ class LegacyReturnExchange(unittest.TestCase):
                     self.assertEqual(case.go_back()["carried"]["playlists"], 1)
                 self.finished(case)
                 self.assertEqual(self.opens(case), "older")
+
+    def test_upgrade_after_an_unfinished_switch(self):
+        with installation() as case:
+            self.edited(case)
+            case.caller("stopAt", expected=-signal.SIGKILL, step="switched", action="kill")
+            first, = case.data.glob("go-back-*")
+            with case.client(case.older) as request:
+                ok(request("rate", path=case.songs[1], rating=60))
+            shutil.rmtree(case.fixture.workspace)
+            case.fixture.workspace.mkdir(mode=0o700)
+            case.upgrade("again")
+            self.assertEqual(self.choice(case), ("0", "0"))
+            note = json.loads((case.data / "legacy-return.json").read_text())
+            self.assertTrue(note["complete"])
+            # An upgrade that knew nothing of the record leaves it as it was.
+            (case.data / "legacy-return.json").write_text(json.dumps({**note, "complete": False}))
+            with case.client() as request:
+                scan(request, case.music)
+                ok(request("rate", path=case.songs[2], rating=40))
+            before = tree(case.root)
+            self.assertEqual(case.go_back("--preview")["carried"]["ratings"], 1)
+            self.assertEqual(tree(case.root), before)
+            case.go_back()
+            self.finished(case)
+            found = older_ratings(case)
+            self.assertEqual([found[path] for path in case.songs[:3]], [80, 60, 40])
+            self.assertTrue((first / "generations").is_dir())
+            self.assertFalse((first / "updated").exists())
+            self.assertEqual(self.opens(case), "older")
+
+    def test_second_run_waits_for_the_first(self):
+        with installation() as case:
+            self.edited(case)
+            case.caller("stopAt", expected=-signal.SIGKILL, step="recorded", action="kill")
+            gate = case.root / "gate"
+            env = dict(case.unset, MUZAITEN_RETURN_STEP="resuming", MUZAITEN_RETURN_ACTION="wait", MUZAITEN_RETURN_GATE=str(gate))
+            second = subprocess.Popen([str(CALLER), "stopAt"], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            try:
+                delivery.wait_for(lambda: gate.with_suffix(".reached").exists())
+                case.go_back()
+                self.finished(case)
+                before = tree(case.root)
+                gate.touch()
+                output, _ = second.communicate(timeout=60)
+                self.assertEqual(second.returncode, 0, output)
+            finally:
+                if second.poll() is None:
+                    second.kill()
+                    second.wait()
+            gate.unlink()
+            after = tree(case.root)
+            self.assertEqual({name for name in before.keys() | after.keys() if before.get(name) != after.get(name)
+                              and not name.startswith("gate")}, set())
+            self.finished(case)
+
+    def test_another_state_directory(self):
+        with installation() as case:
+            self.edited(case)
+            case.caller("stopAt", expected=-signal.SIGKILL, step="state-set-aside", action="kill")
+            before = tree(case.root)
+            other = case.root.parent / "other-state"
+            (other / "muzaiten").mkdir(parents=True, mode=0o700)
+            (other / "muzaiten/state.sqlite").write_bytes(case.before["state"])
+            (other / "muzaiten/state.sqlite").chmod(0o600)
+            reply = case.fixture.run_cli(prep.CTL, "--json", "legacy-bridge", "go-back",
+                                         env=dict(case.unset, XDG_STATE_HOME=str(other)), expected=2)
+            self.assertRegex(json.loads(reply.stdout)["issues"][0]["error"],
+                             f"{re.escape(str(case.state))}|belongs to another legacy installation")
+            self.assertEqual(tree(case.root), before)
+            # A main file that is nowhere to be found keeps the record too.
+            original, = case.state.glob("go-back-*/originals/state.sqlite")
+            original.rename(case.root.parent / "kept.sqlite")
+            before = tree(case.root)
+            self.assertIn("state.sqlite", case.refusal())
+            self.assertEqual(tree(case.root), before)
+            (case.root.parent / "kept.sqlite").rename(original)
+            case.caller("stopAt", expected=-signal.SIGKILL, step="switched", action="kill")
+            before = tree(case.root)
+            reply = case.fixture.run_cli(prep.CTL, "--json", "legacy-bridge", "go-back",
+                                         env=dict(case.unset, XDG_STATE_HOME=str(other)), expected=2)
+            self.assertIn(str(case.state), json.loads(reply.stdout)["issues"][0]["error"])
+            self.assertEqual(tree(case.root), before)
+            case.go_back()
+            self.finished(case)
+
+    def test_long_titles(self):
+        with installation(songs=50) as case:
+            with prep.connect(case.live("library")) as db, db:
+                db.execute("UPDATE tracks SET title=title||?", ("ç☂" * 22500,))
+            self.edited(case)
+            with case.client() as request:
+                for path in case.songs:
+                    ok(request("prefer", path=path, preference="like"))
+            case.caller("stopAt", expected=-signal.SIGKILL, step="library-set-aside", action="kill")
+            self.assertLess((case.data / "legacy-return.json").stat().st_size, 2000)
+            self.assertNotIn("Título", (case.data / "legacy-return.json").read_text())
+            stays = case.go_back()["stays"]
+            self.assertEqual(stays["loves"]["count"], 50)
+            for name in stays["loves"]["names"]:
+                self.assertTrue(name.startswith("Fixture Artist - Título"), name[:80])
+                self.assertLess(len(name.encode()), 300)
+            self.finished(case)
 
     def test_full_disk_changes_nothing(self):
         with installation() as case:

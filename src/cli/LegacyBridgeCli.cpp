@@ -293,6 +293,7 @@ int runLegacyBridge(std::vector<std::string> arguments, bool json)
                 "A return to the older library was interrupted. Run legacy-bridge go-back again first.", true}},
                 "legacy-source"}, json);
         if (!inspecting) {
+            LegacyReturn::completeRecord(generation.profile());
             generation.checkAdoptionProfile();
             const auto &workspace = arguments[0];
             const auto &operation = arguments[1];

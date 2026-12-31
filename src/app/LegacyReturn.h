@@ -25,6 +25,10 @@ bool keepsOlderLibrary(const AppPaths::Profile &profile);
 // are not usable, and going back again repairs both.
 bool interrupted(const AppPaths::Profile &profile);
 
+// Marks a return complete that stopped after its switch, before the profile is
+// upgraded again.
+void completeRecord(const AppPaths::Profile &profile);
+
 int runGoBack(const std::vector<std::string> &arguments, bool json, const StoreGeneration &generation,
     const std::function<bool()> &stopped);
 

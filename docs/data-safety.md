@@ -121,6 +121,8 @@ directory, with a matching one in the state directory:
 - `originals`, the older databases exactly as they were at the upgrade
 - `generations`, the newer library in full
 
+`report.json` in the same folder repeats what went back and what stayed.
+
 `legacy-return.json` in the data directory names both. Delete the folders once
 you no longer need them. They take as much space as the libraries they hold.
 

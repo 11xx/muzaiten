@@ -579,20 +579,27 @@ the older form in `user_track_ratings`, with a pending tag write unless the file
 already holds it, and one rating event with source `go-back`.
 
 The exchange keeps its journal in `legacy-return.json` in the data directory
-(schema `muzaiten-legacy-return/1`):
+(schema `muzaiten-legacy-return/1`). It names the directories of the return and
+holds no report, so its size does not depend on the library:
 
-1. The checked copies are saved and synced in `go-back-DATE/updated`.
+1. The checked copies are saved and synced in `go-back-DATE/updated`, and the
+   report in `go-back-DATE/report.json`.
 2. The journal is written with `complete: false`.
 3. Each original moves to `go-back-DATE/originals` with its SQLite companions,
    and its copy takes its place. `state.sqlite` uses a folder of the same name
    in the state directory.
 4. `generations` moves into `go-back-DATE`. This rename is the switch. The
-   selected pair stays in use until then.
+   selected pair stays in use until then. Only `go-back-DATE/generations` tells
+   whether it happened, because another upgrade creates a new `generations`.
 5. The journal is marked complete and copied into `go-back-DATE`.
 
 A failure before the switch puts every original back. After a kill, the next
 `go-back` does the same and starts over, or completes the journal when the
-switch had happened. Other `legacy-bridge` commands refuse in between.
+switch had happened. It takes the lock of the state directory before it reads the
+journal. Originals are never put back after the switch, with other directories
+than the ones in the journal, or while one of the four databases is nowhere to be
+found. Other `legacy-bridge` commands refuse before the switch and complete the
+journal after it.
 
 `LegacyReturn::keepsOlderLibrary` tells whether a profile went back and has no
 newer selection. Such a profile uses the older databases by choice, so only a
