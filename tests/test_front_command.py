@@ -146,7 +146,22 @@ class FrontCommandTest(unittest.TestCase):
         result = self.run_front("--state-root", str(profile), "status", "--json")
         self.assertEqual(result.returncode, 1)
         socket_id = hashlib.sha1(str(profile / "state").encode()).hexdigest()[:8]
-        self.assertIn(f"muzaiten-{socket_id}.sock", result.stderr)
+        self.assertIn(f"muzaiten-{socket_id}.sock", json.loads(result.stdout)["error"])
+
+    def test_json_errors_are_json(self):
+        profile = str(self.root / "json-errors")
+        for command, status in ((("rate", "abc"), 1), (("seek",), 1), (("search", "--limit", "0"), 1),
+                                (("radio-weights", "get", "extra"), 1), (("checkpoint", "survivor"), 1),
+                                (("status",), 1)):
+            with self.subTest(command=command):
+                plain = self.run_front("--state-root", profile, *command)
+                self.assertEqual((plain.returncode, plain.stdout), (status, ""))
+                self.assertTrue(plain.stderr.startswith("muzaiten: "), plain.stderr)
+                for arguments in (("--json", *command), (*command, "--json")):
+                    result = self.run_front("--state-root", profile, *arguments)
+                    self.assertEqual((result.returncode, result.stderr), (status, ""))
+                    self.assertEqual(json.loads(result.stdout),
+                                     {"ok": False, "error": plain.stderr[len("muzaiten: "):-1]})
 
 
 if __name__ == "__main__":

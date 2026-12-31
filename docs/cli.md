@@ -4,6 +4,10 @@ Run `muzaiten --help` for commands and `muzaiten --version` for the
 installed version. For a keyboard shortcut, bind `muzaiten play-pause`.
 It needs a running player, which can be playing without a window.
 
+A command that fails exits with a nonzero status and explains why on
+standard error. With `--json` the reason goes to standard output instead,
+as `{"ok":false,"error":"..."}`.
+
 <a id="select-the-desktop-frontend"></a>
 ## Start and stop the player
 

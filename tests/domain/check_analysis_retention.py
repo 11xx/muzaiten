@@ -149,7 +149,7 @@ with TemporaryDirectory(prefix="analysis-retention-") as scratch:
     # A bridge row names real, already analyzed media but has no placement on this installation.
     run(fixture, "--seed-historical-file", a, env=selected)
     no_placement = run(ctl, "--json", "semantic-search", "--query-vector-json", "[1,0]", "fixture", env=selected, code=1)
-    assert "No qualified audio embeddings" in no_placement.stderr, no_placement
+    assert "No qualified audio embeddings" in json.loads(no_placement.stdout)["error"], no_placement
     # New placements are filled after the foreground scan receipt. The native
     # scan caller drains those captures before it exits.
     run(fixture, "--scan-external", profile, generation, collection, "0", env=env)
@@ -316,7 +316,7 @@ with TemporaryDirectory(prefix="analysis-retention-") as scratch:
     assert all(not Path(str(store) + suffix).exists() for suffix in ("", "-wal", "-shm"))
     lost = read(b)
     assert (lost["group"], lost["energy"], lost["vector"], lost["neighbors"]) == (-1, -1.0, [], []), lost
-    assert "features.sqlite not found" in run(ctl, *query, env=selected, code=1).stderr
+    assert "features.sqlite not found" in json.loads(run(ctl, *query, env=selected, code=1).stdout)["error"]
     assert not store.exists()
     shutil.copyfile(copied, store)
     with closing(sqlite3.connect(store)) as unqualified, unqualified:
@@ -329,11 +329,11 @@ with TemporaryDirectory(prefix="analysis-retention-") as scratch:
     provider.chmod(0o700)
     refused = run(ctl, "--json", "semantic-search", "--no-cache", "fixture",
                   env=selected | {"MUZAITEN_FEATURES_CLAP": str(provider), "SYNTHETIC_QUERY_MARKER": str(marker)}, code=1)
-    assert not marker.exists() and "No qualified audio embeddings" in refused.stderr, refused
+    assert not marker.exists() and "No qualified audio embeddings" in json.loads(refused.stdout)["error"], refused
     with closing(sqlite3.connect(store)) as unqualified, unqualified:
         unqualified.execute("DELETE FROM analysis_file_sources")
         assert unqualified.execute("SELECT COUNT(*) FROM embeddings").fetchone() == (3,)
     assert read(b)["vector"] == []
-    assert "No qualified audio embeddings" in run(ctl, *query, env=selected, code=1).stderr
+    assert "No qualified audio embeddings" in json.loads(run(ctl, *query, env=selected, code=1).stdout)["error"]
     print(json.dumps({"first": positive, "retag": reread, "replacement": replaced,
                       "sameGroupNewRepresentative": switched, "ordinaryLoss": lost, "storeReadOnly": before}))
