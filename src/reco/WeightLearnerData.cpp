@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -46,15 +47,29 @@ std::vector<TrackScorer::Component> componentsFromJson(std::string_view json)
 
 namespace WeightLearnerData {
 
-bool isEarlySkip(std::string_view outcome, std::int64_t playedMs, std::int64_t durationMs)
+namespace {
+
+bool endedEarly(std::int64_t playedMs, std::int64_t durationMs)
 {
-    if (outcome != "skipped") {
-        return false;
-    }
     const std::int64_t threshold = durationMs > 0
         ? std::min(durationMs / 2, std::int64_t(4 * 60 * 1000))
         : std::int64_t(4 * 60 * 1000);
     return playedMs < threshold;
+}
+
+} // namespace
+
+std::optional<bool> rejectedPick(std::string_view outcome, std::int64_t playedMs, std::int64_t durationMs)
+{
+    if (outcome == "finished" || !endedEarly(playedMs, durationMs)) {
+        return false;
+    }
+    return outcome == "skipped" ? std::optional(true) : std::nullopt;
+}
+
+bool isEarlySkip(std::string_view outcome, std::int64_t playedMs, std::int64_t durationMs)
+{
+    return outcome == "skipped" && endedEarly(playedMs, durationMs);
 }
 
 namespace {
@@ -159,12 +174,13 @@ LoadResult loadSamples(const muzaiten::native::SqliteDb &history)
             return result;
         }
         if (!*row) break;
-        const bool earlySkip = isEarlySkip(SqlUtil::columnString(*plays, 2),
+        const auto rejected = rejectedPick(SqlUtil::columnString(*plays, 2),
                                            plays->columnInt64(3),
                                            plays->columnInt64(4));
+        if (!rejected) continue;
         if (appendSample(SqlUtil::columnString(*plays, 0),
                          SqlUtil::columnString(*plays, 1),
-                         earlySkip, 1.0, result)) {
+                         *rejected, 1.0, result)) {
             ++result.playSamples;
         }
     }
@@ -195,13 +211,13 @@ LoadResult loadSamples(const muzaiten::native::SqliteDb &history)
 LoadResult loadSamples(const muzaiten::domain::HistoryStore &history)
 {
     LoadResult result;
-    std::unordered_map<std::string, std::map<std::int64_t, bool>> plays;
+    std::unordered_map<std::string, std::map<std::int64_t, std::optional<bool>>> plays;
     std::unordered_map<std::string, std::unordered_set<std::int64_t>> removals;
     const auto played = RadioHistory::visitPlays(history, [&](const RadioHistory::Play &event) {
         if (event.source != "radio" || event.path.empty()) return;
         auto &byStart = plays[event.path];
         if (!byStart.contains(event.started)) {
-            byStart.emplace(event.started, isEarlySkip(event.outcome, event.playedMs, event.durationMs));
+            byStart.emplace(event.started, rejectedPick(event.outcome, event.playedMs, event.durationMs));
         }
     });
     const auto removed = RadioHistory::visitRuntime(history, "org.muzaiten.queue-removal/1", [&](const Json &row) {
@@ -252,7 +268,7 @@ LoadResult loadSamples(const muzaiten::domain::HistoryStore &history)
             const auto play = pit->second.lower_bound(lower);
             if (play != pit->second.end() && inWindow(play->first)) {
                 matchedPlay = true;
-                if (sample(pick, play->second, 1.0)) ++result.playSamples;
+                if (play->second && sample(pick, *play->second, 1.0)) ++result.playSamples;
             }
         }
         if (!matchedPlay) {
