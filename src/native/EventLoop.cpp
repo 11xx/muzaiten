@@ -570,8 +570,9 @@ bool EventLoop::runOnce(int timeoutMs)
             if (now >= deadline) {
                 waitMs = 0;
             } else {
-                const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
-                waitMs = static_cast<int>(std::max<int64_t>(1, rem));
+                // Rounding down would end the wait just before a timer is due and
+                // spend a second wakeup on the rest.
+                waitMs = static_cast<int>(std::chrono::ceil<std::chrono::milliseconds>(deadline - now).count());
             }
         }
         ready = ::epoll_wait(epollFd_, events, kMaxEpollEvents, waitMs);

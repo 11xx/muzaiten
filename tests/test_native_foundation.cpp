@@ -186,6 +186,15 @@ void testEventLoopFdWatchAndAliveGuard()
     CHECK(received == "hello-epoll");
     CHECK(removedInsideCallback);
 
+    // One wait lasts until the timer is due. Ending early costs a second wakeup.
+    for (int i = 0; i < 20; ++i) {
+        bool fired = false;
+        loop.scheduleAfter(std::chrono::milliseconds(3), [&]() { fired = true; });
+        loop.runOnce(0);
+        loop.runOnce(-1);
+        CHECK(fired);
+    }
+
     // AliveGuard / AliveToken + postGuarded.
     int liveCalls = 0;
     int deadCalls = 0;
