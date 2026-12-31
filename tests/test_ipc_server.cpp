@@ -185,6 +185,7 @@ public:
         NT_CASE(secondServerCannotStealLiveSocket)
         NT_CASE(recoversFreshDeadPidLockFile)
         NT_CASE(refusesLockFileOwnedByLiveProcess)
+        NT_CASE(refusesConnectionsBeyondClientLimit)
         NT_CASE(recoversAgedIncompleteLockFile)
         NT_CASE(rejectsOversizedCompleteRequest)
         NT_CASE(deferredReplyKeepsRequestOrder)
@@ -211,6 +212,7 @@ public:
     void secondServerCannotStealLiveSocket();
     void recoversFreshDeadPidLockFile();
     void refusesLockFileOwnedByLiveProcess();
+    void refusesConnectionsBeyondClientLimit();
     void recoversAgedIncompleteLockFile();
     void rejectsOversizedCompleteRequest();
     void deferredReplyKeepsRequestOrder();
@@ -435,6 +437,37 @@ void IpcServerTest::refusesLockFileOwnedByLiveProcess()
     IpcServer contender;
     NT_VERIFY(!contender.listen(path));
     NT_VERIFY(contender.lastError().contains(lockPath));
+}
+
+void IpcServerTest::refusesConnectionsBeyondClientLimit()
+{
+    IpcServer::ClientLimits limits = m_server->limits();
+    limits.maxClients = 2;
+    m_server->setLimits(limits);
+
+    nt::TestSocket first;
+    first.connectToServer(m_path);
+    NT_VERIFY(nt::waitFor([&] { return m_server->connectedClientCount() == 1; }, 2000));
+    {
+        nt::TestSocket second;
+        second.connectToServer(m_path);
+        NT_VERIFY(nt::waitFor([&] { return m_server->connectedClientCount() == 2; }, 2000));
+
+        nt::TestSocket refused;
+        refused.connectToServer(m_path);
+        NT_VERIFY(nt::waitFor([&] { return refused.canReadLine(); }, 2000));
+        const Json reply = parseObj(refused.readLine());
+        NT_VERIFY(!muzaiten::native::getBool(reply, "ok"));
+        NT_COMPARE(muzaiten::native::getString(reply, "code"), std::string("too-many-clients"));
+        NT_VERIFY(nt::waitFor([&] { return !refused.isConnected(); }, 2000));
+        NT_COMPARE(m_server->connectedClientCount(), 2);
+        second.abort();
+    }
+
+    // A connection that ends makes room for the next one.
+    NT_VERIFY(nt::waitFor([&] { return m_server->connectedClientCount() == 1; }, 2000));
+    const Json reply = roundTrip(R"({"command":"echo","args":{"n":1}})");
+    NT_VERIFY(muzaiten::native::getBool(reply, "ok"));
 }
 
 void IpcServerTest::recoversAgedIncompleteLockFile()
