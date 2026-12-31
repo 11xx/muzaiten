@@ -1868,6 +1868,7 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
     const double probe_deadline = exec_start_ms + 25000;
     bool attaching = interactive;
     mzt_link_state link = MZT_LINK_UP;
+    bool player_silent = false;
     double next_runtime_poll = 0;
     mzt_tray tray = {0};
     if (!attaching) tray = mzt_tray_create(win, opts.tray || !opts.no_tray, mzt_ipc_owns_runtime(ipc));
@@ -2206,9 +2207,12 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
          * itself because the player is gone. */
         if (!attaching && resolved && !opts.startup_probe) {
             mzt_link_state next = mzt_ipc_tend_link(ipc);
-            if (next != link) {
+            const bool silent = next == MZT_LINK_UP && mzt_ipc_player_silent(ipc);
+            if (next != link || silent != player_silent) {
                 link = next;
-                ui->link_notice = link_notice(link, may_start_runtime);
+                player_silent = silent;
+                ui->link_notice = silent ? "The player is not answering. Waiting for it."
+                                         : link_notice(link, may_start_runtime);
                 if (opts.verbose) fprintf(stderr, "muzaiten-umber: runtime link: %s\n",
                                           ui->link_notice ? ui->link_notice : "ready");
                 dirty = true;

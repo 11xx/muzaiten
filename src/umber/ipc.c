@@ -305,6 +305,8 @@ typedef struct files_store {
 struct mzt_ipc {
     files_store *files;
     double smoke_expiry_ms;
+    double last_rx_ms; /* When the player last sent anything. */
+    double probe_ms;   /* When the player was asked whether it is there, or 0. */
     mzt_entity_link expected_link;
     int64_t link_serial;
     uint64_t link_extensions_rev;
@@ -1437,6 +1439,24 @@ mzt_link_state mzt_ipc_tend_link(mzt_ipc *c) {
     }
     watch_runtime(c);
     return c->link;
+}
+
+bool mzt_ipc_player_silent(mzt_ipc *c) {
+    enum { SUSPECT_MS = 2000, PROBE_MS = 3000 };
+    if (c->fd < 0 || c->st.conn == MZT_CONN_DEMO || c->shutting_down || !mzt_ipc_handshake_ready(&c->st)) {
+        c->probe_ms = 0.0;
+        return false;
+    }
+    const double now = ipc_now_ms() + c->smoke_expiry_ms;
+    if (c->probe_ms > 0.0) return now - c->probe_ms >= PROBE_MS;
+    if (c->pending_count == 0U) return false;
+    double since = c->pending[0].sent_ms;
+    for (size_t i = 1U; i < c->pending_count; ++i) {
+        if (c->pending[i].sent_ms < since) since = c->pending[i].sent_ms;
+    }
+    if (c->last_rx_ms > since) since = c->last_rx_ms;
+    if (now - since >= SUSPECT_MS && mzt_ipc_fetch_status(c)) c->probe_ms = now;
+    return false;
 }
 
 void mzt_ipc_revive_runtime(mzt_ipc *c) {
@@ -12976,6 +12996,8 @@ bool mzt_ipc_poll(mzt_ipc *c, int timeout_ms) {
                 ssize_t n = read(c->fd, c->rx_buf + c->rx_len, room);
                 if (n > 0) {
                     c->rx_len += (size_t)n;
+                    c->last_rx_ms = ipc_now_ms();
+                    c->probe_ms = 0.0;
                 } else if (n == 0) {
                     snprintf(c->st.last_error, sizeof(c->st.last_error), "IPC server closed connection");
                     peer_closed = true;
