@@ -2634,6 +2634,28 @@ void GStreamerPlaybackBackend::seek(std::int64_t positionMs)
     }
 }
 
+void GStreamerPlaybackBackend::setAlbumLoudness(const std::string &resolvedUrl, bool keepsAlbumDifferences)
+{
+    std::scoped_lock locker(m_mutex);
+    // Successors can change many times while one song plays. Its own entry stays.
+    const std::size_t slot = m_albumLoudness[0].first == resolvedUrl ? 0
+        : m_albumLoudness[1].first == resolvedUrl ? 1
+        : m_albumLoudness[0].first == m_playingUri ? 1 : 0;
+    m_albumLoudness[slot] = {resolvedUrl, keepsAlbumDifferences};
+}
+
+void GStreamerPlaybackBackend::chooseReplayGain(GstElement *element, bool initialStream)
+{
+    bool album = false;
+    {
+        std::scoped_lock locker(m_mutex);
+        const std::string &uri = !initialStream && m_gaplessAdvancePending ? m_currentUri : m_playingUri;
+        for (const auto &[announced, keeps] : m_albumLoudness)
+            if (announced == uri) album = keeps;
+    }
+    g_object_set(G_OBJECT(element), "album-mode", album ? TRUE : FALSE, nullptr);
+}
+
 void GStreamerPlaybackBackend::queuePositionRestore(std::int64_t positionMs)
 {
     m_pendingSeekMs = std::max<std::int64_t>(0, positionMs);
@@ -3150,6 +3172,27 @@ void GStreamerPlaybackBackend::rebuildPipeline(bool resetPosition)
         // configureSink already reported the error and set State::Error; don't
         // advertise the pipeline as healthy or wire up gapless signalling.
         return;
+    }
+    if (m_profile.replayGainMode == "auto" && playbinReplayGainActive()) {
+        GstElement *filter = nullptr;
+        g_object_get(G_OBJECT(m_playbin), "audio-filter", &filter, nullptr);
+        // The gain has to change exactly where one song ends and the
+        // next begins, so it is chosen on the stream and not by a timer.
+        GstPad *input = gst_element_get_static_pad(filter, "sink");
+        gst_pad_add_probe(input, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
+            +[](GstPad *pad, GstPadProbeInfo *info, gpointer data) -> GstPadProbeReturn {
+                if (GST_EVENT_TYPE(gst_pad_probe_info_get_event(info)) != GST_EVENT_STREAM_START) return GST_PAD_PROBE_OK;
+                auto *self = GraphCallbacks::backend(data);
+                GstElement *element = gst_pad_get_parent_element(pad);
+                if (self != nullptr && element != nullptr) {
+                    const auto &graph = *static_cast<GraphCallbacks::Ref *>(data);
+                    self->chooseReplayGain(element, graph->expectInitialStreamStart.load(std::memory_order_acquire));
+                }
+                if (element != nullptr) gst_object_unref(element);
+                return GST_PAD_PROBE_OK;
+            }, new GraphCallbacks::Ref(m_callbacks), GraphCallbacks::drop);
+        gst_object_unref(input);
+        gst_object_unref(filter);
     }
     setVolume(m_volume);
     const auto connectGraph = [this](const char *signal, GCallback callback) {

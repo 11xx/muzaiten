@@ -10,6 +10,7 @@
 #include "native/Signal.h"
 #include "native/ThreadPool.h"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -52,6 +53,7 @@ public:
     void withdrawServiceHandoff() override;
     void prepareNext(const std::string &url) override;
     void setSourceIdentity(const std::string &stableMediaUri, const std::string &resolvedUrl) override;
+    void setAlbumLoudness(const std::string &resolvedUrl, bool keepsAlbumDifferences) override;
     void setServiceStreamInfo(const std::string &resolvedUrl, const ServiceStreamInfo &info) override;
     void prepareServiceOpening(const std::string &url, const ServiceStreamInfo &info, bool wholeTrack) override;
     bool preparedServiceOpeningUsable(const std::string &url, const std::string &openingKey = {}) const override;
@@ -209,6 +211,8 @@ private:
     // Issue a flushing seek and arm the in-flight bookkeeping (watchdog +
     // coalescing). Callers must have ruled out the soft-pause/handoff cases.
     bool issueSeek(std::int64_t positionMs);
+    // Picks the gain of the song whose stream reaches the ReplayGain element.
+    void chooseReplayGain(GstElement *element, bool initialStream);
     void queuePositionRestore(std::int64_t positionMs);
     void clearNativePositionRestore();
     // Terminal failure of a held-position restore (the transition deadline
@@ -364,6 +368,8 @@ private:
     // about-to-finish (which swaps m_currentUri to the queued next track) and
     // the audible switch committed in pollPosition; equal otherwise.
     std::string m_playingUri;
+    // The audible song and the one announced to follow it.
+    std::array<std::pair<std::string, bool>, 2> m_albumLoudness;
     std::string m_preparedUri;
     State m_state = State::Stopped;
     std::int64_t m_positionMs = 0;
