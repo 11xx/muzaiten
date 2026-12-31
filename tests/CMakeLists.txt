@@ -1410,6 +1410,8 @@ set_tests_properties(test_version test_cli_version test_han_notices test_arch_pr
 # assert real-time GStreamer/PipeWire playback timing windows must not contend
 # with sibling CTest jobs.
 set_tests_properties(
+    test_extension_service_gapless_core
+    test_extension_service_gapless_leases
     test_mpris_service
     test_gstreamer_playback
     test_shared_output_routing

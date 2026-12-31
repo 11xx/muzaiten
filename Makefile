@@ -21,6 +21,7 @@ BUILD_DIR                  ?= build
 RELEASE_BUILD_DIR          ?= build-release
 ASAN_BUILD_DIR             ?= build-asan
 ASAN_JOBS                  ?= 2
+TEST_JOBS                  ?= $(default_landing_parallel)
 CTEST_REGEX                ?=
 ASAN_OPTIONS               ?= detect_leaks=0:halt_on_error=1:detect_stack_use_after_return=1
 UBSAN_OPTIONS              ?= print_stacktrace=1:halt_on_error=1
@@ -93,6 +94,7 @@ help:
 		'  MUZAITEN_FAST_DEV=ON|OFF     (RelWithDebInfo -O1 -g1 dev preset; default ON for RelWithDebInfo)' \
 		'  RELEASE_BUILD_DIR=build-release  (separate build directory for make build-release)' \
 		'  ASAN_BUILD_DIR=build-asan    (separate build directory for make test-asan)' \
+		'  TEST_JOBS=4                  (CTest parallelism for make test-all)' \
 		'  ASAN_JOBS=2                  (CTest parallelism for make test-asan)' \
 		'  CTEST_REGEX=...              (optional test filter regex for make test-asan)' \
 		'  MUZAITEN_LASTFM_API_KEY=...     (set in .env or environment; passed via env, not CMake cache)' \
@@ -164,8 +166,10 @@ test-all test-release: build
 test-release:
 	tools/test-session "$(BUILD_DIR)" $(CTEST) --test-dir "$(BUILD_DIR)" -L '^publication$$' -j1 --no-tests=error --output-on-failure
 
+# Checks marked RUN_SERIAL measure real time or claim a shared name. CTest runs
+# them alone, after the others.
 test-all:
-	tools/test-session "$(BUILD_DIR)" $(CTEST) --test-dir "$(BUILD_DIR)" -j1 --no-tests=error --output-on-failure
+	tools/test-session "$(BUILD_DIR)" $(CTEST) --test-dir "$(BUILD_DIR)" -j"$(TEST_JOBS)" --no-tests=error --output-on-failure
 
 test-asan:
 	@$(MAKE) --no-print-directory build \
