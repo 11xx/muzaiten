@@ -40,6 +40,7 @@
 #include "features/QualityRank.h"
 #include "ipc/IpcSocket.h"
 #include "cli/DesktopControlCli.h"
+#include "cli/PlaylistsExportCli.h"
 #include "reco/GenreCuration.h"
 #include "reco/RadioProfile.h"
 #include "reco/RadioProfileExchange.h"
@@ -399,6 +400,7 @@ void printUsage()
         "                          inspect or toggle debug telemetry and explain artwork resolution\n"
         "  import FILE [--base FILE ...]  import portable data into the selected library\n"
         "  export playlist ID FILE | history LISTENER FILE | library FILE\n"
+        "  export playlists FOLDER [--absolute] [--replace]  write every playlist as an M3U8 file\n"
         "  proposals PLAYLIST [DIGEST [FIRST]]  inspect imported order proposals\n"
         "  matches RECORDING  inspect qualified recording matches\n"
         "  match accept|withdraw RECORDING OTHER BASIS\n"
@@ -4001,6 +4003,10 @@ int main(int argc, char **argv) try
         || command == "navigate" || command == "ui-state")
         return runDesktopControlCli(command, arguments, json);
     if (command == "import") return runPortableImport(arguments, json);
+    if (command == "export" && !arguments.empty() && arguments.front() == "playlists") {
+        arguments.erase(arguments.begin());
+        return runPlaylistsExport(std::move(arguments), json);
+    }
     if (command == "export") return runPortableExport(arguments, json);
     if (command == "matches") return runPortableMatches(arguments, json, false);
     if (command == "match") return runPortableMatches(arguments, json, true);

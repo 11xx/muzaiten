@@ -146,6 +146,21 @@ personal records such as listens, or `--include unclassified` for fields
 without a privacy classification. Both require `--sharing` and can be
 combined. [Review the risks](data-safety.md#sharing) before sending a copy.
 
+## Playlists for other players
+
+```sh
+muzaiten export playlists ~/Music/Playlists
+```
+
+This writes every playlist as an M3U8 file while the player is open. Songs
+are named relative to the folder, so the playlists keep working when you
+copy them together with the music to a phone, a card or another computer.
+Add `--absolute` for full paths.
+
+Files that are already there stay. `--replace` replaces earlier playlists
+and nothing else. Entries without a local file, such as songs from a
+service, are left out and counted.
+
 ## Radio profiles
 
 ```sh

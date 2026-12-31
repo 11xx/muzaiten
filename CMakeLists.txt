@@ -1254,6 +1254,7 @@ add_executable(muzaiten
     src/cli/DesktopControlCli.cpp
     src/cli/ForceQuit.cpp
     src/cli/MuzaitenCtl.cpp
+    src/cli/PlaylistsExportCli.cpp
     src/cli/PortableCli.cpp
     src/cli/CheckpointSurvivorCli.cpp
     src/cli/LegacyBridgeCli.cpp
