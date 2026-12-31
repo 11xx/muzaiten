@@ -756,7 +756,7 @@ void GStreamerPlaybackBackend::openPlaybin(const std::string &url, State target,
     gst_element_set_state(m_playbin, GST_STATE_READY);
     resetTimeline();
     if (!loadUri(uriForUrl(url), target, positionMs, preparedNextUri)) return;
-    m_pollTimer.start();
+    if (!m_softPaused) m_pollTimer.start();
     if (m_serviceSource) stopReadAhead();
     else startReadAhead(url);
 }
@@ -4727,7 +4727,9 @@ void GStreamerPlaybackBackend::updateState(State state)
     if (m_callbacks && state != State::Playing) m_callbacks->analysis.suspend();
     m_state = state;
     const bool watchingDelivery = m_serviceSource && m_serviceProgress.isValid() && m_targetState == State::Playing;
-    if (m_state == State::Error || (m_state == State::Paused && !hasSource())
+    // A released pipeline has no position and posts nothing worth reading. The
+    // next start or resume begins polling again.
+    if (m_state == State::Error || m_softPaused || (m_state == State::Paused && !hasSource())
         || (m_state == State::Stopped && !watchingDelivery)) {
         m_pollTimer.stop();
     } else {
