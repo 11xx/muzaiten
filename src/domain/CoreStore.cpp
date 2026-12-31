@@ -78,6 +78,9 @@ Database::Database(const std::filesystem::path &file, DatabaseAccess access,
     handle.reset(connection);
     check(status);
     check(sqlite3_busy_timeout(get(), 1500));
+    // Plans do not depend on bound values. Otherwise binding a value that the
+    // planner looked at, such as a LIMIT, makes the next step prepare again.
+    check(sqlite3_db_config(get(), SQLITE_DBCONFIG_ENABLE_QPSG, 1, nullptr));
     const auto effective = profile.value_or(writable ? CacheProfile::WritableOwner : CacheProfile::TransientReader);
     const char *cachePragma = "PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA cache_size=-2048";
     const char *mmapPragma = "PRAGMA mmap_size=0";
@@ -132,6 +135,42 @@ void markSchemaVerified(VerifiedSchemaKey key)
     constexpr std::size_t kMaxCachedSchemas = 32;
     if (entries.size() >= kMaxCachedSchemas) entries.erase(entries.begin());
     entries.push_back(std::move(key));
+}
+
+Database::Statement Database::prepare(std::string_view sql) const
+{
+    if (const auto held = idleByText.find(sql); held != idleByText.end()) {
+        auto statement = std::move(*held->second);
+        idle.erase(held->second);
+        idleByText.erase(held);
+        return statement;
+    }
+    sqlite3_stmt *prepared = nullptr;
+    const int status = sqlite3_prepare_v3(get(), sql.data(), static_cast<int>(sql.size()),
+        SQLITE_PREPARE_PERSISTENT, &prepared, nullptr);
+    Statement statement{prepared, sqlite3_finalize};
+    check(status);
+    return statement;
+}
+
+void Database::release(Statement statement) const noexcept
+{
+    if (!statement) return;
+    // Bound values can be megabytes of records.
+    sqlite3_reset(statement.get());
+    sqlite3_clear_bindings(statement.get());
+    try {
+        idle.push_front(std::move(statement));
+        const auto [held, added] = idleByText.try_emplace(sqlite3_sql(idle.front().get()), idle.begin());
+        if (!added) {
+            idle.pop_front();
+        } else if (idle.size() > maxIdleStatements) {
+            idleByText.erase(sqlite3_sql(idle.back().get()));
+            idle.pop_back();
+        }
+    } catch (const std::bad_alloc &) {
+        forgetStatements();
+    }
 }
 
 void Database::check(int status) const

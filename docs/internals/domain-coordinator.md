@@ -32,6 +32,11 @@ Snapshots pin their own transaction and remain readable after the
 coordinator closes. Close those snapshots before reopening the owner in
 the same process. Core and History snapshots have independent frontiers.
 
+Core and History queries reuse prepared statements. Each connection keeps
+up to 128 finished ones, the most recently used first, so only one thread
+may use a connection at a time. Bound values are cleared when a query ends
+and do not affect its plan.
+
 ## Commands and completion
 
 Submit an owned `CoreCommand` or `ListenCommand` from the frontend.

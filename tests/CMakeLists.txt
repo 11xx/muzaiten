@@ -854,6 +854,13 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_domain_statements
+    SOURCES test_domain_statements.cpp
+    LIBS testlib::domain ${MUZAITEN_SQLITE_TARGET}
+    TIMEOUT 30
+)
+
+muzaiten_add_native_test(
     TARGET test_mpd_config
     SOURCES test_mpd_config.cpp
     LIBS testlib::mpd

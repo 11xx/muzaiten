@@ -7,6 +7,8 @@
 
 #include <sqlite3.h>
 #include <sys/types.h>
+#include <list>
+#include <map>
 #include <type_traits>
 
 namespace muzaiten::domain {
@@ -88,11 +90,37 @@ public:
     RowId inserted() const { return sqlite3_last_insert_rowid(handle.get()); }
     sqlite3 *get() const { return handle.get(); }
     void configureWal(bool persistent) const;
-    void shrinkMemory() const { if (handle) sqlite3_db_release_memory(handle.get()); }
-    void close() { handle.reset(); }
+    void shrinkMemory() const
+    {
+        forgetStatements();
+        if (handle) sqlite3_db_release_memory(handle.get());
+    }
+    void close()
+    {
+        // SQLite keeps a connection open until its last statement is gone.
+        forgetStatements();
+        handle.reset();
+    }
+
+    using Statement = std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)>;
+    // Preparing costs more than running most statements here, so a finished
+    // one waits for the next query with the same text. A statement in use is
+    // not in the list, and a nested query with its text prepares another.
+    Statement prepare(std::string_view sql) const;
+    void release(Statement statement) const noexcept;
 
 private:
+    static constexpr std::size_t maxIdleStatements = 128;
+    void forgetStatements() const
+    {
+        idleByText.clear();
+        idle.clear();
+    }
+
     std::unique_ptr<sqlite3, decltype(&sqlite3_close_v2)> handle{nullptr, sqlite3_close_v2};
+    // The most recently used statement is first. The keys point into the statements.
+    mutable std::list<Statement> idle;
+    mutable std::map<std::string_view, std::list<Statement>::iterator> idleByText;
 };
 
 struct VerifiedSchemaKey {
@@ -120,15 +148,14 @@ void verifyCoreSchemaObjects(const Database &db, RowId version);
 class Query {
 public:
     template<class... Args>
-    Query(const Database &owner, std::string_view sql, const Args &...args) : db(owner)
+    Query(const Database &owner, std::string_view sql, const Args &...args) : db(owner), statement(owner.prepare(sql))
     {
-        sqlite3_stmt *prepared = nullptr;
-        const int status = sqlite3_prepare_v2(db.get(), sql.data(), static_cast<int>(sql.size()), &prepared, nullptr);
-        statement.reset(prepared);
-        db.check(status);
         [[maybe_unused]] int index = 0;
         (bind(++index, args), ...);
     }
+
+    Query(Query &&) = default;
+    ~Query() { db.release(std::move(statement)); }
 
     void bindText(int index, std::string_view value) { bind(index, value); }
     void bindInteger(int index, RowId value) { bind(index, value); }
@@ -181,7 +208,7 @@ private:
     }
 
     const Database &db;
-    std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> statement{nullptr, sqlite3_finalize};
+    Database::Statement statement;
 };
 
 template<class... Args>
