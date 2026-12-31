@@ -322,6 +322,7 @@ public:
         NT_CASE(retiringFetcherDrainsCancellation)
         NT_CASE(openingCacheBudgetPriorityAndPurge)
         NT_CASE(preparedSequentialReaderIsAdopted)
+        NT_CASE(shortSongStaysPreparedAfterItsDownloadEnds)
         NT_CASE(closedSequentialReaderIsNotAdopted)
         NT_CASE(rangedOpeningCacheJoinsOnlyMatchingValidator)
         NT_CASE(nextTrackUsesPreparedOpeningWithoutAnotherResolve)
@@ -471,6 +472,48 @@ public:
         backend.play(url);
         NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() >= 100, 2500);
         NT_VERIFY2(elapsed.elapsed() < 1000, "Prepared reader took too long to render");
+        NT_COMPARE(requests, 1);
+        backend.stop();
+    }
+
+    // The song is a little longer than the look-ahead, so its last bytes wait in
+    // the worker after the server has sent everything and hung up.
+    void shortSongStaysPreparedAfterItsDownloadEnds()
+    {
+        const std::string wav = makeToneWavBytes(440.0, 12000);
+        OwnedTcpServer server;
+        NT_VERIFY(server.listen());
+        int requests = 0;
+        server.onNewConnection([&] {
+            auto *socket = server.nextPendingConnection();
+            socket->onReadyRead([&, socket] {
+                if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
+                (void)socket->readAll();
+                ++requests;
+                socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: "
+                              + std::to_string(wav.size()) + "\r\nConnection: close\r\n\r\n" + wav);
+                socket->disconnectFromHost();
+            });
+        });
+        GStreamerPlaybackBackend backend;
+        backend.setStreamFetcherModeOverride(StreamFetcherMode::Host);
+        backend.setServiceSourceCheck([](const std::string &) { return true; });
+        const std::string url = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/short";
+        PlaybackBackend::ServiceStreamInfo info;
+        info.deliveryKind = "loopback-gateway";
+        info.openingKey = "short-song";
+        info.extensionId = "example.fetcher";
+        info.bitrateKbps = 128;
+        info.durationMs = 12000;
+        backend.prepareServiceOpening(url, info, false);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.preparedServiceOpeningUsable(url), 3000);
+        NT_WAIT(500);
+        NT_VERIFY(backend.preparedServiceOpeningUsable(url));
+
+        backend.setSourceIdentity(MediaRef{"example.fetcher", "short"}.toUri(), url);
+        backend.setServiceStreamInfo(url, info);
+        backend.play(url);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() >= 100, 2500);
         NT_COMPARE(requests, 1);
         backend.stop();
     }

@@ -144,6 +144,9 @@ public:
     std::string lastFailureCode() const;
     bool isCancelled() const { return m_cancelled.load(std::memory_order_acquire); }
     bool readerOpen() const { return m_readerOpen.load(std::memory_order_acquire); }
+    // The whole rest of the stream has arrived, and the worker holds the part that
+    // the paused buffer has no room for yet. No reader is needed to continue.
+    bool restReceived() const { return m_restReceived.load(std::memory_order_acquire); }
     std::uint64_t seekGeneration() const { return m_seekGeneration.load(std::memory_order_acquire); }
     std::uint64_t eosSeekGeneration() const { return m_eosSeekGeneration.load(std::memory_order_acquire); }
 
@@ -189,6 +192,7 @@ private:
     std::atomic<bool> m_cancelled{false};
     std::atomic<bool> m_readFinishedNotified{false};
     std::atomic<bool> m_readerOpen{false};
+    std::atomic<bool> m_restReceived{false};
     std::atomic<std::uint64_t> m_seekGeneration{1};
     std::atomic<std::uint64_t> m_eosSeekGeneration{0};
 
