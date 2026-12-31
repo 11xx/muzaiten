@@ -22,6 +22,7 @@
 
 #include <fcntl.h>
 #include <array>
+#include <algorithm>
 #include <filesystem>
 #include <optional>
 #include <sqlite3.h>
@@ -168,6 +169,8 @@ public:
         NT_CASE(untitledSongWithTheOldFileNumber)
         NT_CASE(filesWithTheSameSizeAndTime)
         NT_CASE(copiedFileIsNotARename)
+        NT_CASE(renameOnARenumberedDisk)
+        NT_CASE(renameOnADiskWithExchangedNumbers)
     NT_END_SUITE()
 
     void renamedFolderKeepsItsRatings();
@@ -176,9 +179,12 @@ public:
     void untitledSongWithTheOldFileNumber() { reuseNumber({}, {}); }
     void filesWithTheSameSizeAndTime();
     void copiedFileIsNotARename();
+    void renameOnARenumberedDisk() { renumberAndRename(false); }
+    void renameOnADiskWithExchangedNumbers() { renumberAndRename(true); }
 
 private:
     void reuseNumber(const std::string &before, const std::string &after);
+    void renumberAndRename(bool exchanged);
 };
 
 void CoreRenameWithoutChecksumTest::renamedFolderKeepsItsRatings()
@@ -279,6 +285,62 @@ void CoreRenameWithoutChecksumTest::copiedFileIsNotARename()
     fs::remove(old);
     NT_VERIFY(library.scan());
     NT_VERIFY(library.rated(copy) != recording);
+    NT_VERIFY(library.fixture.shutdown());
+}
+
+// FAT stores no file numbers and keeps times in steps of two seconds. Each
+// mount numbers the files again, so a song can get the number that another song
+// had before. This repeats both properties with ordinary files.
+void CoreRenameWithoutChecksumTest::renumberAndRename(bool exchanged)
+{
+    constexpr int songs = 6;
+    Library library;
+    const auto before = library.root / "Before", after = library.root / "After";
+    fs::create_directories(before);
+    const auto name = [](int number) { return std::to_string(number) + ".mp3"; };
+    const auto number = [](const fs::path &path) {
+        struct stat info {};
+        return ::stat(path.c_str(), &info) == 0 ? info.st_ino : 0;
+    };
+    const auto coarseTime = [](const fs::path &path) {
+        const timespec times[]{{.tv_sec = 1700000000, .tv_nsec = 0}, {.tv_sec = 1700000000, .tv_nsec = 0}};
+        return ::utimensat(AT_FDCWD, path.c_str(), times, 0) == 0;
+    };
+    for (int song = 0; song < songs; ++song)
+        NT_VERIFY(writeSong(before / name(song), "Song " + std::to_string(song), song + 1) && coarseTime(before / name(song)));
+    NT_VERIFY(library.start() && library.scan());
+    std::vector<std::string> recordings;
+    std::vector<ino_t> numbers;
+    for (int song = 0; song < songs; ++song) {
+        recordings.push_back(library.recording(before / name(song)));
+        numbers.push_back(number(before / name(song)));
+    }
+
+    // The song takes the file of the next one, or a file of its own.
+    const fs::path mount = library.media.filePath("mount");
+    fs::create_directories(mount);
+    for (int song = 0; song < songs; ++song) fs::copy_file(before / name(song), mount / name(song));
+    fs::create_directories(after);
+    for (int song = 0; song < songs; ++song) {
+        const auto file = after / name(song);
+        if (exchanged) {
+            fs::rename(before / name((song + 1) % songs), file);
+            fs::copy_file(mount / name(song), file, fs::copy_options::overwrite_existing);
+            NT_COMPARE(number(file), numbers[static_cast<std::size_t>((song + 1) % songs)]);
+        } else {
+            fs::rename(mount / name(song), file);
+            NT_VERIFY(!std::ranges::contains(numbers, number(file)));
+        }
+        NT_VERIFY(coarseTime(file));
+    }
+    fs::remove_all(before);
+    NT_VERIFY(library.scan());
+
+    for (int song = 0; song < songs; ++song) {
+        const auto rated = library.rated(after / name(song));
+        NT_VERIFY(!rated.empty());
+        NT_VERIFY(!std::ranges::contains(recordings, rated));
+    }
     NT_VERIFY(library.fixture.shutdown());
 }
 
