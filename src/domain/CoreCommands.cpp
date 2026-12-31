@@ -10,6 +10,7 @@
 #include "domain/binding/BindingWriter.h"
 #include "domain/binding/FileContentProof.h"
 #include "domain/binding/LocalBindingRestore.h"
+#include "domain/binding/LocalFileBinding.h"
 #include "domain/FilePlacementsSql.h"
 #include "domain/PairProtocol.h"
 #include "domain/PublicListingIdentity.h"
@@ -329,6 +330,54 @@ CoreCommandOutcome rateReleases(const Database &db, const RateReleases &command,
     }
     commit = acceptCatalogue(db, {{Carrier::Mhm, {}, {}, {}}, records}, cancelled);
     return {commit.frontier, commit.changed, false, std::move(ids)};
+}
+
+// The release that a file states for its album, from its current capture.
+std::string capturedRelease(const Database &db, RowId file)
+{
+    Query capture(db, "SELECT subject_evidence FROM ops_file_capture WHERE file_rid=?1", file);
+    if (!capture.next()) return {};
+    const auto references = decodeRecord(capture.bytes(0));
+    if (const auto *map = get<Value::Map>(&references)) {
+        for (const auto &[subject, evidence] : *map) {
+            if (prefix(asText(subject)) == "release") return std::string(asText(subject));
+        }
+    }
+    return {};
+}
+
+// A moved song is a new file with a release of its own. The album rating that
+// its former file held goes with it, unless the new release has one already.
+void carryAlbumRatings(const Database &db, std::string_view command, const std::function<bool()> &cancelled,
+    CatalogueCommit &commit, CoreCommandOutcome &outcome)
+{
+    const auto listener = readInstallation(db).listener;
+    std::map<std::pair<std::uint64_t, std::optional<unsigned>>, std::set<std::string>> carried;
+    {
+        CoreView view(db, {.cancelled = cancelled});
+        Query moves(db, "SELECT file_rid,former_rid FROM ops_binding_source WHERE command=?1 AND rule=?2",
+            command, binding::localMoveRule);
+        while (moves.next()) {
+            const auto former = capturedRelease(db, moves.integer(1)), release = capturedRelease(db, moves.integer(0));
+            if (former.empty() || release.empty() || former == release) continue;
+            const auto rating = view.activeRating(listener, former, {});
+            if ((rating.state != PersonalState::Set && rating.state != PersonalState::Cleared)
+                || view.activeRating(listener, release, {}).state != PersonalState::Unobserved)
+                continue;
+            carried[{rating.at, rating.score}].insert(release);
+        }
+    }
+    for (const auto &[act, releases] : carried) {
+        CatalogueCommit ratings;
+        rateReleases(db, {listener, {releases.begin(), releases.end()}, static_cast<std::int64_t>(act.first), {act.second}},
+            cancelled, ratings);
+        commit.frontier = ratings.frontier;
+        commit.changed |= ratings.changed;
+        std::ranges::move(ratings.invalidation.annotations, std::back_inserter(commit.invalidation.annotations));
+        std::ranges::move(ratings.invalidation.holdings, std::back_inserter(commit.invalidation.holdings));
+        outcome.acceptedFrontier = commit.frontier;
+        outcome.changed = true;
+    }
 }
 
 CatalogueCommit writeRadioAnnotations(const Database &db, const EditRadioAnnotations &edit,
@@ -4502,6 +4551,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         outcome = {readInstallation(db).frontier, true, false, {}};
     } else if (bindings) {
         outcome = applyFileBindings(db, command.id, *bindings, cancelled, commit);
+        carryAlbumRatings(db, command.id, cancelled, commit, outcome);
     } else if (restore) {
         outcome = stageBindingRestore(db, *restore);
     } else if (proposeLink) {
