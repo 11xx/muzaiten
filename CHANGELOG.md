@@ -1700,6 +1700,8 @@
 - A repeated command runs once. Scripts can stop sending and still read the
   results they asked for.
 - `muzaiten quit --force` works while a helper is starting.
+- `muzaiten runtime start` reports at once that the player cannot start while
+  other work holds the library.
 - A server with several addresses is reached when its first address is slow and
   the next one refuses.
 
