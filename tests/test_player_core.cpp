@@ -325,6 +325,7 @@ public:
         NT_CASE(preparedPullYieldsToReplacedQueue)
         NT_CASE(preparedPullYieldsToLoweredPercent)
         NT_CASE(raisedShufflePercentReplacesGaplessPreload)
+        NT_CASE(undoShowsTheRestoredCurrentSong)
         NT_CASE(preparedPullYieldsToShuffleModeChange)
         NT_CASE(preparedPullYieldsToMissingTrack)
         NT_CASE(providerInstalledAfterPreparingIsConsulted)
@@ -459,6 +460,7 @@ public:
     void preparedPullYieldsToReplacedQueue();
     void preparedPullYieldsToLoweredPercent();
     void raisedShufflePercentReplacesGaplessPreload();
+    void undoShowsTheRestoredCurrentSong();
     void preparedPullYieldsToShuffleModeChange();
     void preparedPullYieldsToMissingTrack();
     void providerInstalledAfterPreparingIsConsulted();
@@ -2689,6 +2691,56 @@ void PlayerCoreTest::preparedPullYieldsToLoweredPercent()
 
     NT_COMPARE(m_core->currentTrack().path, std::string("/b"));
     NT_COMPARE(m_core->queue().size(), std::size_t(2));
+}
+
+void PlayerCoreTest::undoShowsTheRestoredCurrentSong()
+{
+    int cleared = 0;
+    const auto connection = m_core->playbackCleared.connect([&cleared] { ++cleared; });
+    const auto start = [this] {
+        m_core->resetQueue(makeTracks({"/a", "/b"}));
+        m_core->playAt(1);
+    };
+    const std::vector<std::function<void()>> edits{
+        [&] { m_core->removeRows({0, 1}); },
+        [&] { m_core->clearAll(); },
+    };
+    for (const auto &edit : edits) {
+        start();
+        edit();
+        NT_VERIFY(m_core->currentTrack().path.empty());
+        NT_VERIFY(m_core->undoQueueEdit());
+        NT_COMPARE(m_core->queueIndex(), 1);
+        NT_COMPARE(m_core->currentTrack().path, std::string("/b"));
+        NT_COMPARE(m_core->currentTrack().queueOccurrenceId, m_core->currentOccurrenceId());
+        // Showing the song does not start it.
+        NT_COMPARE(static_cast<int>(m_backend->state()), static_cast<int>(PlaybackBackend::State::Stopped));
+
+        cleared = 0;
+        NT_VERIFY(m_core->redoQueueEdit());
+        NT_VERIFY(m_core->currentTrack().path.empty());
+        NT_COMPARE(cleared, 1);
+    }
+
+    // A replaced queue comes back with the song that was current in it.
+    m_core->resetQueue(makeTracks({"/a", "/b"}), 0, 1);
+    m_core->presentTrack(m_core->queue().at(0));
+    m_core->resetQueue(makeTracks({"/x"}), 0, 1, PlayerCore::QueueResetIntent::IntentionalReplace, {}, true);
+    m_core->presentTrack(m_core->queue().at(0));
+    NT_VERIFY(m_core->undoQueueEdit());
+    NT_COMPARE(m_core->currentTrack().path, std::string("/a"));
+    NT_VERIFY(m_core->redoQueueEdit());
+    NT_COMPARE(m_core->currentTrack().path, std::string("/x"));
+
+    // A song that plays stays on display and is not interrupted.
+    start();
+    m_core->removeRows({0});
+    const auto played = m_backend->playedUrls.size();
+    nt::SignalSpy changed(m_core->currentTrackChanged);
+    NT_VERIFY(m_core->undoQueueEdit());
+    NT_COMPARE(m_core->currentTrack().path, std::string("/b"));
+    NT_COMPARE(changed.size(), 0);
+    NT_COMPARE(m_backend->playedUrls.size(), played);
 }
 
 void PlayerCoreTest::raisedShufflePercentReplacesGaplessPreload()
