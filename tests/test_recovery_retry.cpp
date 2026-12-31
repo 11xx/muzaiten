@@ -74,6 +74,7 @@ public:
         NT_CASE(survivesACopyThatCannotStart)
         NT_CASE(failuresGetRarerAcrossStarts)
         NT_CASE(copiesOnceAnUnansweringFolderAnswers)
+        NT_CASE(checksAnUnansweringFolderDuringChanges)
         NT_CASE(keepsALongChoiceReadable)
         NT_CASE(waitsNoLongerThanPlannedAfterASleep)
         NT_CASE(waitsNoLongerThanPlannedAfterAClockChange)
@@ -388,14 +389,19 @@ public:
     }
 
     // The folder fails one check and answers again. Nothing else happens in it.
-    void copiesOnceAnUnansweringFolderAnswers()
+    void copiesOnceAnUnansweringFolderAnswers() { copiesAfterAFailedCheck("unanswering", false); }
+
+    // Listens and ratings arrive more often than the folder is checked.
+    void checksAnUnansweringFolderDuringChanges() { copiesAfterAFailedCheck("busy", true); }
+
+    void copiesAfterAFailedCheck(const std::string &name, bool changing)
     {
-        const auto drive = root / "unanswering";
+        const auto drive = root / name;
         NT_COMPARE(::mkdir(drive.c_str(), 0700), 0);
         RecoveryFolder recovery(*owner, profile);
         NT_COMPARE(recovery.choose(drive.string()), std::string());
         NT_VERIFY(nt::waitFor([&] { return nj::getBool(recovery.status(), "current"); }, 15000));
-        ignoreGenre("drone");
+        ignoreGenre("drone " + name);
         skippedSeconds += 3600;
         {
             rlimit before{};
@@ -406,7 +412,12 @@ public:
             NT_COMPARE(::setrlimit(RLIMIT_NOFILE, &before), 0);
             NT_VERIFY(failed);
         }
-        NT_COMPARE(copiesWithin(recovery, 600), 1);
+        int copies = 0;
+        for (int passed = 0; passed < 600; passed += 120) {
+            if (changing) ignoreGenre(name + std::to_string(passed));
+            copies += copiesWithin(recovery, 120);
+        }
+        NT_VERIFY(changing ? copies > 0 : copies == 1);
         NT_VERIFY(nj::getBool(recovery.status(), "current"));
     }
 

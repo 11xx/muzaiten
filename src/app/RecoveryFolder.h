@@ -91,6 +91,8 @@ private:
     std::optional<std::int64_t> m_firstDirty;
     std::int64_t m_latestDirty = 0;
     std::int64_t m_retryAfter = 0;
+    // When a folder that did not answer is checked again.
+    std::optional<std::int64_t> m_recheckAt;
     std::int64_t m_startedAt = 0;
     muzaiten::native::EventLoop *m_loop = nullptr;
     muzaiten::native::NativeTimer m_timer;

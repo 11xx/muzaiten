@@ -1282,6 +1282,7 @@ bool RecoveryFolder::refreshFileVersions()
 void RecoveryFolder::destinationChanged(bool recheck)
 {
     if (m_stopped || pathOf(m_choice).empty()) return;
+    m_recheckAt.reset();
     const auto selected = destination();
     if (selected) {
         const bool changedFiles = refreshFileVersions();
@@ -1459,7 +1460,10 @@ void RecoveryFolder::schedule()
 {
     if (m_stopped || m_job || m_bulkActive) return;
     if (m_unavailable) {
-        m_timer.start(static_cast<int>(recheckDelayMs));
+        // Changes of the library do not move the check.
+        const auto now = m_clock.elapsedMs();
+        if (!m_recheckAt) m_recheckAt = now + recheckDelayMs;
+        m_timer.start(static_cast<int>(std::max<std::int64_t>(0, *m_recheckAt - now)));
         return;
     }
     if (!m_firstDirty) return;
