@@ -759,7 +759,9 @@ void readChain(const fs::path &directory, const CheckpointManifest &manifest, st
     std::optional<CountedInput> counted;
     std::optional<OutputStage::DescriptorIdentity> stageIdentityBefore;
     std::istream stream(nullptr);
-    (void)readObserved(length - 1, context.options.reader, [&](std::size_t i) -> std::istream & {
+    auto reader = context.options.reader;
+    reader.reopens = true;
+    (void)readObserved(length - 1, reader, [&](std::size_t i) -> std::istream & {
         context.checkpoint();
         stream.exceptions(std::ios::goodbit);
         stream.rdbuf(nullptr);
@@ -1253,6 +1255,8 @@ void openDestination(Publication &work, const PairedCut &cut, const std::functio
     // An automatic copy of a point that is already published has nothing to add.
     work.unchanged = work.mode == CheckpointMode::Rollover && !advanced(cut, work.prior->cut);
     readPrior(work, directory, stop);
+    // The graph of a verified chain is large and the copy needs another one later.
+    muzaiten::AllocatorTuning::reclaimUnusedMemory();
     work.priorVerify = Clock::now() - start;
 }
 

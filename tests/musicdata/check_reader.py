@@ -323,8 +323,9 @@ def witnesses(native, fixture, selected=None):
                                          sha256={"$bytes": digest(fixture, data)})
             return obj
 
-        def chain_check(name, records, result, *parents, **kwargs):
-            check(name, "mlb", records, result, *[part for path in parents for part in ("--base", path)], **kwargs)
+        def chain_check(name, records, result, *parents, options=(), **kwargs):
+            check(name, "mlb", records, result, *[part for path in parents for part in ("--base", path)],
+                  *options, **kwargs)
 
         root_data = fixture.document("mlb", mlb, rec)
         root = native.ancestor("root", root_data)
@@ -378,6 +379,15 @@ def witnesses(native, fixture, selected=None):
         next_header = segment(2, 1, full_data, listeners=[listener])
         chain_check("chain-immutable-conflict", [next_header, annotation(1, recording, value=51)], "MLB-CHAIN",
                     full_root)
+        # The fields of a record are kept only when a later document repeats it, so a
+        # small tip needs little more memory than its root alone.
+        many = [annotation(number, recording) for number in range(1, 401)]
+        wide_header = archive_header("mlb", listeners=[listener])
+        wide_data = fixture.document("mlb", wide_header, rec, *many)
+        wide_root = native.ancestor("wide", wide_data)
+        wide_tip = segment(2, 1, wide_data, listeners=[listener])
+        chain_check("chain-retains-repeated-records", [wide_tip, many[-1]], "mlb", wide_root,
+                    options=("--retained-bytes", str(400 * 700)))
         chain_check("chain-complete-causal-from-base", [next_header, annotation(2, recording,
             supersedes=[identity("annotation")])], "mlb", full_root)
         chain_check("chain-causal-false-completeness", [next_header, annotation(2, recording,

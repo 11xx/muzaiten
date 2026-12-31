@@ -11,6 +11,7 @@
 #include <ranges>
 #include <set>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace muzaiten::musicdata {
 namespace {
@@ -251,6 +252,7 @@ class StrictRead final : public HistoryLinks {
 public:
     explicit StrictRead(const ReaderOptions &options)
         : cancelled(options.cancelled), memory(options.retainedBudget), names(&memory), nodes(&memory), meanings(&memory), immutable(&memory),
+          repeated(&memory),
           histories(&memory), images(&memory), admits(&memory), memberCollection(&memory),
           pendingCausal(&memory), generations(&memory), assertions(&memory), assertionByNode(&memory),
           assertionParents(&memory), edits(&memory), editByNode(&memory) {}
@@ -332,12 +334,17 @@ public:
     void remember(RecordKind kind, const Value &body, NodeId node);
     void expectCausal(const CausalConstraint &constraint);
     std::vector<ClaimDiagnostic> diagnostics();
+    // Hashes of the identities that documents after the first one hold. A shared
+    // hash keeps a record too many, never one too few.
+    void repeats(std::string_view id) { repeated.insert(std::hash<std::string_view>{}(id)); }
 
     RetainedBudget memory;
     std::pmr::map<std::pmr::string, NodeId, std::less<>> names;
     std::pmr::vector<Node> nodes;
     std::pmr::unordered_map<NodeId, Digest> meanings;
     std::pmr::unordered_map<NodeId, std::pmr::vector<ImmutableField>> immutable;
+    std::pmr::unordered_set<std::size_t> repeated;
+    bool repeatsKnown = false;
     std::pmr::unordered_map<NodeId, std::string_view> histories;
     std::pmr::unordered_map<NodeId, Image> images;
     std::pmr::unordered_map<NodeId, unsigned> admits;
@@ -364,6 +371,10 @@ void StrictRead::remember(RecordKind kind, const Value &body, NodeId node)
     // An identity occurs once per document, so only a later document of the chain reads what this one adds.
     if (newest && !immutable.contains(node))
         return;
+    if (repeatsKnown && !repeated.contains(std::hash<std::string_view>{}(identity(node)))) {
+        requireRule(segment == 1, "MLB-CHAIN");
+        return;
+    }
     const auto record = recordName(kind);
     auto fields = std::pmr::vector<ImmutableField>(&memory);
     const auto makeField = [&](std::string_view name, std::string_view nestedName, const Value &value) {
@@ -1011,6 +1022,34 @@ std::vector<ClaimDiagnostic> StrictRead::diagnostics()
     return result;
 }
 
+// A document that this pass cannot read ends the pass. The strict read refuses
+// the same document, at the latest there, with its own rule.
+void findRepeats(StrictRead &state, std::size_t ancestorCount, const ReaderOptions &options, const auto &streamAt)
+{
+    struct Identities final : RecordVisitor {
+        StrictRead &state;
+        explicit Identities(StrictRead &read) : state(read) {}
+        void record(Carrier, RecordKind, const Value &body, ByteView) override
+        {
+            state.checkpoint();
+            if (const auto id = textMember(body, "id"); !id.empty())
+                state.repeats(id);
+        }
+        void finish(const Digest &) override {}
+    } identities(state);
+    try {
+        for (std::size_t index = 1; index <= ancestorCount; ++index)
+            traverseDocument(streamAt(index), options.structure, &identities);
+    } catch (const CodecError &error) {
+        if (oneOf(error.what(), "RESOURCE-REFUSED|CANCELLED|TRANSFORM-IO"))
+            throw;
+    } catch (const std::bad_alloc &) {
+        throw;
+    } catch (...) {
+    }
+    state.repeatsKnown = true;
+}
+
 DocumentRead readSequence(std::size_t ancestorCount, ReaderOptions options, const auto &streamAt,
     RecordVisitor *observer = nullptr, bool bundle = false, std::optional<std::uint64_t> *remainingDecoded = nullptr)
 try {
@@ -1018,6 +1057,8 @@ try {
     state.observer = observer;
     bundle |= ancestorCount != 0;
     auto &remaining = remainingDecoded ? *remainingDecoded : options.structure.decodedBudget;
+    if (options.reopens && ancestorCount != 0)
+        findRepeats(state, ancestorCount, options, streamAt);
     try {
         for (std::size_t index = 0; ; ++index) {
             Carrier carrier{};
@@ -1142,6 +1183,7 @@ DocumentRead readDocumentFile(const std::filesystem::path &input, ReaderOptions 
     std::span<const std::filesystem::path> ancestors)
 {
     std::ifstream stream;
+    options.reopens = true;
     return readSequence(ancestors.size(), options, [&](std::size_t index) -> std::istream & {
         stream = std::ifstream(index == ancestors.size() ? input : ancestors[index], std::ios::binary);
         if (!stream)
