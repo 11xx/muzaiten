@@ -8,7 +8,11 @@
 #include <memory>
 #include <mutex>
 #include <queue>
+#include <source_location>
+#include <string>
+#include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace muzaiten::native {
@@ -111,6 +115,8 @@ public:
     using Task = std::move_only_function<void()>;
     using FdCallback = std::move_only_function<void(uint32_t events)>;
     using FallbackProvider = EventLoop *(*)();
+    // The place in the source a callback was handed to the loop.
+    using Origin = std::source_location;
 
     EventLoop();
     ~EventLoop();
@@ -168,13 +174,13 @@ public:
     [[nodiscard]] static EventLoop &requireCurrent();
 
     // Posts a callback onto the loop thread. Safe to call from any thread.
-    void post(Task task);
+    void post(Task task, Origin origin = Origin::current());
 
     // Schedules a one-shot timer. Safe to call from any thread.
-    TimerId scheduleAfter(Duration delay, Task callback);
+    TimerId scheduleAfter(Duration delay, Task callback, Origin origin = Origin::current());
 
     // Schedules a repeating timer. Safe to call from any thread.
-    TimerId scheduleEvery(Duration interval, Task callback);
+    TimerId scheduleEvery(Duration interval, Task callback, Origin origin = Origin::current());
 
     // Cancels an active one-shot or repeating timer. Safe to call from any
     // thread, including from inside the timer's own callback.
@@ -182,13 +188,46 @@ public:
 
     // Registers, updates, or removes an epoll watch for fd.
     // Removal is safe even when invoked from inside an FD callback.
-    bool addFd(int fd, uint32_t events, FdCallback callback);
+    bool addFd(int fd, uint32_t events, FdCallback callback, Origin origin = Origin::current());
     bool updateFd(int fd, uint32_t events);
     bool removeFd(int fd);
 
     void wakeup() noexcept;
 
+    // Logs every callback that keeps the loop from its other work for at least
+    // limit, with its origin. Zero turns it off. Call it before the loop runs
+    // or on the loop's thread. name says which loop it is.
+    void logSlowCallbacks(Duration limit, std::string name);
+
+    // Names what the running callback does, for the log line above. Loop thread
+    // only. The name is forgotten when the callback returns.
+    void describeCallback(std::string_view what);
+
 private:
+    struct PostedTask {
+        Task task;
+        Origin origin;
+    };
+
+    template <typename Callback>
+    void dispatch(const Origin &origin, Callback &&callback)
+    {
+        if (slowLimit_ <= Duration::zero()) {
+            callback();
+            return;
+        }
+        // A callback may run the loop again, so the outer name has to survive.
+        const std::string outer = std::exchange(callbackDetail_, {});
+        const auto began = Clock::now();
+        callback();
+        const auto took = Clock::now() - began;
+        if (took >= slowLimit_) {
+            reportSlowCallback(origin, std::chrono::duration_cast<Duration>(took));
+        }
+        callbackDetail_ = outer;
+    }
+    void reportSlowCallback(const Origin &origin, Duration took) const;
+
     struct TimerEntry {
         TimerId id = 0;
         Clock::time_point due{};
@@ -196,6 +235,7 @@ private:
         bool repeating = false;
         std::atomic<bool> cancelled{false};
         Task callback;
+        Origin origin;
     };
 
     struct TimerHeapItem {
@@ -220,6 +260,7 @@ private:
         uint64_t generation = 0;
         std::atomic<bool> removed{false};
         FdCallback callback;
+        Origin origin;
     };
 
     void writeWakeupFd() noexcept;
@@ -228,7 +269,7 @@ private:
     bool drainDueTimers();
     void maybeCompactTimerHeapLocked();
     int computePollTimeoutMs(int callerTimeoutMs, bool alreadyDidWork);
-    TimerId scheduleTimerImpl(Duration delay, Duration interval, bool repeating, Task callback);
+    TimerId scheduleTimerImpl(Duration delay, Duration interval, bool repeating, Task callback, Origin origin);
 
     int epollFd_ = -1;
     int wakeupFd_ = -1;
@@ -238,8 +279,12 @@ private:
     std::atomic<bool> quitRequested_{false};
     std::atomic<bool> wakeupPending_{false};
 
+    Duration slowLimit_{0};
+    std::string loopName_;
+    std::string callbackDetail_;
+
     std::mutex postMutex_;
-    std::deque<Task> postQueue_;
+    std::deque<PostedTask> postQueue_;
 
     mutable std::mutex timerMutex_;
     TimerId nextTimerId_ = 1;
@@ -289,7 +334,7 @@ public:
     void setInterval(int ms);
     [[nodiscard]] int interval() const noexcept;
 
-    void onTimeout(std::function<void()> callback);
+    void onTimeout(std::function<void()> callback, EventLoop::Origin origin = EventLoop::Origin::current());
 
     void start();
     void start(int ms);
@@ -309,6 +354,7 @@ private:
         bool singleShot = false;
         bool active = false;
         std::function<void()> callback;
+        EventLoop::Origin origin;
     };
 
     void ensureState();
@@ -317,6 +363,7 @@ private:
 };
 
 // Posts fn to loop and invokes it only if token is still alive when executed.
-void postGuarded(EventLoop &loop, AliveToken token, EventLoop::Task fn);
+void postGuarded(EventLoop &loop, AliveToken token, EventLoop::Task fn,
+                 EventLoop::Origin origin = EventLoop::Origin::current());
 
 } // namespace muzaiten::native

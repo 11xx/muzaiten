@@ -6,6 +6,7 @@
 #include "native/Utf8.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <filesystem>
 #include <limits>
@@ -1681,6 +1682,12 @@ std::string IpcServer::replyFor(ClientConnection *socket, std::string_view line)
             }
             ctx.capabilities = ctx.capabilities.narrowTo(requestedCaps);
         }
+    }
+    if (auto *loop = muzaiten::native::EventLoop::current()) {
+        // The name comes from the client. Only the shape of a command reaches the log.
+        const auto plain = [](unsigned char c) { return std::isalnum(c) || c == '-' || c == '_'; };
+        const bool shaped = command.size() <= 64 && std::ranges::all_of(command, plain);
+        loop->describeCallback(shaped ? command : "unknown command");
     }
     return encodeCurrent(m_handler(command, args));
 }

@@ -1586,6 +1586,8 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
         auto runner = m_runner;
         runner->thread = std::thread([runner, state, hostLoop, hostAlive, receiver]() {
             ::pthread_setname_np(::pthread_self(), "muzaiten-runtime");
+            // Playback, clients and stores share this loop. A stop this long can be felt.
+            runner->loop.logSlowCallbacks(std::chrono::milliseconds(250), "player");
             runner->loop.run();
             if (hostAlive.alive()) {
                 muzaiten::native::postGuarded(*hostLoop, hostAlive, [receiver, state, runner]() {
