@@ -562,6 +562,10 @@ A change is recognized as follows:
   path, and a file that cannot be resolved keeps it
 - temporary and generated queue places by the occurrence ids both sides record
 - a preferred copy by the audio group that owns the older pin
+- an album rating by album artist and title. Releases that share both go back
+  together when their ratings agree. Otherwise the older rating stays
+- an excluded artist, album or path by kind and value the way the exclusion
+  editor compares them, without regard to case and outer spaces
 - deliveries by the ledger, including acknowledgements it had not settled
 
 A listen is followed by its id. One the older `listens` table refuses, because
@@ -569,10 +573,13 @@ the table holds one row for a second, artist and title, is listed with its open
 deliveries. Imported listens go in after the behavior a listener asked to forget
 is worked out: forgetting covers every listen up to its moment.
 
-An edit reaches a path only while the file there is the one Core read for the
-song, or the one the older library recorded, by size and modification time. A
-rating Core itself wrote into the file does not count as a change. Anything that
-cannot go back is counted under `stays`.
+An edit reaches a path only while the file there is the one Core last read for
+the song, by size and modification time with its nanoseconds, or the one the
+older library recorded, by size and whole seconds. The last capture counts even
+after a scan has missed the file, and an absent file takes its edits along. The
+same check guards a preferred copy before it moves to another file. A rating Core
+itself wrote into the file does not count as a change. Anything that cannot go
+back is counted under `stays`.
 
 `LegacyReturn::carryChanges` writes only those rows. It runs a second time over
 the result, and a change left to carry refuses the return. A new rating takes

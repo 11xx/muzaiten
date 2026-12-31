@@ -106,7 +106,8 @@ The preview also lists what stays in the newer library, by kind and count:
 
 - likes and dislikes, song matches, new preferred copies and service sign-ins,
   which have no place in the older databases
-- album ratings whose files carry no disc and track numbers
+- album ratings whose files carry no disc and track numbers, and different
+  ratings of releases that the older library shows as one album
 - edits of a song whose file was replaced by another one. If it is the same song
   with new contents, let the newer library scan it first and its edits go back
 - a second listen with the same second, artist and title as another one

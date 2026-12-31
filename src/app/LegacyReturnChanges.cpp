@@ -189,12 +189,22 @@ struct Transfer {
     void ratings(const Sql &library);
     void trackRating(const Sql &library, const std::string &path, std::optional<std::int64_t> score, std::int64_t at);
     std::map<std::pair<std::string, std::string>, bool> replacedFiles;
+    std::optional<std::pair<std::string, ScanFileSignature>> lastCapture(std::string_view path) const;
     bool replaced(const Sql &library, const std::string &song, const std::string &path);
     std::set<std::string> namedReplaced;
     void keepReplaced(const Sql &library, const std::map<std::string, std::string> &songs, const auto &placed);
     bool tagHolds(std::string_view path, std::optional<std::int64_t> score) const;
-    std::unordered_multimap<std::string, std::string> releaseFiles;
-    void albumRating(const Sql &library, const std::string &release, std::optional<std::int64_t> score, std::int64_t at);
+    std::optional<std::unordered_multimap<std::string, std::string>> releaseFiles;
+    struct AlbumEdit {
+        std::optional<std::int64_t> score;
+        std::int64_t at = 0;
+        bool agreed = true;
+        std::vector<std::string> releases;
+    };
+    using AlbumEdits = std::map<std::pair<std::string, std::string>, AlbumEdit>; // By album artist and title.
+    void albumRating(const Sql &library, const std::string &release, std::optional<std::int64_t> score, std::int64_t at,
+        AlbumEdits &edits);
+    void writeAlbumRatings(const Sql &library, const AlbumEdits &edits);
     void flags(const Sql &library);
     void loves(const Sql &library);
     void newerOnly(const Sql &library);
@@ -439,6 +449,19 @@ std::string Transfer::bestPath(const Sql &library, std::string_view recording) c
     return fallback.empty() ? *paths->second.begin() : fallback;
 }
 
+// The recording Core last read at a path, even when a scan has missed the file since.
+std::optional<std::pair<std::string, ScanFileSignature>> Transfer::lastCapture(std::string_view path) const
+{
+    Query row(coreSql, R"(SELECT c.recording,c.byte_size,c.mtime_seconds,c.mtime_nanoseconds FROM ops_file_root root
+        JOIN ops_file_placement p ON p.root=root.root AND p.relative_path=substr(?1,length(rtrim(root.absolute_path,'/'))+2)
+        JOIN ops_file_capture c ON c.file_rid=p.file_rid
+        WHERE substr(?1,1,length(rtrim(root.absolute_path,'/'))+1)=rtrim(root.absolute_path,'/')||'/'
+        ORDER BY p.present DESC,c.observed_at DESC LIMIT 1)", path);
+    if (!row.next()) return {};
+    return std::pair(std::string(row.text(0)),
+        ScanFileSignature{row.integer(1), row.integer(2), static_cast<int>(row.integer(3))});
+}
+
 // Whether another file than the edited song's stands at the path. The older
 // player goes by the path alone and would show the edit on the wrong song.
 bool Transfer::replaced(const Sql &library, const std::string &song, const std::string &path)
@@ -446,18 +469,19 @@ bool Transfer::replaced(const Sql &library, const std::string &song, const std::
     const auto [held, added] = replacedFiles.try_emplace({song, path}, false);
     const auto live = added ? AnalysisSource::observe(path) : std::nullopt;
     if (!live) return held->second;
-    const auto stamp = [](const ScanReadWitness &file) { return std::pair(file.signature.size, file.signature.mtimeSeconds); };
+    const auto stamp = [](const ScanFileSignature &file) { return std::pair(file.size, file.mtimeSeconds); };
     Query row(library, "SELECT file_size,file_mtime FROM tracks WHERE path=?1 AND file_size>0", spelling(path));
     std::optional<std::pair<std::int64_t, std::int64_t>> recorded;
     if (row.next()) recorded = {row.integer(0), row.integer(1)};
-    const auto current = core.ratingSelection(path);
-    if (current && *current && (*current)->selectedSource
-        && (canonical((*current)->recording) == song || recorded == stamp(*(*current)->selectedSource))) {
+    auto last = lastCapture(path);
+    if (const auto current = core.ratingSelection(path); current && *current && (*current)->selectedSource)
+        last = {(*current)->recording, (*current)->selectedSource->signature};
+    if (last && (canonical(last->first) == song || recorded == stamp(last->second)))
         // Core reads a file again as it writes a rating into it, so its own change never counts.
-        held->second = stamp(*(*current)->selectedSource) != stamp(*live);
-    } else {
-        held->second = recorded && *recorded != stamp(*live);
-    }
+        held->second = last->second.mtimeNanoseconds ? last->second != live->signature
+                                                     : stamp(last->second) != stamp(live->signature);
+    else
+        held->second = recorded && *recorded != stamp(live->signature);
     return held->second;
 }
 
@@ -535,15 +559,16 @@ void Transfer::trackRating(const Sql &library, const std::string &path, std::opt
 }
 
 void Transfer::albumRating(const Sql &library, const std::string &release, std::optional<std::int64_t> score,
-    std::int64_t at)
+    std::int64_t at, AlbumEdits &edits)
 {
-    if (releaseFiles.empty()) {
+    if (!releaseFiles) {
+        releaseFiles.emplace();
         Query files(coreSql, R"(SELECT r.public_id,f.public_id FROM ops_file_capture c JOIN identity t ON t.public_id=c.track
             JOIN track k ON k.track_rid=t.rid JOIN identity r ON r.rid=k.release_rid JOIN identity f ON f.rid=c.file_rid)");
-        while (files.next()) releaseFiles.emplace(files.text(0), files.text(1));
+        while (files.next()) releaseFiles->emplace(files.text(0), files.text(1));
     }
     std::set<std::pair<std::string, std::string>> albums;
-    const auto [first, last] = releaseFiles.equal_range(release);
+    const auto [first, last] = releaseFiles->equal_range(release);
     for (const auto &[id, file] : std::ranges::subrange(first, last)) {
         const auto path = filePaths.find(file);
         if (path == filePaths.end()) continue;
@@ -557,7 +582,25 @@ void Transfer::albumRating(const Sql &library, const std::string &release, std::
         changes.keep("album_ratings", recordTitle(release));
         return;
     }
-    for (const auto &[artist, title] : albums) {
+    for (const auto &album : albums) {
+        auto &edit = edits.try_emplace(album, AlbumEdit{.score = score}).first->second;
+        edit.agreed &= edit.score == score;
+        edit.at = std::max(edit.at, at);
+        edit.releases.push_back(release);
+    }
+}
+
+// Several releases can be one album to the older player. Where their ratings
+// differ, none of them speaks for it and the older one stays.
+void Transfer::writeAlbumRatings(const Sql &library, const AlbumEdits &edits)
+{
+    for (const auto &[album, edit] : edits) {
+        if (!edit.agreed) {
+            for (const auto &release : edit.releases) changes.keep("album_ratings", recordTitle(release));
+            continue;
+        }
+        const auto &[artist, title] = album;
+        const auto &score = edit.score;
         Query row(library, "SELECT rating_0_100 FROM user_album_ratings WHERE album_artist_name=?1 AND album_title=?2",
             artist, title);
         const bool held = row.next();
@@ -565,7 +608,7 @@ void Transfer::albumRating(const Sql &library, const std::string &release, std::
         if (score)
             write(library, R"(INSERT INTO user_album_ratings VALUES(?1,?2,?3,?4)
                 ON CONFLICT(album_artist_name,album_title) DO UPDATE SET rating_0_100=excluded.rating_0_100,
-                updated_at=excluded.updated_at)", artist, title, RowId(*score), sqlTime(at));
+                updated_at=excluded.updated_at)", artist, title, RowId(*score), sqlTime(edit.at));
         else
             write(library, "DELETE FROM user_album_ratings WHERE album_artist_name=?1 AND album_title=?2", artist, title);
         changes.carry("album_ratings");
@@ -581,6 +624,7 @@ void Transfer::ratings(const Sql &library)
     // A scan can give a file a recording of its own beside the one it came in with. The latest rating of either counts.
     std::map<std::string, std::pair<std::int64_t, std::optional<std::int64_t>>> latest;
     std::map<std::string, std::string> behind;
+    AlbumEdits albums;
     for (std::size_t i = 0; i < subjects.size(); ++i) {
         check();
         const auto &subject = subjects[i];
@@ -592,7 +636,7 @@ void Transfer::ratings(const Sql &library)
             if (const auto revision = checkedResult(core.find(*active[i].revision)))
                 at = integer(member(decodeRecord(revision->body), "at"));
         if (subject.starts_with("release_")) {
-            albumRating(library, subject, score, at);
+            albumRating(library, subject, score, at, albums);
             continue;
         }
         const auto paths = recordingPaths.find(subject);
@@ -611,6 +655,7 @@ void Transfer::ratings(const Sql &library)
     }
     keepReplaced(library, behind, latest);
     for (const auto &[path, rating] : latest) trackRating(library, path, rating.second, rating.first);
+    writeAlbumRatings(library, albums);
 }
 
 void Transfer::flags(const Sql &library)
@@ -731,6 +776,12 @@ void Transfer::pins(const Sql &library)
             changes.keep("preferred_copies", path);
             continue;
         }
+        const auto last = lastCapture(path);
+        if (const auto song = last ? canonical(last->first) : std::string(); replaced(library, song, path)) {
+            certain = false;
+            keepReplaced(library, {{path, song}}, std::set<std::string>());
+            continue;
+        }
         write(library, "UPDATE content_group_pins SET pinned_path=?2,updated_at=datetime('now') WHERE content_group_id=?1",
             RowId(group->second), olderTrack(library, path));
         changes.carry("preferred_copies");
@@ -788,15 +839,23 @@ std::string Transfer::combined(const std::string &key, std::string_view held, co
 {
     const auto was = nj::parseJson(held), is = nj::parseJson(value);
     if (!was || !is) return value;
-    const auto together = [&](const Json &former, const Json &current, const std::string &name) {
+    const auto together = [&](const Json &former, const Json &current, const std::string &name, const auto &same) {
+        const auto within = [&](const Json &rows, const Json &row) {
+            return std::ranges::any_of(rows, [&](const Json &other) { return same(other) == same(row); });
+        };
         Json all = former;
         for (const auto &row : current)
-            if (!std::ranges::contains(former, row)) all.push_back(row);
-        if (all.size() > current.size()) changes.keep("settings_at_their_default", name);
+            if (!within(all, row)) all.push_back(row);
+        if (!std::ranges::all_of(former, [&](const Json &row) { return within(current, row); }))
+            changes.keep("settings_at_their_default", name);
         return all;
     };
     if (key == "taste.exclusions" && was->is_array() && is->is_array()) {
-        const auto all = together(*was, *is, key);
+        // The way their editor tells two exclusions apart.
+        const auto all = together(*was, *is, key, [](const Json &row) {
+            return std::pair(nj::toLowerAscii(nj::trimUnicode(nj::getString(row, "kind"))),
+                nj::caseFold(nj::trimUnicode(nj::getString(row, "value"))));
+        });
         return all == *was ? std::string(held) : nj::dumpJson(all);
     }
     if (!was->is_object() || !is->is_object()) return value;
@@ -808,7 +867,7 @@ std::string Transfer::combined(const std::string &key, std::string_view held, co
         const auto *former = nj::findField(*was, field.key());
         if (former && *former == field.value()) continue;
         if (former && field.key() == "excludes" && former->is_array() && field.value().is_array()) {
-            merged[field.key()] = together(*former, field.value(), key + " " + field.key());
+            merged[field.key()] = together(*former, field.value(), key + " " + field.key(), std::identity());
         } else if (const auto *preset = nj::findField(defaults, field.key()); preset && *preset == field.value()) {
             if (former) changes.keep("settings_at_their_default", key + " " + field.key());
         } else {

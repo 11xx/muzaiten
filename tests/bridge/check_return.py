@@ -421,18 +421,55 @@ class LegacyReturnEdits(unittest.TestCase):
             self.assertEqual(rows(library, "SELECT track_path FROM user_track_flags WHERE never_radio=1 AND track_path IN (?,?)", a, b),
                              [(b,)])
 
+    def test_replaced_file_of_the_same_size_and_second(self):
+        with installation() as case:
+            a, other = case.songs[0], case.songs[4]
+            case.upgrade()
+            with case.client() as request:
+                scan(request, case.music)
+                ok(request("rate", path=a, rating=80))
+                ok(request("track-flags-set", flag="never_radio", on=True, paths=[a]))
+            self.assertEqual(Path(a).stat().st_size, Path(other).stat().st_size)
+            Path(a).write_bytes(Path(other).read_bytes())
+            os.utime(a, ns=(1600000000500000000, 1600000000500000000))
+            report = case.go_back()
+            self.assertEqual(report["stays"], {"replaced_files": {"count": 1, "names": ["Fixture Artist - Título 0"]}})
+            self.assertEqual(differing(case, "library", "user_track_ratings", "track_path"), set())
+            self.assertEqual(differing(case, "library", "user_track_flags", "track_path"), set())
+
+    def test_another_file_after_a_scan_missed_the_song(self):
+        with installation() as case:
+            case.upgrade()
+            path = Path(case.song(30))
+            with case.client() as request:
+                scan(request, case.music)
+                ok(request("rate", path=str(path), rating=80))
+                ok(request("track-flags-set", flag="never_radio", on=True, paths=[str(path)]))
+                path.unlink()
+                ok(request("library-scan-start"))
+                delivery.wait_for(lambda: request("library-scan-status")["idle"])
+            # An absent file takes its edits along.
+            self.assertNotIn("replaced_files", case.go_back("--preview")["stays"])
+            path.write_bytes(Path(case.songs[4]).read_bytes() + b"\0\0\0\0")
+            report = case.go_back()
+            self.assertEqual(report["stays"], {"replaced_files": {"count": 1, "names": ["Fixture Artist - Título 30"]}})
+            for table in ("user_track_ratings", "user_track_flags", "pending_track_rating_writes"):
+                self.assertEqual(rows(case.live("library"), f"SELECT count(*) FROM {table} WHERE track_path=?", str(path)), [(0,)])
+
     def test_replaced_file_after_a_scan(self):
         with installation() as case:
             other, same, *_ = (case.songs[n] for n in (0, 2))
             case.upgrade()
+            fresh = case.song(30)
             with case.client() as request:
                 scan(request, case.music)
-                ok(request("rate", path=other, rating=80))
-                ok(request("rate", path=same, rating=80))
+                for path in (other, same, fresh):
+                    ok(request("rate", path=path, rating=80))
             Path(other).write_bytes(Path(case.songs[4]).read_bytes() + b"\0\0")
             Path(same).write_bytes(Path(same).read_bytes() + b"\0\0")
+            Path(fresh).write_bytes(Path(case.songs[6]).read_bytes() + b"\0\0\0\0")
             reply = case.fixture.run_cli(prep.CTL, "legacy-bridge", "go-back", "--preview", env=case.unset)
-            self.assertIn("replaced files: 2\n    Another file is in the place", reply.stdout)
+            self.assertIn("replaced files: 3\n    Another file is in the place", reply.stdout)
             with case.client() as request:
                 ok(request("library-scan-start"))
                 delivery.wait_for(lambda: request("library-scan-status")["idle"])
@@ -440,7 +477,8 @@ class LegacyReturnEdits(unittest.TestCase):
             self.assertEqual(shown[same], 80)
             self.assertNotIn("replaced_files", case.go_back()["stays"])
             found = older_ratings(case)
-            self.assertEqual([found[path] for path in (other, same)], [stars(shown[path]) for path in (other, same)])
+            self.assertEqual([found.get(path) for path in (other, same, fresh)],
+                             [stars(shown[path]) for path in (other, same, fresh)])
 
     def test_rating_tag_written_by_the_newer_library(self):
         with installation() as case:
@@ -546,6 +584,7 @@ class LegacyReturnEdits(unittest.TestCase):
             self.assertEqual(found["playback.profile"], {**found["playback.profile"], **held, "readAheadMb": 128})
             self.assertEqual(found["search.ranking"], ranking)
             self.assertCountEqual(found["taste.exclusions"], [*exclusions, {"kind": "artist", "value": "Newer"}])
+            self.assertEqual(report["stays"]["settings_at_their_default"]["names"].count("taste.exclusions"), 1)
             self.assertIn("playback.profile sink", report["stays"]["settings_at_their_default"]["names"])
 
     def test_forgotten_imports(self):
@@ -616,24 +655,62 @@ class LegacyReturnEdits(unittest.TestCase):
                                                         " WHERE l.listened_at=?", STAMP + 100), [(0,)])
             self.assertEqual(events, [])
 
+    @staticmethod
+    def numbered_song(case, n):
+        """A song of another album, with a disc and a track number."""
+        path = Path(case.song(n))
+        body = path.read_bytes()
+        tag = body.index(b"ID3 ")
+        numbers = b"".join(key + len(value).to_bytes(4, "big") + b"\0\0\0" + value[1:]
+                           for key, value in ((b"TRCK", b"\x001/1"), (b"TPOS", b"\x001/1")))
+        frames = body[tag + 18:].rstrip(b"\0").replace(b"Fixture Album", b"Another Album") + numbers
+        held = b"ID3\x03\0\0" + bytes(len(frames) >> shift & 0x7f for shift in (21, 14, 7, 0)) + frames
+        body = body[8:tag] + b"ID3 " + len(held).to_bytes(4, "little") + held + b"\0" * (len(held) % 2)
+        path.write_bytes(b"RIFF" + len(body).to_bytes(4, "little") + body)
+
+    @staticmethod
+    def numbered_releases(case):
+        return [name for (name,) in rows(case.folder / "core.sqlite", """SELECT DISTINCT r.public_id FROM ops_file_capture c
+            JOIN identity t ON t.public_id=c.track JOIN track k ON k.track_rid=t.rid JOIN identity r ON r.rid=k.release_rid""")]
+
+    def test_releases_that_share_an_older_album(self):
+        album = "SELECT album_title,rating_0_100 FROM user_album_ratings"
+        with installation() as case:
+            with prep.connect(case.live("library")) as db, db:
+                db.execute("INSERT INTO user_album_ratings VALUES('Fixture Artist','Another Album',20,?)", (OLD,))
+            case.upgrade()
+            self.numbered_song(case, 60)
+            self.numbered_song(case, 61)
+            with case.client() as request:
+                scan(request, case.music)
+                first, second = self.numbered_releases(case)
+                ok(request("rate-album", release=first, rating=40))
+                ok(request("rate-album", release=second, rating=60))
+                ok(request("rate", path=case.songs[0], rating=80))
+            report = case.go_back("--preview")
+            self.assertEqual((report["carried"].get("album_ratings"), report["stays"]["album_ratings"]["count"]), (None, 2))
+            self.assertEqual(report["carried"]["ratings"], 1)
+            case.go_back()
+            self.assertEqual(rows(case.live("library"), album), [("Another Album", 20)])
+            shutil.rmtree(case.fixture.workspace)
+            case.fixture.workspace.mkdir(mode=0o700)
+            case.upgrade("again")
+            with case.client() as request:
+                scan(request, case.music)
+                for release in self.numbered_releases(case):
+                    ok(request("rate-album", release=release, rating=60))
+            report = case.go_back()
+            self.assertEqual((report["carried"]["album_ratings"], report["stays"].get("album_ratings")), (1, None))
+            self.assertEqual(rows(case.live("library"), album), [("Another Album", 60)])
+
     def test_album_ratings(self):
         with installation() as case:
             case.upgrade()
-            # One album with a disc and a track number.
-            path = Path(case.song(60))
-            body = path.read_bytes()
-            tag = body.index(b"ID3 ")
-            numbers = b"".join(key + len(value).to_bytes(4, "big") + b"\0\0\0" + value[1:]
-                               for key, value in ((b"TRCK", b"\x001/1"), (b"TPOS", b"\x001/1")))
-            frames = body[tag + 18:].rstrip(b"\0").replace(b"Fixture Album", b"Another Album") + numbers
-            held = b"ID3\x03\0\0" + bytes(len(frames) >> shift & 0x7f for shift in (21, 14, 7, 0)) + frames
-            body = body[8:tag] + b"ID3 " + len(held).to_bytes(4, "little") + held + b"\0" * (len(held) % 2)
-            path.write_bytes(b"RIFF" + len(body).to_bytes(4, "little") + body)
+            self.numbered_song(case, 60)
             with case.client() as request:
                 scan(request, case.music)
                 core = case.folder / "core.sqlite"
-                (numbered,), = rows(core, """SELECT DISTINCT r.public_id FROM ops_file_capture c JOIN identity t ON t.public_id=c.track
-                    JOIN track k ON k.track_rid=t.rid JOIN identity r ON r.rid=k.release_rid""")
+                numbered, = self.numbered_releases(case)
                 loose = [name for (name,) in rows(core, "SELECT public_id FROM identity WHERE public_id LIKE 'release!_0%' ESCAPE '!'")
                          if name != numbered]
                 for release in (numbered, *loose[:2]):
@@ -652,7 +729,58 @@ class LegacyReturnEdits(unittest.TestCase):
                 ok(request("radio-profile-edit", action="create", name="Noite ☂"))
             self.assertEqual(case.go_back()["stays"]["radio_profiles"], {"count": 1, "names": ["Noite ☂"]})
 
+    def test_exclusion_in_another_spelling(self):
+        with installation() as case:
+            older = [{"kind": "artist", "value": "Björk"}]
+            with prep.connect(case.live("library")) as db, db:
+                db.execute("INSERT INTO app_settings VALUES('taste.exclusions',?,?)", (json.dumps(older), OLD))
+            case.upgrade()
+            with case.client() as request:
+                ok(request("taste-profile-exclude", kind="artist", value="BJÖRK"))
+                ok(request("taste-profile-exclude", kind="album", value="Björk"))
+            self.assertNotIn("settings_at_their_default", case.go_back()["stays"])
+            found = json.loads(rows(case.live("library"), "SELECT value FROM app_settings WHERE key='taste.exclusions'")[0][0])
+            self.assertEqual(found, [*older, {"kind": "album", "value": "Björk"}])
+
+    def test_the_older_player_shows_what_went_back(self):
+        with installation() as case:
+            songs = case.songs
+            with prep.connect(case.live("playlists")) as db, db:
+                db.execute("INSERT INTO playlists VALUES(20,'Matches',NULL,1500000000,1500000001)")
+                db.executemany("""INSERT INTO playlist_items(playlist_id,ordinal,track_path,title_snapshot,added_at,
+                    modified_at,status) VALUES(20,?,?,?,1500000002,1500000003,'matched')""",
+                    [(n, songs[n], f"Título {n}") for n in range(3)])
+            case.upgrade()
+            with case.client() as request:
+                request = steady(request)
+                scan(request, case.music)
+                held = playlists(request)["Matches"]
+                edit(request, "playlist-edit-match", held, occurrence_id=places(request, held)[1]["occurrence_id"], clear=True)
+                ok(request("rate", path=songs[0], rating=80))
+                ok(request("taste-profile-exclude", kind="artist", value="Björk"))
+                ok(request("playlist-create", name="Nova", paths=songs[:2]))
+                edit(request, "playlist-play", playlists(request)["Nova"])
+                ok(request("queue-append", paths=[songs[3]], ephemeral=True))
+            case.go_back()
+            with case.client(case.older) as request:
+                listed = {row["name"]: row["id"] for row in ok(request("playlists-list"))["playlists"]}
+                places_shown = ok(request("playlist-tracks", id=listed["Matches"]))["items"]
+                self.assertEqual([(row["status"], row["track"]["path"]) for row in places_shown],
+                                 [("matched", songs[0]), ("pending", ""), ("matched", songs[2])])
+                self.assertEqual(places_shown[0]["track"]["effective_rating"], 80)
+                self.assertIn(songs[3], [row["path"] for row in ok(request("queue"))["tracks"]])
+                difference = ok(request("queue-playlist-diff"))
+                self.assertEqual(difference["ephemeral_count"], 1, difference)
+                excluded = ok(request("taste-profile-status"))["exclusions"]
+                self.assertEqual([row["value"] for row in excluded if row["kind"] == "artist"], ["Björk"])
+
     def test_preferred_copies(self):
+        self.preferred_copies(replace=False)
+
+    def test_preferred_copy_that_was_replaced(self):
+        self.preferred_copies(replace=True)
+
+    def preferred_copies(self, replace):
         with installation() as case:
             a, b, c, d, e, *_ = case.songs
             with prep.connect(case.live("library")) as db, db:
@@ -675,9 +803,15 @@ class LegacyReturnEdits(unittest.TestCase):
                      "SELECT p.relative_path,i.public_id FROM ops_file_placement p JOIN identity i ON i.rid=p.file_rid")}
             case.record(pins=[dict(file=files[path], on=on) for path, on in
                               ((a, False), (b, True), (c, False), (d, True), (e, True))])
+            if replace:
+                Path(b).write_bytes(Path(d).read_bytes() + b"\0\0")
             report = case.go_back()
             self.assertEqual(rows(case.live("library"), "SELECT content_group_id,pinned_path FROM content_group_pins ORDER BY 1"),
-                             [(3, b), (4, c)])
+                             [(3, a if replace else b), (4, c)])
+            if replace:
+                self.assertEqual(report["stays"]["replaced_files"], {"count": 1, "names": ["Fixture Artist - Título 1"]})
+                self.assertCountEqual(report["stays"]["preferred_copies"]["names"], [a, c, d, e])
+                return
             self.assertEqual(report["carried"]["preferred_copies"], 1)
             self.assertCountEqual(report["stays"]["preferred_copies"]["names"], [c, d, e])
 
