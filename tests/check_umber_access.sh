@@ -65,7 +65,7 @@ for fixture in test_umber_access test_umber_access_actions test_umber_artwork te
                test_umber_album_pane test_umber_skinned_bars test_umber_player_subtitle test_umber_unknown_length \
                test_umber_fonts test_umber_notices test_umber_offline_library test_umber_pipeline_cache \
                test_umber_studio_tabs test_umber_tray test_umber_excluded_folders test_umber_genre_curation \
-               test_umber_tray_scroll; do
+               test_umber_tray_scroll test_umber_recover; do
     "${CC:-cc}" -std=c11 -D_XOPEN_SOURCE=700 "${features[@]}" -Wall -Wextra -Werror \
         -o "$scratch/$fixture" "$tests/$fixture.c" "${desktop[@]}" "${libs[@]}"
     env -i HOME="$scratch/home" PATH="$PATH" LANG=C.UTF-8 TMPDIR="$scratch" \

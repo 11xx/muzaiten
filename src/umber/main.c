@@ -2337,7 +2337,41 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
 
         ush_geometry_snapshot snap;
         bool drawable = mzt_renderer_begin_frame(rnd, &snap) && window_visible;
-        if (mzt_renderer_service_host(rnd) || snap.geometry_gen != cur_geom.geometry_gen) dirty = true;
+        if (mzt_renderer_service_host(rnd)) dirty = true;
+        if (mzt_renderer_lost(rnd)) {
+            /* A lost device draws nothing more. Go on in a new window at the same place. */
+            mzt_ui_cancel_interaction(ui, win);
+            ush_drop_batch_cancel(&ui->drop);
+            mzt_access_host_withdraw(&access_host);
+            capture_window_state(win, &window_state);
+            mzt_renderer_set_studio_hooks(rnd, ui, NULL);
+            mzt_studio_bridge_destroy(studio);
+            const bool recovered = mzt_renderer_recover(rnd, window_state.w, window_state.h);
+            studio = recovered ? mzt_studio_bridge_create(mzt_renderer_measure_core(rnd), &paths,
+                                                          opts.pins_path, false) : NULL;
+            if (!studio) {
+                win = NULL;
+                access_ok = false;
+                break;
+            }
+            mzt_renderer_set_studio_hooks(rnd, ui, studio);
+            ui->measure_core = mzt_renderer_measure_core(rnd);
+            host = mzt_renderer_host(rnd);
+            win = mzt_renderer_window(rnd);
+            main_win_id = win != NULL ? SDL_GetWindowID(win) : 0U;
+            ui->drop.window_id = main_win_id;
+            access_host.window = win;
+            if (wake_ctx.event_type != 0U && wake_ctx.event_type != (Uint32)-1)
+                mzt_renderer_set_wake_callback(rnd, handle_renderer_wake, &wake_ctx);
+            (void)mzt_tray_create(win, false, false);
+            apply_window_mode(win, &window_state);
+            if (!window_visible) (void)SDL_HideWindow(win);
+            mzt_renderer_set_hidden(rnd, !window_visible);
+            last_uf = (umber_frame){0};
+            dirty = true;
+            drawable = mzt_renderer_begin_frame(rnd, &snap) && window_visible;
+        }
+        if (snap.geometry_gen != cur_geom.geometry_gen) dirty = true;
         if (ush_host_take_cancel_interaction(host) || (!drawable && prev_drawable)) {
             mzt_ui_cancel_interaction(ui, win);
             mzt_studio_bridge_cancel_interaction(studio);
