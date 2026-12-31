@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <string_view>
@@ -77,5 +78,27 @@ makeComparator(SortField primary, SortDirection dir, bool reverseGroups)
         return false; // full tie: stable_sort preserves input order
     };
 }
+
+// The parts of a Track that its order depends on.
+struct TrackKeys {
+    std::string title;
+    std::string artistName;
+    std::string albumArtistName;
+    std::string albumTitle;
+    std::string filename;
+    std::string date;
+    std::string originalDate;
+    int trackNumber = 0;
+    int discNumber = 0;
+    int effectiveRating0To100 = -1;
+    std::int64_t durationMs = 0;
+    std::int64_t fileMtime = 0;
+    std::int64_t fileSize = 0;
+};
+
+// Positions of the tracks in the order that std::stable_sort gives them with
+// makeComparator<Track>(primary, dir, false). Text is compared by the locale
+// once for each distinct value, so long lists sort without repeating that work.
+std::vector<std::uint32_t> sortedOrder(const std::vector<TrackKeys> &tracks, SortField primary, SortDirection dir);
 
 } // namespace MusicSort

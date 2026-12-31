@@ -111,6 +111,11 @@ void appendUtf8(std::string &out, char32_t cp);
 // non-digit segments use locale-aware collation.
 [[nodiscard]] int compareNaturalCaseInsensitive(std::string_view a, std::string_view b);
 
+// The two halves of compareNaturalCaseInsensitive. A sort that compares each
+// text many times prepares its key once.
+[[nodiscard]] std::string naturalSortKey(std::string_view text);
+[[nodiscard]] int compareNaturalSortKeys(std::string_view a, std::string_view b);
+
 // Explicit-locale overload of compareNaturalCaseInsensitive.
 [[nodiscard]] int compareNaturalCaseInsensitive(
     std::string_view a,

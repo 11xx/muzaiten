@@ -566,6 +566,12 @@ muzaiten_add_native_test(
     LIBS testlib::db
 )
 
+muzaiten_add_native_test(
+    TARGET test_track_order
+    SOURCES test_track_order.cpp
+    LIBS testlib::db
+)
+
 # Standalone CLI search path (build/load/refresh the cache, query the engine).
 muzaiten_add_native_test(
     TARGET test_search_cli
