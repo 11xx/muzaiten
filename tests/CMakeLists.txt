@@ -586,6 +586,11 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_saved_queue_metadata
+    SOURCES test_saved_queue_metadata.cpp
+    LIBS testlib::runtime
+)
+muzaiten_add_native_test(
     TARGET test_playlist_database
     SOURCES test_playlist_database.cpp
     LIBS testlib::db
