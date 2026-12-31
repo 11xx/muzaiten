@@ -146,6 +146,15 @@ muzaiten_add_native_helper(
 add_test(NAME test_domain_playlist_undo_import COMMAND test_domain_playlist_undo_import)
 
 muzaiten_add_native_helper(
+    TARGET test_domain_playlist_full_songs
+    LINK_TEST_RUNNER
+    SOURCES playlist_full_songs_caller.cpp
+    INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}/.."
+    LIBS testlib::domain ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB
+)
+add_test(NAME test_domain_playlist_full_songs COMMAND test_domain_playlist_full_songs)
+
+muzaiten_add_native_helper(
     TARGET test_domain_checkpoint_caller
     SOURCES checkpoint_caller.cpp
     LIBS testlib::domain PkgConfig::GLIB
