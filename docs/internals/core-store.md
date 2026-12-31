@@ -291,8 +291,10 @@ revisions per policy and scan run. It defaults to 64 and accepts a ceiling
 of 128. Each automatic file-tag or recording pass checks its pending
 policy group in pages of 128 jobs. Jobs with zero effects settle during
 the check. A page records proposed changes for reconsideration at the
-final cut, and the whole group must fit the revision limit before any
-of its revisions apply. The isolated owner can explicitly select exact
+final cut. File-tag claims then apply in several commits of the same scan,
+each within the revision limit. A claim links one recording to an identifier
+and joins no recordings. Recording buckets do join them, so the whole group
+must fit the revision limit before any of its revisions apply. The isolated owner can explicitly select exact
 identifier claims or whole recording keys under the same policy and
 limit. Over-budget groups stay pending until the input, selection or
 limit changes. Scan the selected source directories to apply updated
