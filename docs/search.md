@@ -27,6 +27,7 @@ When a name has several readings, try the original spelling too.
 | `^miles` or `blue$` | A field starting with miles or ending with blue |
 | `'rock'` | The whole word rock, excluding Rocky |
 | `path:/music ext:flac` | FLAC filenames in a matching path |
+| `genre:ambient` | One genre of the song holds ambient. `^genre:rock$` leaves out Progressive Rock |
 | `codec:alac` | Apple Lossless audio, including files named .m4a |
 | `year:>=2000 rating:80` | Songs from 2000 onward rated at least 80 out of 100 |
 | `dur:>3:30` | Songs longer than three and a half minutes |

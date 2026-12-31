@@ -369,6 +369,7 @@ public:
     std::span<const PackedPathSegment> pathSegments() const noexcept { return m_pathSegments; }
     std::span<const std::uint32_t> pathOffsets() const noexcept { return m_pathOffsets; }
     std::span<const StringRef> genreTable() const noexcept { return m_genreTable; }
+    std::span<const std::uint16_t> trackGenreIds(std::uint32_t index) const noexcept;
     std::span<const std::uint16_t> trackGenres() const noexcept { return m_trackGenres; }
     std::span<const StringRef> mediaTable() const noexcept { return m_mediaTable; }
     std::span<const std::uint16_t> trackMedia() const noexcept { return m_trackMedia; }

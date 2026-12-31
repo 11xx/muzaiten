@@ -367,6 +367,7 @@ void writeRecord(muzaiten::native::BinaryWriter &w, const SearchRecord &r)
     writeStringBe(w, r.normAlbum);
     writeStringBe(w, r.normFilename);
     writeStringBe(w, r.normPath);
+    writeStringBe(w, r.normGenres);
     w.writeBe64(static_cast<uint64_t>(r.durationMs));
     w.writeBe32(static_cast<uint32_t>(static_cast<std::int32_t>(r.rating0To100)));
     w.writeBe32(static_cast<uint32_t>(static_cast<std::int32_t>(r.sampleRateHz)));
@@ -437,7 +438,8 @@ bool readRecord(muzaiten::native::BinaryReader &s, SearchRecord &r)
         || !readStringBe(s, r.normAlbumArtist)
         || !readStringBe(s, r.normAlbum)
         || !readStringBe(s, r.normFilename)
-        || !readStringBe(s, r.normPath)) {
+        || !readStringBe(s, r.normPath)
+        || !readStringBe(s, r.normGenres)) {
         return false;
     }
 

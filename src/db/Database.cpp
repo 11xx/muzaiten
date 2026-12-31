@@ -3753,7 +3753,8 @@ std::string localSearchSelect()
            "t.date, t.duration_ms, t.sample_rate_hz, t.bitrate_kbps, t.channels, t.codec, "
            + effectiveRatingSql("t.rating_0_100", "utr.rating_0_100", "p.status") + ", "
            "t.track_number, t.disc_number, t.file_mtime, t.file_size, t.bit_depth, "
-           "t.title_sort, t.artist_sort, t.album_artist_sort, t.album_sort "
+           "t.title_sort, t.artist_sort, t.album_artist_sort, t.album_sort, "
+           "(SELECT group_concat(g.genre_folded, char(31)) FROM track_genres g WHERE g.track_id = t.id) "
            "FROM tracks t "
            "LEFT JOIN user_track_ratings utr ON utr.track_path = t.path "
            "LEFT JOIN pending_track_rating_writes p ON p.track_path = t.path "
@@ -3791,6 +3792,7 @@ Search::SearchRecord localRowToRecord(const SqliteStmt &stmt)
     rec.artistSort        = SqlUtil::columnString(stmt, 19);
     rec.albumArtistSort   = SqlUtil::columnString(stmt, 20);
     rec.albumSort         = SqlUtil::columnString(stmt, 21);
+    rec.genres            = SqlUtil::columnString(stmt, 22);
     rec.source            = Search::TrackSource::Local;
     return rec;
 }

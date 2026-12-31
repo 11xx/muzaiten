@@ -479,15 +479,20 @@ std::optional<std::uint32_t> CatalogueSnapshot::findBrowseAlbum(std::string_view
     return std::nullopt;
 }
 
+std::span<const std::uint16_t> CatalogueSnapshot::trackGenreIds(std::uint32_t index) const noexcept
+{
+    if (index >= m_tracks.size()) return {};
+    const PackedTrack &tr = m_tracks[index];
+    if (!validRange(tr.genresOff, tr.genresLen, m_trackGenres.size())) return {};
+    return m_trackGenres.subspan(tr.genresOff, tr.genresLen);
+}
+
 std::vector<std::string> CatalogueSnapshot::trackFoldedGenres(std::uint32_t index) const
 {
     std::vector<std::string> out;
-    if (index >= m_tracks.size()) return out;
-    const PackedTrack &tr = m_tracks[index];
-    if (!validRange(tr.genresOff, tr.genresLen, m_trackGenres.size())) return out;
-    out.reserve(tr.genresLen);
-    for (std::uint32_t i = 0; i < tr.genresLen; ++i) {
-        const std::uint16_t gid = m_trackGenres[tr.genresOff + i];
+    const auto ids = trackGenreIds(index);
+    out.reserve(ids.size());
+    for (const std::uint16_t gid : ids) {
         if (gid < m_genreTable.size()) out.push_back(str(m_genreTable[gid]));
     }
     return out;
@@ -527,6 +532,10 @@ Search::SearchRecord CatalogueSnapshot::materializeSearchRecord(std::uint32_t in
     r.normAlbum = str(tr.normAlbum);
     r.normFilename = str(tr.normFilename);
     r.normPath = str(tr.normPath);
+    for (const std::string &genre : trackFoldedGenres(index)) {
+        if (!r.normGenres.empty()) r.normGenres.push_back(Search::Fold::kSegmentSeparator);
+        r.normGenres += Search::foldGenres(genre);
+    }
 
     r.durationMs = tr.durationMs;
     r.rating0To100 = ratingOverride ? *ratingOverride : tr.effectiveRating;
