@@ -3,6 +3,7 @@
 #include "scrobble/ListenTracker.h"
 
 #include "native/EventLoop.h"
+#include "native/Json.h"
 #include "native/Signal.h"
 
 #include <cstdint>
@@ -33,7 +34,10 @@ public:
     void schedule(bool immediate = false, int delayMs = 250);
     void save(bool force = false);
     void restore();
-    void resumeAt(int queueIndex, std::int64_t positionMs, bool playing, int settleDelayMs = 250);
+    // Reads whether the saved play was already recorded, and under which rule.
+    static std::optional<ListenTracker::ResumeState> savedListenState(const muzaiten::native::Json &root);
+    void resumeAt(int queueIndex, std::int64_t positionMs, bool playing, int settleDelayMs = 250,
+                  std::optional<ListenTracker::ResumeState> listenState = std::nullopt);
     void invalidateResume();
     void shutdown();
     void setResumeSettings(bool savePosition, bool restoreState);
