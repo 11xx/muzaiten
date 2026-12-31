@@ -8,6 +8,7 @@
 #include "musicdata/RecordMerge.h"
 #include "musicdata/RecordReferences.h"
 #include "musicdata/TypeId.h"
+#include "native/Crypto.h"
 #include "native/Json.h"
 
 #include <algorithm>
@@ -264,17 +265,12 @@ RowId integerField(const Value &map, std::string_view key, CoreErrorCode errorCo
     fail(errorCode, "Invalid checkpoint recovery integer");
 }
 
-RowId factBlobHash(ByteView raw)
+// Identifies a body, so that the bodies of a fact on both sides can be compared
+// without reading either of them again.
+Bytes factDigest(ByteView raw)
 {
-    std::uint64_t hash = 14695981039346656037ULL ^ static_cast<std::uint64_t>(raw.size());
-    for (const std::uint8_t byte : raw) {
-        hash ^= byte;
-        hash *= 1099511628211ULL;
-    }
-    hash ^= hash >> 33;
-    hash *= 0xff51afd7ed558ccdULL;
-    hash ^= hash >> 33;
-    return static_cast<RowId>(hash);
+    const auto digest = native::sha256Bytes(raw);
+    return {digest.begin(), digest.begin() + 16};
 }
 
 // Older versions kept the name of a scratch file while it was in use, so a
@@ -823,10 +819,9 @@ CheckpointInventory::CheckpointInventory(std::uint64_t budget)
     const auto pages = budget / pragma(db, "PRAGMA page_size");
     db.exec(("PRAGMA max_page_count=" + std::to_string(pages)).c_str());
     db.exec(R"(
-        CREATE TABLE fact_blob(blob_id INTEGER PRIMARY KEY, hash INTEGER NOT NULL, raw BLOB NOT NULL);
-        CREATE INDEX fact_blob_hash ON fact_blob(hash);
+        CREATE TABLE fact_blob(blob_id INTEGER PRIMARY KEY, raw BLOB NOT NULL);
         CREATE TABLE fact(side INTEGER NOT NULL, kind INTEGER NOT NULL, key TEXT NOT NULL,
-            ext TEXT NOT NULL, blob_id INTEGER NOT NULL, PRIMARY KEY(side,kind,key)) WITHOUT ROWID;
+            ext TEXT NOT NULL, blob_id INTEGER NOT NULL, digest BLOB NOT NULL, PRIMARY KEY(side,kind,key)) WITHOUT ROWID;
         CREATE INDEX extension_order ON fact(side,ext,blob_id) WHERE kind=18;
         CREATE TABLE section(side INTEGER, id TEXT, kind INTEGER, seq INTEGER, pos TEXT, raw BLOB NOT NULL,
             UNIQUE(side,id,kind,seq,pos));
@@ -887,16 +882,16 @@ CheckpointInventory::CheckpointInventory(std::uint64_t budget)
             body BLOB NOT NULL, raw BLOB NOT NULL);
         CREATE TABLE prev_track(id TEXT PRIMARY KEY) WITHOUT ROWID;
     )");
-    stmtFindFactBlob = std::make_unique<Query>(db,
-        "SELECT blob_id,raw FROM fact_blob WHERE hash=?1");
+    stmtFindFact = std::make_unique<Query>(db,
+        "SELECT blob_id,digest FROM fact WHERE side=?1 AND kind=?2 AND key=?3");
     stmtInsertFactBlob = std::make_unique<Query>(db,
-        "INSERT INTO fact_blob(hash,raw) VALUES(?1,?2)");
-    stmtInsertFactIgnore = std::make_unique<Query>(db,
-        "INSERT OR IGNORE INTO fact(side,kind,key,ext,blob_id) VALUES(?1,?2,?3,?4,?5)");
-    stmtSelectFactRaw = std::make_unique<Query>(db,
-        "SELECT f.blob_id,b.raw FROM fact f JOIN fact_blob b ON b.blob_id=f.blob_id WHERE f.side=?1 AND f.kind=?2 AND f.key=?3");
-    stmtUpdateFactRaw = std::make_unique<Query>(db,
-        "UPDATE fact SET blob_id=?1 WHERE side=?2 AND kind=?3 AND key=?4");
+        "INSERT INTO fact_blob(raw) VALUES(?1)");
+    stmtInsertFact = std::make_unique<Query>(db,
+        "INSERT INTO fact(side,kind,key,ext,blob_id,digest) VALUES(?1,?2,?3,?4,?5,?6)");
+    stmtSelectBlob = std::make_unique<Query>(db,
+        "SELECT raw FROM fact_blob WHERE blob_id=?1");
+    stmtUpdateFact = std::make_unique<Query>(db,
+        "UPDATE fact SET blob_id=?1,digest=?2 WHERE side=?3 AND kind=?4 AND key=?5");
     stmtInsertSection = std::make_unique<Query>(db,
         "INSERT INTO section(side,id,kind,seq,pos,raw) VALUES(?1,?2,?3,?4,?5,?6)");
     stmtInsertFactSectionSubject = std::make_unique<Query>(db,
@@ -926,85 +921,87 @@ CheckpointInventory::~CheckpointInventory()
     stmtInsertListenPlace.reset();
     stmtInsertFactSectionSubject.reset();
     stmtInsertSection.reset();
-    stmtUpdateFactRaw.reset();
-    stmtSelectFactRaw.reset();
-    stmtInsertFactIgnore.reset();
+    stmtUpdateFact.reset();
+    stmtSelectBlob.reset();
+    stmtInsertFact.reset();
     stmtInsertFactBlob.reset();
-    stmtFindFactBlob.reset();
+    stmtFindFact.reset();
     if (db.get()) sqlite3_exec(db.get(), "PRAGMA shrink_memory", nullptr, nullptr, nullptr);
     db.close();
 }
 
-RowId CheckpointInventory::internFactBlob(ByteView raw)
+std::optional<CheckpointInventory::FactBody> CheckpointInventory::findFact(Side side, RecordKind kind, std::string_view key)
 {
-    const RowId hash = factBlobHash(raw);
-    {
-        QueryResetGuard guard{*stmtFindFactBlob};
-        stmtFindFactBlob->bindInteger(1, hash);
-        while (stmtFindFactBlob->next()) {
-            if (std::ranges::equal(stmtFindFactBlob->bytes(1), raw))
-                return stmtFindFactBlob->integer(0);
-        }
-    }
+    QueryResetGuard guard{*stmtFindFact};
+    stmtFindFact->bindInteger(1, side);
+    stmtFindFact->bindInteger(2, rank(kind));
+    stmtFindFact->bindText(3, key);
+    if (!stmtFindFact->next()) return std::nullopt;
+    const auto digest = stmtFindFact->bytes(1);
+    return FactBody{stmtFindFact->integer(0), {digest.begin(), digest.end()}};
+}
+
+// The same fact shares one body between both sides exactly when its bytes agree.
+// Only the other side of this fact is looked at. A search for equal bytes among
+// all facts would read the scratch file in a random order.
+CheckpointInventory::FactBody CheckpointInventory::factBody(Side side, RecordKind kind, std::string_view key,
+    ByteView raw, Bytes digest)
+{
+    if (auto other = findFact(side == Held ? Previous : Held, kind, key); other && other->digest == digest)
+        return std::move(*other);
     QueryResetGuard guard{*stmtInsertFactBlob};
-    stmtInsertFactBlob->bindInteger(1, hash);
-    stmtInsertFactBlob->bindBytes(2, raw);
+    stmtInsertFactBlob->bindBytes(1, raw);
     if (stmtInsertFactBlob->next()) fail(CoreErrorCode::Storage, "Unexpected result from domain store write");
-    return db.inserted();
+    return {db.inserted(), std::move(digest)};
+}
+
+void CheckpointInventory::replaceFact(Side side, RecordKind kind, std::string_view key, ByteView raw)
+{
+    const auto body = factBody(side, kind, key, raw, factDigest(raw));
+    QueryResetGuard guard{*stmtUpdateFact};
+    stmtUpdateFact->bindInteger(1, body.blob);
+    stmtUpdateFact->bindBytes(2, body.digest);
+    stmtUpdateFact->bindInteger(3, side);
+    stmtUpdateFact->bindInteger(4, rank(kind));
+    stmtUpdateFact->bindText(5, key);
+    if (stmtUpdateFact->next()) fail(CoreErrorCode::Storage, "Unexpected result from domain store write");
 }
 
 void CheckpointInventory::upsertFact(Side side, RecordKind kind, std::string_view key, std::string_view ext,
     ByteView raw, ConflictPolicy policy)
 {
-    const auto kindRank = rank(kind);
-    const RowId incomingBlob = internFactBlob(raw);
-    {
-        QueryResetGuard guard{*stmtInsertFactIgnore};
-        stmtInsertFactIgnore->bindInteger(1, side);
-        stmtInsertFactIgnore->bindInteger(2, kindRank);
-        stmtInsertFactIgnore->bindText(3, key);
-        stmtInsertFactIgnore->bindText(4, ext);
-        stmtInsertFactIgnore->bindInteger(5, incomingBlob);
-        if (stmtInsertFactIgnore->next()) fail(CoreErrorCode::Storage, "Unexpected result from domain store write");
-        if (stmtInsertFactIgnore->changes() > 0) return;
+    auto digest = factDigest(raw);
+    const auto existing = findFact(side, kind, key);
+    if (!existing) {
+        const auto body = factBody(side, kind, key, raw, std::move(digest));
+        QueryResetGuard guard{*stmtInsertFact};
+        stmtInsertFact->bindInteger(1, side);
+        stmtInsertFact->bindInteger(2, rank(kind));
+        stmtInsertFact->bindText(3, key);
+        stmtInsertFact->bindText(4, ext);
+        stmtInsertFact->bindInteger(5, body.blob);
+        stmtInsertFact->bindBytes(6, body.digest);
+        if (stmtInsertFact->next()) fail(CoreErrorCode::Storage, "Unexpected result from domain store write");
+        return;
     }
-
-    Bytes priorBytes;
-    bool identical = false;
-    {
-        QueryResetGuard guard{*stmtSelectFactRaw};
-        stmtSelectFactRaw->bindInteger(1, side);
-        stmtSelectFactRaw->bindInteger(2, kindRank);
-        stmtSelectFactRaw->bindText(3, key);
-        if (!stmtSelectFactRaw->next())
-            fail(CoreErrorCode::Storage, "Conflicting checkpoint fact row disappeared");
-        identical = stmtSelectFactRaw->integer(0) == incomingBlob;
-        if (!identical && policy == ConflictPolicy::MergeImmutable) {
-            const auto existing = stmtSelectFactRaw->bytes(1);
-            priorBytes.assign(existing.begin(), existing.end());
-        }
-    }
-    if (identical) return;
+    if (existing->digest == digest) return;
 
     if (policy == ConflictPolicy::FailIfDifferent)
         fail(CoreErrorCode::Rejected, "Core and History disagree about the same holding");
+    if (policy == ConflictPolicy::Overwrite) return replaceFact(side, kind, key, raw);
 
-    RowId replacementBlob = incomingBlob;
-    if (policy == ConflictPolicy::MergeImmutable) {
-        auto earlier = decodeRecord(priorBytes);
-        auto incoming = decodeRecord(raw);
-        auto &held = *editMember(earlier, recordName(kind));
-        auto &next = *editMember(incoming, recordName(kind));
-        joinImmutableRecord(kind, held, next);
-        const auto merged = encodeNamed(kind, held);
-        replacementBlob = internFactBlob(merged);
+    Value earlier;
+    {
+        QueryResetGuard guard{*stmtSelectBlob};
+        stmtSelectBlob->bindInteger(1, existing->blob);
+        if (!stmtSelectBlob->next()) fail(CoreErrorCode::Storage, "Conflicting checkpoint fact row disappeared");
+        earlier = decodeRecord(stmtSelectBlob->bytes(0));
     }
-    QueryResetGuard guard{*stmtUpdateFactRaw};
-    stmtUpdateFactRaw->bindInteger(1, replacementBlob);
-    stmtUpdateFactRaw->bindInteger(2, side);
-    stmtUpdateFactRaw->bindInteger(3, kindRank);
-    stmtUpdateFactRaw->bindText(4, key);
-    if (stmtUpdateFactRaw->next()) fail(CoreErrorCode::Storage, "Unexpected result from domain store write");
+    auto incoming = decodeRecord(raw);
+    auto &held = *editMember(earlier, recordName(kind));
+    auto &next = *editMember(incoming, recordName(kind));
+    joinImmutableRecord(kind, held, next);
+    replaceFact(side, kind, key, encodeNamed(kind, held));
 }
 
 void CheckpointInventory::shared(Side side, RecordKind kind, const Value &body, ByteView raw)
@@ -2551,7 +2548,7 @@ void CheckpointInventory::placeListenWitnesses(const std::function<bool()> &canc
         if (marked(priorPlace)) setMember(listen, "occurrence", std::move(*priorPlace));
         else if (!marked(curPlace)) eraseMember(listen, "occurrence");
         const auto raw = encodeNamed(Listen, listen);
-        write(db, "UPDATE fact SET blob_id=?1 WHERE side=0 AND kind=?2 AND key=?3", internFactBlob(raw), rank(Listen), id);
+        replaceFact(Held, Listen, id, raw);
     }
     {
         std::map<std::string, std::string> emittedWitnesses;
@@ -2662,7 +2659,7 @@ bool CheckpointInventory::compareAdvance(const std::function<bool()> &cancelled)
 
     return archiveChanged || Query(db, "SELECT 1 FROM changed LIMIT 1").next() || Query(db, R"(
         SELECT 1 FROM fact cur WHERE cur.side=0 AND NOT EXISTS
-        (SELECT 1 FROM fact old WHERE old.side=1 AND old.kind=cur.kind AND old.key=cur.key AND old.blob_id=cur.blob_id)
+        (SELECT 1 FROM fact old WHERE old.side=1 AND old.kind=cur.kind AND old.key=cur.key AND old.digest=cur.digest)
         LIMIT 1)").next();
 }
 
@@ -2692,13 +2689,13 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
     constexpr auto sharedRows = R"(SELECT cur.kind,b.raw FROM fact cur
         JOIN fact_blob b ON b.blob_id=cur.blob_id
         WHERE cur.side=?1 AND cur.kind<18 AND (NOT ?2 OR NOT EXISTS
-            (SELECT 1 FROM fact old WHERE old.side=1 AND old.kind=cur.kind AND old.key=cur.key AND old.blob_id=cur.blob_id))
+            (SELECT 1 FROM fact old WHERE old.side=1 AND old.kind=cur.kind AND old.key=cur.key AND old.digest=cur.digest))
         ORDER BY cur.kind,cur.key)";
     constexpr auto extensions = R"(SELECT kind,raw FROM (
         SELECT cur.kind AS kind,cur.ext AS ext,b.raw AS raw FROM fact cur
             JOIN fact_blob b ON b.blob_id=cur.blob_id
             WHERE cur.side=?1 AND cur.kind=18 AND (NOT ?2 OR NOT EXISTS
-                (SELECT 1 FROM fact old WHERE old.side=1 AND old.kind=cur.kind AND old.key=cur.key AND old.blob_id=cur.blob_id))
+                (SELECT 1 FROM fact old WHERE old.side=1 AND old.kind=cur.kind AND old.key=cur.key AND old.digest=cur.digest))
         UNION ALL
         SELECT 18 AS kind,ext,raw FROM emit_archive_ext
     ) ORDER BY ext,raw)";
@@ -3583,7 +3580,7 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
         constexpr auto inventoryRows = R"(SELECT cur.kind,b.raw FROM fact cur
             JOIN fact_blob b ON b.blob_id=cur.blob_id
             WHERE cur.side=?1 AND cur.kind IN (?3,?4,?5,?6) AND (NOT ?2 OR NOT EXISTS
-                (SELECT 1 FROM fact old WHERE old.side=1 AND old.kind=cur.kind AND old.key=cur.key AND old.blob_id=cur.blob_id))
+                (SELECT 1 FROM fact old WHERE old.side=1 AND old.kind=cur.kind AND old.key=cur.key AND old.digest=cur.digest))
             ORDER BY cur.kind,cur.key)";
         Query rows(db, inventoryRows, side, delta, rank(History), rank(Annotation), rank(Link), rank(Collection));
         while (rows.next()) {

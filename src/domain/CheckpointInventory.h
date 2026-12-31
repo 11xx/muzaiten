@@ -108,7 +108,14 @@ public:
 
 private:
     enum class ConflictPolicy { FailIfDifferent, MergeImmutable, Overwrite };
-    RowId internFactBlob(musicdata::ByteView raw);
+    struct FactBody {
+        RowId blob;
+        musicdata::Bytes digest;
+    };
+    std::optional<FactBody> findFact(Side side, musicdata::RecordKind kind, std::string_view key);
+    FactBody factBody(Side side, musicdata::RecordKind kind, std::string_view key, musicdata::ByteView raw,
+        musicdata::Bytes digest);
+    void replaceFact(Side side, musicdata::RecordKind kind, std::string_view key, musicdata::ByteView raw);
     void upsertFact(Side side, musicdata::RecordKind kind, std::string_view key, std::string_view ext,
         musicdata::ByteView raw, ConflictPolicy policy);
     void shared(Side side, musicdata::RecordKind kind, const musicdata::Value &body, musicdata::ByteView raw);
@@ -126,11 +133,11 @@ private:
     void collectTrust(const Database &core, const std::function<void()> &check);
 
     Database db;
-    std::unique_ptr<Query> stmtFindFactBlob;
+    std::unique_ptr<Query> stmtFindFact;
     std::unique_ptr<Query> stmtInsertFactBlob;
-    std::unique_ptr<Query> stmtInsertFactIgnore;
-    std::unique_ptr<Query> stmtSelectFactRaw;
-    std::unique_ptr<Query> stmtUpdateFactRaw;
+    std::unique_ptr<Query> stmtInsertFact;
+    std::unique_ptr<Query> stmtSelectBlob;
+    std::unique_ptr<Query> stmtUpdateFact;
     std::unique_ptr<Query> stmtInsertSection;
     std::unique_ptr<Query> stmtInsertFactSectionSubject;
     std::unique_ptr<Query> stmtInsertListenPlace;
