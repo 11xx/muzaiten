@@ -171,6 +171,7 @@ public:
     std::string ipcStoreGeneration() const;
     void setIpcStoreGeneration(std::string generation);
     std::uint64_t ipcIncarnation() const { return m_ipcIncarnation; }
+    void setIpcIncarnation(std::uint64_t incarnation);
     void bumpIpcIncarnation();
     void setIpcClock(std::function<std::int64_t()> clock);
     struct IpcDedupStats {
@@ -1059,7 +1060,13 @@ private:
     std::uint64_t     m_ipcActiveCommandId = 0;
     std::string       m_ipcActiveActorId;
     std::string       m_ipcMintedPlayInstanceId;
-    std::function<muzaiten::native::Json(muzaiten::native::Json)> m_ipcDeferredFinalizer;
+    struct IpcRunningCommand {
+        std::string payloadHash;
+        std::vector<std::function<void(muzaiten::native::Json)>> repeats;
+    };
+    // Commands with an ID that have not been answered yet, by actor, generation and ID.
+    std::unordered_map<std::string, IpcRunningCommand> m_ipcRunningCommands;
+    void endIpcCommand(const std::string &runningKey, const muzaiten::native::Json *reply);
     struct IpcDedupGlobalRef {
         std::string dedupKey;
         std::uint64_t commandId = 0;

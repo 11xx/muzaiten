@@ -72,6 +72,21 @@ stays visible during background revalidation and while a replacement decodes.
 An explicit cache clear removes the materialized files and requests fresh covers
 for the visible items.
 
+- **Command IDs** let a client send a command again when it missed the answer.
+  A write that carries a `command_id` runs once for its `actor_id` and store
+  generation. A repeat with the same arguments receives the first answer with
+  `deduplicated: true`, also on another connection. A repeat that arrives while
+  the command is still running waits for it. Other arguments under the same ID
+  are refused with `idempotency-conflict`. The runtime remembers the last 256
+  answers of an actor for 60 seconds and refuses older IDs with `expired`.
+  Reads and commands that carry secrets are never remembered. A command that
+  failed because its client left is not remembered either, so the repeat runs.
+  An answer that is lost inside the runtime ends its waiting repeats with
+  `command-unanswered`.
+- **Restarts** forget all command IDs. Send the `incarnation` from `hello` with
+  each write. It differs in every run, so a repeat after a restart is refused
+  with `resync-required`. Read the current state before sending it as a new
+  command. Without `incarnation` it runs again.
 - **Bounded playlist paging** keeps `playlists-list` and `playlist-tracks`
   replies inside the runtime's IPC outbound and ready-reply byte limits
   (4 MiB by default) even when playlists and items carry full 64 KiB comments

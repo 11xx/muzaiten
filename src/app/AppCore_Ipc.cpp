@@ -45,6 +45,32 @@ bool parseDeferredRadioTimeoutMs(const Json &args, int *outMs, std::string *outE
     return true;
 }
 
+// Reports the end of one IPC command: its answer, or null when every copy of
+// its deferred reply is gone without one.
+class IpcCommandEnd {
+public:
+    IpcCommandEnd(muzaiten::native::EventLoop &loop, muzaiten::native::AliveToken ownerAlive,
+                  std::function<void(const Json *)> ended)
+        : m_loop(loop), m_ownerAlive(std::move(ownerAlive)), m_ended(std::move(ended)) {}
+    IpcCommandEnd(const IpcCommandEnd &) = delete;
+    IpcCommandEnd &operator=(const IpcCommandEnd &) = delete;
+    ~IpcCommandEnd()
+    {
+        if (m_ended && m_ownerAlive)
+            muzaiten::native::postGuarded(m_loop, m_ownerAlive, [ended = std::move(m_ended)] { ended(nullptr); });
+    }
+
+    void end(const Json *reply)
+    {
+        if (const auto ended = std::exchange(m_ended, {}); ended && m_ownerAlive) ended(reply);
+    }
+
+private:
+    muzaiten::native::EventLoop &m_loop;
+    muzaiten::native::AliveToken m_ownerAlive;
+    std::function<void(const Json *)> m_ended;
+};
+
 // The IPC answer to an artist, mix or taste-seed radio start. Inside an IPC
 // request the answer waits for the start's outcome ("started", the given
 // unavailable word, or "canceled" when a later start, Stop, client disconnect,
@@ -56,7 +82,6 @@ public:
                        IpcServer *ipc, std::string key, std::string unavailable,
                        std::function<void(std::uint64_t)> cancelPreparation,
                        int deadlineMs = kDefaultDeferredRadioTimeoutMs,
-                       std::function<Json(Json)> finalizeReply = {},
                        std::unordered_map<std::uint64_t, int> *activeDeadlines = nullptr)
         : m_key(std::move(key))
         , m_deadlineMs(deadlineMs > 0 ? std::min(deadlineMs, kMaxDeferredRadioTimeoutMs)
@@ -74,7 +99,6 @@ public:
         state->key = m_key;
         state->unavailable = std::move(unavailable);
         state->cancelPreparation = std::move(cancelPreparation);
-        state->finalizeReply = std::move(finalizeReply);
         state->activeDeadlines = activeDeadlines;
         state->deadline = muzaiten::native::Deadline(m_deadlineMs);
         state->reply = ipc->deferReply([state]() {
@@ -114,7 +138,8 @@ public:
                 return;
             }
             state->stopTimer();
-            if (state->replied || state->disconnected || state->timedOut) {
+            // A start that was committed has happened, also without its client.
+            if (state->replied || state->timedOut || (state->disconnected && !state->committed)) {
                 return;
             }
             state->replied = true;
@@ -183,7 +208,6 @@ private:
         std::unique_ptr<muzaiten::native::NativeTimer> timer;
         muzaiten::native::Deadline deadline;
         std::function<void(std::uint64_t)> cancelPreparation;
-        std::function<Json(Json)> finalizeReply;
         std::unordered_map<std::uint64_t, int> *activeDeadlines = nullptr;
         std::string key;
         std::string unavailable;
@@ -195,10 +219,7 @@ private:
 
         void deliver(Json payload)
         {
-            if (finalizeReply) {
-                payload = finalizeReply(std::move(payload));
-            }
-            reply(payload);
+            reply(std::move(payload));
         }
 
         bool commit()
@@ -321,6 +342,11 @@ std::string AppCore::ipcStoreGeneration() const
 void AppCore::setIpcStoreGeneration(std::string generation)
 {
     m_ipcStoreGeneration = std::move(generation);
+}
+
+void AppCore::setIpcIncarnation(std::uint64_t incarnation)
+{
+    m_ipcIncarnation = incarnation;
 }
 
 void AppCore::bumpIpcIncarnation()
@@ -1648,7 +1674,9 @@ Json AppCore::handleIpcCommand(const std::string &command, const Json &args)
         || command == "semantic-provider-status"
         || command == "debug-telemetry-status"
         || command == "debug-telemetry-explain-artwork"
-        || command == "portable-matches";
+        || command == "portable-matches"
+        || command == "files-list"
+        || (command == "queue-playlist-remote" && nj::getString(args, "action", "destinations") != "commit");
     const bool isReadOnly = category == muzaiten::ipc::CommandCategory::SessionHandshake
         || category == muzaiten::ipc::CommandCategory::SemanticRead
         || category == muzaiten::ipc::CommandCategory::DiagnosticRead
@@ -1658,6 +1686,7 @@ Json AppCore::handleIpcCommand(const std::string &command, const Json &args)
     const bool useDedup = hasCommandId && !isReadOnly && !isSensitiveAuthOrVault;
     std::string dedupKey;
     std::string payloadHash;
+    std::string runningKey;
     if (useDedup) {
         sweepExpiredIpcDedupEntries(nowMs);
         dedupKey = effectiveActor + '\x1f' + hostGen;
@@ -1665,6 +1694,17 @@ Json AppCore::handleIpcCommand(const std::string &command, const Json &args)
             ? std::string(reinterpret_cast<const char *>(req->canonicalPayloadHash.data()),
                          static_cast<std::ptrdiff_t>(req->canonicalPayloadHash.size()))
             : std::string{};
+        runningKey = dedupKey + '\x1f' + std::to_string(effectiveCommandId);
+        if (const auto running = m_ipcRunningCommands.find(runningKey); running != m_ipcRunningCommands.end()) {
+            if (running->second.payloadHash != payloadHash) {
+                return codedError("idempotency-conflict",
+                                  "Command ID was reused with a different payload");
+            }
+            // The first request has not been answered yet. Both get its answer.
+            auto repeat = m_ipc ? m_ipc->deferReply() : IpcServer::Reply{};
+            if (repeat) running->second.repeats.push_back(std::move(repeat));
+            return Json::object();
+        }
         if (auto windowIt = m_ipcDedupWindows.find(dedupKey); windowIt != m_ipcDedupWindows.end()) {
             auto &window = windowIt->second;
             m_ipcDedupActorLru.splice(m_ipcDedupActorLru.begin(), m_ipcDedupActorLru, window.lruIt);
@@ -1699,7 +1739,7 @@ Json AppCore::handleIpcCommand(const std::string &command, const Json &args)
 
     auto finalizeReply = [self = this, alive = m_alive.token(), command, effectiveActor, effectiveCommandId,
                           hasCommandId, isMutating, useDedup, dedupKey, payloadHash, atEpoch,
-                          queueRevBefore](Json reply, bool synchronous) -> Json {
+                          queueRevBefore](Json reply, bool synchronous, bool remember = true) -> Json {
         if (!alive) return reply;
         const std::string mintedPlayInstance = synchronous
             ? std::exchange(self->m_ipcMintedPlayInstanceId, {})
@@ -1715,7 +1755,7 @@ Json AppCore::handleIpcCommand(const std::string &command, const Json &args)
             || command == "play-file";
 
         // Queue edits during a deferred read belong to other commands.
-        if (succeeded && (isMutating || (synchronous && queueRevAfter != queueRevBefore) || !mintedPlayInstance.empty())) {
+        if (succeeded && !self->m_shutdownStarted && (isMutating || (synchronous && queueRevAfter != queueRevBefore) || !mintedPlayInstance.empty())) {
             ++self->m_ipcEffectWatermark;
             const bool extensionDomain = command.starts_with("extensions-")
                 || command.starts_with("extension-");
@@ -1778,7 +1818,7 @@ Json AppCore::handleIpcCommand(const std::string &command, const Json &args)
             }
         }
 
-        if (useDedup) {
+        if (useDedup && remember) {
             const std::int64_t finishNowMs = self->ipcNowMs();
             const std::size_t entryBytes = muzaiten::native::dumpJsonSafe(reply).size()
                 + payloadHash.size() + sizeof(IpcDedupEntry);
@@ -1830,19 +1870,32 @@ Json AppCore::handleIpcCommand(const std::string &command, const Json &args)
     m_ipcActiveActorId = effectiveActor;
     m_ipcMintedPlayInstanceId.clear();
     m_ipcDeferredMilestones.clear();
-    m_ipcDeferredFinalizer = [finalizeReply](Json payload) mutable {
-        return finalizeReply(std::move(payload), /*synchronous=*/false);
-    };
+    // A repeat waits for this command until it is answered, or until its last
+    // deferred reply is dropped, which can happen on a worker thread.
+    if (useDedup) m_ipcRunningCommands.insert_or_assign(runningKey, IpcRunningCommand{payloadHash, {}});
+    const auto running = std::make_shared<IpcCommandEnd>(*m_loop, m_alive.token(),
+        [this, runningKey](const Json *reply) { endIpcCommand(runningKey, reply); });
+    const auto handling = std::make_shared<bool>(true);
+    if (m_ipc) {
+        m_ipc->setCurrentReplyEnding([this, finalizeReply, running, handling, requester = m_ipc->requester()](Json payload) mutable {
+            // Losing its client can make a command fail. The repeat may then run.
+            const bool remember = !nj::hasField(payload, "error") || m_ipc->isRequesterConnected(requester);
+            payload = finalizeReply(std::move(payload), /*synchronous=*/*handling, remember);
+            running->end(&payload);
+            return payload;
+        });
+    }
     const auto finishIpcScope = muzaiten::native::makeScopeGuard([this] {
         m_inIpcCommand = false;
         m_ipcActiveCommandId = 0;
         m_ipcActiveActorId.clear();
-        m_ipcDeferredFinalizer = {};
     });
+    const auto stopHandling = muzaiten::native::makeScopeGuard([handling] { *handling = false; });
 
     Json reply = dispatchIpcCommand(command, args, effectiveActor, effectiveCommandId);
     if (m_ipc && m_ipc->isCurrentCallDeferralRefused()) {
         // IpcServer::onReadyRead answers client-backpressure; leave dedup and watermarks untouched.
+        running->end(nullptr);
         return Json::object();
     }
     if (!reply.is_object() || reply.empty()) {
@@ -1850,7 +1903,22 @@ Json AppCore::handleIpcCommand(const std::string &command, const Json &args)
         return Json::object();
     }
 
-    return finalizeReply(std::move(reply), /*synchronous=*/true);
+    reply = finalizeReply(std::move(reply), /*synchronous=*/true);
+    running->end(&reply);
+    return reply;
+}
+
+void AppCore::endIpcCommand(const std::string &runningKey, const Json *reply)
+{
+    const auto command = m_ipcRunningCommands.extract(runningKey);
+    if (!command) return;
+    for (const auto &repeat : command.mapped().repeats) {
+        Json answer = reply ? *reply
+                            : Json{{"error", "The first request with this command ID ended without an answer"},
+                                   {"code", "command-unanswered"}};
+        if (reply) answer["deduplicated"] = true;
+        repeat(std::move(answer));
+    }
 }
 
 Json AppCore::dispatchIpcCommand(const std::string &command, const Json &args,
@@ -3192,7 +3260,7 @@ Json AppCore::dispatchIpcCommand(const std::string &command, const Json &args,
         }
         const std::string unavailable = "unavailable-taste-seed";
         DeferredRadioReply reply(m_loop, m_alive.token(), m_ipc, "radio", unavailable,
-                                 cancelDeferredRadio, timeoutMs, m_ipcDeferredFinalizer, &m_activeDeferredRadioDeadlines);
+                                 cancelDeferredRadio, timeoutMs, &m_activeDeferredRadioDeadlines);
         if (reply.refusedDeferral()) {
             return error("Too many pending deferred replies on this connection",
                          "client-backpressure");
@@ -3235,7 +3303,7 @@ Json AppCore::dispatchIpcCommand(const std::string &command, const Json &args,
             return error(timeoutError);
         }
         DeferredRadioReply reply(m_loop, m_alive.token(), m_ipc, "radio", "unknown-artist",
-                                 cancelDeferredRadio, timeoutMs, m_ipcDeferredFinalizer, &m_activeDeferredRadioDeadlines);
+                                 cancelDeferredRadio, timeoutMs, &m_activeDeferredRadioDeadlines);
         if (reply.refusedDeferral()) {
             return error("Too many pending deferred replies on this connection",
                          "client-backpressure");
@@ -3255,7 +3323,7 @@ Json AppCore::dispatchIpcCommand(const std::string &command, const Json &args,
             return error(timeoutError);
         }
         DeferredRadioReply reply(m_loop, m_alive.token(), m_ipc, "mix", "empty-pool",
-                                 cancelDeferredRadio, timeoutMs, m_ipcDeferredFinalizer, &m_activeDeferredRadioDeadlines);
+                                 cancelDeferredRadio, timeoutMs, &m_activeDeferredRadioDeadlines);
         if (reply.refusedDeferral()) {
             return error("Too many pending deferred replies on this connection",
                          "client-backpressure");

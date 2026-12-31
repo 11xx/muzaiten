@@ -1663,11 +1663,10 @@ Json RuntimeIpcV2::handleQueueSnapshotsList()
     }
     auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
     ensureLibraryReader()->read(ctx->token(), 1, readQueueSnapshotsList,
-        [ctx, reply = std::move(reply), finalize = m_core.m_ipcDeferredFinalizer](Async::Result<Json> result) {
-            Json payload = result.ok() && result.value
+        [ctx, reply = std::move(reply)](Async::Result<Json> result) {
+            reply(result.ok() && result.value
                 ? std::move(*result.value)
-                : makeError(result.error.message.empty() ? "Saved queues read failed" : result.error.message);
-            reply(finalize ? finalize(std::move(payload)) : std::move(payload));
+                : makeError(result.error.message.empty() ? "Saved queues read failed" : result.error.message));
         });
     return Json::object();
 }
