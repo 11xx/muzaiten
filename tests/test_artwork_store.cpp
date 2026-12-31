@@ -418,6 +418,63 @@ void testMultiTierAndCodecInvariants()
     std::cout << "PASS testMultiTierAndCodecInvariants\n";
 }
 
+// A camera stores the picture as the sensor saw it and records which way is up.
+void testJpegOrientationIsApplied()
+{
+    // Quadrants: red, green over blue, white. Wide enough to tell a swap of the sides.
+    constexpr int kW = 96;
+    constexpr int kH = 64;
+    RawImage stored;
+    stored.width = kW;
+    stored.height = kH;
+    stored.format = PixelFormat::Rgb888;
+    for (int y = 0; y < kH; ++y) {
+        for (int x = 0; x < kW; ++x) {
+            const bool right = x >= kW / 2;
+            const bool bottom = y >= kH / 2;
+            stored.pixels.push_back(right == bottom ? 255 : 0);
+            stored.pixels.push_back(right ? 255 : 0);
+            stored.pixels.push_back(bottom ? 255 : 0);
+        }
+    }
+    const auto plain = encodeJpeg(stored, 128, 95);
+    const auto withOrientation = [&](std::uint8_t value, bool little) {
+        std::vector<std::uint8_t> exif{0xFF, 0xE1, 0, 34, 'E', 'x', 'i', 'f', 0, 0};
+        const std::vector<std::uint8_t> le{'I', 'I', 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0, value, 0, 0, 0,
+                                           0, 0, 0, 0};
+        const std::vector<std::uint8_t> be{'M', 'M', 0, 42, 0, 0, 0, 8, 0, 1, 0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, value, 0, 0,
+                                           0, 0, 0, 0};
+        const auto &tiff = little ? le : be;
+        exif.insert(exif.end(), tiff.begin(), tiff.end());
+        auto jpeg = plain;
+        jpeg.insert(jpeg.begin() + 2, exif.begin(), exif.end());
+        return jpeg;
+    };
+    // Corners of the shown picture: top left, top right, bottom left, bottom right.
+    const auto corners = [](const RawImage &image) {
+        std::string out;
+        for (const int y : {4, image.height - 5}) {
+            for (const int x : {4, image.width - 5}) {
+                const std::uint8_t *p = image.pixels.data() + (y * image.width + x) * 3;
+                out.push_back(p[0] > 128 ? (p[1] > 128 ? 'W' : 'R') : (p[1] > 128 ? 'G' : 'B'));
+            }
+        }
+        return out;
+    };
+    static constexpr const char *kShown[9] = {"", "RGBW", "GRWB", "WBGR", "BWRG", "RBGW", "BRWG", "WGBR", "GWRB"};
+    for (std::uint8_t value = 1; value <= 8; ++value) {
+        for (const bool little : {true, false}) {
+            const RawImage image = decodeSourceBytes(withOrientation(value, little));
+            CHECK(image.valid());
+            CHECK(image.width == (value >= 5 ? kH : kW));
+            CHECK(corners(image) == kShown[value]);
+        }
+    }
+    CHECK(corners(decodeSourceBytes(withOrientation(9, true))) == "RGBW");
+    CHECK(corners(decodeSourceBytes(plain)) == "RGBW");
+    std::cout << "PASS testJpegOrientationIsApplied\n";
+}
+
 void testLocalSourceRevalidation()
 {
     TempDir tmp;
@@ -1905,6 +1962,7 @@ int main()
     testCanonicalTiers();
     testSourceByteSha256Dedup();
     testMultiTierAndCodecInvariants();
+    testJpegOrientationIsApplied();
     testLocalSourceRevalidation();
     testFailedWriteIsNotAMissingCover();
     testLocalEmbeddedSelectionAcrossRestart();
