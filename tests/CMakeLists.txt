@@ -842,6 +842,15 @@ muzaiten_add_native_helper(
     LIBS testlib::catalogue_search
 )
 
+muzaiten_add_native_test(
+    TARGET test_stop_after_target
+    SOURCES test_stop_after_target.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 120
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+
 # Queue-state save benchmark. Built by default but not registered with CTest:
 # it times persisted-document writes, a product-decision artifact, not a gate.
 muzaiten_add_native_helper(
