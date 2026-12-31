@@ -743,33 +743,10 @@ Json RuntimeIpcV2::handleStopAfterSet(const Json &args)
         m_core.m_player->armStopAfterCompletions(value);
         m_stopAfterModeLabel = "count";
     } else if (mode == "album") {
-        const auto &queue = m_core.m_player->queue();
-        const int idx = m_core.m_player->queueIndex();
-        int remainingInAlbum = 1;
-        if (idx >= 0 && static_cast<std::size_t>(idx) < queue.size()) {
-            const Track &cur = queue.at(static_cast<std::size_t>(idx));
-            remainingInAlbum = 1;
-            for (int i = idx + 1; static_cast<std::size_t>(i) < queue.size(); ++i) {
-                const Track &next = queue.at(static_cast<std::size_t>(i));
-                if (next.albumTitle == cur.albumTitle && next.albumArtistName == cur.albumArtistName) {
-                    ++remainingInAlbum;
-                } else {
-                    break;
-                }
-            }
-        }
-        m_core.m_player->armStopAfterCompletions(remainingInAlbum);
+        m_core.m_player->armStopAfterAlbum();
         m_stopAfterModeLabel = "album";
     } else if (mode == "end") {
-        const auto &queue = m_core.m_player->queue();
-        const int idx = m_core.m_player->queueIndex();
-        int remainingToEnd = 1;
-        if (!queue.empty()) {
-            remainingToEnd = idx >= 0 && static_cast<std::size_t>(idx) < queue.size()
-                ? static_cast<int>(queue.size()) - idx
-                : static_cast<int>(queue.size());
-        }
-        m_core.m_player->armStopAfterCompletions(std::max(1, remainingToEnd));
+        m_core.m_player->armStopAfterQueueEnd();
         m_stopAfterModeLabel = "end";
     } else if (mode == "minutes") {
         const int value = nj::hasField(args, "minutes")
