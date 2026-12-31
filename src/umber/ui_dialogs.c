@@ -9699,7 +9699,7 @@ static void dlg_open_combo(mzt_ui *ui, const mzt_dlg_hit *h, const mzt_ipc_state
     case DCOMBO_CKPT_POINT:
         if (st != NULL) {
             int n = 0;
-            for (size_t i = 0U; i < st->checkpoint_count && n < 32; ++i) {
+            for (size_t i = 0U; i < st->checkpoint_count && n < MZT_DLG_COMBO_MAX; ++i) {
                 const mzt_checkpoint_entry *ce = &st->checkpoints[i];
                 cat_copy(d->combo.labels[n], sizeof(d->combo.labels[n]),
                          ce->label[0] ? ce->label : ce->timestamp[0] ? ce->timestamp : ce->id);

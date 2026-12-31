@@ -561,6 +561,26 @@ static void test_checkpoint_restore_editor(void) {
     mzt_dialogs_close(ui, NULL);
 }
 
+/* Three small libraries in one folder have more points than a short list holds. */
+static void test_every_checkpoint_can_be_selected(void) {
+    umber_frame frame;
+    char body[8192];
+    size_t used = (size_t)snprintf(body, sizeof(body), "\"recovery_folder\":\"/tests/recovery\",\"checkpoints\":[");
+    for (int i = 0; i < 33; ++i) {
+        used += (size_t)snprintf(body + used, sizeof(body) - used, "%s{\"id\":\"pt-%d\",\"label\":\"Point %d\",\"kind\":\"current\"}",
+                                 i ? "," : "", i, i);
+    }
+    snprintf(body + used, sizeof(body) - used, "]");
+    mzt_dialogs_open(ui, MZT_DLG_CHECKPOINT_RESTORE, ipc, NULL);
+    reply_id(drain_command("checkpoints-list", NULL, 0U), body);
+    build_and_check(1280, 800, &frame, true);
+    CHECK(frame_has_text(&frame, "33 points available"));
+    click_hit(MZT_DHIT_COMBO, "Point 0");
+    CHECK(ui->dlg.combo.open && ui->dlg.combo.count == 33);
+    CHECK(strcmp(ui->dlg.combo.labels[32], "Point 32") == 0 && ui->dlg.combo.values[32] == 32);
+    mzt_dialogs_close(ui, NULL);
+}
+
 static bool button_enabled(const char *label) {
     for (int i = 0; i < ui->dlg.hit_count; ++i) {
         const mzt_dlg_hit *hit = &ui->dlg.hits[i];
@@ -814,6 +834,7 @@ int main(void) {
     test_ranking_editor();
     test_checkpoint_restore_editor();
     test_checkpoint_restore_without_later_parts();
+    test_every_checkpoint_can_be_selected();
     test_keybindings_editor();
 
     mzt_access_destroy(accessibility);
