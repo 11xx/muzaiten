@@ -33,10 +33,10 @@ namespace fs = std::filesystem;
 
 namespace {
 
-bool writeSong(const fs::path &path)
+bool writeSong(const fs::path &path, const std::string &sound = "sine=frequency=440:sample_rate=44100:duration=0.4")
 {
-    if (!nt::runProcess("ffmpeg", {"-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=0.4",
-            "-ac", "2", path.string()}, 15000).ok())
+    if (!nt::runProcess("ffmpeg", {"-v", "error", "-f", "lavfi", "-i", sound, "-ac", "2", "-sample_fmt",
+            path.extension() == ".flac" ? "s16" : "s16p", path.string()}, 30000).ok())
         return false;
     TagLib::FileRef file(path.c_str(), false);
     TagLib::PropertyMap tags;
@@ -168,12 +168,16 @@ public:
         NT_CASE(mp3KeepsItsRating)
         NT_CASE(replacedSongLosesTheMove)
         NT_CASE(sameSoundOnAnotherDiscLosesTheMove)
+        NT_CASE(replacementSeenTwiceLosesTheMove)
+        NT_CASE(longSilenceIsNoProof)
     NT_END_SUITE()
 
     void flacKeepsItsRating() { editMovedSong(".flac"); }
     void mp3KeepsItsRating() { editMovedSong(".mp3"); }
     void replacedSongLosesTheMove();
     void sameSoundOnAnotherDiscLosesTheMove();
+    void replacementSeenTwiceLosesTheMove();
+    void longSilenceIsNoProof();
 
 private:
     void editMovedSong(const std::string &extension);
@@ -240,6 +244,51 @@ void CoreRetagAfterMoveTest::sameSoundOnAnotherDiscLosesTheMove()
     fs::rename(other, second);
     NT_VERIFY(library.scan());
     NT_VERIFY(library.rated(second) != recording);
+    NT_VERIFY(library.fixture.shutdown());
+}
+
+// Another sound with the same tags does not become the moved song once it is read again.
+void CoreRetagAfterMoveTest::replacementSeenTwiceLosesTheMove()
+{
+    Library library;
+    const auto first = library.root / "first.mp3", second = library.root / "second.mp3";
+    NT_VERIFY(writeSong(first));
+    NT_VERIFY(library.start() && library.scan());
+    const auto recording = library.recording(first);
+    fs::rename(first, second);
+    NT_VERIFY(library.scan());
+    NT_COMPARE(library.rated(second), recording);
+
+    const fs::path other = library.media.filePath("other.mp3");
+    NT_VERIFY(writeSong(other, "sine=frequency=880:sample_rate=44100:duration=0.4"));
+    fs::rename(other, second);
+    NT_VERIFY(library.scan());
+    NT_VERIFY(library.rated(second) != recording);
+    fs::last_write_time(second, fs::last_write_time(second) + std::chrono::seconds(5));
+    NT_VERIFY(library.scan());
+    NT_VERIFY(library.rated(second) != recording);
+    NT_VERIFY(library.fixture.shutdown());
+}
+
+// Two silent files sound the same whatever they are. A long file with sound is
+// still the same song under a new title.
+void CoreRetagAfterMoveTest::longSilenceIsNoProof()
+{
+    Library library;
+    const std::vector<std::pair<std::string, std::string>> songs{
+        {"silent.flac", "anullsrc=sample_rate=44100:duration=420"}, {"noise.flac", "anoisesrc=sample_rate=44100:duration=420:seed=7"}};
+    for (const auto &[name, sound] : songs) NT_VERIFY(writeSong(library.root / name, sound));
+    NT_VERIFY(library.start() && library.scan());
+    for (const auto &[name, sound] : songs) {
+        const auto path = library.root / name, other = library.media.filePath(name);
+        const auto recording = library.recording(path);
+        NT_VERIFY(!recording.empty());
+        fs::copy_file(path, other);
+        NT_VERIFY(setTag(other, "TITLE", "Another Song") && setTag(other, "ARTIST", "Another Band"));
+        fs::rename(other, path);
+        NT_VERIFY(library.scan());
+        NT_VERIFY2((library.recording(path) == recording) == name.starts_with("noise"), name);
+    }
     NT_VERIFY(library.fixture.shutdown());
 }
 

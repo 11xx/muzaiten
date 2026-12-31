@@ -825,7 +825,7 @@ bool replacement(const Database &db, RowId file, const Query &old, const Complet
     // The audio of a retitled FLAC file proves the song, except for silence and
     // for a file that now names another place on the release.
     const bool sameSong = samePcm || (sameAudioProof && !otherSlot
-        && !binding::FileContentProof::isSilentFlac(*command.content->audio()));
+        && !binding::FileContentProof::mayBeSilentFlac(*command.content->audio(), command.target.signature.size));
     return replacedInode && !hasWhole && !sameSong && !sameMbid
         && (oldTitle != newTitle || (oldMbid && !newMbid));
 }
@@ -1154,8 +1154,15 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
                 : replacement(db, file.rid, old, command, prepared->recordingFields(), priorComparison, stream, sameArchive,
                     otherSlot))));
     const bool retained = held && !detached;
-    const bool keepsMoves = retained && recordingPolicy == CaptureRecordingPolicy::Automatic
+    // A move belongs to the content it was proven with. Once other content has
+    // taken the place of that, the same content seen again proves nothing.
+    const bool sameContent = retained && recordingPolicy == CaptureRecordingPolicy::Automatic
         && sameStoredContent(db, file.rid, command);
+    const bool keepsMoves = sameContent && bindingMovesHold(db, file.rid, old.text(3));
+    // Without a digest the next capture could not tell that the content is another one.
+    if (retained && recordingPolicy == CaptureRecordingPolicy::Automatic && !sameContent
+        && !(command.content && (command.content->whole() || command.content->audio())))
+        dropBindingMoves(db, file.rid, old.text(3));
     auto oldAssignments = std::move(oldAssigned);
     auto retractedRecordings = loadRetractedRecordings(oldAssignments);
     auto discardedEvidence = loadDiscardedEvidence(oldAssignments);
