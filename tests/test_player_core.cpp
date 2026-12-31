@@ -55,9 +55,11 @@ class FakeBackend final : public PlaybackBackend {
 public:
     void setProfile(const PlaybackProfile &) override {}
     void setTimingAttempt(std::uint64_t attempt) override { m_timingAttempt = attempt; }
+    void setStartPosition(std::int64_t positionMs) override { nextStartMs = positionMs; }
     void play(const std::string &url) override
     {
         noteTransportRequest();
+        startedAtMs = std::exchange(nextStartMs, 0);
         m_source = (url);
         m_state = State::Playing;
         playedUrls.push_back(m_source);
@@ -181,6 +183,8 @@ public:
     std::vector<std::string> outputDevices;
     std::vector<std::pair<std::string, std::string>> sourceIdentities;
     std::int64_t lastSeekMs = -1;
+    std::int64_t nextStartMs = 0;
+    std::int64_t startedAtMs = 0;
     double lastVolume = -1.0;
     std::int64_t positionMs = 0;
     std::int64_t durationMs = 0;
@@ -1746,6 +1750,7 @@ void PlayerCoreTest::aStartCarriesItsPosition()
     m_core->resetQueue(makeTracks({"/a", "/b"}), 0);
     m_core->playAtPosition(1, 42000, false);
     NT_COMPARE(m_backend->playedUrls.back(), fileUrl("/b"));
+    NT_COMPARE(m_backend->startedAtMs, std::int64_t{42000});
     NT_COMPARE(m_backend->lastSeekMs, std::int64_t{42000});
 
     m_backend->lastSeekMs = -1;

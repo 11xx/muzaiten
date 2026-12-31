@@ -44,6 +44,7 @@ public:
     AudioAnalysis audioAnalysis() override;
     void setProfile(const PlaybackProfile &profile) override;
     void setTimingAttempt(std::uint64_t attempt) override { m_nextTimingAttempt = attempt; }
+    void setStartPosition(std::int64_t positionMs) override { m_nextStartMs = positionMs; }
     void play(const std::string &url) override;
     void loadPaused(const std::string &url) override;
     bool canArmServiceHandoff() const override;
@@ -473,6 +474,7 @@ private:
     bool m_seekInFlight = false;
     bool m_audioSkipInFlight = false;
     std::int64_t m_pendingAudioSkipOnNextOpenMs = -1;
+    std::int64_t m_nextStartMs = 0;
     std::int64_t m_queuedSeekMs = -1;
     std::int64_t m_lastSeekMs = -1;
     muzaiten::native::NativeTimer m_seekWatchdog;

@@ -319,18 +319,20 @@ void PlaybackStateKeeper::settleResume(const ResumeIntent &intent)
             positionRestored(settled.positionMs);
         }
         const auto state = m_backend.state();
-        // A start that carries a position buffers until it has reached it.
-        const bool actuallyPlaying = settled.playing && (state == PlaybackBackend::State::Playing
-            || (settled.positioned && state == PlaybackBackend::State::Buffering));
+        // A song that waits for its output has not been heard. The change to
+        // Playing resumes the listen.
+        const bool audible = settled.playing && state == PlaybackBackend::State::Playing;
         const Track current = m_player.currentTrack();
         m_settledListenTrack = current.path;
         m_settledListenOccurrence = current.queueOccurrenceId;
         m_settledListenState = settled.listenState;
-        resumeScrobblers(current, std::max<std::int64_t>(0, settled.positionMs), actuallyPlaying);
+        resumeScrobblers(current, std::max<std::int64_t>(0, settled.positionMs), audible);
         m_settledListenState.reset();
         m_settledListenTrack.clear();
         m_settledListenOccurrence.clear();
-        const bool restored = actuallyPlaying || (!settled.playing && m_backend.state() == PlaybackBackend::State::Paused);
+        const bool restored = audible
+            || (settled.playing && settled.positioned && state == PlaybackBackend::State::Buffering)
+            || (!settled.playing && m_backend.state() == PlaybackBackend::State::Paused);
         resumeSettled(restored, settled.path);
         save(true);
     });

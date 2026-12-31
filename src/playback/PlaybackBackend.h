@@ -53,6 +53,10 @@ public:
     // audio output. Default falls back to play()+pause() for backends that
     // cannot distinguish the two; backends that can should override.
     virtual void loadPaused(const std::string &url) { play(url); pause(); }
+    // Where the next play()/loadPaused() starts. Nothing before it is heard, even
+    // if the caller seeks there only later. The no-op default suits backends
+    // that hold a seek made right after the start.
+    virtual void setStartPosition(std::int64_t positionMs) { (void)positionMs; }
     virtual void prepareNext(const std::string &url) = 0;
     // Registers an ephemeral resolved address for diagnostic redaction and
     // identifies service sources whose opens require the owner's authority.
