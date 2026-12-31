@@ -660,6 +660,8 @@ typedef struct mzt_recovery_status {
     bool canceled;
     bool busy;
     bool newer;
+    /* When the newest daily backup was made. 0 with recovery checkpoints. */
+    int64_t backup_at;
     char error[384];
     char discovery_error[384];
 } mzt_recovery_status;

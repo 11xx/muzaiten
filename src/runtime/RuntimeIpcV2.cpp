@@ -1427,6 +1427,11 @@ void RuntimeIpcV2::wireSignals()
             publishDomainEvent("library", {"recovery_folder"});
         }));
     }
+    if (m_core.m_automaticBackup != nullptr) {
+        m_nativeConns.push_back(m_core.m_automaticBackup->changed.connectScoped(alive, [this] {
+            publishDomainEvent("library", {"recovery_folder"});
+        }));
+    }
 
     onCoreCatalogueBound();
 }
@@ -5100,6 +5105,8 @@ void RuntimeIpcV2::replyWithCheckpointsList(const std::string &folderOverride, I
         if (folder.empty()) {
             folder = nj::getString(recoveryStatus, "folder");
         }
+    } else if (m_core.m_automaticBackup != nullptr) {
+        recoveryStatus = m_core.m_automaticBackup->status();
     }
     if (folder.empty() && m_core.m_database != nullptr) {
         folder = muzaiten::native::trimUnicode(m_core.m_database->setting("recovery.folder"));
@@ -5118,11 +5125,14 @@ void RuntimeIpcV2::replyWithCheckpointsList(const std::string &folderOverride, I
         return;
     }
 
+    // The folder for daily backups holds no recovery points unless it is an
+    // archive from Core storage, so finding none there is no error.
+    const bool expectPoints = m_core.m_automaticBackup == nullptr || !muzaiten::native::trimUnicode(folderOverride).empty();
     auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
     auto *ownerLoop = m_loop;
     const auto alive = m_alive.token();
     muzaiten::native::ThreadPool::global().submitDetached(
-        [ownerLoop, alive, folder, recoveryStatus, sharedReply]() mutable {
+        [ownerLoop, alive, folder, recoveryStatus, expectPoints, sharedReply]() mutable {
         Json checkpointsArr = Json::array();
         std::string discoveryError;
         const std::filesystem::path fsFolder = toFsPath(folder);
@@ -5130,7 +5140,7 @@ void RuntimeIpcV2::replyWithCheckpointsList(const std::string &folderOverride, I
         const auto scan = muzaiten::domain::discoverCheckpoints(
             fsFolder, {}, {}, muzaiten::domain::CheckpointDiscovery::IncludeEarlier);
         if (!scan) {
-            discoveryError = scan.error().detail;
+            if (expectPoints) discoveryError = scan.error().detail;
         } else {
             for (const auto &lineage : scan->lineages) {
                 for (const auto &point : lineage.points) {
@@ -5367,6 +5377,10 @@ Json RuntimeIpcV2::handleRecoveryFolderSet(const Json &args)
         if (!m_core.m_database->setSetting("recovery.folder", cleaned)) {
             return makeError(m_core.m_database->lastError());
         }
+    }
+    if (m_core.m_automaticBackup != nullptr) {
+        m_core.m_automaticBackup->setFolder(muzaiten::native::trimUnicode(m_core.m_database->setting("recovery.folder")),
+                                            std::chrono::seconds(1));
     }
     publishDomainEvent("library", {"recovery_folder"});
     auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};

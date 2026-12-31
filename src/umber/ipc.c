@@ -7862,6 +7862,7 @@ static void apply_checkpoints_reply(mzt_ipc *c, const mzt_json *msg) {
         .canceled = mzt_json_bool(mzt_json_get(status, "cancelled"), false),
         .busy = mzt_json_bool(mzt_json_get(status, "busy"), false),
         .newer = mzt_json_bool(mzt_json_get(status, "newer"), false),
+        .backup_at = mzt_json_i64(mzt_json_get(status, "backup_at"), 0),
     };
     copy_str(recovery->error, sizeof(recovery->error), mzt_json_str(mzt_json_get(status, "error"), ""));
     copy_str(recovery->discovery_error, sizeof(recovery->discovery_error),
@@ -10082,6 +10083,9 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
                 if (ck_has_library || (!has_ck && !is_progress_only_ev)) {
                     s->library_push_rev++;
                     files_cache_mark_stale(c);
+                }
+                if (json_array_has_str(ck, "recovery_folder") && s->checkpoints_loaded) {
+                    (void)mzt_ipc_checkpoints_list(c);
                 }
                 if (json_array_has_str(ck, "analysis")) s->analysis_push_rev++;
                 if (json_array_has_str(ck, "semantic_model")) s->semantic_model_rev++;

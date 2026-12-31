@@ -48,6 +48,44 @@ missing artwork** to try again. The cache includes `artwork-v2.sqlite` and
 `artwork-v2/`. Clearing cached artwork can cost time or network traffic
 when you next browse. Deleting the model cache requires another download.
 
+## Back up while the player runs
+
+```sh
+muzaiten backup create /path/to/folder
+muzaiten backup verify /path/to/folder/muzaiten-backup-20260102-030405
+```
+
+This copies the library, playlists, history, settings, layouts and skins
+into a new private directory and checks the result. You can keep playing
+and editing. The folder must exist outside muzaiten's own directories,
+preferably on another drive. The command names what a backup leaves out,
+such as music, sound analysis, extensions and sign-ins in the desktop
+keyring. A backup can hold listening habits, file paths and older sign-ins,
+so keep it private.
+
+To restore on a new computer or into an empty profile, close the player
+and run `muzaiten backup restore` with the backup directory. It never
+replaces an existing file, and you can run it again if it was interrupted.
+Sending listens starts switched off, because the services may already have
+the listens that were waiting when the backup was made.
+
+A library on Core storage uses [recovery points](#recovery-points) instead,
+and `backup create` says so.
+
+### Daily backups
+
+Open **Settings > Recovery & checkpoints...**, enter an existing folder and
+choose **Save folder**. The player then makes one backup a day while it is
+open, in **Muzaiten Backups** inside that folder. The window shows when the
+newest one was made. Each computer gets its own directory there, so several
+can share a folder.
+
+The player keeps the newest backup of each of the last 7 days and of each of
+the last 5 weeks that have one, at most 12 in all, and removes its older
+ones. Each is a full copy of your library's files, without music. The player
+never removes anything else, such as backups that you made with the command.
+When the drive is missing, it looks again once an hour.
+
 ## Back up the whole profile
 
 1. Use **Help > Quit** and wait for the player to exit. If you started
@@ -70,11 +108,12 @@ can require signing in again.
 
 ## Recovery points
 
-For automatic copies of library records and history, open **Settings >
-Recovery & checkpoints...**. Enter an existing folder you own outside the
-profile, preferably on another drive. **Save folder** creates a private
-**Muzaiten Recovery** directory inside it. **Current work protected**
-means the last verified point covers the current library and history.
+A library on Core storage makes recovery points instead of daily backups.
+Open **Settings > Recovery & checkpoints...**. Enter an existing folder you
+own outside the profile, preferably on another drive. **Save folder**
+creates a private **Muzaiten Recovery** directory inside it. **Current work
+protected** means the last verified point covers the current library and
+history.
 
 Select a point and leave **Destination directory** blank to **Verify
 selected**. To restore, enter a new directory name under a private parent

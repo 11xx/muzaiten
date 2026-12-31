@@ -418,7 +418,7 @@ set(MUZAITEN_DB_SOURCES
     src/db/AsyncStoreWorker.h
 )
 
-set(MUZAITEN_SQL_SOURCES src/db/SqlUtil.cpp src/db/WalCheckpointer.cpp)
+set(MUZAITEN_SQL_SOURCES src/db/SqlUtil.cpp src/db/StoreSnapshot.cpp src/db/WalCheckpointer.cpp)
 
 set(MUZAITEN_FEATURES_SOURCES
     src/features/AnalysisSource.cpp
@@ -557,6 +557,8 @@ set(MUZAITEN_MPRIS_SOURCES
 set(MUZAITEN_RUNTIME_SOURCES
     src/app/DesktopControl.cpp
     src/app/PortableIpc.cpp
+    src/app/AutomaticBackup.cpp
+    src/app/ProfileBackup.cpp
     src/app/RecoveryFolder.cpp
     src/app/AppCore.cpp
     src/app/AppCore_Extensions.cpp
@@ -1259,6 +1261,7 @@ add_executable(muzaiten
     src/cli/LegacyBridgeCli.cpp
     src/cli/IdentityCli.cpp
     src/cli/AuthorityCli.cpp
+    src/cli/BackupCli.cpp
     src/indexer/FeaturesMain.cpp
     src/indexer/FeaturesPack.cpp
 )

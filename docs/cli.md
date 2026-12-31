@@ -121,6 +121,13 @@ Quitting leaves a separately started player running. If normal shutdown
 fails, `muzaiten quit --force` also targets the separate player and its
 helpers. It can kill unresponsive processes and lose recent edits.
 
+## Backups
+
+Use `muzaiten backup create FOLDER` with the player open or closed.
+`muzaiten backup verify BACKUP` reads a backup again and checks every file.
+`muzaiten backup restore BACKUP` fills an empty profile. See
+[backups](data-safety.md#back-up-while-the-player-runs).
+
 ## Portable files
 
 Import and export work with the player open or closed. Use a new output

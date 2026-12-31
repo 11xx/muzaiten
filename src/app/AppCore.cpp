@@ -881,6 +881,10 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
         limits.maxDeltaBacklog = 256;
         m_ipc->setLimits(limits);
     }
+    if (!selected) {
+        m_automaticBackup = std::make_unique<AutomaticBackup>(*m_loop, m_stores,
+            [this] { return m_scanService != nullptr && m_scanService->running(); });
+    }
     m_runtimeIpcV2 = new RuntimeIpcV2(*this);
 
     setupMprisWiring();
@@ -1010,6 +1014,7 @@ AppCore::~AppCore()
     if (m_featuresMaintenanceWorker.joinable()) m_featuresMaintenanceWorker.join();
     m_radioWorkers.clear();
     m_recoveryFolder.reset();
+    m_automaticBackup.reset();
     delete m_runtimeIpcV2;
     m_runtimeIpcV2 = nullptr;
     delete m_ipc;
@@ -1081,6 +1086,7 @@ void AppCore::beginShutdown(std::function<void(bool)> done, std::chrono::millise
     m_queueSession->stopRefreshing();
     m_backfillResumePending = false;
     if (m_recoveryFolder) m_recoveryFolder->stop();
+    if (m_automaticBackup) m_automaticBackup->stop();
     invalidateAllScrobbleUploadPermits();
     m_scrobbleSessions->invalidateAll();
     if (m_bridgeSecrets) m_bridgeSecrets->stop();
@@ -1480,6 +1486,13 @@ void AppCore::updateRecoveryBulkActivity()
     if (!m_recoveryFolder) return;
     const bool scanBusy = m_scanService && m_scanService->running();
     m_recoveryFolder->setBulkActivity(scanBusy || m_legacyIdentityReconciling);
+}
+
+void AppCore::startAutomaticBackup()
+{
+    if (!m_automaticBackup || m_database == nullptr) return;
+    // Late enough to stay out of the way of the start and the first song.
+    m_automaticBackup->setFolder(muzaiten::native::trimUnicode(m_database->setting("recovery.folder")), std::chrono::seconds(90));
 }
 
 PlayerCore *AppCore::player() const { return m_player; }
