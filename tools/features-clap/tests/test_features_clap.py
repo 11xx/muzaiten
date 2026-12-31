@@ -1275,7 +1275,7 @@ def test_decode_paths_group_windows_per_track(monkeypatch: pytest.MonkeyPatch) -
 
     def fake_decode(path: Path, duration_ms: int | None = None, offset_ms: int | None = None):
         decoded.append((path, duration_ms, offset_ms))
-        return np.zeros((1, 8), dtype=np.float32)
+        return np.full((1, 8), offset_ms or 0, dtype=np.float32)
 
     monkeypatch.setattr(model, "decode_audio_ffmpeg", fake_decode)
 
@@ -1293,8 +1293,10 @@ def test_decode_paths_group_windows_per_track(monkeypatch: pytest.MonkeyPatch) -
     assert len(grouped) == 2
     assert len(grouped[0]) == 3  # three windows for the long track
     assert len(grouped[1]) == 1  # short track collapses to one read
-    long_offsets = [spec[2] for spec in decoded if spec[0] == long_track]
-    assert long_offsets == window_offsets_ms(long_track, 240_000)
+    # The workers start in any order. The results keep the order of the windows.
+    offsets = window_offsets_ms(long_track, 240_000)
+    assert sorted(spec[2] for spec in decoded if spec[0] == long_track) == sorted(offsets)
+    assert [int(window[0]) for window in grouped[0]] == offsets
     assert [spec[2] for spec in decoded if spec[0] == short_track] == [None]
 
 
