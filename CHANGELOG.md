@@ -239,6 +239,9 @@
 
 ### Reliability
 
+- The button for columns and the filter of the song list in the Library stands
+  in the header of the list. It covered the rating stars of the first songs, and
+  a click there opened a menu instead of rating.
 - **Rebuild search index** in Search, also with `F5`, rebuilds the index. It
   started a library scan and left the index alone.
 - New songs get their tags while another music folder is missing, such as a
