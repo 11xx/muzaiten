@@ -401,6 +401,7 @@ set(MUZAITEN_SEARCH_SOURCES
     src/search/FuzzyMatch.cpp
     src/search/IndexCache.cpp
     src/search/NarrowingCache.cpp
+    src/search/PanelFilter.cpp
     src/search/RankConfig.cpp
     src/search/ResultRanker.cpp
     src/search/SearchIndex.cpp

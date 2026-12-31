@@ -16,6 +16,9 @@ its catalogue. Set the host, port and music directory so muzaiten can
 find the files locally.
 
 Select an artist to narrow the albums, then an album to narrow the songs.
+The filter of each list keeps the rows that hold every word you type, in any
+order and with or without accents. `road velmor` keeps an album called Silver
+Road by Velmor.
 Press **Enter** on a song to play it or **Space** to add it to the
 [queue](playlists.md). To find a title across all artists, open
 [Search](search.md). To keep listening to similar songs, start [Radio](radio.md).

@@ -92,6 +92,7 @@
 #include "scrobble/ScrobbleDeliveryStore.h"
 #include "scrobble/ScrobbleDestination.h"
 #include "search/Exclusion.h"
+#include "search/PanelFilter.h"
 #include "search/RankConfig.h"
 #include "search/SearchIndex.h"
 #include "search/SearchQuery.h"

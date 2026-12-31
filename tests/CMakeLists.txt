@@ -543,6 +543,12 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_panel_filter
+    SOURCES test_panel_filter.cpp
+    LIBS testlib::search
+)
+
+muzaiten_add_native_test(
     TARGET test_search_worker
     SOURCES test_search_worker.cpp
     LIBS testlib::catalogue_search
@@ -1170,6 +1176,14 @@ muzaiten_add_native_test(
     DEPENDS muzaiten-runtime muzaiten-artwork-signer
     TIMEOUT 150
     ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_ARTWORK_SIGNER_BIN=$<TARGET_FILE:muzaiten-artwork-signer>;MUZAITEN_PREFERENCES_SAMPLE_MANIFEST=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_preferences_sample.extension.json;MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+muzaiten_add_native_test(
+    TARGET test_library_filter
+    SOURCES test_library_filter.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 60
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
 )
 add_test(NAME test_extension_settings_ipc COMMAND test_runtime_ipc_v2 extensionSettingsIpcContract)
 set_tests_properties(test_extension_settings_ipc PROPERTIES
