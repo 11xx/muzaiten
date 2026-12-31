@@ -261,10 +261,12 @@
 - **Apply to file** and **Keep file** under **Library > Rating tags > Review
   pending ratings...** work. Each answer was refused because the rating had
   supposedly changed, so it stayed in the list.
-- **Apply selected changes** and **Update Playlist from Queue** keep every song
-  of the playlist when the save is refused. The new songs go in before any song
-  comes out, and the window says why a save was refused. On the older storage a
-  save that fails halfway leaves the playlist as it was.
+- **Apply selected changes** and **Update Playlist from Queue** save all changes
+  or none. A refused save could take songs out of the playlist without putting
+  the new ones in. The window says why a save was refused. It is also refused when
+  another window changed the playlist meanwhile, so a song added there stays. On
+  the older storage, songs that still wait for their file stay in the playlist
+  unless you choose to remove them.
 - A stop after the album or at the end of the queue, asked for by a script or an
   extension, stays correct after a skip or a change of the queue. With shuffle
   it waits until every song was heard, and Repeat One waits until it is over.

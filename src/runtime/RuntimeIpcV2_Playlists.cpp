@@ -717,7 +717,7 @@ Json RuntimeIpcV2::handleQueuePlaylistDiff(const Json &args, const std::string &
     const auto complete = [this, liveQueue, ephemeralIds, playNextBegin, playNextEnd, includeEphemeral, argsRemote,
                            queueRevision, playlistRevision, isLinkedTarget, edit, action, token, selected, name, actor]
         (const Playlist &pl, std::vector<Track> baseTracks, IpcServer::Reply later) -> std::optional<Json> {
-        Json basis = Json::array({pl.id, pl.coreId, static_cast<std::int64_t>(queueRevision),
+        Json basis = Json::array({pl.id, pl.coreId, pl.revision, static_cast<std::int64_t>(queueRevision),
                                   static_cast<std::int64_t>(playlistRevision), includeEphemeral, playNextBegin, playNextEnd});
         for (const auto &track : baseTracks) {
             basis.push_back(Json::array({track.queueOccurrenceId, queuePlaylistCanonicalKey(track)}));
@@ -779,13 +779,14 @@ Json RuntimeIpcV2::handleQueuePlaylistDiff(const Json &args, const std::string &
             const bool deferred = static_cast<bool>(later);
             QueueSession::PlaylistSaveDone done;
             if (deferred) {
-                done = [this, alive = m_alive.token(), later = std::move(later)](const std::string &error) {
+                done = [this, alive = m_alive.token(), later = std::move(later)](const std::string &error, bool outdated) {
                     if (!alive) return;
                     later(error.empty() ? Json{{"applied", true}, {"status", m_core.ipcStatus()}}
-                                        : makeError(error, "playlist-error"));
+                                        : makeError(error, outdated ? "stale-precondition" : "playlist-error"));
                 };
             }
-            if (session->applyTracksToBackingPlaylistFenced(target, {queueRevision, playlistRevision}, {}, std::move(done))
+            const auto stored = pl.coreId.empty() ? std::nullopt : std::optional(pl.revision);
+            if (session->applyTracksToBackingPlaylistFenced(target, {queueRevision, playlistRevision, stored}, {}, std::move(done))
                 != QueueSession::PreconditionStatus::Ok) {
                 if (linked) session->setPlaylistLinks(priorLinks);
                 return makeError("Could not apply the selected queue changes", "playlist-error");
@@ -1958,7 +1959,6 @@ Json RuntimeIpcV2::handleQueuePlaylistSync(const Json &args, const std::string &
                     struct SyncState {
                         Playlist targetPlaylist;
                         std::vector<Track> liveTracks;
-                        std::vector<std::string> toRemove;
                         std::vector<PlaylistOccurrenceInput> newInputs;
                         std::vector<int> newTrackIndices;
                         std::vector<std::string> resolvedOrder;
@@ -2013,12 +2013,6 @@ Json RuntimeIpcV2::handleQueuePlaylistSync(const Json &args, const std::string &
                         }
                     }
 
-                    for (const std::string &existingId : state->initialOrder) {
-                        if (!usedOccs.contains(existingId)) {
-                            state->toRemove.push_back(existingId);
-                        }
-                    }
-
                     // Committing playlist commands advances the playlist revision.
                     auto finish = [this, state, queue = m_core.m_queueSession->queueId()]() {
                         if (m_core.m_queueSession && m_core.m_queueSession->queueId() == queue
@@ -2044,80 +2038,26 @@ Json RuntimeIpcV2::handleQueuePlaylistSync(const Json &args, const std::string &
                         }
                     };
 
-                    auto runReorder = [this, state, playlistCore, finish]() mutable {
-                        std::vector<std::string> finalOrder;
-                        finalOrder.reserve(static_cast<std::size_t>(state->resolvedOrder.size()));
-                        for (const std::string &id : state->resolvedOrder) {
-                            if (!id.empty()) finalOrder.push_back(id);
-                        }
-                        if (finalOrder.empty() || finalOrder == state->initialOrder) {
-                            finish();
-                            return;
-                        }
-                        const auto cmdId = mintUuidString();
-                        const auto sent = m_core.m_catalogueOwner->submit(
-                            m_alive.token(), CoreCommand{cmdId, PlaylistCommand{ReorderPlaylistOccurrences{playlistCore, std::move(finalOrder)}}, {}},
-                            [state, finish](CoreResult<CoreCommandOutcome> out) mutable {
-                                if (!out) {
-                                    if (*state->reply) (*state->reply)(makeError(out.error().detail));
-                                    return;
-                                }
-                                finish();
-                            });
-                        if (!sent && *state->reply) {
-                            (*state->reply)(makeError(sent.error().detail));
-                        }
-                    };
-
-                    auto runRemove = [this, state, playlistCore, runReorder]() mutable {
-                        if (state->toRemove.empty()) {
-                            runReorder();
-                            return;
-                        }
-                        RemovePlaylistOccurrences cmd{playlistCore, std::move(state->toRemove)};
-                        const auto cmdId = mintUuidString();
-                        const auto sent = m_core.m_catalogueOwner->submit(
-                            m_alive.token(), CoreCommand{cmdId, PlaylistCommand{std::move(cmd)}, {}},
-                            [state, runReorder](CoreResult<CoreCommandOutcome> out) mutable {
-                                if (!out) {
-                                    if (*state->reply) (*state->reply)(makeError(out.error().detail));
-                                    return;
-                                }
-                                runReorder();
-                            });
-                        if (!sent && *state->reply) {
-                            (*state->reply)(makeError(sent.error().detail));
-                        }
-                    };
-
-                    // The queue's new songs go in before anything comes out. The store can
-                    // refuse them, and the playlist then still holds every song it had.
-                    if (state->newInputs.empty()) {
-                        runRemove();
+                    if (state->newInputs.empty() && state->resolvedOrder == state->initialOrder) {
+                        finish();
                         return;
                     }
-                    AppendPlaylistOccurrences cmd;
-                    cmd.playlist = playlistCore;
-                    cmd.occurrences = std::move(state->newInputs);
-                    const auto cmdId = mintUuidString();
-                    const auto sent = m_core.m_catalogueOwner->submit(
-                        m_alive.token(), CoreCommand{cmdId, PlaylistCommand{std::move(cmd)}, {}},
-                        [state, runRemove](CoreResult<CoreCommandOutcome> out) mutable {
-                            if (!out) {
-                                if (*state->reply) (*state->reply)(makeError(out.error().detail));
-                                return;
-                            }
-                            std::size_t cursor = 0;
-                            for (const int slot : state->newTrackIndices) {
-                                if (cursor < out->occurrenceIds.size() && slot >= 0 && static_cast<std::size_t>(slot) < state->resolvedOrder.size()) {
-                                    state->resolvedOrder[slot] = out->occurrenceIds[cursor++];
-                                }
-                            }
-                            runRemove();
+                    // All changes or none, and only on the playlist that was read above.
+                    const auto refused = [state](const CoreError &error) {
+                        if (*state->reply)
+                            (*state->reply)(error.code == CoreErrorCode::StaleRevision
+                                ? makeError(error.detail, "stale-precondition") : makeError(error.detail));
+                    };
+                    const auto sent = m_core.m_catalogueOwner->submit(m_alive.token(),
+                        CoreCommand{mintUuidString(), PlaylistCommand{SavePlaylistOccurrences{playlistCore,
+                            state->targetPlaylist.revision, state->resolvedOrder, std::move(state->newInputs)}}, {}},
+                        [state, finish, refused](const CoreResult<CoreCommandOutcome> &out) {
+                            if (!out) return refused(out.error());
+                            for (std::size_t i = 0; i < state->newTrackIndices.size() && i < out->occurrenceIds.size(); ++i)
+                                state->resolvedOrder[static_cast<std::size_t>(state->newTrackIndices[i])] = out->occurrenceIds[i];
+                            finish();
                         });
-                    if (!sent && *state->reply) {
-                        (*state->reply)(makeError(sent.error().detail));
-                    }
+                    if (!sent) refused(sent.error());
                 };
 
                 std::vector<std::string> missingLocalPaths;

@@ -131,6 +131,8 @@ public:
     struct PlaylistDiffPrecondition {
         std::optional<Async::Revision> expectedQueueRevision;
         std::optional<Async::Revision> expectedPlaylistRevision;
+        // The revision that Core storage gave the playlist the listener saw.
+        std::optional<std::string> storedRevision = {};
     };
     enum class PreconditionStatus {
         Ok,
@@ -142,12 +144,13 @@ public:
     Async::Revision playlistRevision() const { return m_playlistRevision; }
     void bumpPlaylistRevision();
     QueuePlaylistDiffResult currentPlaylistDiff(bool includeEphemeral = false) const;
-    // Core storage saves after the call returns. `done` then gets an empty text, or
-    // the reason of a refusal, which otherwise goes to `failed`. The older storage
-    // has finished on return and does not call it.
-    using PlaylistSaveDone = std::function<void(const std::string &error)>;
+    // Core storage saves after the call returns, all changes or none. `done` then
+    // gets an empty text, or the reason of a refusal, which otherwise goes to
+    // `failed`. A refusal is outdated when the playlist had changed meanwhile.
+    // The older storage has finished on return and does not call it.
+    using PlaylistSaveDone = std::function<void(const std::string &error, bool outdated)>;
     bool applyTracksToBackingPlaylist(const std::vector<Track> &targetTracks, const std::string &revisionLabel = {},
-                                      PlaylistSaveDone done = {});
+                                      PlaylistSaveDone done = {}, std::optional<std::string> storedRevision = {});
     PreconditionStatus applyTracksToBackingPlaylistFenced(const std::vector<Track> &targetTracks,
                                                           const PlaylistDiffPrecondition &precondition,
                                                           const std::string &revisionLabel = {},

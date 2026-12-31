@@ -3276,7 +3276,7 @@ QueuePlaylistDiffResult QueueSession::currentPlaylistDiff(bool includeEphemeral)
 }
 
 bool QueueSession::applyTracksToBackingPlaylist(const std::vector<Track> &targetTracksRef, const std::string &revisionLabel,
-                                                PlaylistSaveDone done)
+                                                PlaylistSaveDone done, std::optional<std::string> storedRevision)
 {
     if (m_queueSourceKind != "playlist") {
         return false;
@@ -3304,6 +3304,12 @@ bool QueueSession::applyTracksToBackingPlaylist(const std::vector<Track> &target
         auto store = CoreStore::open(m_core->ratingCorePath());
         if (!store) {
             return false;
+        }
+        // Read before the rows: a change in between refuses the save.
+        if (!storedRevision) {
+            const auto stored = store->playlist(playlistCore);
+            if (!stored || !*stored) return false;
+            storedRevision = std::string(textMember((**stored).header, "revision"));
         }
         const auto existingRows = store->playlistOccurrences(playlistCore);
         if (!existingRows) {
@@ -3534,97 +3540,55 @@ bool QueueSession::applyTracksToBackingPlaylist(const std::vector<Track> &target
             }
         }
 
-        std::vector<std::string> toRemove;
-        for (const std::string &existingId : allExistingIds) {
-            if (!usedIds.contains(existingId)) {
-                toRemove.push_back(existingId);
-            }
-        }
-
-        struct Save {
-            std::string playlist, queue;
-            std::vector<Track> tracks;
-            std::vector<std::string> removed, order;
-            std::vector<int> newSlots;
-            std::vector<PendingPlaylistUpdate> updates;
-            PlaylistSaveDone done;
-        };
-        auto save = std::make_shared<Save>(Save{playlistCore, m_queueId, targetTracks, std::move(toRemove),
-            std::move(resolvedOrder), std::move(newTrackIndices), std::move(toUpdate), std::move(done)});
-        const auto send = [this](auto edit, auto then) {
-            return m_core->submit(m_alive.token(), {newQueueIdentity(), PlaylistCommand{std::move(edit)}, {}}, std::move(then));
-        };
-        const auto refused = [this, save](const CoreError &error) {
+        const auto saved = [this, playlistCore, queue = m_queueId, tracks = targetTracks, pushRevision]
+            (const std::vector<std::string> &order) {
             m_playlistSaving = false;
-            if (save->done) save->done(error.detail.empty() ? "The playlist could not be saved" : error.detail);
-            else failed(error.detail);
-        };
-        const auto saved = [this, save, pushRevision] {
-            m_playlistSaving = false;
-            if (save->queue == m_queueId && save->playlist == m_queueSourcePlaylistCoreId
-                && save->order.size() == save->tracks.size()) {
+            if (queue == m_queueId && playlistCore == m_queueSourcePlaylistCoreId && order.size() == tracks.size()) {
                 PlaylistLinks links;
-                for (std::size_t i = 0; i < save->tracks.size(); ++i) {
-                    const auto &id = save->tracks[i].queueOccurrenceId;
-                    if (!id.empty()) links.insert_or_assign(id, save->order[i]);
+                for (std::size_t i = 0; i < tracks.size(); ++i) {
+                    const auto &id = tracks[i].queueOccurrenceId;
+                    if (!id.empty()) links.insert_or_assign(id, order[i]);
                 }
                 setPlaylistLinks(std::move(links));
                 pushRevision();
-                m_basePlaylistTracks = save->tracks;
+                m_basePlaylistTracks = tracks;
                 ++m_playlistRevision;
                 sourceChanged();
             }
             playlistItemsChanged();
-            if (save->done) save->done({});
         };
-        const auto reorder = [this, save, send, refused, saved] {
-            for (auto &update : save->updates) {
-                submitCore({newQueueIdentity(),
-                            PlaylistCommand{UpdatePlaylistOccurrence{save->playlist, std::move(update.occId),
-                                                                     std::move(update.input)}}, {}});
-            }
-            if (save->order.empty()) {
-                saved();
-                return;
-            }
-            const auto sent = send(ReorderPlaylistOccurrences{save->playlist, save->order},
-                [refused, saved](const CoreResult<CoreCommandOutcome> &result) {
-                    if (result) saved();
-                    else refused(result.error());
-                });
-            if (!sent) refused(sent.error());
-        };
-        const auto remove = [save, send, refused, reorder] {
-            if (save->removed.empty()) {
-                reorder();
-                return;
-            }
-            const auto sent = send(RemovePlaylistOccurrences{save->playlist, std::move(save->removed)},
-                [refused, reorder](const CoreResult<CoreCommandOutcome> &result) {
-                    if (result) reorder();
-                    else refused(result.error());
-                });
-            if (!sent) refused(sent.error());
-        };
-
-        // The new songs go in before anything comes out. The store can refuse them,
-        // and the playlist then still holds every song it had.
-        m_playlistSaving = true;
-        if (newTracks.empty()) {
-            remove();
+        if (newTracks.empty() && toUpdate.empty() && resolvedOrder == allExistingIds) {
+            saved(resolvedOrder);
+            if (done) done({}, false);
             return true;
         }
-        const auto routing = m_serviceRouting ? m_serviceRouting() : nullptr;
-        auto inputs = playlistMirrorInputs(newTracks, m_core->ratingCorePath(), routing.get(),
-            [this](const Track &track) { return entryProvenanceForTrack(track); });
-        const auto sent = send(AppendPlaylistOccurrences{playlistCore, std::move(inputs)},
-            [save, refused, remove](const CoreResult<CoreCommandOutcome> &result) {
+
+        SavePlaylistOccurrences edit{playlistCore, std::move(*storedRevision), resolvedOrder};
+        // Missing titles are filled in a few thousand at a time. The next save goes on.
+        constexpr std::size_t maxUpdates = 4096;
+        if (toUpdate.size() > maxUpdates) toUpdate.resize(maxUpdates);
+        for (auto &update : toUpdate)
+            edit.updates.push_back({playlistCore, std::move(update.occId), std::move(update.input)});
+        if (!newTracks.empty()) {
+            const auto routing = m_serviceRouting ? m_serviceRouting() : nullptr;
+            edit.occurrences = playlistMirrorInputs(newTracks, m_core->ratingCorePath(), routing.get(),
+                [this](const Track &track) { return entryProvenanceForTrack(track); });
+        }
+        const auto refused = [this, done](const CoreError &error) {
+            m_playlistSaving = false;
+            if (done) done(error.detail.empty() ? "The playlist could not be saved" : error.detail,
+                           error.code == CoreErrorCode::StaleRevision);
+            else failed(error.detail);
+        };
+        m_playlistSaving = true;
+        const auto sent = m_core->submit(m_alive.token(), {newQueueIdentity(), PlaylistCommand{std::move(edit)}, {}},
+            [saved, refused, done, order = std::move(resolvedOrder), slots = std::move(newTrackIndices)]
+            (const CoreResult<CoreCommandOutcome> &result) mutable {
                 if (!result) return refused(result.error());
-                if (result->occurrenceIds.size() != save->newSlots.size())
-                    return refused({CoreErrorCode::Rejected, "The playlist did not take every song"});
-                for (std::size_t i = 0; i < save->newSlots.size(); ++i)
-                    save->order[static_cast<std::size_t>(save->newSlots[i])] = result->occurrenceIds[i];
-                remove();
+                for (std::size_t i = 0; i < slots.size() && i < result->occurrenceIds.size(); ++i)
+                    order[static_cast<std::size_t>(slots[i])] = result->occurrenceIds[i];
+                saved(order);
+                if (done) done({}, false);
             });
         if (!sent) refused(sent.error());
         return true;
@@ -3655,10 +3619,18 @@ bool QueueSession::applyTracksToBackingPlaylist(const std::vector<Track> &target
     std::vector<std::int64_t> desiredIds;
     desiredIds.reserve(static_cast<std::size_t>(targetTracks.size()));
     for (const Track &track : targetTracks) {
-        if (track.path.empty()) continue;
         const std::string qTrackOcc = track.queueOccurrenceId;
         std::int64_t itemId = parseInt64Or(mapValue(m_playlistLinks, qTrackOcc), 0);
+        if (track.path.empty() && itemId <= 0) itemId = parseInt64Or(qTrackOcc, 0);
         if (!allCurrentIds.contains(itemId) || keptIds.contains(itemId)) itemId = 0;
+        if (track.path.empty()) {
+            // A song that still waits for its file. It never plays, but it stays in the playlist.
+            if (itemId <= 0) return unchanged();
+            if (!m_playlistLinks.empty() && !qTrackOcc.empty()) links.insert_or_assign(qTrackOcc, std::to_string(itemId));
+            keptIds.insert(itemId);
+            desiredIds.push_back(itemId);
+            continue;
+        }
         const auto it = idsByPath.find(track.path);
         if (m_playlistLinks.empty() && it != idsByPath.end()) {
             std::size_t &cursor = cursorByPath[track.path];
@@ -3775,7 +3747,7 @@ QueueSession::PreconditionStatus QueueSession::applyTracksToBackingPlaylistFence
         && *precondition.expectedPlaylistRevision != m_playlistRevision) {
         return PreconditionStatus::StalePlaylist;
     }
-    return applyTracksToBackingPlaylist(targetTracks, revisionLabel, std::move(done))
+    return applyTracksToBackingPlaylist(targetTracks, revisionLabel, std::move(done), precondition.storedRevision)
         ? PreconditionStatus::Ok
         : PreconditionStatus::Failed;
 }

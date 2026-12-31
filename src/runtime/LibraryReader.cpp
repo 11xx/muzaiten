@@ -3149,7 +3149,7 @@ void LibraryReader::corePlaylists(muzaiten::native::AliveToken context, Async::R
                 if (cancelled()) return;
                 const auto id = text(header, "playlist");
                 snapshot->playlists.push_back(Playlist{row, text(header, "name"), text(header, "description"),
-                    number(header, "created_at"), number(header, "updated_at"), static_cast<int>(count), id, text(header, "ordering")});
+                    number(header, "created_at"), number(header, "updated_at"), static_cast<int>(count), id, text(header, "ordering"), text(header, "revision")});
                 if (!includeItems) continue;
                 auto &items = snapshot->items[row];
                 struct PendingResolved {

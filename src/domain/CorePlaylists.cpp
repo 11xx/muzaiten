@@ -455,7 +455,9 @@ Bytes playlistFingerprint(const PlaylistCommand &command, std::optional<std::uin
         } else if constexpr (std::is_same_v<T, UpdatePlaylistOccurrence>) {
             setMember(value, "occurrence", stringValue(edit.occurrence));
             setMember(value, "value", encodeInput(edit.value));
-        } else if constexpr (std::is_same_v<T, UpdatePlaylistOccurrences>) {
+        }
+        if constexpr (std::is_same_v<T, SavePlaylistOccurrences>) setMember(value, "revision", stringValue(edit.revision));
+        if constexpr (requires { edit.updates; }) {
             if (edit.updates.size() > CatalogueBatch::maxRecords)
                 fail(CoreErrorCode::ResourceRefused, "Too many playlist updates");
             Value::Array inputs;
@@ -4330,6 +4332,31 @@ CoreCommandOutcome writePlaylist(const Database &db, const PlaylistCommand &comm
                 if (removed.empty() || removed.size() != edit.occurrences.size()
                     || std::erase_if(order, [&](const auto &occurrence) { return removed.contains(occurrence); }) != removed.size())
                     fail(CoreErrorCode::Rejected, "Invalid playlist occurrence removal");
+            },
+            [&](const SavePlaylistOccurrences &edit) {
+                if (textMember(header, "revision") != edit.revision)
+                    fail(CoreErrorCode::StaleRevision, "The playlist changed. Nothing was saved.");
+                std::set<std::string> seen;
+                for (const auto &update : edit.updates) {
+                    if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Playlist command cancelled");
+                    if (update.playlist != edit.playlist || !seen.insert(update.occurrence).second)
+                        fail(CoreErrorCode::Rejected, "Invalid playlist occurrence update");
+                    updateOccurrence(update);
+                }
+                append(row, edit.occurrences);
+                all.insert(outcome.occurrenceIds.begin(), outcome.occurrenceIds.end());
+                std::set<std::string> kept(order.begin(), order.end());
+                auto added = outcome.occurrenceIds.begin();
+                Order result;
+                result.reserve(edit.order.size());
+                for (const auto &id : edit.order) {
+                    if (id.empty() ? added == outcome.occurrenceIds.end() : kept.erase(id) == 0)
+                        fail(CoreErrorCode::Rejected, "Invalid playlist occurrence order");
+                    result.push_back(id.empty() ? *added++ : id);
+                }
+                if (added != outcome.occurrenceIds.end())
+                    fail(CoreErrorCode::Rejected, "Invalid playlist occurrence order");
+                order = std::move(result);
             },
             [&](const ReorderPlaylistOccurrences &edit) { checkOrder(edit.order, true); order = edit.order; },
             [&](const RestorePlaylistOccurrences &edit) { checkOrder(edit.order, false); order = edit.order; },

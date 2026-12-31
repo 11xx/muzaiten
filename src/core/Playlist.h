@@ -64,4 +64,5 @@ struct Playlist {
     std::int64_t updatedAt = 0;       // epoch seconds
     int itemCount = 0;                // populated by list queries; not stored
     std::string coreId, ordering;
+    std::string revision;             // Core storage: changes with every edit of the playlist
 };

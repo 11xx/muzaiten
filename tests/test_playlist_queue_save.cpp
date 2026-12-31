@@ -10,6 +10,7 @@ public:
         NT_CASE(savedPlaylistMatchesTheQueue)
         NT_CASE(refusedChangesKeepTheSongs)
         NT_CASE(appliedChangesMatchTheQueue)
+        NT_CASE(titlesFilledOnTheWayLoseNoSong)
     NT_END_SUITE()
 
 private:
@@ -146,6 +147,75 @@ private:
         // The reply comes after the whole save, so nothing has to be waited for.
         NT_COMPARE(titles(client, coreId), titles(client, wanted));
         NT_COMPARE(jBool(client.request("queue-playlist-diff"), "has_diff"), false);
+    }
+
+    // Empties the album name that the playlist keeps for each of its songs.
+    static void forgetAlbums(const RuntimeFixture &fx, const std::string &playlist)
+    {
+        using namespace muzaiten::domain;
+        using namespace muzaiten::musicdata;
+        const nt::ScopedEnv root("MUZAITEN_STATE_ROOT", fx.stateRoot);
+        const auto generation = GenerationId::parse(fx.coreGeneration);
+        NT_VERIFY(generation.has_value());
+        const auto pair = HistoryPath::checked(AppPaths::resolveProfile(), *generation);
+        NT_VERIFY(pair.has_value());
+        std::optional<bool> opened;
+        DomainCoordinator owner(*pair, DomainOpen::ExistingPair, [&](CoreResult<void> result) { opened = result.has_value(); });
+        NT_VERIFY(nt::waitFor([&] { return opened.has_value(); }, 10000) && *opened);
+        UpdatePlaylistOccurrences edit{playlist, {}};
+        {
+            const auto core = CoreStore::open(pair->corePath());
+            NT_VERIFY(core.has_value());
+            const auto rows = core->playlistOccurrences(playlist);
+            NT_VERIFY(rows.has_value());
+            for (const auto &row : *rows) {
+                auto body = decodeRecord(encodeRecord(row.body));
+                const std::string id(textMember(body, "id"));
+                eraseMember(body, "id");
+                setMember(*editMember(body, "display"), "album", stringValue(""));
+                edit.updates.push_back({playlist, id, {encodeRecord(body)}});
+            }
+        }
+        std::optional<bool> saved;
+        NT_VERIFY(owner.submit(owner.aliveToken(), {"forget-albums", PlaylistCommand{std::move(edit)}, {}},
+            [&](CoreResult<CoreCommandOutcome> result) { saved = result.has_value(); }).has_value());
+        NT_VERIFY(nt::waitFor([&] { return saved.has_value(); }, 10000) && *saved);
+        bool closed = false;
+        owner.close([&] { closed = true; });
+        NT_VERIFY(nt::waitFor([&] { return closed; }, 5000));
+    }
+
+    void titlesFilledOnTheWayLoseNoSong()
+    {
+        RuntimeFixture fx;
+        NT_VERIFY(fx.seedSlice2Core());
+        NT_VERIFY(fx.start());
+        std::string coreId;
+        {
+            JsonIpcClient client;
+            NT_VERIFY(client.connectTo(fx.socketPath));
+            NT_VERIFY(scan(client));
+            coreId = jStr(client.request("playlist-create",
+                {{"name", "Evening"}, {"paths", Json::array({fx.track1Path, fx.track2Path, fx.track3Path})}}), "core_id");
+            NT_VERIFY(!coreId.empty());
+        }
+        fx.stop();
+        forgetAlbums(fx, coreId);
+        NT_VERIFY(fx.start());
+        JsonIpcClient client;
+        NT_VERIFY(client.connectTo(fx.socketPath));
+
+        // The save removes a song, moves one, and fills in the album of the two that stay.
+        NT_VERIFY(jBool(client.request("playlist-play", {{"core_id", coreId}, {"index", 1}}), "ok"));
+        NT_VERIFY(jBool(client.request("pause"), "ok"));
+        const auto rows = jArr(client.request("sync"), "tracks");
+        NT_COMPARE(rows.size(), std::size_t{3});
+        NT_VERIFY(jBool(client.request("queue-remove",
+            {{"occurrences", Json::array({jStr(rows.front(), "occurrence_id")})}}), "ok"));
+        NT_VERIFY(jBool(client.request("queue-move", {{"rows", Json::array({1})}, {"before_start", true}}), "ok"));
+        const Json saved = applyEveryChange(client);
+        NT_VERIFY2(jBool(saved, "ok"), jDump(saved).c_str());
+        NT_COMPARE(titles(client, coreId), "Finale, Nocturne");
     }
 };
 

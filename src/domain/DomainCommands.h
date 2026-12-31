@@ -259,9 +259,21 @@ struct RestorePlaylistOccurrences {
     std::vector<std::string> order;
 };
 
+// The whole result of an edit in one act: rows that joined, left, moved or changed.
+struct SavePlaylistOccurrences {
+    std::string playlist;
+    // The playlist revision that the listener saw. A later one refuses the save.
+    std::string revision;
+    // Every row of the result. Each empty entry takes the next new occurrence.
+    std::vector<std::string> order;
+    std::vector<PlaylistOccurrenceInput> occurrences = {};
+    std::vector<UpdatePlaylistOccurrence> updates = {};
+};
+
 struct PlaylistCommand {
     std::variant<CreatePlaylist, UpdatePlaylist, AppendPlaylistOccurrences, UpdatePlaylistOccurrence,
-        RemovePlaylistOccurrences, ReorderPlaylistOccurrences, RestorePlaylistOccurrences, UpdatePlaylistOccurrences> body;
+        RemovePlaylistOccurrences, ReorderPlaylistOccurrences, RestorePlaylistOccurrences, UpdatePlaylistOccurrences,
+        SavePlaylistOccurrences> body;
 };
 
 struct QueueOccurrenceInput {
