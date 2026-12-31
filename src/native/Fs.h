@@ -90,18 +90,25 @@ public:
     LockFile &operator=(LockFile &&other) noexcept;
 
     void setStaleLockTimeMs(int ms) noexcept { staleLockTimeMs_ = ms; }
+    // Every LockFile owner holds flock(2) on the file until it exits. In this
+    // mode that lock alone decides ownership: an unheld file belongs to nobody,
+    // whatever its record says, and a held one is refused. The record stays
+    // readable for owners that inspect it.
+    void setKernelOwnership() noexcept { kernelOwnership_ = true; }
     [[nodiscard]] bool tryLock(std::string_view role = {});
     void unlock() noexcept;
     [[nodiscard]] bool isLocked() const noexcept { return fd_ >= 0; }
 
 private:
     bool tryRemoveStaleLock();
+    bool tryKernelLock(std::string_view role);
 
     std::filesystem::path path_;
     int fd_ = -1;
     dev_t dev_ = 0;
     ino_t ino_ = 0;
     int staleLockTimeMs_ = 30000;
+    bool kernelOwnership_ = false;
 };
 
 // RAII temporary directory created with mode 0700 via mkdtemp(3) and

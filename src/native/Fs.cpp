@@ -629,6 +629,12 @@ ParsedLockRecord parseLockRecord(std::string_view record) noexcept
     return out;
 }
 
+std::string lockRecord(std::string_view role)
+{
+    return std::to_string(static_cast<long>(::getpid())) + "\n" + currentAppName() + "\n" + currentHostName()
+        + "\n" + currentMachineId() + "\n" + currentBootId() + "\n" + (role.empty() ? "" : std::string(role) + "\n");
+}
+
 bool sameFileNode(const std::filesystem::path &path, const struct stat &expected) noexcept
 {
     struct stat current{};
@@ -765,6 +771,7 @@ LockFile::LockFile(LockFile &&other) noexcept
     , dev_(std::exchange(other.dev_, 0))
     , ino_(std::exchange(other.ino_, 0))
     , staleLockTimeMs_(other.staleLockTimeMs_)
+    , kernelOwnership_(other.kernelOwnership_)
 {
 }
 
@@ -777,6 +784,7 @@ LockFile &LockFile::operator=(LockFile &&other) noexcept
         dev_ = std::exchange(other.dev_, 0);
         ino_ = std::exchange(other.ino_, 0);
         staleLockTimeMs_ = other.staleLockTimeMs_;
+        kernelOwnership_ = other.kernelOwnership_;
     }
     return *this;
 }
@@ -842,6 +850,9 @@ bool LockFile::tryLock(std::string_view role)
     if (fd_ >= 0 || path_.empty()) {
         return fd_ >= 0;
     }
+    if (kernelOwnership_) {
+        return tryKernelLock(role);
+    }
     for (int attempt = 0; attempt < 3; ++attempt) {
         const int fd = ::open(path_.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
         if (fd < 0) {
@@ -863,20 +874,46 @@ bool LockFile::tryLock(std::string_view role)
             ::close(fd);
             return false;
         }
-        const std::string host = currentHostName();
-        const std::string app = currentAppName();
-        const std::string machineId = currentMachineId();
-        const std::string bootId = currentBootId();
-        const std::string payload = std::to_string(static_cast<long>(::getpid()))
-            + "\n" + app
-            + "\n" + host
-            + "\n" + machineId
-            + "\n" + bootId + "\n" + (role.empty() ? "" : std::string(role) + "\n");
+        const std::string payload = lockRecord(role);
         if (!writeAllFd(fd, std::span<const uint8_t>(
                 reinterpret_cast<const uint8_t *>(payload.data()), payload.size()))) {
             if (sameFileNode(path_, st)) {
                 (void)::unlink(path_.c_str());
             }
+            ::close(fd);
+            return false;
+        }
+        fd_ = fd;
+        dev_ = st.st_dev;
+        ino_ = st.st_ino;
+        return true;
+    }
+    return false;
+}
+
+bool LockFile::tryKernelLock(std::string_view role)
+{
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        const int fd = ::open(path_.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
+        if (fd < 0) {
+            return false;
+        }
+        struct stat st{};
+        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != ::geteuid() || st.st_nlink > 1
+            || ::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+            ::close(fd);
+            return false;
+        }
+        // The previous owner unlinks the file on release. A lock on an inode
+        // the path no longer names protects nothing.
+        if (!sameFileNode(path_, st)) {
+            ::close(fd);
+            continue;
+        }
+        const std::string payload = lockRecord(role);
+        if (::ftruncate(fd, 0) != 0
+            || !writeAllFd(fd, std::span<const uint8_t>(
+                reinterpret_cast<const uint8_t *>(payload.data()), payload.size()))) {
             ::close(fd);
             return false;
         }

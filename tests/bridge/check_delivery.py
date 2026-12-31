@@ -320,6 +320,26 @@ os._exit(0)
             self.assertNotEqual(refused.returncode, 0)
             self.assertEqual(Counter(events), expected)
 
+    def test_killed_owner_never_blocks_the_next_start(self):
+        with cutover.LegacyCutover().fixture() as case, cutover.LegacyCutover().fixture() as other:
+            generation = case.prepare("killed")["generation"]
+            case.cutover("confirm")
+            lock = case.data / "generations" / generation / "bridge-runtime/state/.legacy-delivery.lock"
+            with runtime(case, case.selected(), generation, crash=True) as owner:
+                record = lock.read_text()
+                self.assertEqual(record.split("\n")[0], str(owner.pid))
+            with runtime(other, other.env) as namesake:
+                # Small process numbers repeat in every container: the recorded one is
+                # alive again and runs the same program.
+                for left in (record.replace(str(owner.pid), str(namesake.pid), 1), record, ""):
+                    lock.write_text(left)
+                    lock.chmod(0o600)
+                    with runtime(case, case.selected(), generation):
+                        self.assertNotEqual(lock.read_text(), left)
+                        case.run_cli(AUTHORITY, "competingOwner",
+                                     env=dict(case.env, MUZAITEN_BRIDGE_DELIVERY_FIXTURE=str(case.root)))
+                    self.assertFalse(lock.exists())
+
     def test_owned_vault(self):
         with cutover.LegacyCutover().fixture() as case, loopback() as (port, events):
             source_routes(case, port)

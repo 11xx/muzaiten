@@ -205,6 +205,8 @@
 
 ### Reliability
 
+- The player starts in a new container after an earlier one was killed. The
+  lock files left in the profile don't block it when process numbers repeat.
 - Detect a broken connection to an extension while the play buffer is
   full, even on systems where libcurl hides a paused stream's socket.
 

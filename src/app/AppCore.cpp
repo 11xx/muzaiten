@@ -1543,7 +1543,7 @@ void AppCore::initializeScrobbleDelivery()
             const auto lockPath = joinPath(bridgeState, ".legacy-delivery.lock");
             StorePaths::privateFile(StorePaths::absolute(lockPath));
             m_bridgeDeliveryLease = std::make_unique<muzaiten::native::LockFile>(std::filesystem::path(lockPath));
-            m_bridgeDeliveryLease->setStaleLockTimeMs(0);
+            m_bridgeDeliveryLease->setKernelOwnership();
             if (!m_bridgeDeliveryLease->tryLock())
                 StartupStorage::fail("scrobble delivery", lockPath,
                     "Another runtime owns the installation's legacy delivery ledger");

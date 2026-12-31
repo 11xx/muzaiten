@@ -372,6 +372,9 @@ bool IpcServer::ProfileLock::acquire(std::string_view stateDir)
         return false;
     }
     auto fileLock = std::make_unique<muzaiten::native::LockFile>(std::filesystem::path(lockPath));
+    // A recorded process number can belong to a namesake, as in a container that
+    // numbers its processes alike at every start.
+    fileLock->setKernelOwnership();
     // The runtime and offline maintenance share an executable. Keep the role
     // on the locked inode even when the listener has closed during shutdown.
     if (!fileLock->tryLock("runtime")) {

@@ -429,6 +429,9 @@ The shared installation ledger preserves acknowledgements across rollback
 and resume. `legacy-bridge facts` shows retained album ratings and aggregate
 provider play counts, with an evidence ID for paging.
 
+One runtime owns the delivery ledger through the kernel's lock on
+`.legacy-delivery.lock`. The process record inside the file is informative.
+
 ### Review migrated local playback bindings
 
 Scan the enabled music roots in the adopted generation first. Close the

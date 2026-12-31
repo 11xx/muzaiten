@@ -186,6 +186,29 @@ public:
             lock.unlock();
         }
 
+        // Kernel ownership ignores the record: a live process with the recorded
+        // number and name does not own an unheld file, an empty record does not
+        // weaken a held one, and a released file never leaves two owners.
+        for (const std::string &record : {std::string(), std::to_string(static_cast<long>(child))
+                 + "\nsleep\n" + host + "\n" + machineId + "\n" + bootId + "\n"}) {
+            writeRawFile(lockPath, record);
+            muzaiten::native::LockFile lock(lockPath);
+            lock.setKernelOwnership();
+            NT_VERIFY(lock.tryLock());
+            writeRawFile(lockPath, record);
+            muzaiten::native::LockFile contender(lockPath);
+            contender.setKernelOwnership();
+            NT_VERIFY(!contender.tryLock());
+            // An owner that goes by the record is refused as well.
+            muzaiten::native::LockFile recordOwner(lockPath);
+            NT_VERIFY(!recordOwner.tryLock());
+            lock.unlock();
+            NT_VERIFY(!std::filesystem::exists(lockPath));
+            NT_VERIFY(contender.tryLock());
+            NT_VERIFY(!lock.tryLock());
+            contender.unlock();
+        }
+
         // 4. External live lock record without flock whose PID, app name, host,
         //    and boot ID all match the live child must NOT be stolen.
         {

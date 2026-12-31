@@ -1,6 +1,7 @@
 """Exercise explicit cutover through the native CLI and selected runtime."""
 
 from contextlib import closing, contextmanager
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -2092,12 +2093,15 @@ os._exit(0)
                 self.assertEqual(witness.read_bytes(), valid_witness)
                 self.assertEqual(ledger.read_bytes(), bad_default_bytes)
 
-        # 3. A stale/empty private .legacy-delivery.lock in bridge-runtime/state must refuse
-        # rolled-back resume BEFORE publishing selected.cbor, preserving the lock, rollback, and witness.
+        # 3. A held .legacy-delivery.lock in bridge-runtime/state must refuse rolled-back
+        # resume BEFORE publishing selected.cbor, preserving the lock, rollback, and witness.
+        # The kernel's lock on the file decides, even while its record is still empty.
         ledger.write_bytes(valid_ledger)
         ledger.chmod(0o600)
         lock_file.write_bytes(b"")
         lock_file.chmod(0o600)
+        owner = lock_file.open("rb")
+        fcntl.flock(owner, fcntl.LOCK_EX)
         try:
             lock_refusal = self.cutover("resume", 2)
             self.assertIn("Another runtime owns", lock_refusal["issues"][0]["error"])
@@ -2107,9 +2111,9 @@ os._exit(0)
             self.assertEqual(rollback_file.read_bytes(), valid_rollback)
             self.assertEqual(witness.read_bytes(), valid_witness)
         finally:
-            lock_file.unlink()
+            owner.close()
 
-        # Once the stale lock is removed, resume succeeds cleanly and leaves no stale lock behind.
+        # An unheld lock file belongs to a dead owner. Resume succeeds and leaves none behind.
         resumed = self.cutover("resume")
         self.assertEqual(resumed["selected"], generation)
         self.assertFalse(resumed["replayed"])
@@ -2118,7 +2122,7 @@ os._exit(0)
         self.assertFalse(lock_file.exists())
         active_pointer = pointer.read_bytes()
 
-        # While active, DEFAULT 1, CHECK(sent=0), and a stale 0-byte .legacy-delivery.lock must
+        # While active, DEFAULT 1, CHECK(sent=0), and a held .legacy-delivery.lock must
         # refuse active confirm replay and active resume replay without mutating selection or files.
         for active_label, sent_col in (
             ("default-1", "sent INTEGER NOT NULL DEFAULT 1 CHECK(sent IN(0,1))"),
@@ -2145,6 +2149,8 @@ os._exit(0)
         ledger.chmod(0o600)
         lock_file.write_bytes(b"")
         lock_file.chmod(0o600)
+        owner = lock_file.open("rb")
+        fcntl.flock(owner, fcntl.LOCK_EX)
         try:
             self.assertIn("Another runtime owns", self.cutover("confirm", 2)["issues"][0]["error"])
             self.assertIn("Another runtime owns", self.cutover("resume", 2)["issues"][0]["error"])
@@ -2153,7 +2159,7 @@ os._exit(0)
             self.assertEqual(pointer.read_bytes(), active_pointer)
             self.assertEqual(witness.read_bytes(), valid_witness)
         finally:
-            lock_file.unlink()
+            owner.close()
 
         self.assertTrue(self.cutover("confirm")["replayed"])
         self.assertTrue(self.cutover("resume")["replayed"])

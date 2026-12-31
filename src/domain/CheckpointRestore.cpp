@@ -3178,7 +3178,7 @@ void validateLegacyDeliveryLedger(const AppPaths::Profile &checkedRuntime, const
     const auto checkDeliveryLockAvailability = [&] {
         StorePaths::privateFile(lockFile);
         native::LockFile deliveryLock(lockFile);
-        deliveryLock.setStaleLockTimeMs(0);
+        deliveryLock.setKernelOwnership();
         if (!deliveryLock.tryLock())
             fail(CoreErrorCode::Busy, "Another runtime owns the installation's legacy delivery ledger");
         deliveryLock.unlock();
