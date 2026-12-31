@@ -280,6 +280,7 @@ class GStreamerPlaybackTest final {
 public:
     NT_SUITE(GStreamerPlaybackTest)
         NT_DATA_CASE(duplicateSourceFailureReportsOnce)
+        NT_DATA_CASE(refusalBeforeTheSourceExistsIsReported)
         NT_CASE(toggleDuringStartupSeekKeepsPause)
         NT_CASE(networkContinuationDripAndHold)
         NT_CASE(stalledHttpOpenPausesUntilExplicitPlay)
@@ -384,6 +385,68 @@ public:
             NT_COMPARE(backend.state(), PlaybackBackend::State::Error);
             NT_COMPARE(errors.size(), std::size_t{1});
         }
+        backend.stop();
+    }
+
+    void refusalBeforeTheSourceExistsIsReported_data()
+    {
+        nt::addRow("refused by the server", false);
+        nt::addRow("against the delivery policy", true);
+    }
+
+    // The worker can learn of a refusal before playbin has made the appsrc. The
+    // appsrc has no bus while playbin sets it up, so an error posted then is lost.
+    void refusalBeforeTheSourceExistsIsReported()
+    {
+        const bool policyViolation = nt::fetch<bool>();
+        nt::TempDir dir;
+        const auto path = dir.filePathString("next.wav");
+        NT_VERIFY(writeToneWav(path, 440.0, 10000));
+        const auto audio = nt::readFile(path);
+        NT_VERIFY(audio);
+        RangeAudioServer server(*audio, 0);
+        NT_VERIFY(server.listen());
+        const auto base = "http://127.0.0.1:" + std::to_string(server.serverPort());
+        GStreamerPlaybackBackend backend;
+        backend.setStreamFetcherModeOverride(StreamFetcherMode::Host);
+        backend.setServiceSourceCheck([](const std::string &) { return true; });
+        backend.setSourceIdentity(MediaRef{"example.native", "refused"}.toUri(), base + "/refused");
+        nt::SignalSpy errors(backend.errorOccurred);
+
+        struct Refusal {
+            GStreamerPlaybackBackend &backend;
+            const bool policyViolation;
+            int sources = 0;
+        } refusal{backend, policyViolation};
+        // An emission hook runs before the backend's own source-setup handler.
+        const auto signal = g_signal_lookup("source-setup", G_OBJECT_TYPE(backend.m_playbin));
+        const auto hook = g_signal_add_emission_hook(signal, 0,
+            +[](GSignalInvocationHint *, guint, const GValue *, gpointer data) -> gboolean {
+                auto &state = *static_cast<Refusal *>(data);
+                std::shared_ptr<HostStreamSession> session;
+                {
+                    const std::scoped_lock lock(state.backend.m_mutex);
+                    session = state.backend.m_hostSession;
+                }
+                if (!session || session->m_request.url.ends_with("/next")) return TRUE;
+                ++state.sources;
+                session->failSession(state.policyViolation, state.policyViolation
+                    ? "Media source violates the delivery policy" : "Stream playback failed");
+                return TRUE;
+            }, &refusal, nullptr);
+        const auto removeHook = nt::makeScopeGuard([&] { g_signal_remove_emission_hook(signal, hook); });
+
+        backend.play(base + "/refused");
+        NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Error, 4000);
+        NT_VERIFY(refusal.sources > 0);
+        NT_COMPARE(errors.size(), std::size_t{1});
+        NT_COMPARE(backend.lastErrorCode(), std::string(policyViolation
+            ? "delivery_policy_violation" : "source_open_failed"));
+
+        backend.setSourceIdentity(MediaRef{"example.native", "next"}.toUri(), base + "/next");
+        backend.play(base + "/next");
+        NT_TRY_VERIFY(backend.position() > 0);
+        NT_COMPARE(errors.size(), std::size_t{1});
         backend.stop();
     }
 

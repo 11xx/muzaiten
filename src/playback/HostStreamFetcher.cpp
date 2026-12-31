@@ -2156,7 +2156,22 @@ int HostStreamSession::onAppsrcSeekData(void *, unsigned long long offset, void 
     auto *ref = static_cast<std::shared_ptr<HostStreamSession> *>(userData);
     if (ref == nullptr || !(*ref)) return FALSE;
     auto session = *ref;
-    return session->requestSeek(static_cast<std::int64_t>(offset)) ? TRUE : FALSE;
+    if (session->requestSeek(static_cast<std::int64_t>(offset))) return TRUE;
+    // An appsrc starts with a seek. When the stream failed before the appsrc
+    // had a bus, this is the first call that can report it: GStreamer stops the
+    // source without a message or a need-data call once the seek is refused.
+    bool fatal = false;
+    bool fatalPolicy = false;
+    {
+        std::lock_guard lock(session->m_mutex);
+        fatal = session->m_fatalError && !session->m_cancelled.load(std::memory_order_acquire);
+        fatalPolicy = session->m_fatalPolicyViolation;
+    }
+    if (fatal) {
+        session->postAppsrcError(fatalPolicy,
+                                 fatalPolicy ? "Media source violates the delivery policy" : "Stream playback failed");
+    }
+    return FALSE;
 }
 
 void HostStreamSession::destroyCallbackRef(void *userData)
