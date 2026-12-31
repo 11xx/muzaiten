@@ -40,7 +40,8 @@ for fixture in test_umber_access test_umber_access_actions test_umber_artwork te
                test_umber_playlist_dialogs test_umber_scrobble_threshold_ipc test_umber_runtime_polish \
                test_umber_drawer_menu test_umber_offline_edit test_umber_file_manager test_umber_files_path \
                test_umber_keybind_names test_umber_group_menu test_umber_go_to test_umber_page_menu \
-               test_umber_player_menu test_umber_sidebar_menu test_umber_playlist_menu test_umber_preference_menu; do
+               test_umber_player_menu test_umber_sidebar_menu test_umber_playlist_menu test_umber_preference_menu \
+               test_umber_row_rating; do
     cc -std=c11 -D_XOPEN_SOURCE=700 "${features[@]}" -Wall -Wextra -Werror \
         -o "$scratch/$fixture" "../tests/$fixture.c" "${desktop[@]}" "${libs[@]}"
     env -i HOME="$scratch/home" PATH="$PATH" LANG=C.UTF-8 TMPDIR="$scratch" \
