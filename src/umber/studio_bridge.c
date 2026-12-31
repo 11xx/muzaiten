@@ -97,6 +97,7 @@ typedef struct mzt_studio_snapshot {
     mzt_skin skin;
     bool ov_enabled[MZT_TCOL_COUNT];
     uint32_t ov_rgba[MZT_TCOL_COUNT];
+    bool skin_edited;
 } mzt_studio_snapshot;
 
 struct mzt_studio_bridge {
@@ -198,6 +199,7 @@ struct mzt_studio_bridge {
     mzt_studio_snapshot compare_saved;
     mzt_studio_snapshot undo_ring[MZT_STUDIO_UNDO_CAP];
     int undo_count;
+    bool skin_edited; /* differs from its .skin file */
     bool colour_bypassed[MZT_TCOL_COUNT];
     uint32_t colour_bypass_saved[MZT_TCOL_COUNT];
 
@@ -472,7 +474,9 @@ static void push_undo(mzt_studio_bridge *b, const mzt_ui *ui) {
                 (size_t)(MZT_STUDIO_UNDO_CAP - 1) * sizeof(b->undo_ring[0]));
         b->undo_count = MZT_STUDIO_UNDO_CAP - 1;
     }
-    capture_snapshot(ui, &b->undo_ring[b->undo_count++]);
+    mzt_studio_snapshot *undo = &b->undo_ring[b->undo_count++];
+    capture_snapshot(ui, undo);
+    undo->skin_edited = b->skin_edited;
 }
 
 static bool pins_parent_dir(const mzt_studio_bridge *b, char *out, size_t cap) {
@@ -2407,6 +2411,7 @@ bool mzt_studio_bridge_apply_actions(mzt_studio_bridge *b, mzt_ui *ui, mzt_rende
             if (b->undo_count > 0) {
                 b->undo_count--;
                 restore_snapshot(ui, &b->undo_ring[b->undo_count]);
+                b->skin_edited = b->undo_ring[b->undo_count].skin_edited;
                 if (b->dirty_count > 0) b->dirty_count--;
                 snprintf(b->diagnostic, sizeof(b->diagnostic), "Undid last edit");
             }
@@ -2417,25 +2422,26 @@ bool mzt_studio_bridge_apply_actions(mzt_studio_bridge *b, mzt_ui *ui, mzt_rende
                 memset(b->colour_bypassed, 0, sizeof(b->colour_bypassed));
                 restore_snapshot(ui, &b->baseline);
                 b->dirty_count = 0;
+                b->skin_edited = false;
                 b->last_boxes_seq = 0ULL;
                 snprintf(b->diagnostic, sizeof(b->diagnostic), "Reset all edits to baseline");
             }
             break;
         case UMBER_STUDIO_ACT_SAVE: {
             char err[160] = "";
-            bool ok = false;
-            if (strcmp(b->active_tab, "theme") == 0) {
-                ok = mzt_ui_save_skin_to_config(ui, err, sizeof(err));
-                if (ok) {
-                    snprintf(b->diagnostic, sizeof(b->diagnostic), "Saved skin to config");
-                }
-            } else {
-                ok = mzt_ui_save_layout_to_config(ui, err, sizeof(err));
-                if (ok) {
-                    snprintf(b->diagnostic, sizeof(b->diagnostic), "Saved layout to config");
-                }
+            /* The skin has a file of its own. An edited one is saved from every tab. */
+            const bool theme_tab = strcmp(b->active_tab, "theme") == 0;
+            const bool save_skin = theme_tab || b->skin_edited;
+            bool ok = !save_skin || mzt_ui_save_skin_to_config(ui, err, sizeof(err));
+            if (ok && save_skin) {
+                b->skin_edited = false;
+                for (int i = 0; i < b->undo_count; ++i) b->undo_ring[i].skin_edited = true;
             }
+            if (ok && !theme_tab) ok = mzt_ui_save_layout_to_config(ui, err, sizeof(err));
             if (ok) {
+                const char *what = theme_tab ? "Saved skin to config"
+                                 : save_skin ? "Saved skin and layout to config" : "Saved layout to config";
+                snprintf(b->diagnostic, sizeof(b->diagnostic), "%s", what);
                 capture_snapshot(ui, &b->baseline);
                 b->has_baseline = true;
                 b->dirty_count = 0;
@@ -2467,6 +2473,7 @@ bool mzt_studio_bridge_apply_actions(mzt_studio_bridge *b, mzt_ui *ui, mzt_rende
                 push_undo(b, ui);
                 b->colour_bypassed[slot] = false;
                 mzt_ui_set_theme_color_override(ui, slot, false, 0U);
+                b->skin_edited = true;
                 b->dirty_count++;
                 flash_node_rect(b, ui, flash_node_for_theme_slot(slot), "Palette Reset");
             } else if (sksp != NULL) {
@@ -2474,6 +2481,7 @@ bool mzt_studio_bridge_apply_actions(mzt_studio_bridge *b, mzt_ui *ui, mzt_rende
                 mzt_skin sk = *mzt_ui_get_skin(ui);
                 write_skin_token_val(&sk, sksp->handle, sksp->def_val);
                 mzt_ui_set_skin(ui, &sk);
+                b->skin_edited = true;
                 b->dirty_count++;
                 b->last_boxes_seq = 0ULL;
                 char vbuf[24];
@@ -2483,6 +2491,7 @@ bool mzt_studio_bridge_apply_actions(mzt_studio_bridge *b, mzt_ui *ui, mzt_rende
             } else if (act.item == H_THEME_SKIN) {
                 push_undo(b, ui);
                 (void)mzt_ui_load_skin_name(ui, "classic", NULL, 0U);
+                b->skin_edited = false;
                 b->dirty_count++;
                 b->last_boxes_seq = 0ULL;
                 flash_node_rect(b, ui, 1ULL, "Skin: classic");
@@ -2528,6 +2537,7 @@ bool mzt_studio_bridge_apply_actions(mzt_studio_bridge *b, mzt_ui *ui, mzt_rende
                 mzt_skin sk = *mzt_ui_get_skin(ui);
                 write_skin_token_val(&sk, sksp->handle, v);
                 mzt_ui_set_skin(ui, &sk);
+                b->skin_edited = true;
                 b->dirty_count++;
                 b->last_boxes_seq = 0ULL;
                 char vbuf[24];
@@ -2566,6 +2576,7 @@ bool mzt_studio_bridge_apply_actions(mzt_studio_bridge *b, mzt_ui *ui, mzt_rende
                     if (!gesturing) push_undo(b, ui);
                     b->colour_bypassed[slot] = false;
                     mzt_ui_set_theme_color_override(ui, slot, true, rgba);
+                    b->skin_edited = true;
                     b->dirty_count++;
                     (void)umber_studio_patch_value(b->studio, act.item, act.val, b->dirty_count, 1, 0);
                     if (!gesturing) {
@@ -2591,6 +2602,7 @@ bool mzt_studio_bridge_apply_actions(mzt_studio_bridge *b, mzt_ui *ui, mzt_rende
                 mzt_skin sk = *mzt_ui_get_skin(ui);
                 write_skin_token_val(&sk, sksp->handle, v);
                 mzt_ui_set_skin(ui, &sk);
+                b->skin_edited = true;
                 b->dirty_count++;
                 b->last_boxes_seq = 0ULL;
                 char vbuf[24];
@@ -2629,6 +2641,7 @@ bool mzt_studio_bridge_apply_actions(mzt_studio_bridge *b, mzt_ui *ui, mzt_rende
                 if (act.val[0] != '\0') {
                     push_undo(b, ui);
                     char serr[128] = "";
+                    b->skin_edited = false;
                     if (mzt_ui_load_skin_name(ui, act.val, serr, sizeof(serr))) {
                         b->dirty_count++;
                         b->last_boxes_seq = 0ULL;
