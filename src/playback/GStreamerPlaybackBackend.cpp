@@ -2904,9 +2904,11 @@ bool GStreamerPlaybackBackend::tryRecoverFromStreamError()
         return false;
     }
     std::string uri;
+    bool handoffPending = false;
     {
         std::scoped_lock locker(m_mutex);
         uri = m_playingUri.empty() ? m_currentUri : m_playingUri;
+        handoffPending = m_gaplessAdvancePending;
     }
     if (uri.empty()) {
         return false;
@@ -2920,7 +2922,14 @@ bool GStreamerPlaybackBackend::tryRecoverFromStreamError()
     }
     m_lastRecoveryUri = uri;
     m_lastRecoveryPositionMs = positionMs;
-    reloadCurrentAtPosition(positionMs, target);
+    // A successor that failed to open still has a thread that reports the end of
+    // its stream. Only NULL waits for that thread, and its late error would
+    // otherwise count against the audible song.
+    if (handoffPending) gst_element_set_state(m_playbin, GST_STATE_NULL);
+    // While a handoff is pending the failure is most likely the successor's.
+    // Let the audible song end by itself without preloading the same successor
+    // again: opening it afterwards then fails under its own name.
+    reloadCurrentAtPosition(positionMs, target, /*preservePreparedNext=*/!handoffPending);
     return true;
 }
 
