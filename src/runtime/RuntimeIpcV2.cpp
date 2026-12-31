@@ -3751,7 +3751,7 @@ Json RuntimeIpcV2::handleRemoveMissing()
         }
         if (!rows.empty()) m_core.m_player->removeRows(rows);
         publishDomainEvent("library", {"missing_tracks"});
-        publishDomainEvent("playlists", {"items"});
+        notifyPlaylistsChanged();
     }
     return Json{{"removed", static_cast<int>(removed->size())}};
 }

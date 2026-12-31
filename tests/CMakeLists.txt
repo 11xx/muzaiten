@@ -1469,6 +1469,15 @@ muzaiten_add_native_test(
     ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
 )
 muzaiten_add_native_test(
+    TARGET test_remove_missing_reply
+    SOURCES test_remove_missing_reply.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 120
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+
+muzaiten_add_native_test(
     TARGET test_taste_profile
     SOURCES test_taste_profile.cpp
     LIBS testlib::db testlib::features testlib::reco
