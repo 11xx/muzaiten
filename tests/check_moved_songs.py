@@ -3,10 +3,12 @@
 
 import argparse
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
+from contextlib import closing
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -28,9 +30,9 @@ def song(path: Path, number: int, large: bool) -> None:
 
 class Player:
     def __init__(self, runtime: Path, root: Path) -> None:
-        env, state, sock = isolated_env(root)
+        env, self.state, sock = isolated_env(root)
         env["MUZAITEN_STORE_GENERATION"] = "core"
-        self.process = subprocess.Popen(wrap_dbus([str(runtime), "--state-root", str(state)]), env=env,
+        self.process = subprocess.Popen(wrap_dbus([str(runtime), "--state-root", str(self.state)]), env=env,
                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         wait_for_runtime_ready(sock, self.process)
         self.client = UnixJsonClient(str(sock))
@@ -64,6 +66,19 @@ class Player:
     def rate(self, path: Path, rating: int) -> None:
         self.retry("rate", path=str(path), rating=rating)
 
+    def wait_for_written_ratings(self) -> None:
+        # A rename during the write changes everything that a large file is known by.
+        store = next(self.state.rglob("core.sqlite"))
+        for _ in range(300):
+            time.sleep(0.2)
+            with closing(sqlite3.connect(f"file:{store}?mode=ro", uri=True)) as db:
+                waiting, = db.execute("""SELECT (SELECT count(*) FROM ops_rating_publication WHERE settled=0)
+                    + (SELECT count(*) FROM ops_rating_intent i JOIN ops_file_placement p USING(file_rid)
+                        WHERE i.disposition=0 AND p.present=1)""").fetchone()
+            if not waiting:
+                return
+        raise AssertionError("The ratings were not written into the files")
+
     def library(self) -> tuple[list, list]:
         tracks = self.do("library-tracks", limit=50, offset=0)["tracks"]
         albums = self.do("library-albums", limit=50, offset=0, artist="", sort="title", dir="asc")["albums"]
@@ -94,8 +109,7 @@ def main() -> None:
                 player.rate(folder / f"{number}.mp3", rating)
             player.retry("playlist-add-items", paths=[str(folder / f"{number}.mp3") for number in ratings], **key)
             for name in ("Again", "Later"):
-                # Ratings are written into the files, and a rename meets settled ones.
-                time.sleep(2)
+                player.wait_for_written_ratings()
                 folder = folder.rename(music / name)
                 player.scan()
                 expected = [(str(folder / f"{number}.mp3"), f"Song {number}", "Album", rating, True)

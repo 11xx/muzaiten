@@ -272,6 +272,11 @@ std::string joinUnitSeparated(const std::vector<std::string> &items)
 }
 } // namespace
 
+std::string inodeDigest(std::string_view inode)
+{
+    return "inode:" + std::string(inode);
+}
+
 SourceProof sourceProof(const std::optional<std::string> &whole, const std::optional<binding::ContentMatch> &audio)
 {
     return {whole, audio ? std::optional(std::string(binding::audioBasisName(audio->basis)) + ':' + audio->sha256)
@@ -281,10 +286,11 @@ SourceProof sourceProof(const std::optional<std::string> &whole, const std::opti
 SourceProof currentSourceProof(const Database &db, RowId file)
 {
     SourceProof proof;
-    Query whole(db, R"(SELECT w.whole FROM ops_file_capture c
+    Query whole(db, R"(SELECT w.whole,w.file_inode FROM ops_file_capture c
         JOIN ops_binding_content w ON w.file_rid=c.file_rid AND w.version=c.version WHERE c.file_rid=?1)", file);
     if (!whole.next()) return proof;
     if (!whole.null(0)) proof.whole = std::string(whole.text(0));
+    if (!whole.null(1)) proof.inode = inodeDigest(whole.text(1));
     if (!Query(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ops_binding_audio_proof'").next())
         return proof;
     Query audio(db, R"(SELECT p.audio_basis||':'||p.audio_digest FROM ops_file_capture c
@@ -4890,14 +4896,14 @@ bool intentLineageCurrent(const Database &db, RowId fileRid, std::span<const Aut
         if (Query(db, R"(SELECT 1 FROM ops_binding_source s
                 JOIN link_key k ON k.from_rid=s.file_rid AND k.relation='file-of' AND k.to_term=s.target
                 WHERE s.file_rid=?1 AND s.target=?2
-                  AND NOT (s.capture_evidence=?3 AND (s.digest IS ?4 OR s.digest IS ?5))
+                  AND NOT (s.capture_evidence=?3 AND (s.digest IS ?4 OR s.digest IS ?5 OR s.digest IS ?6))
                   AND NOT EXISTS (
                       SELECT 1 FROM link_head h JOIN link l ON l.rid=h.rid
                       WHERE h.k=k.k AND l.state='accepted'
                         AND NOT EXISTS (SELECT 1 FROM ops_binding_revision own WHERE own.revision=h.rid)
                   )
                 LIMIT 1)", fileRid, binding.target, currentEvidence,
-                currentProof.whole, currentProof.audio).next())
+                currentProof.whole, currentProof.audio, currentProof.inode).next())
             return false;
     }
     return true;
@@ -5235,11 +5241,12 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
                         fileRid, placementVersion).next();
                     // A rating changes the tags of a file and leaves its audio alone.
                     const auto publishedAudio = published->content ? published->content->audio() : std::nullopt;
-                    const auto beforeProof = sourceProof(beforeHex, publishedAudio);
+                    auto beforeProof = sourceProof(beforeHex, publishedAudio);
+                    if (proof) beforeProof.inode = inodeDigest(std::to_string(proof->before.inode));
                     const bool hasMatchingSource = proof && !intentEvidence.empty()
                         && Query(db->sql, R"(SELECT 1 FROM ops_binding_source
-                            WHERE file_rid=?1 AND capture_evidence=?2 AND (digest=?3 OR digest IS ?4) LIMIT 1)",
-                            fileRid, intentEvidence, beforeHex, beforeProof.audio).next();
+                            WHERE file_rid=?1 AND capture_evidence=?2 AND (digest=?3 OR digest IS ?4 OR digest IS ?5) LIMIT 1)",
+                            fileRid, intentEvidence, beforeHex, beforeProof.audio, beforeProof.inode).next();
                     const auto priorCapture = !intentEvidence.empty()
                         ? resolvePriorCapture(db->sql, fileRid, fileId, intentEvidence, intentTargets)
                         : std::nullopt;
@@ -5309,9 +5316,9 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
                             bool advancedSource = false;
                             if (hasMatchingSource && published->content->whole()) {
                                 write(db->sql, R"(UPDATE ops_binding_source SET capture_evidence=?4,digest=?5
-                                    WHERE file_rid=?1 AND capture_evidence=?2 AND (digest=?3 OR digest IS ?6))",
+                                    WHERE file_rid=?1 AND capture_evidence=?2 AND (digest=?3 OR digest IS ?6 OR digest IS ?7))",
                                     fileRid, intentEvidence, beforeHex,
-                                    capEvidence, published->content->whole()->sha256, beforeProof.audio);
+                                    capEvidence, published->content->whole()->sha256, beforeProof.audio, beforeProof.inode);
                                 advancedSource = sqlite3_changes(db->sql.get()) > 0;
                             }
                             if (needsProof || advancedSource) {
@@ -5345,14 +5352,15 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
                             if (published->content && published->content->whole()) {
                                 if (hasMatchingSource) {
                                     write(db->sql, R"(UPDATE ops_binding_source SET capture_evidence=?4,digest=?5
-                                        WHERE file_rid=?1 AND capture_evidence=?2 AND (digest=?3 OR digest IS ?6))",
+                                        WHERE file_rid=?1 AND capture_evidence=?2 AND (digest=?3 OR digest IS ?6 OR digest IS ?7))",
                                         fileRid, intentEvidence, beforeHex,
-                                        admitted.evidence, published->content->whole()->sha256, beforeProof.audio);
-                                } else if (!proof && hasCap && (capProof.whole || capProof.audio)) {
+                                        admitted.evidence, published->content->whole()->sha256, beforeProof.audio,
+                                        beforeProof.inode);
+                                } else if (!proof && hasCap && (capProof.whole || capProof.audio || capProof.inode)) {
                                     write(db->sql, R"(UPDATE ops_binding_source SET capture_evidence=?4,digest=?5
-                                        WHERE file_rid=?1 AND capture_evidence=?2 AND (digest IS ?3 OR digest IS ?6))",
+                                        WHERE file_rid=?1 AND capture_evidence=?2 AND (digest IS ?3 OR digest IS ?6 OR digest IS ?7))",
                                         fileRid, capEvidence, capProof.whole,
-                                        admitted.evidence, published->content->whole()->sha256, capProof.audio);
+                                        admitted.evidence, published->content->whole()->sha256, capProof.audio, capProof.inode);
                                 }
                             }
                             const auto finalProof = published->content && published->content->whole()

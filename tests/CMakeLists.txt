@@ -1635,7 +1635,9 @@ set_tests_properties(test_headless_runtime_sliced_ipc PROPERTIES
 
 add_test(NAME test_moved_songs COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/check_moved_songs.py" "${MUZAITEN_RUNTIME_SYMLINK}")
-set_tests_properties(test_moved_songs PROPERTIES TIMEOUT 120)
+add_test(NAME test_moved_songs_large COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_moved_songs.py" "${MUZAITEN_RUNTIME_SYMLINK}" --large)
+set_tests_properties(test_moved_songs test_moved_songs_large PROPERTIES TIMEOUT 120)
 
 muzaiten_add_native_test(
     TARGET test_runtime_ipc_client
@@ -1926,6 +1928,20 @@ muzaiten_add_native_test(
     DEPENDS muzaiten mdm-conform
     TIMEOUT 120
     ENVIRONMENT "MUZAITEN_BINARY=$<TARGET_FILE:muzaiten>;MDM_CONFORM_BINARY=$<TARGET_FILE:mdm-conform>"
+)
+
+muzaiten_add_native_test(
+    TARGET test_core_rename_without_checksum
+    SOURCES test_core_rename_without_checksum.cpp
+    LIBS testlib::runtime testlib::domain PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET}
+    TIMEOUT 120
+)
+
+muzaiten_add_native_test(
+    TARGET test_core_large_flac_move
+    SOURCES test_core_large_flac_move.cpp
+    LIBS testlib::runtime testlib::domain PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET}
+    TIMEOUT 120
 )
 
 muzaiten_add_native_test(

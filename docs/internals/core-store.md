@@ -469,6 +469,15 @@ a move settles, the writer looks for other departed files whose content
 matches the destination. Two verified claims to one destination leave both
 unsettled.
 
+A lost file without a checksum still matches a new file as a rename. The
+device, file number, size, modification time in nanoseconds, complete tags,
+length and stream format must agree, the title must not be empty, and the new
+file must have appeared after the loss. A second new file or a second lost file
+with the same size, time and description leaves the move unsettled, and two
+different checksums rule it out. Such a move is recorded with `inode:` and the
+file number in place of a digest. It holds for one capture only, and the next
+one that reads a checksum records that instead.
+
 The private writer identifies ownership by the locally emitted revision
 and its recorded policy and command. A verified move can retire an
 ordinary recording or slot membership through the scanner's own ledger.

@@ -329,13 +329,15 @@ struct RetiredAdHocFile {
 };
 
 // The content of a file in the forms that ops_binding_source.digest holds. A file
-// that a scan did not read whole is known by the checksum of its audio.
+// that a scan did not read whole is known by the checksum of its audio, and a
+// renamed file without any checksum by its inode.
 struct SourceProof {
-    std::optional<std::string> whole, audio;
+    std::optional<std::string> whole, audio, inode = {};
 
-    bool matches(std::string_view digest) const { return whole == digest || audio == digest; }
+    bool matches(std::string_view digest) const { return whole == digest || audio == digest || inode == digest; }
 };
 
+std::string inodeDigest(std::string_view inode);
 SourceProof sourceProof(const std::optional<std::string> &whole, const std::optional<binding::ContentMatch> &audio);
 // The proof of the current capture. Empty when the capture has none.
 SourceProof currentSourceProof(const Database &db, RowId file);

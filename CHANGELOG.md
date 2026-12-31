@@ -1287,6 +1287,8 @@
 - **Files** shows the rating of a renamed song. It showed the rating in the file,
   or none.
 - Correcting the track number of a renamed song keeps it listed once.
+- Songs in files above 32 MiB also keep their rating, listens and playlist places
+  when you rename or move them on the same drive and scan again.
 - The player starts right away after it was killed in the first moment of an
   earlier start. An empty lock file refused every start for about 30 seconds.
 - After an older library is upgraded, its songs can be browsed, searched,
