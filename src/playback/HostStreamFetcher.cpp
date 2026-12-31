@@ -311,6 +311,7 @@ private:
     {
         auto *ctx = session->m_workerCtx.get();
         if (ctx == nullptr) return;
+        session->m_restReceived.store(false, std::memory_order_release);
         ++ctx->replyGeneration;
         if (ctx->stallTimerId != 0) {
             m_loop.cancelTimer(ctx->stallTimerId);
@@ -811,6 +812,7 @@ private:
                     const std::int64_t finalOffset = session->m_buffer.windowEnd() + bufferedInWorker;
                     const bool premature = ctx->transferHadError
                         || (expectedTotal > 0 && finalOffset < expectedTotal);
+                    if (!premature) session->m_restReceived.store(true, std::memory_order_release);
                     if (premature && session->m_hasReadAnyBodyBytes) {
                         const bool canRetryRange = isRanged
                             && finalOffset < session->m_request.representation.contentLength
