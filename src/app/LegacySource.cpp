@@ -6,6 +6,7 @@
 #include "db/PlaylistDatabase.h"
 #include "db/Schema.h"
 #include "db/SettingsStore.h"
+#include "domain/CoreSql.h"
 #include "domain/LegacyPreparation.h"
 #include "domain/SqliteWalHeader.h"
 #include "ipc/IpcSocket.h"
@@ -40,6 +41,7 @@
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/statvfs.h>
+#include <tuple>
 #include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -60,6 +62,7 @@ constexpr std::int64_t maxPairBytes = 16 * maxCopyBytes;
 constexpr std::int64_t freeReserve = 64LL * 1024 * 1024;
 constexpr std::ptrdiff_t chunkBytes = 256 * 1024;
 constexpr auto captureScratch = "legacy-bridge";
+constexpr int firstLibraryBesideState = 6;
 constexpr std::array stores{Store::Library, Store::Playlists, Store::History, Store::State};
 
 std::string replaceAll(std::string text, std::string_view from, std::string_view to)
@@ -696,6 +699,7 @@ public:
     }
 
     int storedVersion(bool allowEmpty) const;
+    int completeVersion() const;
     int version(bool allowEmpty, bool legacyStores = true) const;
     muzaiten::native::Json counts(int version) const;
 
@@ -732,6 +736,35 @@ int ReadStore::storedVersion(bool allowEmpty) const
         (migrations && type != SQLITE_INTEGER) || std::to_string(value) != textView || next(query))
         fail("Invalid schema version metadata");
     return static_cast<int>(std::clamp<std::int64_t>(value, 0, std::numeric_limits<int>::max()));
+}
+
+// The version of a store that holds every table its release created. The owner
+// of an older schema creates missing tables again, empty, so a loss has to be
+// seen before it opens the store.
+int ReadStore::completeVersion() const
+{
+    if (!next(prepare("SELECT 1 FROM sqlite_master LIMIT 1"))) fail("The database is empty");
+    const int stored = storedVersion(false);
+    static constexpr std::tuple<Store, int, std::string_view> created[]{
+        {Store::Library, 2, "tracks artists albums scan_roots user_track_ratings user_album_ratings app_settings"},
+        {Store::Library, 3, "media_sources mpd_tracks"},
+        {Store::Library, 5, "pending_track_rating_writes"},
+        {Store::Library, 6, "track_metadata"},
+        {Store::Library, 16, "track_genres user_track_flags genre_aliases radio_ignored_genres radio_weight_profiles"
+                             " content_group_pins"},
+        {Store::Playlists, 1, "playlists playlist_items"},
+        {Store::History, 1, "listens"},
+        {Store::History, 7, "play_events rating_events queue_removals radio_picks imported_listens playcount_baselines"},
+        {Store::History, 8, "listen_deliveries"},
+        {Store::State, 1, "settings"},
+    };
+    for (const auto &[store, since, tables] : created) {
+        if (store != m_store || stored < since) continue;
+        for (const auto name : muzaiten::native::split(tables, ' '))
+            if (!object("table", std::string(name).c_str()))
+                fail(std::format("The database is damaged. Its schema {} has a table {} that is missing", stored, name));
+    }
+    return stored;
 }
 
 int ReadStore::version(bool allowEmpty, bool legacyStores) const
@@ -984,7 +1017,7 @@ int oldestVersion(Store store)
 void migrateCopy(Store store, const std::string &file, const std::string &source, const CaptureOptions &options)
 {
     // Schemas the converter reads directly stay exactly as they were captured.
-    if (ReadStore(store, source, file, false, options).storedVersion(true) >= oldestVersion(store)) return;
+    if (ReadStore(store, source, file, false, options).completeVersion() >= oldestVersion(store)) return;
     openWithOwner(store, file, source);
     checkCancel(options);
 }
@@ -995,11 +1028,28 @@ void syncPath(Store store, const std::string &path, int flags)
     if (fd.get() < 0 || ::fsync(fd.get()) != 0) refuse(store, path, "Cannot store the new empty database safely");
 }
 
-// An empty store appears under its name complete or not at all.
-void createEmpty(Store store, const std::string &path)
+void checkAbsent(Store store, const std::string &path)
 {
     for (const auto *suffix : {"-wal", "-shm", "-journal"})
         if (exists(path + suffix)) refuse(store, path, "The database is missing but its journal is present");
+}
+
+// Releases before library schema 6 kept the player's state in the library. The
+// player reads it from the State database, which keeps any value it has.
+void bringEarlyState(const std::string &library, const std::string &state)
+{
+    using namespace muzaiten::domain::detail;
+    const muzaiten::domain::detail::Database destination(state, true);
+    Query(destination, "ATTACH ?1 AS library", library).next();
+    destination.exec("INSERT OR IGNORE INTO settings(key,value,updated_at) SELECT key,value,updated_at FROM library.app_settings"
+        " WHERE key IN ('queue.state','playback.state') OR key GLOB 'mpd.*' OR key GLOB '*.view'"
+        " OR key GLOB 'fileExplorer.*'; DETACH library");
+}
+
+// An empty store appears under its name complete or not at all.
+void createEmpty(Store store, const std::string &path)
+{
+    checkAbsent(store, path);
     const auto directory = std::filesystem::path(path).parent_path().string();
     const auto staged = pathIn(directory, "." + mainName(store) + ".new");
     for (const auto *suffix : {"", "-wal", "-shm", "-journal"}) {
@@ -1080,12 +1130,15 @@ std::vector<StoreSurvey> survey(const StoreGeneration &generation, const Capture
         owned = ownProfile(generation, options);
     for (auto &found : result) {
         checkCancel(options);
-        if (!found.present) continue;
+        if (!found.present) {
+            checkAbsent(found.store, found.path);
+            continue;
+        }
         const LockedStore source(found.store, found.path);
         found.bytes = source.bytes();
         const auto read = [&](const std::string &file, bool immutable) {
             const ReadStore db(found.store, found.path, file, immutable, options);
-            found.version = db.storedVersion(true);
+            found.version = db.completeVersion();
             const auto tables = [&] {
                 switch (found.store) {
                 case Store::Library: return std::vector{"tracks", "tracks", "user_track_ratings"};
@@ -1097,7 +1150,10 @@ std::vector<StoreSurvey> survey(const StoreGeneration &generation, const Capture
             }();
             for (const auto *table : tables)
                 if (db.object("table", table)) found.rows += db.count(std::string("SELECT count(*) FROM ") + table);
-            if (found.store != Store::Library || !db.object("table", "scan_roots")) return;
+            if (found.store == Store::History)
+                found.deliveries = db.count(db.object("table", "listen_deliveries") ? "SELECT count(*) FROM listen_deliveries"
+                    : "SELECT coalesce(sum(owed_lastfm)+sum(owed_listenbrainz),0) FROM listens");
+            if (found.store != Store::Library) return;
             // Schemas before 5 have no switch for a folder.
             const auto folders = db.prepare(found.version < 5 ? "SELECT path FROM scan_roots ORDER BY id"
                 : "SELECT path FROM scan_roots WHERE library_enabled=1 ORDER BY id");
@@ -1216,9 +1272,15 @@ std::unique_ptr<Capture> capture(const StoreGeneration &generation, const Captur
 
     auto versions = muzaiten::native::Json::object();
     auto counts = muzaiten::native::Json::object();
+    bool early = false;
     for (Store store : stores) {
         checkCancel(options);
-        if (options.migrateCopies) migrateCopy(store, cut->path(store), sourcePath(generation, store), options);
+        if (options.migrateCopies) {
+            early = early || (store == Store::Library && ReadStore(store, sourcePath(generation, store), cut->path(store),
+                false, options).storedVersion(false) < firstLibraryBesideState);
+            migrateCopy(store, cut->path(store), sourcePath(generation, store), options);
+            if (store == Store::State && early) bringEarlyState(cut->path(Store::Library), cut->path(store));
+        }
         ReadStore db(store, sourcePath(generation, store), cut->path(store), false, options);
         const auto version = db.version(false);
         db.checkIntegrity();

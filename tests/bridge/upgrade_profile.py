@@ -13,6 +13,19 @@ UPDATED = "2026-01-02 03:04:05"
 TIME = 1_780_000_000
 STORES = {"library": "data", "playlists": "data", "history": "data", "state": "state"}
 
+# What the releases before the State database kept in the library, with values
+# that no default has. The queue names its songs out of order.
+def early_settings(version, songs):
+    kept = {"albumGrid.view": '{"size":211}', "trackTable.view": '{"sort":"year"}'}
+    if version >= 3:
+        kept |= {"mainWindow.view": '{"split":[3,7]}', "mpd.host": "synthetic.invalid", "mpd.port": "6611",
+                 "queue.state": json.dumps({"queueId": "current", "index": 1, "playNextInsertIndex": 2, "tracks": [
+                     {"path": path, "title": title} for path, title in zip((songs[3], songs[0], songs[2]), "DAC")]})}
+    if version >= 5:
+        kept["playback.state"] = json.dumps({"path": songs[0], "positionMs": 61_000})
+    return kept
+
+
 # The first release that wrote each combination of schemas. None is a store
 # that the release did not have.
 RELEASES = {
@@ -72,6 +85,8 @@ def seed(root, versions, media):
                 insert(db, "user_track_flags", track_path=songs[2], never_radio=1, no_learn=0, updated_at=UPDATED)
                 insert(db, "user_track_flags", track_path=songs[3], never_radio=0, no_learn=1, updated_at=UPDATED)
                 insert(db, "app_settings", key="library.view", value="albums", updated_at=UPDATED)
+                for key, value in early_settings(version, songs).items() if versions[3] is None else ():
+                    insert(db, "app_settings", key=key, value=value, updated_at=UPDATED)
             elif name == "playlists":
                 insert(db, "playlists", id=1, name="A playlist", created_at=TIME, updated_at=TIME)
                 for ordinal, path in enumerate((songs[0], songs[1], songs[0])):
@@ -99,7 +114,7 @@ def expected_counts(versions):
     flags = int(library >= 11)
     return {"files": 5, "ratings": 2, "never_radio": flags, "no_learn": flags,
             "playlists": int(playlists is not None), "playlist_places": 3 if playlists else 0,
-            "queue_places": 3 if state else 0, "listens": 4 if history else 0,
+            "queue_places": 3 if library >= 3 else 0, "listens": 4 if history else 0,
             "waiting_deliveries": 2 if history else 0}
 
 
@@ -155,6 +170,32 @@ def content(root):
     with connect(runtime / "state/scrobble-delivery.sqlite") as db:
         result["deliveries"] = db.execute("SELECT count(*),sum(sent) FROM scrobble_delivery").fetchall()
     return result
+
+
+def decode(data):
+    """One record of the pair, in the deterministic CBOR that the stores write."""
+    def value(at):
+        kind, short = data[at] >> 5, data[at] & 31
+        at += 1
+        if kind == 7:
+            return {20: False, 21: True, 22: None}[short], at
+        number = short
+        if short >= 24:
+            size = 1 << (short - 24)
+            number, at = int.from_bytes(data[at:at + size], "big"), at + size
+        if kind in (0, 1):
+            return (-1 - number if kind else number), at
+        if kind in (2, 3):
+            raw = data[at:at + number]
+            return (raw.decode() if kind == 3 else raw), at + number
+        if kind == 6:
+            return value(at)
+        items = []
+        for _ in range(number * (kind - 3)):
+            item, at = value(at)
+            items.append(item)
+        return (items if kind == 4 else dict(zip(items[::2], items[1::2]))), at
+    return value(0)[0]
 
 
 def environment(root, **extra):

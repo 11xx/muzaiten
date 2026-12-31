@@ -306,14 +306,29 @@ with these differences:
   so publishing the pair is a rename. The receipt's `input` carries
   `"unattended": true`, and the operation starts with `upgrade-`.
 - Older schemas are migrated on the private copy by the classes that own them.
-  A schema newer than the build is refused by name. The digest and the
-  delivery lineage describe the originals as they were captured.
+  The classes create missing tables again, so every table that the found
+  schema guarantees is required first. A missing table, an empty file, a
+  journal without its database and a schema newer than the build are refused by
+  name. The digest and the delivery lineage describe the originals as they were
+  captured.
+- Library schemas before 6 have no State database. The queue, the playback
+  state, the MPD connection, and the view and file explorer settings are
+  copied from the library into the private State copy, where a value that is
+  already present wins.
 - A database the profile never had is created empty first, complete under its
   final name or absent.
 - Rating tags are read below every enabled library folder that is present. A
-  file that changes after it was read does not stop the switch.
+  file that changes after it was read does not stop the switch. A tag becomes
+  an exact rating only when the file's change time precedes the recorded scan.
+  Otherwise another file may have taken its place, and the tag is kept as
+  evidence.
 - Free space is compared with an estimate from the size and row counts of the
-  databases before anything is written.
+  databases before anything is written. It includes the delivery ledger and
+  its verification copy.
+- Library settings whose names end a word with a kind of secret, such as
+  `token`, `password` or `api-key`, stay behind. `mpd.password` is a State
+  setting and is copied: it is already in the older State database of the same
+  private profile, and MPD clients would be signed out without it.
 - Both sides are counted while the originals are locked: files, explicit
   ratings, `never_radio` and `no_learn` flags, playlists, playlist places, queue
   places, listens, settings, library settings, radio weight profiles and

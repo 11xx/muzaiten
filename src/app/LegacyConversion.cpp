@@ -68,6 +68,7 @@ using enum RecordKind;
 constexpr auto legacyKey = "org.muzaiten.legacy-source.v1";
 constexpr auto queueKey = "org.muzaiten.recovery-queue.v1";
 constexpr auto metadataBytes = 4 << 20;
+constexpr auto queueBytes = 512 << 20; // Every place of a large library, several times over.
 constexpr auto playbackWitnessName = ".legacy-playback.sqlite";
 constexpr auto playbackWitnessStageName = ".legacy-playback.sqlite.stage";
 constexpr auto playbackWitnessAppId = 1297763408; // MZLP
@@ -256,9 +257,9 @@ std::string locator(std::string_view path)
     return muzaiten::native::fileUrlFromLocalPath(path);
 }
 
-Json jsonObject(std::string_view bytes)
+Json jsonObject(std::string_view bytes, std::size_t limit = metadataBytes)
 {
-    if (bytes.size() > metadataBytes) fail(CoreErrorCode::ResourceRefused, "Legacy JSON exceeds its record limit");
+    if (bytes.size() > limit) fail(CoreErrorCode::ResourceRefused, "Legacy JSON exceeds its record limit");
     const auto doc = muzaiten::native::parseJson(bytes);
     if (!doc || !doc->is_object()) fail(CoreErrorCode::Rejected, "Invalid legacy JSON object");
     return *doc;
@@ -525,6 +526,7 @@ public:
           history(native(capture, Store::History), false), state(native(capture, Store::State), false)
     {
         for (const auto *db : {&library, &playlists, &history, &state}) verifyClosure(*db, stop);
+        sqlite3_limit(state.get(), SQLITE_LIMIT_LENGTH, queueBytes);
         if (Query(playlists, R"(SELECT 1 FROM playlist_items p WHERE NOT EXISTS(
                 SELECT 1 FROM playlists l WHERE l.id=p.playlist_id))").next() ||
             Query(history, R"(SELECT 1 FROM listen_deliveries d WHERE NOT EXISTS(
@@ -952,7 +954,7 @@ void Converter::ratings()
     }
 
     Query tracks(library, R"(SELECT t.path,t.rating_0_100,t.rating_source,t.file_size,t.file_mtime,t.scan_error,
-        m.raw_size, m.data, u.rating_0_100, p.status
+        m.raw_size, m.data, u.rating_0_100, p.status, CAST(strftime('%s',t.scanned_at) AS INTEGER)
         FROM tracks t LEFT JOIN track_metadata m ON m.track_id=t.id
         LEFT JOIN user_track_ratings u ON u.track_path=t.path
         LEFT JOIN pending_track_rating_writes p ON p.track_path=t.path ORDER BY t.id)");
@@ -980,6 +982,8 @@ void Converter::ratings()
 
         MetadataBlob::FullMetadata metadata;
         bool observed = false;
+        // Whether the tag comes from the bytes that the scan had read.
+        bool scannedBytes = true;
         if (!tracks.null(7)) {
             const auto raw = tracks.bytes(7);
             if (raw.size() > metadataBytes)
@@ -995,6 +999,10 @@ void Converter::ratings()
                 const auto verified = TagReader().readObserved(path, stamp->signature, track, metadata, true);
                 if (verified && *verified == *stamp) {
                     observed = metadata.rawRatingFields;
+                    // A replacement can keep size and modification time, but not the
+                    // change time. A review confirms what it has observed itself.
+                    scannedBytes = !request.unattended
+                        || (!tracks.null(10) && verified->ctimeSeconds < tracks.integer(10));
                     write(assignments.db, "INSERT OR REPLACE INTO media_witness VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
                         request.operation, path, std::to_string(verified->device),
                         std::to_string(verified->inode), verified->signature.size, verified->signature.mtimeSeconds,
@@ -1015,10 +1023,12 @@ void Converter::ratings()
             auto observations = fields({{"scale", text(tracks.text(2))}, {"native_observed", yes(observed)}});
             addRaw("RATING", raw.fields.rating, observations);
             addRaw("FMPS_RATING", raw.fields.fmps, observations);
-            if (observed && raw.value) setMember(observations, "exact", number(*raw.value));
+            if (observed && scannedBytes && raw.value) setMember(observations, "exact", number(*raw.value));
             evidence(held.file, "org.muzaiten.raw-rating/1", std::move(observations));
         }
-        if (observed && raw.value && tracks.text(2) == "musicbee-compatible") {
+        if (!scannedBytes) {
+            note("file_changed_after_scan", path);
+        } else if (observed && raw.value && tracks.text(2) == "musicbee-compatible") {
             if (!headCount && !hasMirror && scanned == std::min(100, ((*raw.value + 5) / 10) * 10)) {
                 annotation(held.recording, "rating/1", "tag-observation:" + path, 0, number(*raw.value));
                 setMember(disposition, "exact_from_tag", number(*raw.value));
@@ -1115,6 +1125,8 @@ void Converter::queue(const Json &body, const Json &cursor, std::string_view rol
     const auto playlistId = id("playlist", key);
     Json tracks = Json::array();
     for (const auto &entry : nj::getArrayOrEmpty(body, "tracks")) {
+        if (nj::dumpJson(entry).size() > metadataBytes)
+            fail(CoreErrorCode::ResourceRefused, "A queue place exceeds its record limit");
         if (nj::getString(entry, "path").empty()) note("empty_queue_place", key);
         else tracks.push_back(entry);
     }
@@ -1174,7 +1186,7 @@ void Converter::queueRows()
 {
     const auto read = [&](std::string_view key) -> std::optional<Json> {
         Query setting(state, "SELECT value FROM settings WHERE key=?1", key);
-        return setting.next() ? std::optional(jsonObject(setting.text(0))) : std::nullopt;
+        return setting.next() ? std::optional(jsonObject(setting.text(0), queueBytes)) : std::nullopt;
     };
     const auto structure = read("queue.state");
     const auto cursor = read("queue.cursor");
@@ -1753,9 +1765,19 @@ bool carriesLibrarySetting(std::string_view key)
         if (name == owned) return false;
     for (const auto *old : {"startup.", "core."})
         if (name.starts_with(old)) return false;
-    for (const auto *secret : {"token", "secret", "password", "passphrase", "credential", "apikey", "api_key",
-             "sessionkey", "session_key", "cookie"})
-        if (name.contains(secret)) return false;
+    // Words end at a separator and before a capital. Matching their ends finds
+    // accessToken, api-key and sessionKeys, and leaves search.tokenizer alone.
+    std::string words;
+    const auto capital = [&](std::size_t at) { return key[at] >= 'A' && key[at] <= 'Z'; };
+    for (std::size_t i = 0; i < key.size(); ++i) {
+        const bool letter = (name[i] >= 'a' && name[i] <= 'z') || (name[i] >= '0' && name[i] <= '9');
+        if (!letter || (i && capital(i) && !capital(i - 1))) words += ' ';
+        if (letter) words += name[i];
+    }
+    words += ' ';
+    for (const std::string secret : {"token", "secret", "password", "passphrase", "pass phrase", "credential", "cookie",
+             "apikey", "api key", "sessionkey", "session key", "privatekey", "private key", "accesskey", "access key"})
+        if (words.contains(secret + ' ') || words.contains(secret + "s ")) return false;
     return true;
 }
 

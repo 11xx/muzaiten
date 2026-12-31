@@ -49,8 +49,9 @@ struct StoreSurvey {
     std::string path;
     bool present = false;
     std::int64_t bytes = 0;
-    int version = 0; // 0 for an empty database.
+    int version = 0; // 0 for a database that is absent.
     std::int64_t rows = 0; // Rows that conversion carries one by one.
+    std::int64_t deliveries = 0; // Upper bound of the scrobbles sent and waiting, from the history.
     std::vector<std::string> folders = {}; // Enabled library folders, from the library.
 };
 std::string_view storeName(Store store);

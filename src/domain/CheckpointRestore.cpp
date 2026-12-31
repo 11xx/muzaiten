@@ -3271,7 +3271,10 @@ void validateLegacyDeliveryLedger(const AppPaths::Profile &checkedRuntime, const
         ~ScratchDeliveryGuard() { clean(); }
     } scratchGuard{publicationScratch / "scrobble-delivery.sqlite"};
 
-    constexpr std::uint64_t maxDeliveryCopyBytes = 512ULL << 20;
+    // The captured history bounds what a sound ledger of it can hold.
+    std::error_code absent;
+    const auto captured = fs::file_size(publicationScratch / "history.sqlite", absent);
+    const std::uint64_t maxDeliveryCopyBytes = (512ULL << 20) + (absent ? 0 : 32 * captured);
     const std::uint64_t totalBytes = static_cast<std::uint64_t>(mainInfo->st_size)
         + (hasWal ? static_cast<std::uint64_t>(walInfo->st_size) : 0)
         + (hasJournal ? static_cast<std::uint64_t>(journalInfo->st_size) : 0);

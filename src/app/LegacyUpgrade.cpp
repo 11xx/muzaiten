@@ -224,6 +224,9 @@ std::uint64_t spaceNeeded(const std::vector<LegacySource::StoreSurvey> &stores)
         const auto bytes = static_cast<std::uint64_t>(store.bytes);
         const bool older = store.present && store.version < LegacySource::newestVersion(store.store);
         needed += 2 * bytes + (older ? bytes : 0) + 6 * 1024 * static_cast<std::uint64_t>(store.rows);
+        // The ledger repeats a listen for each service. It is verified on a copy.
+        if (store.deliveries)
+            needed += 2 * static_cast<std::uint64_t>(store.deliveries) * (bytes / static_cast<std::uint64_t>(std::max<std::int64_t>(store.rows, 1)));
     }
     return needed;
 }

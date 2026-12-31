@@ -259,12 +259,12 @@ absent folder are not read, and its songs, ratings and playlists are carried
 over all the same.
 
 The upgrade reads databases from every earlier release. It copies them, so the
-old files stay as they are. Muzaiten 2026.05.25 and older kept the library in a
-folder that no later release opens, and the upgrade does not look there. Before
-switching it compares both sides: files,
+old files stay as they are. Before switching it compares both sides: files,
 ratings, songs kept out of the radio, playlists, queues, listens, settings and
 scrobbles still to be sent. A difference stops it and names the number or the
-setting, and the old library stays in use.
+setting, and the old library stays in use. A rating that only a file's tag
+holds is carried over when the file is the one that was scanned. A later scan
+reads the tag of a file that changed since.
 
 Press `Ctrl+C` to stop. Run the command again after an interruption. It
 finishes a switch that had begun and starts again otherwise. Exit 0 means the
@@ -272,11 +272,23 @@ library is on the new storage, or that there is no old library. Exit 1 means it
 was refused or failed, with the reason. Add `--json` before `legacy-bridge` for
 the full report.
 
-A library is refused whose selection is damaged or missing: the new library may hold your
+A damaged database is refused by name, and nothing is converted. So is a
+library whose selection is damaged or missing: the new library may hold your
 changes, so the upgrade leaves it in place and names its folder. Keep that
 folder and restore `generations` from a [backup](data-safety.md#back-up-the-whole-profile)
 if you have one. Files that the upgrade did not make itself are never removed
 from its working folder. The report names them.
+
+Muzaiten 2026.05.23 to 2026.05.25 kept everything in one folder with a `data`
+folder inside: `dev-state` beside the program, or `~/.local/share/11xx/muzaiten`
+when started with `--xdg-state`. Name that folder in the command:
+
+```sh
+muzaiten --state-root ~/.local/share/11xx/muzaiten legacy-bridge upgrade
+```
+
+The new library stays in that folder. Start the player with the same
+`--state-root` to open it.
 
 ## Diagnostics
 

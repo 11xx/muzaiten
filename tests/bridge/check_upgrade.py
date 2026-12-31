@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -21,7 +22,7 @@ import legacy_fixture
 import upgrade_profile as profile
 from audio_fixture import rated_flac
 from check_umber_ipc import UnixJsonClient, wait_for_runtime_ready
-from upgrade_profile import RELEASES, call, connect, content, originals, pairs, seed, store, tree
+from upgrade_profile import RELEASES, call, connect, content, decode, originals, pairs, seed, store, tree
 
 NEWEST = RELEASES["2026.9.11"]
 PHASES = ("copy", "migrate", "convert", "verify", "switch")
@@ -148,9 +149,11 @@ class Upgrade(unittest.TestCase):
             self.assertEqual(db.execute("SELECT name FROM radio_weight_profiles").fetchall(), [("Evening",)])
 
     def test_every_released_schema(self):
+        songs = [f"{self.media}/{number}.flac" for number in range(1, 6)]
         for release, versions in RELEASES.items():
             with self.subTest(release=release):
                 self.root = self.trial / release
+                self.area = self.root / "data/legacy-upgrade"
                 self.selected = self.root / "data/generations/selected.cbor"
                 self.seed(versions)
                 checked = self.run_upgrade("--check", status="ready")
@@ -159,7 +162,27 @@ class Upgrade(unittest.TestCase):
                 self.assertEqual(originals(self.root), self.before)
                 outcome = self.run_upgrade(status="upgraded")
                 self.equal_counts(outcome, profile.expected_counts(versions))
-                content(self.root)
+                settings = dict(content(self.root)["settings"])
+                if versions[3] is not None:
+                    self.assertEqual(settings["window.size"], "large")
+                    continue
+                early = profile.early_settings(versions[0], songs)
+                queue = early.pop("queue.state", None)
+                self.assertEqual({key: settings.get(key) for key in early}, early)
+                if queue:
+                    self.assertEqual(self.current_queue(), ([songs[3], songs[0], songs[2]], 1, 2))
+
+    def test_folder_of_the_first_releases(self):
+        data = self.trial / "share"
+        self.root = data / "11xx/muzaiten"
+        self.root.parent.mkdir(parents=True)
+        self.seed(RELEASES["2026.05.25"])
+        (self.root / "state").rmdir()
+        env = {key: value for key, value in os.environ.items() if not key.startswith("MUZAITEN_")} | {"XDG_DATA_HOME": str(data)}
+        result = subprocess.run([CTL, "--state-root", self.root, "--json", "legacy-bridge", "upgrade"], env=env,
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual(json.loads(result.stdout)["status"], "upgraded", result)
+        content(self.root)
 
     def test_profile_without_a_library(self):
         self.before = {}
@@ -499,6 +522,134 @@ class Upgrade(unittest.TestCase):
         self.assertEqual(outcome["status"], "upgraded", outcome)
         self.assertEqual((profile.fingerprint(nested), profile.fingerprint(foreign)), before)
         self.assertEqual(outcome["left_alone"], [str(foreign), str(nested)])
+
+    def current_queue(self):
+        """The songs of the current queue in order, the place that plays and the place for the next addition."""
+        (pair,) = pairs(self.root)
+        with connect(pair / "core.sqlite") as core, connect(self.area / "workspace/.legacy-lineage.sqlite") as lineage:
+            paths = dict(lineage.execute("SELECT id,coordinate FROM assigned WHERE kind='file'"))
+            cursor = core.execute("SELECT current_index,play_next_index FROM ops_queue_doc WHERE role='current'").fetchone()
+            places = core.execute("""SELECT i.public_id FROM occurrence o JOIN identity i ON i.rid=o.bound_to_rid
+                JOIN ops_queue_doc q USING(playlist_rid) WHERE q.role='current' AND o.current=1 ORDER BY o.place""")
+            return [paths[file] for (file,) in places], *cursor
+
+    def test_damaged_database_is_refused_by_name(self):
+        cases = [("2026.07.07", "library", table) for table in ("user_track_ratings", "app_settings", "tracks", "content_group_pins")]
+        cases += [("2026.07.07", "history", "listens"), ("2026.08.19", "history", "listen_deliveries"),
+                  ("2026.06.11", "playlists", "playlist_items"), ("2026.05.24", "library", "app_settings"),
+                  ("2026.05.29", "library", "track_metadata"), ("2026.9.11", "state", "settings")]
+        cases += [("2026.07.07", name, None) for name in profile.STORES]
+        for number, (release, name, table) in enumerate(cases):
+            with self.subTest(release=release, store=name, table=table):
+                self.root = self.trial / str(number)
+                self.selected = self.root / "data/generations/selected.cbor"
+                self.seed(RELEASES[release])
+                damaged = store(self.root, name)
+                if table:
+                    with connect(damaged) as db, db:
+                        db.execute(f"DROP TABLE {table}")
+                else:
+                    damaged.write_bytes(b"")
+                self.before = originals(self.root)
+                for option in ("--check", "--requested"):
+                    outcome = self.run_upgrade(option, status="refused", reason=f"{name}-database")
+                    self.assertIn(str(damaged), outcome["detail"])
+                    self.assertIn(table or "empty", outcome["detail"])
+                self.assertFalse((self.root / "data/legacy-upgrade").exists())
+
+    def test_journal_without_its_database_is_seen_by_the_check(self):
+        for suffix in ("-wal", "-shm", "-journal"):
+            with self.subTest(suffix=suffix):
+                self.root = self.trial / suffix
+                self.selected = self.root / "data/generations/selected.cbor"
+                self.seed(RELEASES["2026.07.07"])
+                history = store(self.root, "history")
+                history.rename(f"{history}{suffix}")
+                self.before = originals(self.root)
+                for option in ("--check", "--requested"):
+                    outcome = self.run_upgrade(option, status="refused", reason="history-database")
+                    self.assertIn("its journal is present", outcome["detail"])
+
+    def test_long_queue_is_carried(self):
+        self.seed()
+        places = [{"path": f"{self.media}/{number % 5 + 1}.flac", "title": f"Song {number}", "artistName": "An artist",
+                   "albumTitle": "An album with a name of ordinary length", "durationMs": 180_000} for number in range(35_000)]
+        value = json.dumps({"queueId": "current", "tracks": places})
+        self.assertGreater(len(value), 5 << 20)
+        with connect(store(self.root, "state")) as db, db:
+            db.execute("UPDATE settings SET value=? WHERE key='queue.state'", (value,))
+        self.before = originals(self.root)
+        self.equal_counts(self.run_upgrade(status="upgraded"), {"queue_places": 35_000})
+
+    def test_oversized_queue_place_is_refused(self):
+        self.seed()
+        place = {"path": f"{self.media}/1.flac", "title": "x" * (5 << 20)}
+        with connect(store(self.root, "state")) as db, db:
+            db.execute("UPDATE settings SET value=? WHERE key='queue.state'", (json.dumps({"tracks": [place]}),))
+        self.before = originals(self.root)
+        self.assertIn("record limit", self.run_upgrade(status="failed", reason="storage")["detail"])
+
+    def test_setting_names_are_matched_by_whole_words(self):
+        carried = {"search.tokenizer", "ui.secretary", "keyboard.passwordless", "monkey.api", "playback.cookiecutter"}
+        left_out = {"example.api-key", "example.session-key", "example.apiKey", "example.api_key", "example.APIKEY",
+                    "example.session.key", "example.accesstoken", "example.auth-tokens", "example.clientSecret",
+                    "example.private-key", "example.Credentials", "example.pass-phrase"}
+        self.seed()
+        with connect(store(self.root, "library")) as db, db:
+            db.executemany("INSERT INTO app_settings VALUES(?,'synthetic','x')", [(key,) for key in carried | left_out])
+        self.before = originals(self.root)
+        self.run_upgrade(status="upgraded")
+        (pair,) = pairs(self.root)
+        with connect(pair / "bridge-runtime/data/library.sqlite") as db:
+            held = {key for (key,) in db.execute("SELECT key FROM app_settings")}
+        self.assertEqual((carried - held, left_out & held), (set(), set()))
+
+    def test_a_replaced_file_gives_no_exact_rating(self):
+        self.media.mkdir()
+        songs = {number: self.media / f"{number}.flac" for number in (3, 4)}
+        for song in songs.values():
+            rated_flac(song, "85")
+        self.seed()
+        scanned = int(songs[4].stat().st_ctime) + 1
+        with connect(store(self.root, "library")) as db, db:
+            for number, song in songs.items():
+                info = song.stat()
+                db.execute("UPDATE tracks SET file_size=?,file_mtime=?,codec='flac',rating_0_100=90,scanned_at="
+                           "datetime(?,'unixepoch'),rating_source='musicbee-compatible' WHERE id=?",
+                           (info.st_size, int(info.st_mtime), scanned, number))
+        time.sleep(max(0, scanned + 1.1 - time.time()))
+        # Another song of the same size, moved over the scanned one with the same time.
+        other, info = self.media / "other.flac", songs[3].stat()
+        rated_flac(other, "94")
+        os.utime(other, ns=(info.st_atime_ns, info.st_mtime_ns))
+        other.rename(songs[3])
+        self.before = originals(self.root)
+        self.assertEqual(songs[3].stat().st_size, info.st_size)
+        self.run_upgrade(status="upgraded")
+        (pair,) = pairs(self.root)
+        with connect(pair / "core.sqlite") as core, connect(self.area / "workspace/.legacy-lineage.sqlite") as lineage:
+            ratings = {}
+            for number in (1, 2, 3, 4):
+                (subject,) = lineage.execute("SELECT id FROM assigned WHERE kind='recording' AND coordinate=?",
+                                             (f"{self.media}/{number}.flac",)).fetchone()
+                ratings[number] = [decode(body)["value"] for (body,) in core.execute("""SELECT r.body FROM annotation_key k
+                    JOIN annotation_head h USING(k) JOIN record r ON r.rid=h.rid JOIN identity i ON i.rid=k.subject_rid
+                    WHERE k.kind='rating/1' AND i.public_id=?""", (subject,))]
+        self.assertEqual(ratings, {1: [80], 2: [55], 3: [], 4: [85]})
+
+    def test_delivery_ledger_grows_with_the_history(self):
+        self.seed()
+        with connect(store(self.root, "history")) as db, db:
+            snapshot = json.dumps({"path": f"{self.media}/1.flac", "title": "Song", "artist": "a" * 4_000_000})
+            for number in range(100, 107):
+                db.execute("INSERT INTO listens(id,listened_at,title,artist,track_json) VALUES(?,?,'Song','An artist',?)",
+                           (number, number, snapshot))
+                db.executemany("INSERT INTO listen_deliveries(listen_id,destination_id,sent) VALUES(?,?,1)",
+                               ((number, f"synthetic-{destination}") for destination in range(20)))
+        self.before = originals(self.root)
+        self.run_upgrade(status="upgraded")
+        (pair,) = pairs(self.root)
+        self.assertGreater((pair / "bridge-runtime/state/scrobble-delivery.sqlite").stat().st_size, 512 << 20)
 
     def test_present_folders_are_read_and_absent_ones_never_block(self):
         self.seed()
