@@ -1281,6 +1281,16 @@ The runtime handles these commands, with arguments in an `args` object:
 | `extension-settings-get` | `extension_id` (IPC v2, administrative tier) | `extension_id`, `settings` schema array, effective `values` object, `restart_required` boolean |
 | `extension-settings-set` | `extension_id` plus either `values` object or `reset: true` (IPC v2, administrative tier) | `extension_id`, `settings` schema array, effective `values` object, `restart_required` boolean. Publishes an `extensions` domain event with `changed_keys: ["settings"]` |
 
+`trust` is `first-party` or `third-party` when the installer verified the
+release signature, and `Unverified` otherwise. `extensions-status` also
+compares managed files with the installed release and returns `Unverified`
+when they differ. `source` is `managed` or `local`, and
+`publisher_fingerprint` is the verified primary key fingerprint of a managed
+release. The manifest cannot set these fields. `publisher`, `name` and
+`version` are declared by the extension and carry no verification. Clients
+derive signed state from `trust` alone and treat a missing or unrecognized
+value as unverified.
+
 Status returns `capabilities` (required declarations), `optional_capabilities`,
 `available_optional` and `granted` separately. The `readiness` array
 contains capability snapshots. An account error from the active helper

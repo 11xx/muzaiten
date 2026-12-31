@@ -513,6 +513,26 @@ void printUsage()
         stderr);
 }
 
+// Only the two verified values pass through; anything else reads as unverified.
+std::string extensionTrust(const Json &value)
+{
+    const std::string trust = nj::getString(value, "trust");
+    return trust == "first-party" || trust == "third-party" ? trust : std::string("Unverified");
+}
+
+// Keeps text declared by an extension from starting a report line of its own.
+std::string singleLine(std::string text)
+{
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const auto byte = [&](std::size_t at) { return at < text.size() ? static_cast<unsigned char>(text[at]) : 0; };
+        const bool c0 = byte(i) < 0x20 || byte(i) == 0x7f;
+        const bool c1 = byte(i) == 0xc2 && byte(i + 1) >= 0x80 && byte(i + 1) <= 0x9f;
+        const bool separator = byte(i) == 0xe2 && byte(i + 1) == 0x80 && (byte(i + 2) == 0xa8 || byte(i + 2) == 0xa9);
+        if (c0 || c1 || separator) text.replace(i, separator ? 3 : c1 ? 2 : 1, 1, ' ');
+    }
+    return text;
+}
+
 std::string joinStd(const std::vector<std::string> &items, std::string_view sep)
 {
     std::string out;
@@ -4773,7 +4793,7 @@ int main(int argc, char **argv) try
                 const std::vector<std::string> missing = nj::getStringList(compatibility, "missing");
                 if (!missing.empty()) std::printf("  missing: %s\n", joinStd(missing, ", ").c_str());
                 std::printf("  %s, %s\n", nj::getString(extension, "source") == "managed" ? "Managed" : "Locally managed",
-                            (nj::getString(extension, "trust")).c_str());
+                            extensionTrust(extension).c_str());
                 if (!nj::getString(extension, "remote_version").empty())
                     std::printf("  Update available: %s %s\n", (nj::getString(extension, "remote_version")).c_str(),
                                 (nj::getString(extension, "release_hold")).c_str());
@@ -4793,10 +4813,10 @@ int main(int argc, char **argv) try
                 if (!cleanupError.empty()) std::printf("  %s\n", (cleanupError).c_str());
                 if (nj::getBool(extension, "update_available")) {
                     const Json *changed = nj::findField(extension, "capabilities_changed");
-                    const auto oldVersion = nj::getString(extension, "approved_version");
+                    const auto oldVersion = singleLine(nj::getString(extension, "approved_version"));
                     std::printf("  update: %s -> %s (capabilities %s)\n",
                         oldVersion.empty() ? "unknown" : (oldVersion).c_str(),
-                        (nj::getString(extension, "version")).c_str(),
+                        singleLine(nj::getString(extension, "version")).c_str(),
                         (!changed || changed->is_null()) ? "unknown" : nj::getBoolOr(*changed) ? "changed" : "unchanged");
                 }
                 for (const auto &status : nj::getArrayOrEmpty(extension, "readiness")) {
@@ -4830,7 +4850,7 @@ int main(int argc, char **argv) try
                 std::printf("Report storage is not ready: %s\n", (nj::getString(response, "storage_error")).c_str());
         } else if (response.contains("trust")) {
             std::printf("Installed %s %s (%s)\n", (nj::getString(response, "id")).c_str(),
-                        (nj::getString(response, "version")).c_str(), (nj::getString(response, "trust")).c_str());
+                        (nj::getString(response, "version")).c_str(), extensionTrust(response).c_str());
             if (nj::getBool(response, "review_required")) {
                 const std::vector<std::string> added = nj::getStringList(response, "added_capabilities");
                 std::printf("  Review required before activation: %s\n", joinStd(added, ", ").c_str());

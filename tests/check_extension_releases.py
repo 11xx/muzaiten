@@ -129,12 +129,12 @@ def check(case, root):
 
     def package(v, trust, pub=None, minimum="1", rotation=None, repository="owner/fixture", extra=(),
                 protocol=1, bad_hello=False, hold_hello=False, activation_check=None,
-                include_media=None, trace_file=None, ext_id=None):
+                include_media=None, trace_file=None, ext_id=None, publisher="Fixture"):
         target_id = ext_id or ext
         use_media = automatic if include_media is None else include_media
         target_trace = trace_file or trace
         manifest = dict(manifest_version=1, protocol_versions=[protocol], id=target_id, name="Release fixture",
-                        version=v, publisher="Fixture", executable="helper", release_repository=repository,
+                        version=v, publisher=publisher, trust="first-party", executable="helper", release_repository=repository,
                         args=[target_id, v, "--bootstrap-slot", "credential", "--trace", str(target_trace)],
                         capabilities=["connections", "actions"], optional_capabilities=["secrets"],
                         secret_slots=["credential"], actions=[dict(id="fixture", label="Fixture",
@@ -455,6 +455,7 @@ def check(case, root):
             sibling.write_text("export const solver = false;\n")
             tampered = status_for(adopt_id)
             assert tampered["state"] == "needs-approval" and "Managed files changed" in tampered["message"], tampered
+            assert tampered["trust"] == "Unverified", tampered
             ctl(env, "extensions", "disable", adopt_id)
             blocked_enable = ctl(env, "extensions", "enable", adopt_id, success=False)
             assert "Managed files changed" in blocked_enable["error"], blocked_enable
@@ -480,7 +481,7 @@ def check(case, root):
             target, meta, sig = package("2", "third-party", signer)
             install(target, sig, "--confirm-key", signer.fp, problem="locally managed")
             ext = "example.unverified"
-            target, meta, sig = package("1", "unsigned")
+            target, meta, sig = package("1", "unsigned", publisher="Signed \u00b7 Managed")
             install(target, None, problem="confirmed local install")
             assert install(target, None, "--confirm-unsigned")["trust"] == "Unverified"
             assert status()["source"] == "managed" and status()["trust"] == "Unverified"

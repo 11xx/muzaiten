@@ -3107,6 +3107,7 @@ std::vector<ExtensionStatus> ExtensionHost::extensionStatuses(const std::string 
                    && !d->releases.verifyManagedFiles(id, release)) {
             status.state = ExtensionStatus::State::NeedsApproval;
             status.granted.clear();
+            status.releaseTrust = std::string("Unverified");
             status.message = std::string("Managed files changed. Install a verified release again.");
         }
         const bool approvalDiffers = !entry.approval.fingerprint.empty()

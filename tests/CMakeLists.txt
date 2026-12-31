@@ -362,6 +362,8 @@ configure_file(check_auto_update_policy.py "${CMAKE_BINARY_DIR}/check_auto_updat
 add_test(NAME test_extension_auto_update_policy COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_BINARY_DIR}/check_auto_update_policy.py" "${CMAKE_BINARY_DIR}")
 set_tests_properties(test_extension_auto_update_policy PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 60)
+add_test(NAME test_extension_trust_cli COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_extension_trust_cli.py" "$<TARGET_FILE:muzaiten>")
 add_test(NAME test_extension_update_cli COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/check_extension_update.py" "${CMAKE_BINARY_DIR}")
 set_tests_properties(test_extension_update_cli PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 60)
