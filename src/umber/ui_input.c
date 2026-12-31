@@ -5715,16 +5715,17 @@ static void open_ext_hub_overflow_menu(mzt_ui *ui, mzt_ipc *ipc, float mx, float
         mzt_ctx_menu_add_item(ui, "Customize page shelves...", NULL, CTX_EXT_HUB_CUSTOMIZE_SHELVES, 0, NULL);
     }
     if (aext != NULL && aext->action_count > 0) {
+        cat_copy(ui->ctx_menu.target_occ, sizeof(ui->ctx_menu.target_occ), aext->id);
         bool added_sep = false;
         for (int ai = 0; ai < aext->action_count; ++ai) {
             const mzt_ext_action_def *ad = &aext->actions[ai];
-            if (ad->id[0] == '\0' || ad->label[0] == '\0') continue;
-            if (strcmp(ad->placement, "extensions-menu") == 0) {
+            if (ad->label[0] == '\0') continue;
+            if (mzt_ext_action_can_invoke(aext, ad)) {
                 if (!added_sep) {
                     mzt_ctx_menu_add_sep(ui);
                     added_sep = true;
                 }
-                mzt_ctx_menu_add_item(ui, ad->label, NULL, CTX_EXT_HUB_EXT_ACTION, ai, ad->id);
+                mzt_ctx_menu_add_item(ui, ad->label, NULL, CTX_EXT_HUB_EXT_ACTION, ad->needs_input, ad->id);
             }
         }
     }
@@ -6314,6 +6315,30 @@ static bool queue_library_selection(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_stat
                                     mzt_library_queue_action action, const char *facet_key,
                                     const char *artist, const mzt_cat_album *albums, size_t count) {
     return queue_library_selection_ex(ui, ipc, st, action, facet_key, artist, albums, count, NULL);
+}
+
+/* Runs an action from a menu, after a prompt when it takes text. */
+static void run_extension_action(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win, const char *extension_id,
+                                 const char *action_id, const char *label, bool needs_input) {
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    for (size_t i = 0; st && i < st->extension_count; ++i) {
+        const mzt_ext_info *ext = &st->extensions[i];
+        if (strcmp(ext->id, extension_id)) continue;
+        for (int j = 0; j < ext->action_count; ++j) {
+            const mzt_ext_action_def *action = &ext->actions[j];
+            if (strcmp(action->id, action_id) || action->needs_input != needs_input ||
+                !mzt_ext_action_can_invoke(ext, action)) continue;
+            if (needs_input) {
+                open_text_prompt_modal(ui, MZT_PROMPT_EXTENSION_ACTION, label, "Action input",
+                                       "Enter text", "Run", "", false, 0, NULL, win);
+                cat_copy(ui->prompt_extension_id, sizeof(ui->prompt_extension_id), extension_id);
+                cat_copy(ui->prompt_extension_action, sizeof(ui->prompt_extension_action), action_id);
+                return;
+            }
+            if (mzt_ipc_extensions_invoke(ipc, extension_id, action_id, NULL)) return;
+        }
+    }
+    mzt_ui_set_notice(ui, "Extension action is unavailable");
 }
 
 static void import_files_directory(mzt_ui *ui, mzt_ipc *ipc, const char *target) {
@@ -7409,9 +7434,7 @@ static bool exec_ctx_item(mzt_ui *ui, const mzt_ctx_item *item_ptr, mzt_ipc *ipc
         ui->active_modal = MZT_MODAL_EXT_CUSTOMIZE_SHELVES;
         return true;
     case CTX_EXT_HUB_EXT_ACTION:
-        if (ipc != NULL && st != NULL && st->ext_route_open && it.arg_str[0] != '\0') {
-            (void)mzt_ipc_ext_catalogue_direct_action(ipc, it.arg_str, 0, st->ext_in_detail);
-        }
+        run_extension_action(ui, ipc, win, t_occ, it.arg_str, it.label, it.arg_int != 0);
         return true;
     case CTX_EXT_HUB_SWITCH_ACCOUNT:
         if (ipc != NULL && st != NULL && it.arg_int >= 0 && (size_t)it.arg_int < st->ext_account_count) {
@@ -8736,30 +8759,20 @@ static void choose_top_extension(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win, size
     mzt_top_extension_item item = ui->top_extension_items[index];
     mzt_close_all_popups(ui);
     const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    if (item.invoke) {
+        run_extension_action(ui, ipc, win, item.extension_id, item.target, item.label, item.needs_input);
+        return;
+    }
     for (size_t i = 0; st && i < st->extension_count; ++i) {
         const mzt_ext_info *ext = &st->extensions[i];
         if (strcmp(ext->id, item.extension_id)) continue;
-        if (!item.invoke && mzt_ext_can_browse(ext)) {
+        if (mzt_ext_can_browse(ext)) {
             if (item.target[0] && mzt_ext_find_dest_index(ext, item.target) < 0) break;
             ext_select_destination(ui, ipc, st, item.extension_id, -1, item.target);
             return;
         }
-        for (int j = 0; item.invoke && j < ext->action_count; ++j) {
-            const mzt_ext_action_def *action = &ext->actions[j];
-            if (strcmp(action->id, item.target) || action->needs_input != item.needs_input ||
-                !mzt_ext_action_can_invoke(ext, action)) continue;
-            if (item.needs_input) {
-                open_text_prompt_modal(ui, MZT_PROMPT_EXTENSION_ACTION, item.label, "Action input",
-                                       "Enter text", "Run", "", false, 0, NULL, win);
-                cat_copy(ui->prompt_extension_id, sizeof(ui->prompt_extension_id), item.extension_id);
-                cat_copy(ui->prompt_extension_action, sizeof(ui->prompt_extension_action), item.target);
-            } else if (!mzt_ipc_extensions_invoke(ipc, item.extension_id, item.target, NULL)) {
-                mzt_ui_set_notice(ui, "Extension action is unavailable");
-            }
-            return;
-        }
     }
-    mzt_ui_set_notice(ui, item.invoke ? "Extension action is unavailable" : "Extension destination is unavailable");
+    mzt_ui_set_notice(ui, "Extension destination is unavailable");
 }
 
 static bool handle_floating_popups_click(mzt_ui *ui, float mx, float my, uint8_t clicks,
