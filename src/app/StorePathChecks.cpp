@@ -62,7 +62,7 @@ fs::path resolvedPath(std::string_view path)
 
 bool within(const fs::path &path, const fs::path &root)
 {
-    return std::ranges::starts_with(path, root);
+    return std::ranges::mismatch(root, path).in1 == root.end();
 }
 
 Refusal::Refusal(std::string location, std::string message)

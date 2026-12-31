@@ -289,7 +289,9 @@ void PlaylistExport::collect(RowId document, const Value &header, bool sharing)
         context.checkpoint();
         if (record.kind == Link) {
             const auto named = decodeNamed(record.bytes, context);
-            requiredOrigins.erase(textMember(named.second, "private_derived"));
+            if (const auto found = requiredOrigins.find(textMember(named.second, "private_derived"));
+                found != requiredOrigins.end())
+                requiredOrigins.erase(found);
         }
     }
     requireRule(requiredOrigins.empty(), "ADAPTER-PLAYLIST-CLOSURE");
