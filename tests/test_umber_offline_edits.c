@@ -30,7 +30,7 @@ int main(void) {
     CHECK(!mzt_ipc_snapshot_save_as(ipc, "Example queue"));
     CHECK(st->snapshot_count == 0U);
     CHECK(!mzt_ipc_rate_track(ipc, "/music/example.flac", 80, false));
-    CHECK(!mzt_ipc_rate_album(ipc, "Example artist", "Example album", 80, false));
+    CHECK(!mzt_ipc_rate_album(ipc, "Example artist", "Example album", "", 80, false));
     CHECK(!mzt_ipc_prefer_track(ipc, "/music/example.flac", "like"));
     CHECK(!mzt_ipc_start_radio(ipc, "/music/example.flac"));
     CHECK(!st->radio_active);
