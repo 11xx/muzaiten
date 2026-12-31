@@ -288,6 +288,15 @@ void saveRevision(const Database &db, RowId row, Value &header, Order order, con
         checkCancellation();
         auto &saved = revisions[seq];
         setMember(saved.body, "order", encodeOrder(saved.order, *previous, places));
+        // An imported entry can also name the song it moved, restored or removed.
+        for (const auto field : {"occurrence", "below"}) {
+            auto *place = editMember(saved.body, field);
+            if (!place) continue;
+            const auto index = uintValue(*place);
+            if (index >= oldPlaces.size())
+                fail(CoreErrorCode::Storage, "Invalid saved playlist occurrence index");
+            *place = number(places.at(oldPlaces[index]));
+        }
         checkRecordShape(RecordKind::Revision, saved.body, Carrier::Mzt, ValueProfile::Muzaiten);
         const auto bytes = encodeRecord(saved.body);
         write(db, R"(INSERT INTO playlist_history VALUES(?1,?2,'revision',?3,?4)
