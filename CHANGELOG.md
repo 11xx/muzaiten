@@ -239,6 +239,9 @@
 
 ### Reliability
 
+- **Library > Source directories...** shows when each folder was last scanned,
+  and the error of a failed scan, on the new storage too. It said "Not scanned
+  yet" for every folder.
 - **Apply to file** and **Keep file** under **Library > Rating tags > Review
   pending ratings...** work. Each answer was refused because the rating had
   supposedly changed, so it stayed in the list.

@@ -90,6 +90,7 @@ private:
     void flushCommittedTracks(std::optional<std::uint64_t> onlyRun = std::nullopt);
     bool enabled(std::string_view rule) const;
     void refuse(std::uint64_t run, const std::shared_ptr<ScanDelivery> &delivery, std::string error);
+    void recordLastScan(int folder, const std::string &error);
 
     bool hasOwner() const noexcept { return m_owner != nullptr && m_ownerAlive.alive(); }
 

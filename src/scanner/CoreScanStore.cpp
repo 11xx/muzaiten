@@ -5,6 +5,7 @@
 #include "domain/binding/FileContentProof.h"
 #include "native/Crypto.h"
 #include "native/EventLoop.h"
+#include "native/Log.h"
 #include "native/Utf8.h"
 #include "scanner/FileTagCapture.h"
 #include "scanner/ScanDelivery.h"
@@ -777,10 +778,21 @@ void CoreScanStore::refuse(std::uint64_t run, const std::shared_ptr<ScanDelivery
     delivery->release();
 }
 
+// What "Source directories" says about this folder.
+void CoreScanStore::recordLastScan(int folder, const std::string &error)
+{
+    if (folder > 0 && !m_configuration.setScanRootLastScanned(folder, error))
+        muzaiten::native::logWarnf("The last scan of a source directory was not recorded: %s",
+                                   m_configuration.lastError().c_str());
+}
+
 void CoreScanStore::stampRoot(const Run &run, std::string error, ScanRootAvailability availability)
 {
     flushCommittedTracks(run.id);
-    if (!m_activeRoot || !*m_activeRoot) return;
+    if (!m_activeRoot || !*m_activeRoot) {
+        recordLastScan(run.rootId, error);
+        return;
+    }
     if (m_rootChanged) {
         if (error.empty())
             error = "Source directory changed during enumeration";
@@ -824,8 +836,10 @@ void CoreScanStore::stampRoot(const Run &run, std::string error, ScanRootAvailab
     m_enumeratedRoot.reset();
     FinishFileScan finished{**m_activeRoot, error.empty(), availability,
         complete ? std::make_shared<const binding::PlacementWalk>(*m_walk) : nullptr};
-    send(run.id, {commandId(), std::move(finished), {}}, [this, id = run.id, availability](auto outcome) {
-        if (!outcome) failed(id, errorText(outcome.error()));
+    send(run.id, {commandId(), std::move(finished), {}}, [this, id = run.id, folder = run.rootId, availability, error](auto outcome) {
+        const auto refusal = outcome ? std::string{} : errorText(outcome.error());
+        recordLastScan(folder, refusal.empty() ? error : refusal);
+        if (!outcome) failed(id, refusal);
         else if (availability == ScanRootAvailability::Available && m_onRootAvailable)
             m_onRootAvailable();
     });
