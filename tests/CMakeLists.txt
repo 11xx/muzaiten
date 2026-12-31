@@ -344,6 +344,9 @@ target_compile_options(test_extension_leases_reporting PRIVATE
 muzaiten_enable_test_pch(test_extension_leases_reporting)
 muzaiten_require_qt_free(test_extension_leases_reporting "")
 add_test(NAME test_extension_leases_reporting COMMAND test_extension_leases_reporting)
+add_test(NAME test_extension_release_tool COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_extension_release_tool.py")
+set_tests_properties(test_extension_release_tool PROPERTIES TIMEOUT 30)
 add_test(NAME test_extension_compatibility COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/check_extension_compatibility.py" "${CMAKE_BINARY_DIR}")
 set_tests_properties(test_extension_compatibility PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 60)
