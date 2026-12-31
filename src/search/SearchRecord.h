@@ -6,8 +6,11 @@
 #include "search/fold/Fold.h"
 
 #include <cstdint>
+#include <functional>
+#include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -90,6 +93,14 @@ inline void foldRecordFields(SearchRecord &rec)
 // Note: std::string is not copy-on-write, so interning is a lightweight no-op
 // kept for API parity (interning of deduplicated strings happens in
 // CatalogueSnapshot's string pool).
+// Ratings held by the Core store, by recording. A cleared rating is Rating::unset.
+using StoredRatings = std::map<std::string, int, std::less<>>;
+
+// The rating a row shows: its own recording first, then the recording its file
+// was first identified as. Empty when the listener never rated either.
+std::optional<int> storedRating(const StoredRatings &ratings, std::string_view recording,
+                                std::string_view observedRecording);
+
 using StringInternPool = std::unordered_map<std::string, std::string>;
 
 inline void internRecordNorms(SearchRecord &rec, StringInternPool &pool)
