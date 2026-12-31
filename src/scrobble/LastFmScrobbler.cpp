@@ -629,7 +629,14 @@ void LastFmScrobbler::pollAuthSession()
 
 void LastFmScrobbler::uploadBacklog()
 {
-    if (!canUpload() || m_scrobbleSubmissionInFlight
+    if (!canUpload()) {
+        return;
+    }
+    // Runs until a read shows that nothing waits, so an idle player sleeps.
+    if (!m_retryTimer.isActive()) {
+        m_retryTimer.start();
+    }
+    if (m_scrobbleSubmissionInFlight
         || (m_inFlightScrobble && m_inFlightScrobble->requestId != 0)) {
         return;
     }
@@ -655,7 +662,11 @@ void LastFmScrobbler::uploadBacklog()
             return;
         }
         const auto batchRead = m_history.readUnsentBatch(ListenHistoryStore::LastFm, maxScrobblesPerBatch);
-        if (!batchRead || batchRead->rows.empty() || !canUpload()) {
+        if (!batchRead || !canUpload()) {
+            return;
+        }
+        if (batchRead->rows.empty()) {
+            m_retryTimer.stop();
             return;
         }
         submittedEpoch = batchRead->epoch;

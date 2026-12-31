@@ -499,7 +499,14 @@ void ListenBrainzScrobbler::resendNowPlaying()
 
 void ListenBrainzScrobbler::uploadBacklog()
 {
-    if (!canUpload() || m_listenSubmissionInFlight
+    if (!canUpload()) {
+        return;
+    }
+    // Runs until a read shows that nothing waits, so an idle player sleeps.
+    if (!m_retryTimer.isActive()) {
+        m_retryTimer.start();
+    }
+    if (m_listenSubmissionInFlight
         || (m_inFlightListen && m_inFlightListen->requestId != 0)) {
         return;
     }
@@ -526,7 +533,11 @@ void ListenBrainzScrobbler::uploadBacklog()
             return;
         }
         const auto batchRead = m_history.readUnsentBatch(m_destinationId, maxListensPerImport);
-        if (!batchRead || batchRead->rows.empty() || !canUpload()) {
+        if (!batchRead || !canUpload()) {
+            return;
+        }
+        if (batchRead->rows.empty()) {
+            m_retryTimer.stop();
             return;
         }
         submittedEpoch = batchRead->epoch;
