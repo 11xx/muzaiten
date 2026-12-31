@@ -61,6 +61,11 @@ directory and default profile, and CTest may run them concurrently. A check
 that launches a desktop gives it a private profile root, and one that reads
 MPRIS addresses the bus name of the process it launched.
 
+`tests/check_umber_frames.sh OTHER_CHECKOUT` draws about 3,800 states of the
+desktop with two built checkouts and names the states that differ. Use it for a
+change that must not alter the window. With `FRAME=` and the name of a state it
+prints the drawing commands instead.
+
 ### Sanitizer verification (ASan and UBSan)
 
 AddressSanitizer and UndefinedBehaviorSanitizer checks are opt-in and stay out
