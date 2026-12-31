@@ -2756,19 +2756,20 @@ CoreCommandOutcome admitAudioMatch(const Database &db, const AdmitAudioMatch &co
             disposition = "already-unified";
         } else {
             const LinkKey key{fromRec, "same-as", EntityTarget{toRec}};
-            bool blocked = false;
+            // Joining two recordings joins their groups, so a decision against any
+            // pair of their members stands.
+            bool blocked = sameAsPairBlockedByStandingState(db, fromRec, toRec, budget, /*rejectCandidate=*/false);
             bool hasCandidate = false;
             std::vector<std::string> candidateParents;
             if (const auto keyRow = exactLinkKey(db, key)) {
                 for (const auto &head : storedHeads(db, {Link, *keyRow}, budget)) {
-                    if (head.state == "rejected" || head.state == "retracted" || head.state == "disputed") {
+                    // An accepted pair that is not unified waits on another decision.
+                    if (head.state != "candidate") {
                         blocked = true;
                         break;
                     }
-                    if (head.state == "candidate") {
-                        hasCandidate = true;
-                        candidateParents.push_back(head.id);
-                    }
+                    hasCandidate = true;
+                    candidateParents.push_back(head.id);
                 }
             }
             if (blocked) {

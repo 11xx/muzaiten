@@ -200,9 +200,11 @@ Close the player before writing matches. `muzaiten identity fingerprint
 --all` computes local evidence. Try `muzaiten identity match --all
 --no-auto-link` to avoid automatic links. Inspect `identity matches
 --state candidate` before using `identity accept A B`, `identity reject A B`
-or `identity retract A B` with recording IDs. For matches based on other
-evidence, `matches RECORDING` supplies the basis for `match accept
-RECORDING OTHER BASIS`. Use `match withdraw RECORDING OTHER LINK` with the accepted link ID.
+or `identity retract A B` with recording IDs. Later matching keeps a
+rejected or retracted pair apart, also through other copies of either
+recording. For matches based on other evidence, `matches RECORDING`
+supplies the basis for `match accept RECORDING OTHER BASIS`. Use `match
+withdraw RECORDING OTHER LINK` with the accepted link ID.
 
 To fingerprint one file, replace `--all` with `--file ID` or `--path PATH`.
 `--features-db PATH` can reuse stored evidence and `--force` requests a
