@@ -325,6 +325,8 @@ generation returned by the used-installation preview. The new generation
 keeps the local delivery ledger and the prior generation keeps its edits.
 The successor has its own recovery-folder choice. Legacy rollback and
 resume require their original selector and refuse to replace a successor.
+Listens that the prior generation recorded itself stay locally recorded with
+their track snapshots. Listens from the checkpoint are listed as imported.
 An exact retry with the same pinned arguments and `OPERATION_ID` replays the
 published activation receipt. Open the activated generation in an isolated
 process by setting `MUZAITEN_STATE_ROOT` to the profile and
