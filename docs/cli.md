@@ -121,6 +121,20 @@ Quitting leaves a separately started player running. If normal shutdown
 fails, `muzaiten quit --force` also targets the separate player and its
 helpers. It can kill unresponsive processes and lose recent edits.
 
+## Backups
+
+Use `muzaiten backup create FOLDER` with the player open or closed.
+`muzaiten backup verify BACKUP` reads a backup again and checks every file.
+`muzaiten backup restore BACKUP` fills an empty profile. See
+[backups](data-safety.md#back-up-while-the-player-runs).
+
+## Move a music folder
+
+`muzaiten relocate OLD NEW` shows which songs below the folder OLD are found
+again below NEW, and changes nothing. It ends with the command that goes
+ahead. That one needs a closed player and a folder for a backup, which is
+made first. See [moving your music](data-safety.md#move-your-music-or-change-computers).
+
 ## Portable files
 
 Import and export work with the player open or closed. Use a new output
