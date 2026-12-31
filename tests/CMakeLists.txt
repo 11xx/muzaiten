@@ -363,6 +363,9 @@ if(MUZAITEN_RELEASE_FIXTURES)
     add_test(NAME test_extension_release_channels COMMAND "${Python3_EXECUTABLE}" -IB
         "${CMAKE_CURRENT_SOURCE_DIR}/check_extension_releases.py" "${CMAKE_BINARY_DIR}" --channels)
     set_tests_properties(test_extension_release_channels PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 90)
+    add_test(NAME test_extension_release_slow_download COMMAND "${Python3_EXECUTABLE}" -IB
+        "${CMAKE_CURRENT_SOURCE_DIR}/check_extension_releases.py" "${CMAKE_BINARY_DIR}" --slow-download)
+    set_tests_properties(test_extension_release_slow_download PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 180)
 endif()
 configure_file(check_auto_update_policy.py "${CMAKE_BINARY_DIR}/check_auto_update_policy.py" COPYONLY)
 add_test(NAME test_extension_auto_update_policy COMMAND "${Python3_EXECUTABLE}" -IB
