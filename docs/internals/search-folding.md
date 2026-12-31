@@ -69,3 +69,23 @@ Hangul. The other modes take such a file, or any copy of a library, with
 - `--refresh` runs a search worker through a cold build and its cache write,
   edits one track, and times the background refresh that follows while the
   stale cache serves queries.
+
+## How often the right song comes first
+
+`build/tests/bench_search_quality` generates a catalogue with invented names,
+types what somebody looking for one of its songs might type, and counts how
+often that song is the first result or among the first ten. Each query kind has
+a row: the title alone, words in any order, only the beginning of each word, one
+slip in a word, missing punctuation and so on. The results pass through the
+default ranking, as they do in the player.
+
+A seed always gives the same catalogue and queries, so two builds compare
+directly. Use one seed while working on a change and another, unseen one for the
+final figures. `--misses KIND` prints each query of one kind whose wanted song
+was not first, with the song that was. The program needs no library and is not
+part of CTest.
+
+```sh
+build/tests/bench_search_quality --seed 1
+build/tests/bench_search_quality --seed 1 --misses title
+```
