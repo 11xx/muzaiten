@@ -290,6 +290,9 @@
 - **Ctrl+Z** in a playlist takes back a saved queue in one step, with the former
   songs and their notes, and **Ctrl+Shift+Z** repeats it. It said "Nothing to
   undo".
+- **Update Playlist from Queue** is disabled when there is nothing to apply, for
+  example with only a temporary song in the queue. It closed the review and
+  reported an error.
 - A stop after the album or at the end of the queue, asked for by a script or an
   extension, stays correct after a skip or a change of the queue. With shuffle
   it waits until every song was heard, and Repeat One waits until it is over.
