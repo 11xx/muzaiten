@@ -19,6 +19,7 @@ class CloudSetupTest(unittest.TestCase):
         for name, body in {
             "curl": 'echo "curl $*" >> "$COMMAND_LOG"\nexit 7\n',
             "unshare": "exit 0\n",
+            "dpkg-deb": "exit 0\n",
             "df": 'printf "x x x 9999999 x x\\n"\n',
         }.items():
             (commands / name).write_text("#!/bin/sh\n" + body)
