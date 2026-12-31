@@ -127,6 +127,9 @@ public:
             {"actions", nj::Json::array({
                 nj::Json{{"id", "refresh"}, {"label", "Refresh"}, {"placement", "catalogue"}, {"input", "none"},
                          {"catalogue", nj::Json{{"outcome", "message"}}}},
+                // The name of a queue command does not turn that command into a message.
+                nj::Json{{"id", "enqueue"}, {"label", "Note"}, {"placement", "catalogue"}, {"input", "none"},
+                         {"catalogue", nj::Json{{"outcome", "message"}}}},
                 nj::Json{{"id", "play-all"}, {"label", "Play all"}, {"placement", "catalogue"}, {"input", "none"},
                          {"catalogue", nj::Json{{"outcome", "play-now"}}}},
             })},

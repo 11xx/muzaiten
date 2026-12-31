@@ -90,7 +90,8 @@ private:
     void rebuildTokenSnapshotLocked();
     bool mightRedactString(std::string_view text) const noexcept;
     bool redactLiveSecretsInPlace(std::string &text) const;
-    void redactFieldInPlace(native::Json &value, int depth, bool libraryText) const;
+    void redactFieldInPlace(native::Json &value, int depth, bool libraryText, bool libraryRows = false) const;
+    void redactObjectInPlace(native::Json &object, int depth, bool libraryRow) const;
 
     mutable std::mutex m_mutex;
     std::uint64_t m_nextHandle = 0;

@@ -2851,8 +2851,10 @@ ExtensionHost::resolveDirectCatalogueItems(const ExtensionCatalogue::DirectActio
 
     const auto approval = readApproval(d->settings.setting(approvalKey(selection.session.extension)));
     const auto liveGrants = grantFor(entry->manifest, approval);
-    // Only an action that queues music needs the media grant.
-    const bool message = std::ranges::any_of(entry->manifest.status.actions, [&](const ExtensionAction &action) {
+    // Only an action that queues music needs the media grant. The built-in
+    // queue commands always do, whatever an extension calls its own actions.
+    const bool queues = selection.action == "play_now" || selection.action == "play_next" || selection.action == "enqueue";
+    const bool message = !queues && std::ranges::any_of(entry->manifest.status.actions, [&](const ExtensionAction &action) {
         return action.id == selection.action && action.catalogue && action.catalogue->outcome == "message";
     });
     if (!message
