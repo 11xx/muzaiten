@@ -60,6 +60,19 @@ public:
     using PlaylistLinks = std::unordered_map<std::string, std::string>; // Queue occurrence to backing playlist occurrence.
     const PlaylistLinks &playlistLinks() const { return m_playlistLinks; }
     void setPlaylistLinks(PlaylistLinks links);
+    // What Core was last given for each song of the current queue, by queue
+    // occurrence. A save encodes and looks up only the songs that changed.
+    struct SavedCoreRows {
+        struct Row {
+            std::size_t source; // Hash of everything the row was built from.
+            muzaiten::musicdata::Bytes body;
+            muzaiten::musicdata::Bytes privateHints;
+        };
+        std::unordered_map<std::string, Row> rows;
+        std::uint64_t built = 0;
+        std::uint64_t lookups = 0;
+    };
+    const SavedCoreRows &savedCoreRows() const { return m_savedCoreRows; }
     void setBasePlaylistTracks(const std::vector<Track> &tracks);
     const std::vector<Track> &basePlaylistTracks() const { return m_basePlaylistTracks; }
     const std::unordered_set<std::string> &ephemeralOccurrenceIds() const { return m_ephemeralOccurrenceIds; }
@@ -235,6 +248,7 @@ private:
     std::uint64_t m_coreSaveSeq = 0;
     bool m_coreSaveFailed = false;
     std::unordered_set<std::string> m_knownCoreOccurrences;
+    SavedCoreRows m_savedCoreRows;
     int m_pendingExtensionEnqueues = 0;
     bool m_deferredQueueSave = false;
     bool m_coreSnapshotRefreshPending = false;
