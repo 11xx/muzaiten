@@ -91,6 +91,12 @@ typedef struct mzt_dlg_combo_popup {
     int values[MZT_DLG_COMBO_MAX];
 } mzt_dlg_combo_popup;
 
+typedef enum mzt_scrob_request {
+    MZT_SCROB_REQUEST_NONE,
+    MZT_SCROB_REQUEST_SAVE,
+    MZT_SCROB_REQUEST_MOVE,
+} mzt_scrob_request;
+
 typedef struct mzt_dlg_hit {
     mzt_dlg_hit_kind kind;
     gishur_box rect;
@@ -174,6 +180,12 @@ typedef struct mzt_dialog_state {
     char scrob_edit_id[96];
     char scrob_original_endpoint[256];
     char scrob_original_user[128];
+    mzt_scrob_request scrob_request; /* what workflow_serial waits for */
+    /* The form as it was sent. Later edits outlive the reply. */
+    char scrob_sent_endpoint[256];
+    char scrob_sent_user[128];
+    int scrob_sent_storage;
+    bool scrob_secret_edited;
     int scrob_kind_idx; /* 0=ListenBrainz, 1=Last.fm, 2=Koito */
     uint32_t scrob_clipboard_blocked;
 
@@ -349,7 +361,7 @@ typedef struct mzt_dialog_state {
     bool panel_vis_draft[4]; /* 0=artists, 1=albums, 2=tracks, 3=right_sidebar */
     bool resume_save_pos;
     bool resume_restore_startup;
-    int scrob_storage_idx; /* 0=System keyring, 1=Passphrase vault, 2=Session memory */
+    int scrob_storage_idx; /* -1=saved or default storage, 0=System keyring, 1=Passphrase vault, 2=Session memory */
     char ti_align_draft[16];
     int ti_line_spacing_draft;
     bool ti_overflow_scroll_draft;

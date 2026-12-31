@@ -210,6 +210,7 @@ public:
     using ScrobbleCredentialReply = std::function<void(ScrobbleSessions::Status)>;
     void scrobbleCredentialStatus(const std::string &id, ScrobbleCredentialReply reply);
     void adoptScrobbleCredential(const std::string &id, ExtensionSecretBackend backend, ScrobbleSessions::Done done);
+    void moveScrobbleCredential(const std::string &id, ExtensionSecretBackend backend, ScrobbleSessions::Done done);
     void storeScrobbleCredential(const std::string &id, ExtensionSecretBackend backend, ScrobbleSessions::Value value,
                                  ScrobbleSessions::Done done);
     void disconnectScrobbleCredential(const std::string &id, ScrobbleSessions::Done done);

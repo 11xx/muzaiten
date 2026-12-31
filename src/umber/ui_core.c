@@ -9601,7 +9601,7 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
             ui->live_ext_list_requested = true;
         }
     }
-    if (ui->active_sheet == MZT_SHEET_AUTH) {
+    if (ui->active_sheet == MZT_SHEET_AUTH || ui->dlg.active == MZT_DLG_SCROBBLE_CREDS) {
         if (!ui->live_ext_vault_requested || ui->live_seen_vault_ext_rev != st->extensions_push_rev ||
             ui->live_vault_connection != st->connection_generation) {
             ui->live_ext_vault_requested = mzt_ipc_ext_vault_status(ipc);

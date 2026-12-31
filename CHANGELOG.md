@@ -120,6 +120,13 @@
 
 ### Changed
 
+- **Move to vault** in **Scrobbler Credentials** moves that scrobbler's saved
+  sign-in to the passphrase vault, checks the copy and removes the old one.
+  The sign-in keeps working where it was if the vault is locked or the move
+  fails.
+- The storage chosen in **Scrobbler Credentials** applies to that scrobbler
+  only. The dialog stays open after saving and names the storage in use, or
+  says why nothing was saved. Last.fm sign-in uses the chosen storage too.
 - Search readings come from the bundled libfold 0.3.0. Some wrong readings are
   gone: 天空 is no longer read `sora`, and Thai words are divided correctly
   more often. A few spellings that used to match do not any more, such as
@@ -202,6 +209,12 @@
 
 ### Reliability
 
+- A new token replaces the saved one even when it goes to a different storage.
+  If an old copy cannot be removed yet, **Scrobbler Credentials** says where it
+  is, and removal is tried again when the player starts or the vault is
+  unlocked.
+- Saving a Last.fm username in **Scrobbler Credentials** keeps the stored API
+  key.
 - Detect a broken connection to an extension while the play buffer is
   full, even on systems where libcurl hides a paused stream's socket.
 

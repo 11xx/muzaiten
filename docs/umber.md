@@ -73,6 +73,13 @@ scrobblers**. For a custom server use **History > Add scrobbler destination...**
 If your build needs Last.fm API credentials, use **Last.fm API settings...**
 on the **Scrobblers** tab.
 
+**Scrobbler Credentials** shows where a scrobbler's sign-in is saved. To change
+it, choose another **Storage**, enter a new token and use **Save credentials**.
+**Move to vault** moves the sign-in you already saved. Unlock the vault first.
+If the storage is locked, nothing changes and the dialog says so. Other
+scrobblers and extensions keep their own storage. The Last.fm API key and secret
+stay in player settings.
+
 By default a listen counts after half the song or four minutes, whichever
 comes first. Changes to this threshold apply from the next song.
 Select past listens and choose **Scrobble selected** to send them too.

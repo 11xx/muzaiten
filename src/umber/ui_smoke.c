@@ -5204,10 +5204,11 @@ static bool smoke_s3b_fixes_dialogs_ipc(mzt_renderer *rnd, int width, int height
     if (!strstr(wire, "fixture-passphrase") || strstr(wire, "fixture-api-secret") ||
         !smoke_click_label(ui, ipc, &frame, "Save credentials")) goto done;
     step = "credentials IPC carries Last.fm username, API key and API secret";
-    (void)smoke_peer_drain_and_ack(peer, ipc, wire, sizeof(wire));
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
     if (!strstr(wire, "\"username\":\"listener\"") || !strstr(wire, "\"api_key\":\"fixture-key\"") ||
         !strstr(wire, "\"api_secret\":\"fixture-api-secret\"") || strstr(wire, "fixture-passphrase") ||
-        !mzt_dialogs_secret_is_zeroed(ui)) goto done;
+        !smoke_reply(peer, ipc, smoke_command_id(wire, "scrobbler-credentials-set"), "\"ok\":true,\"id\":\"lastfm\"") ||
+        !mzt_dialogs_tick(ui, 0.0) || !mzt_dialogs_secret_is_zeroed(ui)) goto done;
 
     step = "genre vocabulary filter and report columns";
     mzt_dialogs_open(ui, MZT_DLG_GENRE_CURATION, ipc, NULL);

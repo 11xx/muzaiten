@@ -991,6 +991,9 @@ add_test(NAME test_features_indexes
 add_test(NAME test_umber_scrobblers COMMAND muzaiten-umber --backend cpu --smoke-scrobblers)
 set_tests_properties(test_umber_scrobblers PROPERTIES ENVIRONMENT
     "SDL_VIDEO_DRIVER=offscreen;SDL_AUDIO_DRIVER=dummy;MUZAITEN_DEMO_SILENT_AUDIO=1")
+add_test(NAME test_scrobbler_storage COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_scrobbler_storage.py" "$<TARGET_FILE_DIR:muzaiten>/muzaiten-runtime")
+set_tests_properties(test_scrobbler_storage PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
 add_test(NAME test_gui_launcher COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/check_gui_launcher.py" "$<TARGET_FILE:muzaiten>")
 add_test(NAME test_storage_cli COMMAND "${Python3_EXECUTABLE}" -IB

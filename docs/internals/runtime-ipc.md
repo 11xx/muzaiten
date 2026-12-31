@@ -115,7 +115,7 @@ for the visible items.
 | Queue & transport extras | `queue-play-next`, `queue-deduplicate`, `queue-collapse-play-next`, `queue-set-autoplay`, `queue-set-autoplay-source`, `queue-set-live-mirror`, `queue-load-more`, `queue-playlist-diff`, `queue-playlist-sync`, `stop-after-set`, `shuffle-percent` (alongside v1 transport, `queue`, `queue-slice`, `repeat`, `shuffle`, `undo`/`redo`) |
 | Playlists & queue snapshots | `playlists-list`, `playlist-tracks`, `playlist-create`, `playlist-rename`, `playlist-delete`, `playlist-edit-comment`, `playlist-add-items`, `playlist-remove-items`, `playlist-reorder-items`, `playlist-move-items`, `playlist-insert-items`, `playlist-play`, `playlist-enqueue`, `queue-snapshots-list`, `queue-snapshot-tracks`, `queue-snapshot-restore`, `queue-snapshot-save-as`, `queue-snapshots-remove` |
 | Files | `files-roots`, `files-list`, `files-import-directory` |
-| History & scrobblers | `history-list`, `history-stats`, `history-scrobble-selected`, `history-forget-behavior`, `scrobblers-status`, `scrobblers-set-offline`, `scrobblers-set-threshold`, `scrobbler-remove`, `scrobbler-retry-pending`, `scrobbler-clear-backlog` |
+| History & scrobblers | `history-list`, `history-stats`, `history-scrobble-selected`, `history-forget-behavior`, `scrobblers-status`, `scrobblers-set-offline`, `scrobblers-set-threshold`, `scrobbler-add`, `scrobbler-credentials-set`, `scrobbler-credential-action`, `scrobbler-remove`, `scrobbler-retry-pending`, `scrobbler-clear-backlog` |
 | Legacy settings export | `ui-legacy-settings-export` (read-only snapshot of Qt `state.sqlite` keybind and view settings for one-time client migration) |
 | Ratings & track flags | `rate-album`, `track-flags-get`, `track-flags-set` (alongside `rate` and track preferences) |
 | Extensions catalogue, sign-in, vault & preferences | `extension-catalogue-open`, `extension-catalogue-browse`, `extension-catalogue-search`, `extension-catalogue-detail`, `extension-catalogue-close`, `extension-catalogue-action`, `extension-catalogue-direct-action`, `extension-accounts-list`, `extension-account-switch`, `extension-signin-begin`, `extension-signin-view`, `extension-signin-answer`, `extension-signin-launch`, `extension-signin-cancel`, `extension-vault-status`, `extension-vault-select-backend`, `extension-vault-open`, `extension-vault-lock`, `extension-settings-get`, `extension-settings-set` |
@@ -182,6 +182,29 @@ with no enabled server fails before dispatch. The response echoes the distinct
 acknowledges a retry request. Each worker checks its credentials and any
 upload in progress. A `scrobble` event with the `backlog` key signals a change
 in delivery state. Read `scrobblers-status` for updated counts.
+
+`scrobbler-add` and `scrobbler-credentials-set` accept `backend` (`keyring`,
+`passphrase` or `memory`) with a `token`. The named storage receives the token
+or the request fails. It never changes the shared default that
+`extension-vault-select-backend` sets. Without `backend`, an existing sign-in
+stays in its storage, and a first sign-in uses the shared default with a
+fallback to an unlocked vault or session memory. Success returns `token_set`
+and the `storage_backend` in use. When `scrobbler-add` creates the destination
+but cannot save its token, the error carries the new `id`.
+`scrobbler-lastfm-auth-begin` accepts the same `backend`.
+
+`scrobbler-credential-action` with `action: "move"` and a `backend` of
+`keyring` or `passphrase` moves the saved sign-in. The player writes the new
+copy, reads it back, switches to it and then deletes the old one. A failure
+before the switch leaves the old sign-in active. Repeating the request finishes
+an interrupted move.
+
+If the change took effect but an old copy could not be deleted, these commands
+fail with `credential-cleanup-incomplete` and still return `storage_backend`
+along with `storage_leftover`. `scrobblers-status` reports the same
+`storage_leftover` for each destination (empty when there is none, `legacy` for
+player settings). The player retries the deletion at startup, when the vault is
+unlocked and on the next move, save or disconnect.
 
 `scrobblers-set-threshold` is an administrative command (advertised via the
 `scrobble-threshold` capability in `v2_capabilities`) that updates the listen

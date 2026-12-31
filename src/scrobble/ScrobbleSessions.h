@@ -11,6 +11,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 class Database;
 
@@ -33,6 +34,10 @@ public:
         Result result = Result::Missing;
         std::string account = {};
         bool environmentActive = false;
+        // A copy outside the active storage still awaits deletion. No backend
+        // means that the copy is in the settings table.
+        bool leftover = false;
+        std::optional<Backend> leftoverBackend = {};
     };
 
     ScrobbleSessions(Database &settings, ExtensionSecrets &secrets, const std::string &path,
@@ -46,6 +51,12 @@ public:
     void adopt(const std::string &id, Backend backend, Done done);
     void store(const std::string &id, Backend backend, Value value, Done done, Epoch auth = {},
                std::string account = {});
+    // Moves the saved credential unchanged. A failure before the new copy takes
+    // over keeps the old one active. Ok means that `backend` is active; check
+    // Status::leftover, and repeat the move to retry an unfinished deletion.
+    void move(const std::string &id, Backend backend, Done done);
+    // Retries unfinished deletions for every destination.
+    void sweepRetired();
     void probe(const std::string &id, Backend backend, Done done);
     void disconnect(const std::string &id, Done done);
     void invalidate(const std::string &id);
@@ -59,6 +70,7 @@ private:
         std::optional<Backend> backend;
         std::string slot;
         std::string account = {};
+        bool sameSlot(const Route &other) const { return backend == other.backend && slot == other.slot; }
     };
     struct PendingDisconnect {
         std::optional<Backend> backend;
@@ -70,7 +82,16 @@ private:
     std::string legacy(const std::string &id) const;
     std::string originalSetting(const std::string &key) const;
     Route route(const std::string &id) const;
-    bool publish(const std::string &id, const Route &route, bool keepPendingLegacyCleanup = false);
+    bool publish(const std::string &id, const Route &route, bool keepPendingLegacyCleanup = false,
+                 const std::optional<Route> &superseded = {});
+    bool writeRetired(const std::string &id, const Route &copy, bool present);
+    bool setRetired(const std::string &id, const Route &copy, bool present);
+    void noteRetired(const std::string &id, const Route &copy, bool present);
+    bool retired(const std::string &id, const Route &copy) const;
+    bool holdsSignIn(const std::string &id, const Route &copy) const;
+    void removeRetired(const std::string &id, Done done);
+    void removeNextRetired(const std::string &id, std::vector<Route> copies, Result outcome, Done done);
+    void removeLegacy(const std::string &id, Done done);
     bool markPendingDisconnect(const std::string &id, Backend backend, const std::string &slot, bool clearLegacy);
     bool clearPendingDisconnect(const std::string &id);
     void completeLegacyDisconnectCleanup(const std::string &id, bool clearLegacy, Done done);
@@ -78,7 +99,7 @@ private:
     bool startMutation(const std::string &id, const Done &done);
     void finishMutation(const std::string &id, const Done &done, Result result);
     void copy(const std::string &id, Backend backend, Value input, bool adopting, Done done, Epoch auth = {},
-              std::string account = {});
+              std::string account = {}, bool removeSource = false);
     void request(const std::string &id, const Route &route, ExtensionSecrets::HostOperation operation,
                  Value value, ExtensionSecrets::Reply reply, Epoch auth = {});
 
@@ -88,6 +109,10 @@ private:
     muzaiten::native::SqliteDb m_database;
     std::unordered_map<std::string, Route> m_routes;
     std::unordered_map<std::string, PendingDisconnect> m_pendingDisconnects;
+    // Slots without authority whose contents still have to be deleted. A slot
+    // is recorded before its first write and leaves when its route is published.
+    // A player without this list can give a recorded copy authority again.
+    std::unordered_map<std::string, std::vector<Route>> m_retired;
     std::unordered_map<std::string, Epoch> m_epochs;
     std::unordered_set<std::string> m_mutating;
     bool m_ready = false;
