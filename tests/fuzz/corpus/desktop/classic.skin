@@ -1,0 +1,73 @@
+# Muzaiten skin
+
+[light]
+accent bg #3584e4
+chrome bg #f6f5f4
+popup bg #f9f8f7
+surface bg #ffffff
+header bg #f1efee
+row alt #f5f5f5
+row hover #0000000d
+row selected #c6dffc
+row playing #dbf4e8
+seek fill #6ea5e9
+seek trough #dadada
+tab active #dae5f2
+text primary #242424
+text secondary #5e5c64
+text muted #8a8a8a
+hairline dark #dcdad8
+border subtle #deddda
+star filled #333333
+star empty #24242430
+
+[dark]
+accent bg #3584e4
+chrome bg #242424
+popup bg #2e2e2e
+surface bg #242424
+header bg #292929
+row alt #2b2b2b
+row hover #ffffff0e
+row selected #2c4e7a
+row playing #1b3e31
+seek fill #3584e4
+seek trough #3a3a3a
+tab active #263c5a
+text primary #ebebeb
+text secondary #b5b5b5
+text muted #808080
+hairline dark #1e1e1e
+border subtle #383838
+star filled #ebebeb
+star empty #ffffff2a
+
+[geometry]
+menu height 22
+player height 62
+nav height 34
+header height 22
+splitter grip 6
+
+[type]
+body size 12.0
+small size 11.5
+mono size 11.0
+caption size 10.5
+
+[radius]
+control r 4.0
+card r 6.0
+sheet r 8.0
+
+[border]
+hairline w 1.0
+focus w 1.5
+
+[shadow]
+popup blur 14.0
+sheet blur 18.0
+
+[motion]
+scroll friction 10.0
+scroll stop 0.30

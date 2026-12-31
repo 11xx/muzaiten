@@ -100,6 +100,32 @@ Only tests whose mechanics conflict with sanitizer instrumentation carry the
 | `/proc/self/io` `wchar == 0` accounting trips on libsanitizer `IsAccessibleMemoryRange` `pipe2`/`write` probes | `test_file_rating_mirrors` |
 | Strict wall-clock latency or RSS/quarantine budgets incompatible with ASan overhead | `test_features_projection`, `test_p4_scale_witness`, `test_p4_ipc_boundary`, `test_p4_ipc_multiclient`, `test_domain_checkpoint` |
 
+### Generated input
+
+`make fuzz` builds one target from `tests/fuzz/` with Clang, libFuzzer and the
+sanitizers, and tries generated input on it.
+
+```sh
+make fuzz FUZZ_TARGET=queue FUZZ_SECONDS=300
+```
+
+| Target | What has to hold |
+| --- | --- |
+| `json` | A written document reads back with every value. |
+| `cbor` | An accepted record is canonical, byte for byte. |
+| `document` | Any bytes end in a verified MZT, MHM or MLB document or a `CodecError`. |
+| `playlist` | Every playlist format ends in entries without a negative length. |
+| `search` | The fast matcher scores like the plain one, and highlights lie inside the text. |
+| `rating_container` | A rating edit keeps every other tag, and the edited file reads back. |
+| `exchange` | An accepted Radio, taste or audio profile can be written and read again. |
+| `desktop` | A saved layout or skin opens, and a layout saves to the same text. |
+| `queue` | Edits, undo and redo give the order they promise, and the song that plays stays the same. |
+
+A target is a function that aborts when a property does not hold. An input that
+breaks one is written to `build-fuzz/`. Copy it to `tests/fuzz/corpus/<target>/`
+under a name that says what it does. A test build with any compiler runs every
+stored input once, as `test_fuzz_<target>`.
+
 ### Seeding worktree builds
 
 In a source checkout, `make seed-build` builds a portable compiler cache

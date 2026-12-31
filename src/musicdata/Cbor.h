@@ -28,10 +28,19 @@ struct Tag {
     std::unique_ptr<Value> item;
 };
 
+// Completing std::pair<Value, Value> inside Value's own members is ill-formed,
+// and Clang refuses it. An entry that is defined after Value has no such cycle.
+struct MapEntry;
+
 struct Value {
     using Array = std::vector<Value>;
-    using Map = std::vector<std::pair<Value, Value>>;
+    using Map = std::vector<MapEntry>;
     std::variant<std::monostate, bool, std::uint64_t, Negative, Bytes, std::string, Array, Map, Tag> data;
+};
+
+struct MapEntry {
+    Value first;
+    Value second;
 };
 
 // Validate one item at the start of a sequence without materializing its values.

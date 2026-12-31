@@ -15,13 +15,16 @@ override MUZAITEN_LASTFM_SHARED_SECRET := $(value MUZAITEN_LASTFM_SHARED_SECRET)
 endif
 -include .env
 
-.PHONY: help configure build build-release seed-build rebuild prepare-landing test test-all test-asan test-release smoke run dev install uninstall clean distclean
+.PHONY: help configure build build-release seed-build rebuild prepare-landing test test-all test-asan test-release fuzz smoke run dev install uninstall clean distclean
 
 BUILD_DIR                  ?= build
 RELEASE_BUILD_DIR          ?= build-release
 ASAN_BUILD_DIR             ?= build-asan
 ASAN_JOBS                  ?= 2
 CTEST_REGEX                ?=
+FUZZ_BUILD_DIR             ?= build-fuzz
+FUZZ_TARGET                ?= queue
+FUZZ_SECONDS               ?= 60
 ASAN_OPTIONS               ?= detect_leaks=0:halt_on_error=1:detect_stack_use_after_return=1
 UBSAN_OPTIONS              ?= print_stacktrace=1:halt_on_error=1
 CMAKE                      ?= cmake
@@ -74,6 +77,7 @@ help:
 		'  make test       Prepare and verify the landing witnesses' \
 		'  make test-all   Build and run all retained CTests' \
 		'  make test-asan  Build and run CTests under ASan+UBSan in $(ASAN_BUILD_DIR)' \
+		'  make fuzz       Try generated input on FUZZ_TARGET for FUZZ_SECONDS (needs Clang)' \
 		'  make test-release  Verify package, compatibility, and file-publication checks' \
 		'  make smoke      Run the existing build offscreen as a startup smoke test' \
 		'  make run        Launch the existing build with --verbose (XDG dirs)' \
@@ -118,6 +122,7 @@ configure:
 		$(if $(MUZAITEN_UNITY_BUILD),-DMUZAITEN_UNITY_BUILD="$(MUZAITEN_UNITY_BUILD)") \
 		$(if $(MUZAITEN_FAST_DEV),-DMUZAITEN_FAST_DEV="$(MUZAITEN_FAST_DEV)") \
 		$(if $(MUZAITEN_SANITIZERS),-DMUZAITEN_SANITIZERS="$(MUZAITEN_SANITIZERS)") \
+		$(if $(MUZAITEN_FUZZING),-DMUZAITEN_FUZZING="$(MUZAITEN_FUZZING)") \
 		$(if $(MUZAITEN_ALLOCATOR),-DMUZAITEN_ALLOCATOR="$(MUZAITEN_ALLOCATOR)") \
 		-DCMAKE_C_COMPILER_LAUNCHER="$(if $(COMPILER_CACHE),$(COMPILER_CACHE);$(cache_options))" \
 		-DCMAKE_CXX_COMPILER_LAUNCHER="$(if $(COMPILER_CACHE),$(COMPILER_CACHE);$(cache_options))"
@@ -180,6 +185,22 @@ test-asan:
 		-LE '^no-sanitizer$$' \
 		$(if $(CTEST_REGEX),-R "$(CTEST_REGEX)") \
 		-j"$(ASAN_JOBS)" --no-tests=error --output-on-failure
+
+# Generated inputs stay in the build directory. Copy one that broke a property
+# to tests/fuzz/corpus/ so that every test build repeats it.
+fuzz:
+	@CC=clang CXX=clang++ $(MAKE) --no-print-directory configure \
+		BUILD_DIR="$(FUZZ_BUILD_DIR)" \
+		BUILD_TESTING=OFF \
+		MUZAITEN_PCH=OFF \
+		MUZAITEN_FUZZING=ON \
+		MUZAITEN_ALLOCATOR=SYSTEM
+	$(CMAKE) --build "$(FUZZ_BUILD_DIR)" --target "fuzz_$(FUZZ_TARGET)"
+	@mkdir -p "$(FUZZ_BUILD_DIR)/inputs/$(FUZZ_TARGET)"
+	tools/test-session "$(FUZZ_BUILD_DIR)" env ASAN_OPTIONS=detect_leaks=0 \
+		"$(FUZZ_BUILD_DIR)/tests/fuzz/fuzz_$(FUZZ_TARGET)" \
+		-max_total_time="$(FUZZ_SECONDS)" -artifact_prefix="$(FUZZ_BUILD_DIR)/" \
+		"$(FUZZ_BUILD_DIR)/inputs/$(FUZZ_TARGET)" "tests/fuzz/corpus/$(FUZZ_TARGET)"
 
 smoke:
 	timeout 2s env QT_QPA_PLATFORM=$(QT_QPA_PLATFORM) ./$(APP) gui; \
