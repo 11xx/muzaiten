@@ -791,7 +791,7 @@ std::string BrowseAlbum::recordingId(const BrowseFile &source) const
 
 BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
     std::optional<std::vector<std::string>> roots, bool showPlaceholders, const std::function<bool()> &cancelled,
-    std::ptrdiff_t browseBudgetBytes, BrowseGroupMode groupMode)
+    std::ptrdiff_t browseBudgetBytes, BrowseGroupMode groupMode, const std::vector<std::string> *files)
 {
     BrowseIndex result{std::move(revision), std::move(roots), showPlaceholders, groupMode, {}, {}};
     constexpr std::ptrdiff_t defaultCreditCacheBytes = 2 * 1024 * 1024;
@@ -818,6 +818,7 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
         || groupMode == BrowseGroupMode::Genre
         || groupMode == BrowseGroupMode::Composer;
     readOptions.includeWorkFields = groupMode == BrowseGroupMode::Composer;
+    readOptions.files = files;
     std::unordered_map<std::string, std::unordered_map<std::string, std::vector<std::size_t>>> pendingFilteredSources;
     std::unordered_map<std::string, std::string> foldedLabelCache;
     const auto cachedFold = [&](const std::string &label) -> std::string {
@@ -1062,12 +1063,18 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
 
             for (const auto &group : groups) {
                 auto &artist = result.artists[group.key];
-                if (artist.display.browseId.empty()) {
-                    artist.display.browseId = group.key;
+                const bool added = artist.display.browseId.empty();
+                if (added || std::tie(path, fileId) < std::tie(artist.firstPath, artist.firstFile)) {
+                    artist.firstPath = path;
+                    artist.firstFile = fileId;
                     artist.display.name = group.name;
                     artist.display.browseDetail = group.detail;
+                }
+                if (added) {
+                    artist.display.browseId = group.key;
                     budget.spend(mapNodeOverhead + static_cast<std::ptrdiff_t>(sizeof(BrowseArtist))
-                        + textBytes(artist.display.browseId) + textBytes(artist.display.name) + textBytes(artist.display.browseDetail));
+                        + textBytes(artist.display.browseId) + textBytes(artist.display.name) + textBytes(artist.display.browseDetail)
+                        + textBytes(artist.firstPath) + textBytes(artist.firstFile));
                 }
                 if (!artist.albums.contains(identity.albumKey)) {
                     artist.albums.emplace(identity.albumKey, std::vector<std::size_t>{});

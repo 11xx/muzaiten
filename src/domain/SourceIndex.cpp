@@ -2,6 +2,7 @@
 
 #include "core/AllocatorTuning.h"
 #include "core/StartupTiming.h"
+#include "domain/CatalogueChanges.h"
 #include "domain/CoreSchema.h"
 #include "domain/CoreViewsInternal.h"
 #include "musicdata/ReaderRules.h"
@@ -706,18 +707,20 @@ void visitSourceGroups(const Database &db, const std::function<void(IndexedRecor
 }
 
 void visitManagedLocalSourceGroups(const Database &db, const std::function<void(IndexedRecordingSources)> &visit,
-    const std::function<bool()> &cancelled)
+    const std::function<bool()> &cancelled, const std::string *files)
 {
     if (!Query(db, "SELECT 1 FROM ops_file_placement WHERE present=1 AND pending=0 LIMIT 1").next())
         return;
     const bool hasSameAs = Query(db, "SELECT 1 FROM alias WHERE relation='same-as' LIMIT 1").next();
     // Resolve canonical source groups reachable from present captured local
     // placements so non-present bridged rows are never scanned or decoded.
-    const char *sql = hasSameAs ? R"(
+    const std::string bound = std::string(R"(
         WITH bound_target(to_rid) AS (
             SELECT DISTINCT k.to_rid
-            FROM ops_file_root r
-            CROSS JOIN ops_file_placement p ON p.root=r.root
+            FROM )") + (files ? R"(json_each(?1) w
+            CROSS JOIN ops_file_placement p ON p.file_rid=w.value
+            CROSS JOIN ops_file_root r ON r.root=p.root)" : R"(ops_file_root r
+            CROSS JOIN ops_file_placement p ON p.root=r.root)") + R"(
             CROSS JOIN link_key k ON k.from_rid=p.file_rid AND k.relation='file-of'
             CROSS JOIN ops_file_capture c ON c.file_rid=p.file_rid
             WHERE p.present=1 AND p.pending=0
@@ -727,65 +730,57 @@ void visitManagedLocalSourceGroups(const Database &db, const std::function<void(
               AND c.mtime_nanoseconds IS p.mtime_nanoseconds
               AND NOT EXISTS (SELECT 1 FROM ops_file_root_unavailable u WHERE u.root=r.root)
               AND NOT EXISTS (SELECT 1 FROM ops_file_failure f WHERE f.file_rid=p.file_rid AND f.version=p.version)
-        ),
+        ),)";
+    std::string sql = bound + (hasSameAs ? R"(
         bound_recording(rec_rid) AS (
             SELECT b.to_rid
             FROM bound_target b
-            JOIN identity i ON i.rid=b.to_rid
+            @ identity i ON i.rid=b.to_rid
             WHERE i.public_id>='recording_' AND i.public_id<'recording`'
             UNION
             SELECT pr.to_rid
             FROM bound_target b
             LEFT JOIN alias ta ON ta.relation='same-as' AND ta.member_rid=b.to_rid
             LEFT JOIN alias tm ON tm.relation='same-as' AND tm.canon_rid=ta.canon_rid
-            JOIN track t ON t.track_rid=COALESCE(tm.member_rid, b.to_rid)
-            JOIN link_key pr ON pr.from_rid=t.track_rid AND pr.relation='plays-recording'
+            @ track t ON t.track_rid=COALESCE(tm.member_rid, b.to_rid)
+            @ link_key pr ON pr.from_rid=t.track_rid AND pr.relation='plays-recording'
                 AND pr.state=3 AND pr.to_rid IS NOT NULL
         ),
         canonical_recording(public_id) AS (
             SELECT DISTINCT i.public_id
             FROM bound_recording r
             LEFT JOIN alias ra ON ra.relation='same-as' AND ra.member_rid=r.rec_rid
-            JOIN identity i ON i.rid=COALESCE(ra.canon_rid, r.rec_rid)
+            @ identity i ON i.rid=COALESCE(ra.canon_rid, r.rec_rid)
         )
         SELECT g.canonical, g.body
         FROM canonical_recording cr
-        JOIN ops_source_group g ON g.canonical=cr.public_id
+        @ ops_source_group g ON g.canonical=cr.public_id
         ORDER BY g.canonical
     )" : R"(
-        WITH bound_target(to_rid) AS (
-            SELECT DISTINCT k.to_rid
-            FROM ops_file_root r
-            CROSS JOIN ops_file_placement p ON p.root=r.root
-            CROSS JOIN link_key k ON k.from_rid=p.file_rid AND k.relation='file-of'
-            CROSS JOIN ops_file_capture c ON c.file_rid=p.file_rid
-            WHERE p.present=1 AND p.pending=0
-              AND k.state=3 AND k.to_rid IS NOT NULL
-              AND c.byte_size=p.byte_size
-              AND c.mtime_seconds=p.mtime_seconds
-              AND c.mtime_nanoseconds IS p.mtime_nanoseconds
-              AND NOT EXISTS (SELECT 1 FROM ops_file_root_unavailable u WHERE u.root=r.root)
-              AND NOT EXISTS (SELECT 1 FROM ops_file_failure f WHERE f.file_rid=p.file_rid AND f.version=p.version)
-        ),
         bound_recording(rec_rid) AS (
             SELECT b.to_rid
             FROM bound_target b
-            JOIN identity i ON i.rid=b.to_rid
+            @ identity i ON i.rid=b.to_rid
             WHERE i.public_id>='recording_' AND i.public_id<'recording`'
             UNION
             SELECT pr.to_rid
             FROM bound_target b
-            JOIN track t ON t.track_rid=b.to_rid
-            JOIN link_key pr ON pr.from_rid=t.track_rid AND pr.relation='plays-recording'
+            @ track t ON t.track_rid=b.to_rid
+            @ link_key pr ON pr.from_rid=t.track_rid AND pr.relation='plays-recording'
                 AND pr.state=3 AND pr.to_rid IS NOT NULL
         )
         SELECT g.canonical, g.body
         FROM bound_recording r
-        JOIN identity i ON i.rid=r.rec_rid
-        JOIN ops_source_group g ON g.canonical=i.public_id
+        @ identity i ON i.rid=r.rec_rid
+        @ ops_source_group g ON g.canonical=i.public_id
         ORDER BY g.canonical
-    )";
+    )");
+    // Each @ is a join. A short list has to lead them: statistics of a whole
+    // library can make the planner scan every link and group instead.
+    const std::string_view join = files ? "CROSS JOIN" : "JOIN";
+    for (auto at = sql.find('@'); at != std::string::npos; at = sql.find('@', at + join.size())) sql.replace(at, 1, join);
     Query rows(db, sql);
+    if (files) rows.bindText(1, *files);
     while (rows.next()) {
         checkCancelled(cancelled);
         visit(decodeGroup(rows.text(0), rows.bytes(1)));
@@ -1043,6 +1038,58 @@ SourceIndexWriter::~SourceIndexWriter()
     if (output) output->store({});
 }
 
+namespace {
+
+// Lists the files a commit touches. The entry of a new revision precedes the
+// commit and is withdrawn when the transaction does not complete.
+class CatalogueChangeEntry {
+public:
+    CatalogueChangeEntry(const Database &db, const CatalogueCommit &change, bool advanced,
+        const std::function<bool()> &cancelled)
+    {
+        // A commit that keeps the revision still reaches the rows that repeat
+        // personal state or a file version. A projection of this revision may
+        // predate it.
+        if (!advanced && change.invalidation.annotations.empty() && change.changedLocalFiles.empty()) return;
+        Query row(db, "SELECT revision FROM ops_catalogue_revision WHERE singleton=1");
+        if (!row.next()) return;
+        store = catalogueChangeStore(db);
+        if (store.empty()) return;
+        revision = row.integer(0);
+        pending = advanced;
+        if (advanced) {
+            files = changedCatalogueFiles(db, change, cancelled);
+        } else {
+            CatalogueCommit personal{change.frontier, change.changed, {}, {}};
+            personal.invalidation.annotations = change.invalidation.annotations;
+            personal.changedLocalFiles = change.changedLocalFiles;
+            personal.changedReleases.emplace();
+            files = changedCatalogueFiles(db, personal, cancelled);
+        }
+        if (pending) CatalogueChangeLog::record(store, revision, std::move(files));
+    }
+    ~CatalogueChangeEntry()
+    {
+        if (pending) CatalogueChangeLog::discard(store, revision);
+    }
+    CatalogueChangeEntry(const CatalogueChangeEntry &) = delete;
+    CatalogueChangeEntry &operator=(const CatalogueChangeEntry &) = delete;
+
+    void committed()
+    {
+        if (!pending && !store.empty()) CatalogueChangeLog::note(store, revision, std::move(files));
+        pending = false;
+    }
+
+private:
+    std::string store;
+    std::int64_t revision = 0;
+    CatalogueChangeLog::Files files;
+    bool pending = false;
+};
+
+}
+
 void SourceIndexWriter::commit(Transaction &tx, const CatalogueCommit &change, bool catalogueChanged,
     const std::function<bool()> &cancelled, const std::function<void()> &beforeCommit,
     const QueueRevision::Fence *queueRevision)
@@ -1147,6 +1194,7 @@ void SourceIndexWriter::commit(Transaction &tx, const CatalogueCommit &change, b
     std::list<std::shared_ptr<const SourceIndex>> replacement;
     if (candidate) replacement.emplace_back();
     if (catalogueChanged) db.exec("UPDATE ops_catalogue_revision SET revision=revision+1 WHERE singleton=1");
+    CatalogueChangeEntry listed(db, change, catalogueChanged, cancelled);
     if (beforeCommit) beforeCommit();
     checkCancelled(cancelled);
     {
@@ -1155,6 +1203,7 @@ void SourceIndexWriter::commit(Transaction &tx, const CatalogueCommit &change, b
             fail(CoreErrorCode::StaleRevision, "Queue revision is stale or invalid");
         tx.commit();
     }
+    listed.committed();
     if (candidate) {
         replacement.front() = output->exchange(std::move(candidate));
         retired.splice(retired.end(), replacement);

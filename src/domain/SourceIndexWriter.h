@@ -27,8 +27,10 @@ inline constexpr std::string_view sourceGroupSql = "SELECT body FROM ops_source_
 std::optional<IndexedRecordingSources> readSourceGroup(Query &row, std::string_view canonical);
 void visitSourceGroups(const Database &db, const std::function<void(IndexedRecordingSources)> &visit,
     const std::function<bool()> &cancelled);
+// `files` is a JSON array of file row ids. It limits the visit to the groups
+// that those files belong to.
 void visitManagedLocalSourceGroups(const Database &db, const std::function<void(IndexedRecordingSources)> &visit,
-    const std::function<bool()> &cancelled);
+    const std::function<bool()> &cancelled, const std::string *files = nullptr);
 
 class SourceIndexWriter {
 public:

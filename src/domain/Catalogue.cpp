@@ -94,11 +94,21 @@ std::string_view heldKind(const Query &row)
 class Admission {
 public:
     Admission(const Database &database, const CatalogueSource &provenance, const std::function<bool()> &stop)
-        : db(database), source(provenance), cancelled(stop), budget(stop) {}
+        : db(database), source(provenance), cancelled(stop), budget(stop)
+    {
+        Query last(db, "SELECT COALESCE(max(rid),0) FROM identity");
+        if (last.next()) lastHeld = last.integer(0);
+    }
 
     void add(const CatalogueRecord &record);
     bool changed() const { return dirty; }
     std::vector<std::string> changedListingInstances;
+
+    std::optional<std::vector<std::string>> changedReleases() const
+    {
+        if (unlistedChange) return std::nullopt;
+        return std::vector<std::string>(releases.begin(), releases.end());
+    }
 
     CoreInvalidation project()
     {
@@ -131,6 +141,10 @@ private:
     GraphBudget budget;
     GraphChanges changes;
     std::set<std::string> witnesses;
+    // No file can depend on a release admitted with this batch.
+    std::set<std::string> releases;
+    RowId lastHeld = 0;
+    bool unlistedChange = false;
     bool dirty = false;
 };
 
@@ -252,6 +266,11 @@ void Admission::entity(RecordKind kind, Value &body, std::string_view id, ByteVi
     Query row(db, "SELECT body FROM record WHERE rid=?1", rid);
     if (!row.next()) {
         markWitness();
+        if (rid <= lastHeld) {
+            if (kind == Release) releases.emplace(id);
+            // Credits without a name of their own show the held artist name.
+            unlistedChange |= kind == Artist;
+        }
         save(rid, name, raw);
         write(db, "INSERT INTO entity VALUES(?1,?2)", rid, name);
         if (kind == Listing) indexPortableListingKey(db, rid, body);
@@ -267,6 +286,7 @@ void Admission::entity(RecordKind kind, Value &body, std::string_view id, ByteVi
     if (kind == Release) trackOwners(rid, body);
     auto held = decodeRecord(row.bytes(0), valueBudget);
     const bool hadInstance = kind == Listing && get<std::string>(member(held, "instance"));
+    const bool hadName = kind == Artist && !textMember(held, "name").empty();
     const bool joined = joinEntityFields(held, body, [&](std::string_view field, const Value &value) {
         claim(rid, id, field, value);
     }, {});
@@ -275,6 +295,8 @@ void Admission::entity(RecordKind kind, Value &body, std::string_view id, ByteVi
         if (kind == Listing && !hadInstance && get<std::string>(member(held, "instance")))
             changedListingInstances.emplace_back(id);
         if (kind == Member) checkMember(held);
+        if (kind == Release) releases.emplace(id);
+        unlistedChange |= kind == Artist && !hadName && !textMember(held, "name").empty();
         save(rid, name, encodeRecord(held));
         if (kind == Listing) indexPortableListingKey(db, rid, held);
         if (kind == File) indexFileLocator(db, rid, held);
@@ -308,6 +330,7 @@ void Admission::indexEvidence(RowId rid, const Value &body)
         return row.integer(0);
     }();
     if (kind == "collection-reading/1") checkCollectionReading(body);
+    if (subject <= lastHeld && prefix(owner) == "release") releases.emplace(owner);
     const auto origin = textMember(body, "origin");
     const auto originRid = origin.empty() ? std::optional<RowId>{} : intern(origin, "origin");
     write(db, "INSERT INTO evidence VALUES(?1,?2,?3,?4)", rid, subject, kind, originRid);
@@ -369,6 +392,7 @@ void Admission::assertion(RecordKind kind, Value &body, std::string_view id, Byt
     if (!std::ranges::equal(previous.bytes(0), merged)) {
         checkRecordShape(kind, held, source.carrier, source.profile);
         checkSemanticRecord(kind, held);
+        unlistedChange |= kind == Evidence;
         save(rid, name, merged);
         if (kind == Link || kind == Annotation) indexRevision(kind, rid, held, false);
     }
@@ -564,7 +588,8 @@ CatalogueCommit acceptCatalogue(const Database &db, const CatalogueBatch &batch,
     auto scope = admission.project();
     const auto frontier = commitFrontier(db, admission.changed());
     if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Catalogue batch cancelled");
-    return {frontier, admission.changed(), std::move(scope), std::move(admission.changedListingInstances)};
+    return {frontier, admission.changed(), std::move(scope), std::move(admission.changedListingInstances),
+        {}, {}, admission.changedReleases()};
 }
 
 }

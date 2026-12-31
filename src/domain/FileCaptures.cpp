@@ -951,6 +951,7 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
 {
     if (recordingPolicy == CaptureRecordingPolicy::Reconcile && (!reconcile || reconcile->recording.empty()))
         fail(CoreErrorCode::Rejected, "Capture reconciliation requires its authorized recording");
+    commit.changedReleases.emplace();
     const auto &target = command.target;
     const auto file = locate(db, target);
     verifyFileRead(db, command);

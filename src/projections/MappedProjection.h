@@ -45,6 +45,8 @@ struct SectionSpec {
     std::uint32_t id = 0;
     std::uint32_t alignment = 8;
     std::span<const std::byte> data;
+    // Written directly after data, as one section.
+    std::span<const std::byte> more = {};
 };
 
 // Immutable, read-only MAP_SHARED snapshot of a packed projection file.

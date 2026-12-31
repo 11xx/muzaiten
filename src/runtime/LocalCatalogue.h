@@ -50,6 +50,8 @@ struct BrowseArtist {
     // Maps albumKey -> sorted matching source indices in BrowseIndex::albums[albumKey].sources.
     // An empty index vector selects all sources of that album.
     std::map<std::string, std::vector<std::size_t>> albums;
+    // The file that names the artist: the first by path and then by ID.
+    std::string firstPath, firstFile;
 };
 
 struct BrowseIndex {
@@ -70,7 +72,9 @@ int capturedFileRating(muzaiten::musicdata::ByteView rawArchive, std::int64_t ar
 BrowseIndex makeBrowseIndex(muzaiten::domain::CoreStore &core, muzaiten::domain::LocalCatalogueRevision revision,
     std::optional<std::vector<std::string>> roots, bool showPlaceholders, const std::function<bool()> &cancelled,
     std::ptrdiff_t browseBudgetBytes = 128 * 1024 * 1024,
-    BrowseGroupMode groupMode = BrowseGroupMode::AlbumArtist);
+    BrowseGroupMode groupMode = BrowseGroupMode::AlbumArtist,
+    // Limits the index to these files. Albums hold no other file.
+    const std::vector<std::string> *files = nullptr);
 Track projectBrowseFile(const muzaiten::domain::LocalDirectoryFile &file, const BrowseFile &source,
     const BrowseAlbum &album);
 void applyActiveRating(Track &track, const muzaiten::domain::ActiveRating &rating);

@@ -791,6 +791,7 @@ add_library(muzaiten_domain STATIC
     src/domain/CoreViewIndexes.cpp
     src/domain/CorePersonalViews.cpp
     src/domain/CoreCatalogueViews.cpp
+    src/domain/CatalogueChanges.cpp
     src/domain/SourceIndex.cpp
     src/domain/CoreAliases.cpp
     src/domain/binding/RecordingBinding.cpp

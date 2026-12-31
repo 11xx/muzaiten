@@ -106,6 +106,8 @@ public:
     void setServiceRouting(std::shared_ptr<const ServiceRoutingTable> routing);
     std::shared_ptr<const ServiceRoutingTable> serviceRouting() const;
     void setScanRunning(bool running);
+    // Brings the catalogue projection file up to date once changes pause.
+    void noteCatalogueChange();
 
     struct DirectoryRows {
         std::vector<std::string> directories;
