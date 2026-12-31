@@ -255,8 +255,9 @@ public:
 
     // Reads untouched original local artwork bytes (sidecar image or TagLib
     // embedded PICTURE) off the display path for post-delivery Core signing.
+    // embeddedPicture receives the position of the chosen picture in the file.
     [[nodiscard]] static std::vector<std::uint8_t> readLocalArtworkSourceBytes(
-        LocalArtSourceKind kind, const std::string &sourcePath);
+        LocalArtSourceKind kind, const std::string &sourcePath, std::uint32_t *embeddedPicture = nullptr);
 
     // Batched LRU touch for resident/warm renditions in one SQLite transaction.
     // Returns the number of rendition rows updated.
