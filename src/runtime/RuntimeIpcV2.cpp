@@ -4629,6 +4629,24 @@ Json RuntimeIpcV2::handleAnalysisSemanticConfig(const Json &args)
     };
 }
 
+// Reads the whole library, so the analysis replies keep the number for one library revision.
+static std::int64_t countLibraryTracks(LibraryReader::Stores &stores)
+{
+    if (stores.selectedCatalogue == nullptr) {
+        return static_cast<std::int64_t>(stores.library.allTracks().size());
+    }
+    const auto core = muzaiten::domain::CoreStore::open(*stores.selectedCatalogue);
+    if (!core) return 0;
+    const auto files = SelectedRadioLibrary::read(*core, stores.library);
+    return files ? static_cast<std::int64_t>(files->size()) : 0;
+}
+
+std::optional<std::int64_t> RuntimeIpcV2::countedLibraryTracks() const
+{
+    if (!m_countedLibrary || m_countedLibrary->first != m_libraryRevision) return std::nullopt;
+    return m_countedLibrary->second;
+}
+
 Json RuntimeIpcV2::handleAnalysisStatus()
 {
     auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
@@ -4647,25 +4665,16 @@ Json RuntimeIpcV2::handleAnalysisStatus()
     auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
     ensureLibraryReader()->read(
         ctx->token(), 1,
-        [](LibraryReader::Stores &stores) -> AnalysisSnapshot {
+        [counted = countedLibraryTracks()](LibraryReader::Stores &stores) -> AnalysisSnapshot {
             AnalysisSnapshot snap;
             snap.storeOpen = stores.features.isOpen();
             if (snap.storeOpen) {
                 snap.fs = stores.features.status();
             }
-            if (stores.selectedCatalogue != nullptr) {
-                const auto core = muzaiten::domain::CoreStore::open(*stores.selectedCatalogue);
-                if (core) {
-                    if (const auto files = SelectedRadioLibrary::read(*core, stores.library)) {
-                        snap.totalTracks = static_cast<std::int64_t>(files->size());
-                    }
-                }
-            } else {
-                snap.totalTracks = static_cast<std::int64_t>(stores.library.allTracks().size());
-            }
+            snap.totalTracks = counted ? *counted : countLibraryTracks(stores);
             return snap;
         },
-        [this, ctx, sharedReply](Async::Result<AnalysisSnapshot> res) mutable {
+        [this, ctx, sharedReply, revision = m_libraryRevision](Async::Result<AnalysisSnapshot> res) mutable {
             if (!*sharedReply) return;
             if (!res.ok() || !res.value) {
                 (*sharedReply)(makeError(res.error.message.empty() ? "Analysis status read failed"
@@ -4673,6 +4682,7 @@ Json RuntimeIpcV2::handleAnalysisStatus()
                 return;
             }
             const AnalysisSnapshot &snap = *res.value;
+            if (snap.totalTracks > 0) m_countedLibrary.emplace(revision, snap.totalTracks);
             const AnalysisStatus svc = m_core.m_analysisService != nullptr
                 ? m_core.m_analysisService->status()
                 : AnalysisStatus{};
@@ -4808,26 +4818,17 @@ Json RuntimeIpcV2::handleSemanticSearchStatus()
     auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
     ensureLibraryReader()->read(
         ctx->token(), 1,
-        [](LibraryReader::Stores &stores) -> SemanticSnap {
+        [counted = countedLibraryTracks()](LibraryReader::Stores &stores) -> SemanticSnap {
             SemanticSnap snap;
             snap.storeOpen = stores.features.isOpen();
             if (snap.storeOpen) {
                 snap.fs = stores.features.status();
                 snap.gen = stores.features.activeSemanticGeneration();
             }
-            if (stores.selectedCatalogue != nullptr) {
-                const auto core = muzaiten::domain::CoreStore::open(*stores.selectedCatalogue);
-                if (core) {
-                    if (const auto files = SelectedRadioLibrary::read(*core, stores.library)) {
-                        snap.totalTracks = static_cast<std::int64_t>(files->size());
-                    }
-                }
-            } else {
-                snap.totalTracks = static_cast<std::int64_t>(stores.library.allTracks().size());
-            }
+            snap.totalTracks = counted ? *counted : countLibraryTracks(stores);
             return snap;
         },
-        [this, ctx, sharedReply](Async::Result<SemanticSnap> res) mutable {
+        [this, ctx, sharedReply, revision = m_libraryRevision](Async::Result<SemanticSnap> res) mutable {
             if (!*sharedReply) return;
             if (!res.ok() || !res.value) {
                 (*sharedReply)(makeError(res.error.message.empty() ? "Semantic search status read failed"
@@ -4835,6 +4836,7 @@ Json RuntimeIpcV2::handleSemanticSearchStatus()
                 return;
             }
             const SemanticSnap &snap = *res.value;
+            if (snap.totalTracks > 0) m_countedLibrary.emplace(revision, snap.totalTracks);
             const bool binaryAvailable = !AppCore::featuresBinary().empty();
             const std::string providerPath = m_core.m_state != nullptr
                 ? muzaiten::native::trimUnicode(m_core.m_state->setting("analysis.semantic.providerPath"))
