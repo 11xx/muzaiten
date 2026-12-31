@@ -63,7 +63,10 @@ public:
     bool trackFlag(const std::string &path, Database::TrackFlag flag) const;
     bool trackFlag(const Track &track, Database::TrackFlag flag) const;
     // Whether the listener keeps this artist or album out of radio.
-    bool isExcluded(std::string_view artist, std::string_view album) const;
+    // Exclusions that match requestedArtist, the one a listener asked for, do not count.
+    bool isExcluded(std::string_view artist, std::string_view album, std::string_view requestedArtist = {}) const;
+    // Whether this song can be the first one of the radio of an artist.
+    bool canOpenArtistRadio(const Track &track, std::string_view requestedArtist) const;
 
     std::vector<std::string> foldedGenresForTrack(const std::string &path,
                                                   const std::unordered_map<std::string, std::string> &genreAliases,

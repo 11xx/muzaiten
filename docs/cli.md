@@ -251,6 +251,8 @@ MusicBrainz and can link recordings unless you add `--no-apply-bindings`.
 matches and requires `MUZAITEN_ACOUSTID_API_KEY` or `--api-key KEY`.
 Both process pending records by default, up to 100. Use `--limit N`,
 `--mbid UUID` for MusicBrainz or `--file ID` for AcoustID.
+A service that asks for a pause of more than five seconds is not asked again in
+the same run.
 
 ## Profile paths
 

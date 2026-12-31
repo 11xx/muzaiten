@@ -664,7 +664,8 @@ Json RuntimeIpcV2::handleArtworkResolve(const Json &args)
                                                         rememberLocalArtworkMiss(fbNegKey);
                                                     }
                                                     Json missPayload = buildArtworkMissReply(
-                                                        "definitive_missing",
+                                                        fbRes.status == muzaiten::artwork::ResolveStatus::DefinitiveMissing
+                                                            ? "definitive_missing" : "transient_missing",
                                                         isCurrentTrack && generation == m_artworkGeneration,
                                                         currentIdentity);
                                                     if (!pal.empty()) missPayload["palette"] = pal;
@@ -1916,14 +1917,17 @@ void RuntimeIpcV2::admitArtworkSyncEntry(std::uint64_t clientId, DesiredArtworkE
                                                         && generation == m_artworkGeneration) {
                                                         rememberLocalArtworkMiss(fbNegKey);
                                                     }
+                                                    const std::string fbStatus =
+                                                        fbRes.status == muzaiten::artwork::ResolveStatus::DefinitiveMissing
+                                                            ? "definitive_missing" : "transient_missing";
                                                     (void)buildArtworkMissReply(
-                                                        "definitive_missing",
+                                                        fbStatus,
                                                         isCurrentTrack && generation == m_artworkGeneration,
                                                         currentIdentity);
                                                     onArtworkSyncJobCompleted(
                                                         flight,
                                                         buildArtworkSyncResultObject(
-                                                            key, "definitive_missing", {}, {}, 0, true, std::nullopt,
+                                                            key, fbStatus, {}, {}, 0, true, std::nullopt,
                                                             pal, ph));
                                                 });
                                         });
@@ -2794,6 +2798,9 @@ Json RuntimeIpcV2::handleArtworkSync(const Json &args)
                         emitSyncTelemetry(
                             hasPh ? "thumbhash_only" : "fallback",
                             "miss_negative_cached");
+                        // The song that plays now has no cover, whoever asked first.
+                        (void)buildArtworkMissReply(
+                            "definitive_missing", item.isCurrentTrack, item.currentTrackIdentity);
                         syncResults.push_back(buildArtworkSyncResultObject(
                             key, "definitive_missing", {}, item.coreContentId, 0, true, std::nullopt,
                             item.corePaletteHex, item.corePlaceholderHex));
@@ -4412,7 +4419,7 @@ void RuntimeIpcV2::artworkSignWorkerLoop(muzaiten::native::EventLoop *ownerLoop,
                 ? muzaiten::artwork::LocalArtSourceKind::Embedded
                 : muzaiten::artwork::LocalArtSourceKind::Sidecar;
             rawBytes = muzaiten::artwork::ArtworkStore::readLocalArtworkSourceBytes(
-                srcKind, job.localSourcePath, &embeddedPicture);
+                srcKind, job.localSourcePath, &embeddedPicture, job.expectedSha256Hex);
         }
         if (rawBytes.empty()) {
             postReleaseKey(job.dedupKey, false);

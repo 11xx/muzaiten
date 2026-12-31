@@ -17,6 +17,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 // Uploads the shared local listen history (ListenHistoryStore) to Last.fm and
@@ -106,7 +107,7 @@ private:
         int settledSkippedCount = 0;
         // Some submitted listens met the daily limit and stay queued.
         bool dailyLimitReached = false;
-        // The reply did not tell which listens were accepted. All stay queued.
+        // The reply did not give a reason for every ignored listen. All stay queued.
         bool unclear = false;
         LastFmApi::Response response;
         bool networkError = false;
@@ -163,6 +164,9 @@ private:
                                 const std::string &transportMessage, const std::vector<std::string> &submittedIds);
     // Leaves the rest of the backlog queued until the next hourly attempt.
     void waitForDailyLimit();
+    // Steps over a single listen that Last.fm left out without a reason, so
+    // the listens behind it are sent. It is tried again an hour later.
+    void deferUnresolved(const std::vector<std::string> &submittedIds);
     void disableScrobbling(const std::string &message);
     bool hasCredentials() const;
 
@@ -189,6 +193,8 @@ private:
     // listen it objects to, so the others in the batch are not dropped with it.
     int m_batchLimit = 0;
     int m_droppedInARow = 0;
+    std::unordered_set<std::string> m_unresolvedIds;
+    muzaiten::native::ElapsedTimer m_sinceUnresolved;
     // Runs since the last announcement, on a clock that corrections do not move.
     muzaiten::native::ElapsedTimer m_lastNowPlaying;
     // Path of the track last announced as now playing, so an announcement is

@@ -55,9 +55,11 @@ In **Exclusions**, choose a kind, type an artist, genre or track and
 choose **Exclude**. **Remove** lets it back in. Excluding an artist also
 leaves out songs that credit them next to someone else.
 It also applies to a Radio that is playing. If you start the radio of an
-excluded artist yourself, it opens with that artist.
+excluded artist yourself, it opens with that artist. Other exclusions
+still count for that first song.
 
-On a Library song's menu, **Never pick in radio** keeps it out of Radio.
+On a Library song's menu, **Never pick in radio** keeps it out of Radio,
+also as the first song of Artist Radio.
 **Don't learn from this track** keeps your listening to that song from
 influencing your taste profile.
 

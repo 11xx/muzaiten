@@ -1375,7 +1375,7 @@ struct RadioSources::Exclusions {
     std::unordered_set<std::string> albums;
 };
 
-bool RadioSources::isExcluded(std::string_view artist, std::string_view album) const
+bool RadioSources::isExcluded(std::string_view artist, std::string_view album, std::string_view requestedArtist) const
 {
     if (!m_exclusions) {
         namespace nj = muzaiten::native;
@@ -1393,8 +1393,16 @@ bool RadioSources::isExcluded(std::string_view artist, std::string_view album) c
         m_exclusions = std::move(read);
     }
     return std::ranges::any_of(m_exclusions->artists, [&](const ArtistQueryMatcher &excluded) {
-        return excluded.matchesSingleField(artist);
+        return excluded.matchesSingleField(artist) && !excluded.matchesSingleField(requestedArtist);
     }) || (!m_exclusions->albums.empty() && m_exclusions->albums.contains(FoldKey::fold(album)));
+}
+
+bool RadioSources::canOpenArtistRadio(const Track &track, std::string_view requestedArtist) const
+{
+    const auto *file = localFile(track.path);
+    return !(file != nullptr && file->canonicalNeverRadio)
+        && !trackFlag(track, Database::TrackFlag::NeverRadio)
+        && !isExcluded(track.artistName, track.albumTitle, requestedArtist);
 }
 
 Track RadioSources::bestCopyForPick(const Track &track, const std::unordered_set<std::string> &blockedPaths) const
@@ -1876,12 +1884,8 @@ ArtistRadioPrepared prepareArtistRadioCore(
 
     prepared.genreIdf = sources.genreIdf(genreAliases, ignoredRadioGenres);
     prepared.affinities = sources.affinities(resolvedSongKeys);
-    // The first song follows the exclusions too, unless the listener starts
-    // the radio of the very artist that is excluded.
     std::vector<Track> openers = artistTracks;
-    if (!sources.isExcluded(artistName, {})) {
-        std::erase_if(openers, [&](const Track &track) { return sources.isExcluded(track.artistName, track.albumTitle); });
-    }
+    std::erase_if(openers, [&](const Track &track) { return !sources.canOpenArtistRadio(track, artistName); });
     prepared.representative = ArtistRadio::representativeTrack(openers, prepared.affinities);
     if (requireRepresentative && prepared.representative.path.empty()) {
         return prepared;

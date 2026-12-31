@@ -165,7 +165,7 @@ std::string fileExtensionLower(std::string_view fileName)
     return toLowerAscii(fileName.substr(dot + 1));
 }
 
-// True for "back", "scans", "booklet 02" or "backcover". Longer words such as
+// True for "back", "scans", "booklet 02", "backcover" or "coverback". Longer words such as
 // "mobile" do not count, and neither do the words of the album's own name.
 bool namesOtherSleevePart(std::string name, std::string_view albumHint)
 {
@@ -175,6 +175,7 @@ bool namesOtherSleevePart(std::string name, std::string_view albumHint)
     }
     std::istringstream words(name);
     for (std::string word; words >> word;) {
+        if (word.starts_with("cover")) word.erase(0, std::string_view("cover").size());
         for (const std::string_view part : {"back", "booklet", "obi", "insert", "scan"}) {
             if (!word.starts_with(part)) continue;
             const std::string_view rest = std::string_view(word).substr(part.size());
@@ -478,34 +479,38 @@ bool verifySubdirsDigestLive(const std::string &dirPath, std::string_view subdir
 
 // Taggers add file icons, back covers and artist photos in any order. Prefer
 // the front cover, then the first picture that is not an icon.
-std::uint32_t coverPictureIndex(const TagLib::List<TagLib::VariantMap> &pictures)
-{
-    std::optional<std::uint32_t> notIcon;
+// The pictures after the first answer only when the ones before are damaged.
+struct EmbeddedPicture {
     std::uint32_t index = 0;
-    for (const auto &picture : pictures) {
-        const TagLib::String type = picture.value("pictureType").value<TagLib::String>();
-        if (type == "Front Cover") return index;
-        if (!notIcon && type != "File Icon" && type != "Other File Icon") notIcon = index;
-        ++index;
-    }
-    return notIcon.value_or(0);
-}
+    TagLib::ByteVector data;
 
-std::vector<std::uint8_t> extractEmbeddedPictureBytes(const std::string &filePath,
-                                                      std::uint32_t *pictureIndex = nullptr)
+    std::vector<std::uint8_t> bytes() const
+    {
+        const auto *begin = reinterpret_cast<const std::uint8_t *>(data.data());
+        return {begin, begin + data.size()};
+    }
+};
+
+std::vector<EmbeddedPicture> embeddedPictures(const std::string &filePath)
 {
+    constexpr std::size_t kMaxPictures = 4;
     if (filePath.empty()) return {};
     TagLib::FileRef file(filePath.c_str(), false);
     if (file.isNull()) return {};
-    const auto pictures = file.complexProperties("PICTURE");
-    if (pictures.isEmpty()) return {};
-    const std::uint32_t index = coverPictureIndex(pictures);
-    if (pictureIndex != nullptr) *pictureIndex = index;
-    const TagLib::VariantMap picture = pictures[index];
-    const TagLib::ByteVector data = picture.value("data").value<TagLib::ByteVector>();
-    if (data.isEmpty() || static_cast<std::uint64_t>(data.size()) > kMaxEncodedFileBytes) return {};
-    std::vector<std::uint8_t> out(data.size());
-    std::memcpy(out.data(), data.data(), data.size());
+    std::vector<std::pair<int, EmbeddedPicture>> ranked;
+    std::uint32_t index = 0;
+    for (const auto &picture : file.complexProperties("PICTURE")) {
+        const TagLib::String type = picture.value("pictureType").value<TagLib::String>();
+        const int rank = type == "Front Cover" ? 0 : type != "File Icon" && type != "Other File Icon" ? 1 : 2;
+        auto data = picture.value("data").value<TagLib::ByteVector>();
+        if (!data.isEmpty() && static_cast<std::uint64_t>(data.size()) <= kMaxEncodedFileBytes)
+            ranked.push_back({rank, {index, std::move(data)}});
+        ++index;
+    }
+    std::ranges::stable_sort(ranked, {}, &std::pair<int, EmbeddedPicture>::first);
+    if (ranked.size() > kMaxPictures) ranked.resize(kMaxPictures);
+    std::vector<EmbeddedPicture> out;
+    for (auto &[rank, picture] : ranked) out.push_back(std::move(picture));
     return out;
 }
 
@@ -537,7 +542,8 @@ std::string localDirectory(std::string_view directory, std::string_view filePath
 
 // Only workers install watches or inspect media. Warm probes consume a bounded
 // batch of already queued notifications and require an unexpired observation.
-// A sidecar covers an album, while embedded art and misses belong to one file.
+// A folder's first choice covers an album. Embedded art, misses and an image
+// that replaces a damaged first choice belong to one request.
 struct ArtworkStore::LocalValidation {
     using Clock = std::chrono::steady_clock;
     struct Observation {
@@ -547,6 +553,8 @@ struct ArtworkStore::LocalValidation {
         std::string contentId;
         std::string sourcePath;
         LocalArtSourceKind kind = LocalArtSourceKind::None;
+        // The folder's own cover answers for every song in it.
+        bool shared = false;
     };
 
     const int fd = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
@@ -636,7 +644,7 @@ struct ArtworkStore::LocalValidation {
         std::scoped_lock lock(mutex);
         if (!drainLocked()) return {};
         const auto shared = observations.find(localJobKey(dir, "", 0));
-        if (shared != observations.end() && shared->second.kind == LocalArtSourceKind::Sidecar
+        if (shared != observations.end() && shared->second.shared
             && validLocked(shared->second)) return shared->second;
         const auto exact = observations.find(localJobKey(dir, file, 0));
         if (exact != observations.end() && validLocked(exact->second)) return exact->second;
@@ -649,7 +657,7 @@ struct ArtworkStore::LocalValidation {
         // selection invalidates the result itself, including a negative result.
         if (obs.expires == Clock::time_point{} || obs.watches.empty()) return true;
         if (!drainLocked() || !validLocked(obs)) return false;
-        const auto key = localJobKey(dir, obs.kind == LocalArtSourceKind::Sidecar ? "" : file, 0);
+        const auto key = localJobKey(dir, obs.shared ? "" : file, 0);
         if (!observations.contains(key)) {
             if (order.size() >= 4096) {
                 observations.erase(order.front());
@@ -1719,7 +1727,7 @@ void ArtworkStore::executeLocalResolve(const Job &job, ResolveResult &out)
     obs.directory = dir;
     auto watch = [&](const std::string &path) { state.watch(obs, path); };
     if (!dir.empty()) watch(dir);
-    readLocalSource(job, dir, out, watch);
+    obs.shared = readLocalSource(job, dir, out, watch);
     std::scoped_lock lock(state.mutex);
     if (job.clearEpoch != clearEpoch_.load(std::memory_order_acquire)) {
         out = {};
@@ -1737,7 +1745,7 @@ void ArtworkStore::executeLocalResolve(const Job &job, ResolveResult &out)
     }
 }
 
-void ArtworkStore::readLocalSource(const Job &job, const std::string &dir, ResolveResult &out,
+bool ArtworkStore::readLocalSource(const Job &job, const std::string &dir, ResolveResult &out,
                                     const std::function<void(const std::string &)> &watch)
 {
     const int tier = job.tier;
@@ -1787,9 +1795,10 @@ void ArtworkStore::readLocalSource(const Job &job, const std::string &dir, Resol
         if (fd >= 0) ::close(fd);
 
         // Cold path (or missing higher tier): read original bytes and hash SHA-256.
-        std::vector<std::uint8_t> raw = isEmbedded
-            ? extractEmbeddedPictureBytes(fsPath)
-            : readRegularFileBytes(fsPath, kMaxEncodedFileBytes);
+        const auto pictures = isEmbedded ? embeddedPictures(fsPath) : std::vector<EmbeddedPicture>{};
+        std::vector<std::uint8_t> raw = !pictures.empty() ? pictures.front().bytes()
+            : isEmbedded ? std::vector<std::uint8_t>{}
+                         : readRegularFileBytes(fsPath, kMaxEncodedFileBytes);
         struct stat after{};
         if (::stat(fsPath.c_str(), &after) != 0
             || after.st_dev != st.st_dev || after.st_ino != st.st_ino
@@ -1806,23 +1815,26 @@ void ArtworkStore::readLocalSource(const Job &job, const std::string &dir, Resol
             return false;
         }
 
-        const std::string contentId = sha256Hex(raw);
-        {
-            std::scoped_lock lock(dbMutex_);
-            upsertSourceAliasLocked(sourceKey, mtimeNs, fileSize, identity, contentId, nowEpochSeconds());
-        }
-
-        ResolveResult res = materializeOrHitContent(
-            contentId, raw, tier, /*isExtensionDelivery=*/false, job.clearEpoch, job.readBytes);
-        if (res.status != ResolveStatus::DefinitiveMissing) {
-            if (res.status == ResolveStatus::Ready) {
-                res.localSourceKind = isEmbedded ? LocalArtSourceKind::Embedded : LocalArtSourceKind::Sidecar;
-                res.localSourcePath = fsPath;
+        for (std::size_t next = 1;; ++next) {
+            const std::string contentId = sha256Hex(raw);
+            {
+                std::scoped_lock lock(dbMutex_);
+                upsertSourceAliasLocked(sourceKey, mtimeNs, fileSize, identity, contentId, nowEpochSeconds());
             }
-            out = std::move(res);
-            return true;
+
+            ResolveResult res = materializeOrHitContent(
+                contentId, raw, tier, /*isExtensionDelivery=*/false, job.clearEpoch, job.readBytes);
+            if (res.status != ResolveStatus::DefinitiveMissing) {
+                if (res.status == ResolveStatus::Ready) {
+                    res.localSourceKind = isEmbedded ? LocalArtSourceKind::Embedded : LocalArtSourceKind::Sidecar;
+                    res.localSourcePath = fsPath;
+                }
+                out = std::move(res);
+                return true;
+            }
+            if (next >= pictures.size()) return false;
+            raw = pictures[next].bytes();
         }
-        return false;
     };
 
     // 1. Folder art first (preferred, shared across all tracks in album dir).
@@ -1830,7 +1842,7 @@ void ArtworkStore::readLocalSource(const Job &job, const std::string &dir, Resol
     if (!dir.empty()) {
         folderImg = resolveFolderArtPath(dir, job.forceCheck, watch);
         if (!folderImg.empty() && trySource("file:" + folderImg, folderImg, /*isEmbedded=*/false)) {
-            return;
+            return true;
         }
     }
 
@@ -1838,7 +1850,7 @@ void ArtworkStore::readLocalSource(const Job &job, const std::string &dir, Resol
     if (!job.filePath.empty()) {
         // The key names the selection rule, so a row can never answer for another rule's choice.
         if (trySource("embedded-cover:" + job.filePath, job.filePath, /*isEmbedded=*/true)) {
-            return;
+            return false;
         }
     }
 
@@ -1851,7 +1863,7 @@ void ArtworkStore::readLocalSource(const Job &job, const std::string &dir, Resol
         std::erase(alternatives, folderImg);
         if (alternatives.size() > kMaxAlternatives) alternatives.resize(kMaxAlternatives);
         for (const std::string &image : alternatives) {
-            if (trySource("file:" + image, image, /*isEmbedded=*/false)) return;
+            if (trySource("file:" + image, image, /*isEmbedded=*/false)) return false;
         }
     }
 
@@ -1868,6 +1880,7 @@ void ArtworkStore::readLocalSource(const Job &job, const std::string &dir, Resol
 
     out = {};
     out.status = definitive ? ResolveStatus::DefinitiveMissing : ResolveStatus::TransientMissing;
+    return false;
 }
 
 void ArtworkStore::executeExtensionLookup(const Job &job, ResolveResult &out)
@@ -2613,14 +2626,21 @@ ProbeResult ArtworkStore::probeByContentId(std::string_view sha256Hex,
 }
 
 std::vector<std::uint8_t> ArtworkStore::readLocalArtworkSourceBytes(
-    LocalArtSourceKind kind, const std::string &sourcePath, std::uint32_t *embeddedPicture)
+    LocalArtSourceKind kind, const std::string &sourcePath, std::uint32_t *embeddedPicture,
+    std::string_view contentId)
 {
     if (sourcePath.empty()) return {};
     switch (kind) {
     case LocalArtSourceKind::Sidecar:
         return readRegularFileBytes(sourcePath, kMaxEncodedFileBytes);
     case LocalArtSourceKind::Embedded:
-        return extractEmbeddedPictureBytes(sourcePath, embeddedPicture);
+        for (const auto &picture : embeddedPictures(sourcePath)) {
+            auto bytes = picture.bytes();
+            if (!contentId.empty() && sha256Hex(bytes) != contentId) continue;
+            if (embeddedPicture != nullptr) *embeddedPicture = picture.index;
+            return bytes;
+        }
+        return {};
     case LocalArtSourceKind::None:
         return {};
     }

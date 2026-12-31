@@ -1674,6 +1674,8 @@
   refuses does not hold back the others.
   An answer from Last.fm that does not say which listens it took marks none of
   them as sent. They are sent again in smaller groups until the answer is clear.
+  A listen that Last.fm leaves out without a reason stays pending and is tried
+  again later, and the listens after it are still sent.
 - ListenBrainz submissions wait out the rate limit and then continue. Joined
   MusicBrainz IDs are sent separately.
 - An invalid token changes nothing. A connection test shows why it failed.
@@ -1691,6 +1693,8 @@
   Artists and albums excluded in a taste profile are skipped everywhere.
   That includes the next song that is already prepared and the first song of
   Artist Radio.
+  When you start the radio of an excluded artist, only that artist is let in as
+  the first song.
 - Rediscovery and Deep cuts choose from the whole library. Artist Radio works
   for artists who appear only on compilations.
 - Radio uses current ratings, release years and genre aliases, counts a play and
@@ -1739,6 +1743,11 @@
 - Covers return after a damaged index, a full disk or a temporary read problem.
 - The front cover is preferred over other embedded pictures, a damaged image
   gives way to the next one, and photos follow their saved orientation.
+- A damaged embedded front cover gives way to another picture in the song. An
+  image that replaces a damaged folder cover does not hide the pictures inside
+  other songs, and `CoverBack.jpg` comes after `CoverFront.jpg`.
+- The cover of the previous song goes away when the new song has none, and stays
+  while a cover cannot be read for the moment.
 - A cover that is still loading shows a plain tile, never another album.
 
 ### Fixed: extensions
@@ -1768,6 +1777,10 @@
 - A repeated command runs once. Scripts can stop sending and still read the
   results they asked for.
 - `muzaiten quit --force` works while a helper is starting.
+- `muzaiten authority resolve` refuses an empty or repeated `--cache-dir` and one
+  that is followed by another option.
+- MusicBrainz and AcoustID lookups are not repeated before the time that the
+  service asks for.
 - `muzaiten runtime start` reports at once that the player cannot start while
   other work holds the library.
 - A server with several addresses is reached when its first address is slow and

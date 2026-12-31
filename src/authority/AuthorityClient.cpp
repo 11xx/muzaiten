@@ -67,16 +67,21 @@ struct HttpResponse {
     bool connectionLost = false;
 };
 
+// The longest pause that a lookup waits for. A service that asks for more is
+// not asked again before its time.
+constexpr int kMaxRetryDelayMs = 5000;
+
 bool retryable(const HttpResponse &response, bool unreachable)
 {
     if (response.connectionLost) return !unreachable;
+    if (response.retryAfterMs > kMaxRetryDelayMs) return false;
     return response.statusCode == 429 || response.statusCode == 503 || response.statusCode == 502;
 }
 
 void waitBeforeRetry(const HttpResponse &response, int attempt)
 {
     const int backoffMs = response.retryAfterMs >= 0
-        ? std::min(response.retryAfterMs, 5000)
+        ? response.retryAfterMs
         : std::min(250 * (1 << std::min(attempt, 10)), 4000);
     if (backoffMs > 0) {
         std::this_thread::sleep_for(std::chrono::milliseconds(backoffMs));

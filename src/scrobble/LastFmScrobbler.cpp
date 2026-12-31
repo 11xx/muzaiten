@@ -17,6 +17,7 @@ namespace {
 constexpr int maxScrobblesPerBatch = 50;
 constexpr int retryIntervalMs = 60 * 1000;
 constexpr int dailyLimitRetryIntervalMs = 60 * 60 * 1000;
+constexpr std::int64_t unresolvedRetryMs = 60 * 60 * 1000;
 // Listens dropped one after another before the drain waits for the next retry.
 constexpr int maxDroppedInARow = 3;
 // The longest wait between two tries to save an accepted delivery locally.
@@ -61,7 +62,7 @@ std::string responseErrorText(const LastFmApi::Response &response, const std::st
 struct ScrobbleDispositions {
     // Some listens met the daily limit and stay queued.
     bool dailyLimitReached = false;
-    // The reply counts accepted and ignored listens without telling which is which.
+    // The reply does not give a reason for every ignored listen.
     bool unclear = false;
 };
 
@@ -82,7 +83,7 @@ ScrobbleDispositions classifyScrobbleDispositions(const std::vector<std::string>
     }
     const auto &codes = response.ignoredCodes;
     ScrobbleDispositions result{.dailyLimitReached = std::ranges::contains(codes, LastFmApi::ignoredDailyLimit)};
-    if (codes.size() == count) {
+    if (codes.size() == count && std::ranges::count_if(codes, [](int code) { return code != 0; }) >= response.ignored) {
         for (std::size_t i = 0; i < count; ++i) {
             if (codes[i] == LastFmApi::ignoredDailyLimit) {
                 continue;
@@ -95,8 +96,6 @@ ScrobbleDispositions classifyScrobbleDispositions(const std::vector<std::string>
         || (response.ignored < 0 && std::ranges::any_of(codes, [](int code) { return code != 0; }));
     if (!anyIgnored) {
         acceptedIds = submittedIds;
-    } else if (response.accepted == 0 || count == 1) {
-        if (!result.dailyLimitReached) skippedIds = submittedIds;
     } else {
         result.unclear = true;
     }
@@ -647,6 +646,7 @@ void LastFmScrobbler::uploadBacklog()
         return;
     }
 
+    if (!m_unresolvedIds.empty() && m_sinceUnresolved.elapsedMs() >= unresolvedRetryMs) m_unresolvedIds.clear();
     std::vector<LastFmApi::Scrobble> batch;
     std::vector<std::string> submittedIds;
     ScrobbleQueueEpoch submittedEpoch;
@@ -655,7 +655,8 @@ void LastFmScrobbler::uploadBacklog()
         if (!canUpload()) {
             return;
         }
-        const auto batchRead = m_history.readUnsentBatch(ListenHistoryStore::LastFm, m_batchLimit);
+        const auto batchRead = m_history.readUnsentBatch(
+            ListenHistoryStore::LastFm, m_batchLimit + static_cast<int>(m_unresolvedIds.size()));
         if (!batchRead || !canUpload()) {
             return;
         }
@@ -670,6 +671,8 @@ void LastFmScrobbler::uploadBacklog()
         // the head of the queue they would block every valid listen forever.
         std::vector<std::string> skippedIds;
         for (const ScrobbleDeliveryStore::Listen &row : rows) {
+            if (static_cast<int>(batch.size()) == m_batchLimit) break;
+            if (m_unresolvedIds.contains(row.id)) continue;
             if (!LastFmApi::hasMinimumMetadata(row.track) || LastFmApi::isKnownTooShortToScrobble(row.track)) {
                 skippedIds.push_back(row.id);
                 continue;
@@ -1021,7 +1024,7 @@ void LastFmScrobbler::settleCompletedScrobble()
     auto &outcome = *inFlight->completed;
     if (outcome.response.parsed && outcome.response.ok) {
         const int submitted = static_cast<int>(outcome.submittedIds.size());
-        // A smaller batch gets a clear answer at the latest when it holds one listen.
+        // A smaller batch finds the listens that the reply names no reason for.
         m_batchLimit = outcome.unclear ? std::max(submitted / 2, 1)
                                        : std::min(std::max(m_batchLimit, submitted * 2), maxScrobblesPerBatch);
         m_droppedInARow = 0;
@@ -1116,6 +1119,7 @@ void LastFmScrobbler::settleCompletedScrobble()
             waitForDailyLimit();
             return;
         }
+        if (outcome.unclear) deferUnresolved(outcome.submittedIds);
         if (canUpload() && m_retryTimer.interval() != retryIntervalMs) {
             m_retryTimer.start(retryIntervalMs);
         }
@@ -1217,6 +1221,7 @@ void LastFmScrobbler::handleScrobbleResponse(const LastFmApi::Response &response
                 waitForDailyLimit();
                 return;
             }
+            if (unclear) deferUnresolved(submittedIds);
         }
         // Keep draining until the backlog is empty.
         uploadBacklog();
@@ -1255,6 +1260,14 @@ void LastFmScrobbler::waitForDailyLimit()
         m_retryTimer.start(dailyLimitRetryIntervalMs);
     }
     submissionFailed("Last.fm's daily scrobble limit is reached. The remaining scrobbles stay pending.");
+}
+
+void LastFmScrobbler::deferUnresolved(const std::vector<std::string> &submittedIds)
+{
+    if (submittedIds.size() != 1) return;
+    m_unresolvedIds.insert(submittedIds.front());
+    m_sinceUnresolved.start();
+    submissionFailed("Last.fm did not say why it left out a scrobble. It stays pending.");
 }
 
 void LastFmScrobbler::disableScrobbling(const std::string &message)
