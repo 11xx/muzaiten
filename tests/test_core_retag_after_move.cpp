@@ -214,7 +214,7 @@ void CoreRetagAfterMoveTest::replacedSongLosesTheMove()
     NT_COMPARE(library.rated(second), recording);
 
     const fs::path other = library.media.filePath("other.mp3");
-    NT_VERIFY(writeSong(other) && setTag(other, "TITLE", "Another Song"));
+    NT_VERIFY(writeSong(other) && setTag(other, "TITLE", "Another Song") && setTag(other, "TRACKNUMBER", "7"));
     fs::rename(other, second);
     NT_VERIFY(library.scan());
     NT_VERIFY(library.rated(second) != recording);
