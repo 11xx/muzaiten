@@ -50,6 +50,112 @@ void RuntimeIpcV2Test::umberActorsAcrossDedupExpiry()
     NT_COMPARE(jStr(volume(first, 100, 55), std::string("code")), std::string("expired"));
 }
 
+void RuntimeIpcV2Test::repeatedCommandsRunOnce_data()
+{
+    nt::addRow("legacy", false);
+    nt::addRow("core", true);
+}
+
+// A client that missed an answer sends the command again with the same ID.
+void RuntimeIpcV2Test::repeatedCommandsRunOnce()
+{
+    const auto core = nt::fetch<bool>();
+    RuntimeFixture fx;
+    NT_VERIFY(core ? fx.seedCore() : fx.seed());
+    NT_VERIFY(fx.start());
+    const auto stopper = nt::makeScopeGuard([&] { fx.stop(); });
+
+    const auto ok = [](const Json &reply) { return jBool(reply, "ok"); };
+    const auto repeated = [](const Json &reply) { return jBool(reply, "ok") && jBool(reply, "deduplicated"); };
+    const auto hello = [&](JsonIpcClient &client) {
+        if (!client.connectTo(fx.socketPath)) return Json::object();
+        return client.request("hello", {{"client_id", "script"}, {"actor_id", "script"}, {"access_tier", "admin"}});
+    };
+    JsonIpcClient client;
+    const auto greeting = hello(client);
+    NT_VERIFY(ok(greeting));
+    const auto incarnation = jInt64(greeting, "incarnation");
+    if (core) {
+        NT_VERIFY(ok(client.request("library-scan-start")));
+        NT_VERIFY(nt::waitFor([&] {
+            const auto status = client.request("library-scan-status");
+            return ok(status) && jBool(status, "idle") && jVal(status, "last_outcome").is_object();
+        }, 15000));
+    }
+    NT_VERIFY(ok(client.request("subscribe", {{"domains", Json::array({"milestones"})}})));
+    const auto executed = [&](std::int64_t id) {
+        return nt::waitFor([&] {
+            (void)client.request("runtime-info");
+            return std::ranges::count_if(client.events(), [&](const Json &event) {
+                return jStr(event, "stage") == "executed" && jInt64(event, "command_id") == id;
+            }) == 1;
+        }, 3000);
+    };
+    const auto playlists = [](JsonIpcClient &from) { return jArr(from.request("playlists-list"), "playlists"); };
+    const auto create = [](std::int64_t id, const std::string &name) {
+        return Json{{"command_id", id}, {"name", name}};
+    };
+
+    // The same connection.
+    const auto first = client.request("playlist-create", create(1, "One"));
+    NT_VERIFY2(ok(first), jDump(first).c_str());
+    NT_COMPARE(jInt64(first, "command_id"), std::int64_t{1});
+    NT_VERIFY(jHas(first, "deduplicated") && !jBool(first, "deduplicated"));
+    const auto second = client.request("playlist-create", create(1, "One"));
+    NT_VERIFY2(repeated(second), jDump(second).c_str());
+    NT_VERIFY(jVal(first, "id") == jVal(second, "id") && jVal(first, "core_id") == jVal(second, "core_id"));
+    NT_COMPARE(playlists(client).size(), std::size_t{1});
+    NT_VERIFY2(executed(1), "The command was not reported as executed once");
+    NT_COMPARE(jStr(client.request("playlist-create", create(1, "Other")), "code"), std::string("idempotency-conflict"));
+
+    // The repeat arrives before the first answer.
+    client.sendAsyncWithId("playlist-create", 201, create(2, "Two"));
+    client.sendAsyncWithId("playlist-create", 202, create(2, "Two"));
+    client.flush();
+    const auto both = client.readReplies(2);
+    NT_COMPARE(both.size(), std::size_t{2});
+    NT_VERIFY2(ok(both[0]) && ok(both[1]), jDump(both).c_str());
+    NT_VERIFY(jBool(both[0], "deduplicated") != jBool(both[1], "deduplicated"));
+    NT_COMPARE(playlists(client).size(), std::size_t{2});
+
+    const Json rating{{"command_id", 3}, {"path", fx.track1Path}, {"rating", 80}};
+    const auto rated = client.request("rate", rating);
+    NT_VERIFY2(ok(rated), jDump(rated).c_str());
+    NT_VERIFY(repeated(client.request("rate", rating)));
+
+    // The client goes away before it reads the answer and connects again.
+    const auto list = asObj(playlists(client).at(0));
+    const Json target{{"id", jVal(list, "id")}, {"core_id", jVal(list, "core_id")}};
+    Json add = target;
+    add["command_id"] = 4;
+    add["paths"] = Json::array({fx.track1Path});
+    JsonIpcClient lost;
+    NT_VERIFY(ok(hello(lost)));
+    lost.sendAsync("playlist-add-items", add);
+    lost.flush();
+    lost.close();
+    JsonIpcClient back;
+    NT_VERIFY(ok(hello(back)));
+    NT_VERIFY(nt::waitFor([&] { return ok(back.request("playlist-add-items", add)); }, 5000));
+    NT_VERIFY(repeated(back.request("playlist-add-items", add)));
+    NT_COMPARE(jArr(back.request("playlist-tracks", target), "items").size(), std::size_t{1});
+    back.close();
+
+    // A restart forgets the IDs. The run that the command was meant for tells
+    // the repeat from a new command.
+    client.close();
+    fx.stop();
+    NT_VERIFY(fx.start());
+    JsonIpcClient later;
+    const auto restarted = hello(later);
+    NT_VERIFY(ok(restarted));
+    NT_VERIFY(jInt64(restarted, "incarnation") != incarnation);
+    auto stale = create(1, "One");
+    stale["incarnation"] = incarnation;
+    NT_COMPARE(jStr(later.request("playlist-create", stale), "code"), std::string("resync-required"));
+    NT_COMPARE(playlists(later).size(), std::size_t{2});
+}
+
 void RuntimeIpcV2Test::pausedExtensionQueueRecovery_data()
 {
     nt::addRow("idle-helper", false);

@@ -1423,6 +1423,7 @@ public:
         NT_CASE(selectedCoreGenerationLibraryAndPlayback)
         NT_CASE(multiplexedUncappedTrackAdvanceAndArtworkStatus)
         NT_CASE(umberActorsAcrossDedupExpiry)
+        NT_DATA_CASE(repeatedCommandsRunOnce)
         NT_DATA_CASE(pausedExtensionQueueRecovery)
         NT_CASE(playlistActivationSkipsUnplayableRows)
         NT_CASE(completeCorePlaylistInputs)
@@ -1494,6 +1495,8 @@ public:
     void selectedCoreGenerationLibraryAndPlayback();
     void multiplexedUncappedTrackAdvanceAndArtworkStatus();
     void umberActorsAcrossDedupExpiry();
+    void repeatedCommandsRunOnce_data();
+    void repeatedCommandsRunOnce();
     void pausedExtensionQueueRecovery_data();
     void pausedExtensionQueueRecovery();
     void playlistActivationSkipsUnplayableRows();

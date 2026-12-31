@@ -73,7 +73,10 @@ struct RuntimeHost::State {
     std::atomic<Async::Revision> latestSnapshotRevision = 0;
     mutable std::mutex policyMutex;
     std::string storeGeneration;
-    std::uint64_t incarnation = 1;
+    // Differs from every earlier run of this profile, so that a command that was
+    // sent before a restart can be told from a new one.
+    std::uint64_t incarnation = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count());
     std::function<std::int64_t()> clock;
     std::int64_t dedupWindowMs = 60000;
     int dedupMaxEntriesPerActor = 256;
@@ -1136,7 +1139,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                     initialMaxEntries = state->dedupMaxEntriesPerActor;
                 }
                 if (!initialGen.empty()) core.setIpcStoreGeneration(initialGen);
-                while (core.ipcIncarnation() < initialInc) core.bumpIpcIncarnation();
+                core.setIpcIncarnation(initialInc);
                 if (initialClock) core.setIpcClock(std::move(initialClock));
                 core.setIpcDedupPolicy(initialWindowMs, initialMaxEntries);
             }
