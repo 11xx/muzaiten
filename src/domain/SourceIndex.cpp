@@ -538,21 +538,23 @@ std::vector<IndexedSource> indexedSources(const Database &db, CoreView &view, st
                     if (bindingManaged && address.managedPresent == true) {
                         // A checked move or restore uses the admitted capture. Independent
                         // file-to-track and file-to-recording decisions keep their own scope.
-                        Query stale(db, R"(SELECT s.target FROM identity i JOIN ops_binding_source s ON s.file_rid=i.rid
+                        Query checked(db, R"(SELECT s.target,s.digest,i.rid,EXISTS (
+                                SELECT 1 FROM ops_file_capture c WHERE c.file_rid=i.rid AND c.evidence=s.capture_evidence
+                            ) FROM identity i JOIN ops_binding_source s ON s.file_rid=i.rid
                             JOIN link_key k ON k.from_rid=i.rid AND k.relation='file-of' AND k.to_term=s.target
                             WHERE i.public_id=?1 AND NOT EXISTS (
-                                SELECT 1 FROM ops_file_capture c JOIN ops_binding_content w ON w.file_rid=c.file_rid
-                                WHERE c.file_rid=i.rid AND c.evidence=s.capture_evidence
-                                    AND w.version=c.version AND w.whole=s.digest
-                            ) AND NOT EXISTS (
                                 SELECT 1 FROM link_head h JOIN link l ON l.rid=h.rid
                                 WHERE h.k=k.k AND l.state='accepted'
                                     AND NOT EXISTS (SELECT 1 FROM ops_binding_revision own WHERE own.revision=h.rid)
                             ))", source.accepted.id);
-                        while (stale.next())
+                        std::optional<SourceProof> content;
+                        while (checked.next()) {
+                            if (!content) content = currentSourceProof(db, checked.integer(2));
+                            if (checked.integer(3) && content->matches(checked.text(1))) continue;
                             std::erase_if(source.accepted.bindings, [&](const auto &binding) {
-                                return binding.target == stale.text(0);
+                                return binding.target == checked.text(0);
                             });
+                        }
                         if (source.accepted.bindings.empty()) continue;
                     }
                 } else if (adHocManaged) {

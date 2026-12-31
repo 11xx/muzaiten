@@ -350,6 +350,10 @@ former file gone, for example when the new directory is scanned first. Such a
 copy qualifies only while content matching is enabled and has made no decision
 about the two copies. Copies that a scan compared side by side keep that
 decision when one of them is deleted.
+A FLAC file that the session did not read completely is matched by the
+audio checksum in its header. The accepted source stores that checksum, and
+readers compare it with the one of the current capture. Writing a rating
+into the file replaces it with the SHA-256 of the new complete file.
 
 ## Personal and catalogue views
 

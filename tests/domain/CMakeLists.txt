@@ -70,6 +70,7 @@ add_test(NAME test_domain_scanner_migration
 add_test(NAME test_domain_core_bindings COMMAND test_domain_source_index --core-bindings
     "$<TARGET_FILE:test_legacy_bridge_caller>")
 add_test(NAME test_domain_binding_backlog COMMAND test_domain_source_index --binding-backlog)
+add_test(NAME test_domain_large_file_moves COMMAND test_domain_source_index --large-file-moves)
 add_test(NAME test_domain_binding_root_coverage COMMAND test_domain_source_index --binding-root-coverage)
 add_test(NAME test_domain_source_migration
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_source_migration.py"
