@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <ctime>
 #include <fcntl.h>
 #include <map>
 #include <set>
@@ -276,10 +277,28 @@ RowId factBlobHash(ByteView raw)
     return static_cast<RowId>(hash);
 }
 
-Database openCheckpointScratch(std::filesystem::path &outPath)
+// Older versions kept the name of a scratch file while it was in use, so a
+// process that was killed left the file behind.
+void removeAbandonedScratch(const std::filesystem::path &directory)
 {
     namespace fs = std::filesystem;
-    outPath.clear();
+    // A file this young may still be between its creation and its first use.
+    const auto now = std::time(nullptr);
+    std::error_code ec;
+    for (auto entry = fs::directory_iterator(directory, ec); !ec && entry != fs::directory_iterator();
+        entry.increment(ec)) {
+        struct stat st{};
+        if (entry->path().filename().native().starts_with("scratch-")
+            && ::lstat(entry->path().c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_mtim.tv_sec < now - 60)
+            ::unlink(entry->path().c_str());
+    }
+}
+
+// The file has no name while it is in use, so its space is returned however
+// the process ends.
+Database openCheckpointScratch()
+{
+    namespace fs = std::filesystem;
     fs::path cacheBase;
     if (const char *xdg = std::getenv("XDG_CACHE_HOME"); xdg && xdg[0] == '/') {
         cacheBase = fs::path(xdg);
@@ -296,15 +315,15 @@ Database openCheckpointScratch(std::filesystem::path &outPath)
             struct stat st{};
             if (::lstat(scratchDir.c_str(), &st) == 0 && S_ISDIR(st.st_mode)
                 && st.st_uid == ::geteuid() && !(st.st_mode & 077)) {
+                removeAbandonedScratch(scratchDir);
                 std::string tmpl = (scratchDir / "scratch-XXXXXX").string();
                 const int fd = ::mkostemp(tmpl.data(), O_CLOEXEC);
                 if (fd >= 0) {
                     (void)::fchmod(fd, 0600);
                     ::close(fd);
                     try {
-                        fs::path candidate(tmpl);
-                        Database opened(candidate, true, false, CacheProfile::TransientReader);
-                        outPath = std::move(candidate);
+                        Database opened(tmpl, true, false, CacheProfile::TransientReader);
+                        ::unlink(tmpl.c_str());
                         return opened;
                     } catch (...) {
                         ::unlink(tmpl.c_str());
@@ -795,7 +814,7 @@ std::vector<ProtectedHistoricalSection> collectProtectedHistoricalSections(const
 }
 
 CheckpointInventory::CheckpointInventory(std::uint64_t budget)
-    : db(openCheckpointScratch(scratchFile))
+    : db(openCheckpointScratch())
 {
     if (budget < 64 * 1024) fail(CoreErrorCode::ResourceRefused, "Checkpoint scratch limit is too small");
     const auto cacheKiB = std::clamp<std::uint64_t>(budget / 4096, 2048, 65536);
@@ -914,12 +933,6 @@ CheckpointInventory::~CheckpointInventory()
     stmtFindFactBlob.reset();
     if (db.get()) sqlite3_exec(db.get(), "PRAGMA shrink_memory", nullptr, nullptr, nullptr);
     db.close();
-    if (!scratchFile.empty()) {
-        ::unlink(scratchFile.c_str());
-        ::unlink((scratchFile.native() + "-journal").c_str());
-        ::unlink((scratchFile.native() + "-wal").c_str());
-        ::unlink((scratchFile.native() + "-shm").c_str());
-    }
 }
 
 RowId CheckpointInventory::internFactBlob(ByteView raw)

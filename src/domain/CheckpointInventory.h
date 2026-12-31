@@ -125,7 +125,6 @@ private:
     void collectRuntime(const Database &history, const std::function<void()> &check);
     void collectTrust(const Database &core, const std::function<void()> &check);
 
-    std::filesystem::path scratchFile;
     Database db;
     std::unique_ptr<Query> stmtFindFactBlob;
     std::unique_ptr<Query> stmtInsertFactBlob;

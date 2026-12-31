@@ -129,6 +129,7 @@ public:
         NT_CASE(pausesAutomaticRetriesOnDeterministicFailure)
         NT_CASE(pausesAfterSlowCopy)
         NT_CASE(rollsOverSixteenSegmentsAndCleansScratch)
+        NT_CASE(keepsNoNamedScratchWhileCopying)
         NT_CASE(uiConfigSnapshotRoundTripAndStaleCleanup)
         NT_CASE(uiConfigRestoreDetectsCorruptionWithoutOverwriting)
         NT_CASE(uiConfigRejectsSymlinksTraversalAndNonRegular)
@@ -147,6 +148,7 @@ public:
     void pausesAutomaticRetriesOnDeterministicFailure();
     void pausesAfterSlowCopy();
     void rollsOverSixteenSegmentsAndCleansScratch();
+    void keepsNoNamedScratchWhileCopying();
     void uiConfigSnapshotRoundTripAndStaleCleanup();
     void uiConfigRestoreDetectsCorruptionWithoutOverwriting();
     void uiConfigRejectsSymlinksTraversalAndNonRegular();
@@ -647,6 +649,38 @@ void RecoveryDirectoryTest::rollsOverSixteenSegmentsAndCleansScratch()
     NT_VERIFY2(scan.has_value(), scan ? "" : scan.error().detail);
     NT_COMPARE(scan->lineages.size(), std::size_t{1});
     NT_COMPARE(scan->lineages.front().current, CheckpointRecoveryLineage::Current::Verified);
+}
+
+// A player that is killed during a copy must not leave its scratch file in the
+// cache, and a file that such a player left there is removed.
+void RecoveryDirectoryTest::keepsNoNamedScratchWhileCopying()
+{
+    namespace fs = std::filesystem;
+    const auto folder = m_root / "scratch-names";
+    NT_COMPARE(::mkdir(folder.c_str(), 0700), 0);
+    const fs::path scratchDir = m_root / "XDG_CACHE_HOME" / "muzaiten" / "checkpoint-scratch";
+    const auto left = scratchDir / "scratch-abcdef";
+    const auto unrelated = scratchDir / "notes";
+    for (const auto &file : {left, unrelated}) {
+        NT_VERIFY(writeFileBytes(file.string(), "left behind"));
+        fs::last_write_time(file, fs::file_time_type::clock::now() - std::chrono::hours(1));
+    }
+
+    std::vector<std::string> during;
+    std::optional<CoreResult<CheckpointOutcome>> done;
+    auto cp = checkpoint(*m_owner, m_owner->aliveToken(), folder, CheckpointMode::Advance,
+        [&](CoreResult<CheckpointOutcome> reply) { done = std::move(reply); }, {},
+        [&](CheckpointPhase phase) {
+            if (phase != CheckpointPhase::BeforeSegment) return;
+            for (const auto &entry : fs::directory_iterator(scratchDir))
+                during.push_back(entry.path().filename().string());
+        });
+    NT_VERIFY2(cp.has_value(), cp ? "" : cp.error().detail);
+    NT_VERIFY(nt::waitFor([&] { return done.has_value(); }, 20000));
+    NT_VERIFY2(done->has_value(), *done ? "" : done->error().detail);
+    NT_COMPARE(during.size(), std::size_t{1});
+    NT_COMPARE(during.front(), std::string("notes"));
+    fs::remove(unrelated);
 }
 
 // Companion UI configuration snapshots round-trip config, layouts, skins and
