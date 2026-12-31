@@ -107,6 +107,12 @@ for the visible items.
 
 ### IPC v2 command families
 
+[The command table](../../src/ipc/IpcPolicy.cpp) has an entry for every command:
+the access it needs, the domain in which a change is announced, and whether it
+only reads or handles a secret. `tests/check_command_table.py` fails when a
+handled command has no entry. The families below are the commands that clients
+use most.
+
 | Domain | Commands |
 |--------|----------|
 | Library | `library-artists`, `library-albums`, `library-tracks`, `library-track-details`, `library-roots-list`, `library-scan-start`, `library-scan-status`, `library-scan-cancel` |
