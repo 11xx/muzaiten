@@ -108,8 +108,11 @@ foreach(kind IN ITEMS kill error)
         list(APPEND upgrade_fault_tests test_legacy_upgrade_${kind}_${part})
     endforeach()
 endforeach()
-add_test(NAME test_legacy_upgrade_full_disk
-    COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_upgrade_faults.py"
-        "$<TARGET_FILE:test_legacy_upgrade_caller>" "$<TARGET_FILE:test_legacy_upgrade_faults>" full)
-set_tests_properties(${upgrade_fault_tests} test_legacy_upgrade_full_disk PROPERTIES
+foreach(kind IN ITEMS full freed)
+    add_test(NAME test_legacy_upgrade_${kind}_disk
+        COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_upgrade_faults.py"
+            "$<TARGET_FILE:test_legacy_upgrade_caller>" "$<TARGET_FILE:test_legacy_upgrade_faults>" ${kind})
+    list(APPEND upgrade_fault_tests test_legacy_upgrade_${kind}_disk)
+endforeach()
+set_tests_properties(${upgrade_fault_tests} PROPERTIES
     TIMEOUT 300 PROCESSORS 4 LABELS "publication;no-sanitizer")

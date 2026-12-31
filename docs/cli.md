@@ -270,7 +270,8 @@ Press `Ctrl+C` to stop. Run the command again after an interruption. It
 finishes a switch that had begun and starts again otherwise. Exit 0 means the
 library is on the new storage, or that there is no old library. Exit 1 means it
 was refused or failed, with the reason. Add `--json` before `legacy-bridge` for
-the full report.
+the full report. When the disk is too full, free some space and run the command
+again. The old library stays in use until then.
 
 A damaged database is refused by name, and nothing is converted. So is a
 library whose selection is damaged or missing: the new library may hold your

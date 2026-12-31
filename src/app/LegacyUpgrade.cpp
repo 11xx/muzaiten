@@ -22,6 +22,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <fcntl.h>
 #include <format>
 #include <stdexcept>
@@ -46,7 +47,9 @@ constexpr auto stateSchema = "muzaiten-legacy-upgrade-state/1";
 constexpr auto operationPrefix = "upgrade-";
 constexpr auto preparationReceipt = "legacy-preparation.json";
 constexpr auto lineageRegistry = ".legacy-lineage.sqlite";
+constexpr auto unpublished = "unpublished";
 constexpr int maxUnfinishedAttempts = 3;
+constexpr std::uint64_t emptyStoreBytes = 1ULL << 20; // More than any new database takes.
 constexpr std::size_t maxReceiptBytes = 1024 * 1024;
 
 // Ends a run with a known outcome.
@@ -109,13 +112,23 @@ struct Places {
     const fs::path area, workspace, state, generations, selected, adoption, rollback;
 };
 
+// Opens a directory of the upgrade without following links, or returns -1 when
+// it is absent. Nothing looks into one that is not private to this user.
+int openPrivate(const fs::path &path)
+{
+    const int fd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0 && errno == ENOENT) return -1;
+    struct stat info{};
+    if (fd >= 0 && ::fstat(fd, &info) == 0 && info.st_uid == ::geteuid() && !(info.st_mode & 077)) return fd;
+    if (fd >= 0) ::close(fd);
+    refuse("unsafe-profile", "The upgrade directory must be private and owned by you: " + path.string());
+}
+
 void privateDirectory(const fs::path &path)
 {
-    struct stat info{};
-    if ((::mkdir(path.c_str(), 0700) != 0 && errno != EEXIST) || ::lstat(path.c_str(), &info) != 0)
-        failed("storage", "Cannot create the upgrade directory " + path.string());
-    if (!S_ISDIR(info.st_mode) || info.st_uid != ::geteuid() || (info.st_mode & 077))
-        refuse("unsafe-profile", "The upgrade directory must be private and owned by you: " + path.string());
+    const bool created = ::mkdir(path.c_str(), 0700) == 0 || errno == EEXIST;
+    const Fd directory(created ? openPrivate(path) : -1);
+    if (directory.fd < 0) failed("storage", "Cannot create the upgrade directory " + path.string() + ": " + std::strerror(errno));
 }
 
 // An unreadable file reads as an empty object.
@@ -151,7 +164,9 @@ std::string treeStamp(const fs::path &root)
 // which begun switch are the upgrade's own: without it they stay as they are.
 struct Memory {
     std::string operation, generation; // Of the latest conversion.
-    std::string runtime; // Stamp of the bridge runtime, from just before the selection was published.
+    // How far its switch came: unpublished, or the stamp that the bridge runtime
+    // had just before the selection was published. Anything else proves nothing.
+    std::string runtime;
     bool keptByChoice = false;
     std::string failureVersion, failureReason, failureDetail;
     std::string attemptVersion;
@@ -214,16 +229,28 @@ std::uint64_t availableSpace(const fs::path &directory)
     return static_cast<std::uint64_t>(info.f_bavail) * static_cast<std::uint64_t>(info.f_frsize);
 }
 
+// The disk space below a directory. Files that vanish meanwhile hold none.
+std::uint64_t heldBytes(const fs::path &root)
+{
+    std::uint64_t held = 0;
+    std::error_code ignored;
+    for (fs::recursive_directory_iterator entry(root, ignored), end; !ignored && entry != end; entry.increment(ignored))
+        if (struct stat info{}; ::lstat(entry->path().c_str(), &info) == 0)
+            held += static_cast<std::uint64_t>(info.st_blocks) * 512;
+    return held;
+}
+
 // The copy of the originals, the staged records, the assignments and the pair
 // exist at the same time. Their size follows the number of rows, with the
 // length of texts showing in the size of the originals.
 std::uint64_t spaceNeeded(const std::vector<LegacySource::StoreSurvey> &stores)
 {
-    std::uint64_t needed = 64ULL << 20;
+    std::uint64_t needed = 65ULL << 20;
     for (const auto &store : stores) {
-        const auto bytes = static_cast<std::uint64_t>(store.bytes);
-        const bool older = store.present && store.version < LegacySource::newestVersion(store.store);
-        needed += 2 * bytes + (older ? bytes : 0) + 6 * 1024 * static_cast<std::uint64_t>(store.rows);
+        const auto bytes = store.present ? static_cast<std::uint64_t>(store.bytes) : emptyStoreBytes;
+        // An absent store is created first, an older one is migrated on its copy.
+        const bool grows = !store.present || store.version < LegacySource::newestVersion(store.store);
+        needed += (grows ? 3 : 2) * bytes + 6 * 1024 * static_cast<std::uint64_t>(store.rows);
         // The ledger repeats a listen for each service. It is verified on a copy.
         if (store.deliveries)
             needed += 2 * static_cast<std::uint64_t>(store.deliveries) * (bytes / static_cast<std::uint64_t>(std::max<std::int64_t>(store.rows, 1)));
@@ -458,6 +485,7 @@ private:
             const auto detail = issue.path.empty() ? issue.error : issue.error + " (" + issue.path + ")";
             if (issue.store == "profile" || issue.error == LegacySource::storeInUse)
                 refuse("busy", detail);
+            if (issue.error == LegacySource::spaceMissing) refuse("space", detail);
             storageFailure(issue.store + "-database", detail);
         } catch (const StorePaths::Refusal &refusal) {
             refuse("unsafe-profile", std::string(refusal.what()) + " (" + refusal.path + ")");
@@ -480,10 +508,14 @@ private:
 
     [[noreturn]] void storageFailure(std::string reason, std::string detail) const
     {
-        std::error_code ignored;
-        const auto space = fs::space(options.profile.data, ignored);
-        if (!ignored && space.available < (16ULL << 20))
-            failed("disk-full", "The disk filled up during the upgrade. " + detail);
+        // A failed step may have removed its files again, so the whole need counts.
+        const auto own = heldBytes(places.workspace) + heldBytes(places.generations / memory.generation);
+        // A condition of the disk, not of the library: the next start looks again.
+        if (availableSpace(options.profile.data) + own < std::max<std::uint64_t>(outcome.spaceNeeded, 16ULL << 20)
+            || availableSpace(options.profile.state) < emptyStoreBytes
+            || std::ranges::any_of(std::array{"disk is full", "disk limit", "No space left", "quota exceeded"},
+                [&](const char *said) { return detail.contains(said); }))
+            refuse("disk-full", "The disk filled up during the upgrade. " + detail);
         failed(std::move(reason), std::move(detail));
     }
 
@@ -539,7 +571,10 @@ private:
     {
         switch (standing()) {
         case Standing::Selected:
-            if (selectedOpens()) clean();
+            if (!selectedOpens())
+                throw Ended{Status::AlreadyOnCore, "not-checked", "This library is already on the new storage. "
+                    "It is in use or was closed, so it could not be checked."};
+            clean();
             throw Ended{Status::AlreadyOnCore, {}, "This library is already on the new storage."};
         case Standing::RolledBack:
             if (!options.requested) staysOld();
@@ -552,7 +587,7 @@ private:
             if (!nj::getBool(input, "unattended", false))
                 refuse("reviewed-adoption", "A reviewed adoption is unfinished. Repeat its legacy-bridge confirm command ("
                     + held.string() + ").");
-            if (memory.operation != nj::getString(input, "operation") || memory.generation != held.filename()
+            if (memory.operation != nj::getString(input, "operation") || memory.generation != held.filename() || memory.runtime.empty()
                 || present(places.generations / legacySettledName))
                 keep(held, "The record of an unfinished switch is missing");
             if (!runtimeUnused()) keep(held, "The library has been opened since it was prepared");
@@ -623,12 +658,19 @@ private:
         return stores;
     }
 
-    void admitSpace()
+    // What a run removes first counts as free.
+    void admitSpace(std::uint64_t removable = 0)
     {
-        guarded([&] { outcome.spaceAvailable = availableSpace(options.profile.data); });
-        if (outcome.spaceAvailable < outcome.spaceNeeded)
-            refuse("space", std::format("The upgrade needs {} of free space in {} and finds {}.",
-                sizeText(outcome.spaceNeeded), options.profile.data, sizeText(outcome.spaceAvailable)));
+        const auto require = [](std::uint64_t needed, const fs::path &folder, std::uint64_t found) {
+            if (found < needed)
+                refuse("space", std::format("The upgrade needs {} of free space in {} and finds {}.",
+                    sizeText(needed), folder.string(), sizeText(found - found % (1ULL << 20))));
+        };
+        fs::path state = options.profile.state;
+        while (!present(state)) state = state.parent_path();
+        outcome.spaceAvailable = availableSpace(options.profile.data) + removable;
+        require(outcome.spaceNeeded, options.profile.data, outcome.spaceAvailable);
+        require(emptyStoreBytes, state, availableSpace(state));
     }
 
     void check()
@@ -638,7 +680,8 @@ private:
         const bool unfinished = admitStanding();
         if (!unfinished) admitEarlierFailure();
         survey();
-        admitSpace();
+        const Fd held(openPrivate(places.workspace));
+        admitSpace(held.fd < 0 ? 0 : heldBytes(places.workspace));
         outcome.status = Status::Ready;
         outcome.detail = unfinished ? "A begun upgrade would be finished." : "The upgrade can start.";
     }
@@ -652,7 +695,8 @@ private:
         if (!unfinished) {
             admitEarlierFailure();
             stores = survey();
-            admitSpace();
+            // Otherwise the space is measured after the cleaning.
+            if (!present(places.workspace)) admitSpace();
         }
         privateDirectory(places.area);
         const Fd area(::open(places.area.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
@@ -672,9 +716,9 @@ private:
                 if (unfinished) undoSwitch();
                 failed("interrupted", std::format("The upgrade ended unexpectedly {} times.", maxUnfinishedAttempts));
             }
-            if (!memory.store(places.state)) storageFailure("storage", "Cannot write " + places.state.string());
+            remember();
             if (unfinished) finish();
-            else convert(stores);
+            else convert(stores.empty() ? survey() : stores);
         } catch (const Ended &end) {
             throw close(end);
         }
@@ -716,13 +760,19 @@ private:
     // The operation that the state file names as this upgrade's own.
     LegacyPreparation own() const { return {places.workspace, memory.operation, {}, {}, {}, options.profile}; }
 
+    void remember() const
+    {
+        if (!memory.store(places.state))
+            storageFailure("storage", "Cannot write " + places.state.string() + ": " + std::strerror(errno));
+    }
+
     // Notes what the next run may take for its own, before it exists.
-    void own(const std::string &operation, const std::string &generation, const std::string &runtime = {})
+    void own(const std::string &operation, const std::string &generation, const std::string &runtime = unpublished)
     {
         memory.operation = operation;
         memory.generation = generation;
         memory.runtime = runtime;
-        if (!memory.store(places.state)) storageFailure("storage", "Cannot write " + places.state.string());
+        remember();
     }
 
     LegacySource::CaptureOptions captureOptions(std::uint64_t bytes, bool older = false) const
@@ -781,6 +831,7 @@ private:
     {
         guarded([&] {
             cleanWorkspace(false);
+            admitSpace();
             privateDirectory(places.workspace);
             syncDirectory(places.area);
         });
@@ -827,8 +878,9 @@ private:
         outcome.operation = nj::getString(nj::getObjectOrEmpty(receipt, "input"), "operation");
         outcome.generation = nj::getString(receipt, "generation");
         const auto digest = nj::getString(nj::getObjectOrEmpty(receipt, "input"), "source_digest");
+        privateDirectory(places.workspace);
         // A pair whose selection may have been published is never written again.
-        if (memory.runtime.empty() && present(places.preparation(outcome.operation) / preparationReceipt)
+        if (memory.runtime == unpublished && present(places.preparation(outcome.operation) / preparationReceipt)
             && present(places.workspace / lineageRegistry)) {
             const StorePaths::UpgradeStaging staging(places.workspace, places.preparation(outcome.operation).filename().string());
             auto reading = captureOptions(0);
@@ -846,9 +898,7 @@ private:
             }
         }
         undoSwitch();
-        const auto stores = survey();
-        admitSpace();
-        convert(stores);
+        convert(survey());
     }
 
     void select(const LegacySource::Capture &source, const LegacyPreparation &command,
@@ -899,11 +949,10 @@ private:
     }
 
     // Whether the bridge runtime is as this upgrade left it. Its state is noted
-    // just before the selection is published. Without a note the switch never
-    // came that far, so nothing could open the pair.
+    // just before the selection is published. Before that nothing could open the pair.
     bool runtimeUnused() const
     {
-        return memory.runtime.empty() || memory.runtime == treeStamp(places.generations / memory.generation / "bridge-runtime");
+        return memory.runtime == unpublished || memory.runtime == treeStamp(places.generations / memory.generation / "bridge-runtime");
     }
 
     [[noreturn]] void keep(const fs::path &place, const std::string &found) const
@@ -927,12 +976,22 @@ private:
         });
     }
 
-    // Opens the selected pair as the player does. False while only its owner can.
+    // Looks for all that the player needs to start and opens the selected pair
+    // as it does. False while only its owner can.
     bool selectedOpens() const
     {
         try {
             const auto selected = checkedResult(HistoryPath::readSelectedGeneration(options.profile));
             const auto pair = checkedResult(HistoryPath::checked(options.profile, selected.generation));
+            if (const auto anchor = StoreGeneration::legacyAdoptionAnchor(options.profile, selected.generation.text()); !anchor.empty()) {
+                const auto runtime = StoreGeneration::bridgeRuntimeProfile(options.profile, anchor);
+                std::vector needed{fs::path(runtime.data) / "library.sqlite", fs::path(runtime.state) / "state.sqlite"};
+                if (nj::getBool(adoptionReceipt(), "delivery_continuity", false))
+                    needed.push_back(fs::path(runtime.state) / "scrobble-delivery.sqlite");
+                for (const auto &file : needed)
+                    if (const auto info = StorePaths::privateFile(file); !info || !info->st_size)
+                        damaged("A database of the new library is missing", file.string());
+            }
             checkedResult(CoreStore::open(pair.corePath()));
             checkedResult(HistoryStore::open(pair));
             return true;
@@ -940,6 +999,8 @@ private:
             // A reader cannot create the WAL index that a clean close or a backup left out.
             if (failure.error.code == CoreErrorCode::Busy || failure.error.sqliteResult == SQLITE_CANTOPEN) return false;
             damaged(failure.error.detail, places.generations.string());
+        } catch (const StorePaths::Refusal &refusal) {
+            damaged(refusal.what(), refusal.path);
         }
     }
 
@@ -948,7 +1009,7 @@ private:
     {
         try {
             if (options.checkOnly || !present(places.state)) return;
-            const Fd area(::open(places.area.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+            const Fd area(openPrivate(places.area));
             if (area.fd < 0 || ::flock(area.fd, LOCK_EX | LOCK_NB) != 0) return;
             memory = Memory::read(places.state);
             settle();
@@ -977,7 +1038,8 @@ private:
     // The registry and the receipt tell which original row became which record.
     void cleanWorkspace(bool keepRecords)
     {
-        if (!present(places.workspace)) return;
+        const Fd held(openPrivate(places.workspace));
+        if (held.fd < 0) return;
         LegacySource::removeScratch(places.workspace.string());
         const auto preparation = places.preparation(memory.operation);
         if (!memory.operation.empty()) checkedResult(discardLegacyPreparation(own()));
@@ -992,6 +1054,8 @@ private:
                     && !present(path / "data/generations/selected.cbor"))
                 || (!memory.generation.empty() && name == "discarded-" + memory.generation);
             if (own && keepRecords && registry) continue;
+            if (registry && !fs::is_regular_file(fs::symlink_status(path)))
+                refuse("unsafe-profile", "The upgrade's register is not a regular file: " + path.string());
             if (own && keepRecords && path == preparation) {
                 for (const auto *part : {"data", "state", "cache", "config"}) fs::remove_all(path / part);
             } else if (own) {

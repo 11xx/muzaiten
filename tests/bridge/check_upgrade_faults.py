@@ -3,7 +3,7 @@ exactly one complete library with the content that an undisturbed upgrade gives.
 A library that was used after the switch stays whole whatever became of the
 pointer that selects it.
 
-Usage: check_upgrade_faults.py CALLER FAULTS kill|error|full [PART/PARTS] [--every]
+Usage: check_upgrade_faults.py CALLER FAULTS kill|error|full|freed [PART/PARTS] [--every]
 
 Consecutive writes before the switch end in the same state for the next run,
 which starts again from an empty workspace. Without --every, a run of writes is
@@ -24,6 +24,7 @@ CALLER, FAULTS = (Path(argument).resolve() for argument in sys.argv[1:3])
 KIND = sys.argv[3]
 PART, PARTS = (int(n) for n in (sys.argv[4] if len(sys.argv) > 4 else "1/1").split("/"))
 EVERY = "--every" in sys.argv
+NO_SPACE = KIND in ("full", "freed")
 
 
 def copied(source, root):
@@ -39,7 +40,7 @@ def points(log):
         run = run + 1 if letter == "w" else 0
         if EVERY or letter != "w" or run % 8 == 1:
             chosen.append(number)
-    if KIND == "full":
+    if NO_SPACE:
         # The disk stays full, so each write fails the step that it belongs to.
         chosen = [number for number in chosen if log[number - 1] == "w"][:: 1 if EVERY else 4]
     return chosen
@@ -93,9 +94,10 @@ def trial(number, source, root, before, reference):
         if selected:
             assert outcome["status"] in ("upgraded", "already-on-core"), outcome
         else:
-            assert outcome["status"] in ("failed", "refused"), outcome
+            # Missing space is no failure to remember, so nobody has to ask again.
+            assert outcome["status"] in (("refused",) if NO_SPACE else ("failed", "refused")), outcome
             assert outcome["detail"], outcome
-        final = call(CALLER, root, "--requested")
+        final = call(CALLER, root, *(() if NO_SPACE else ("--requested",)))
     assert final["status"] == ("already-on-core" if selected else "upgraded"), (outcome, final)
     unchanged(root, before)
     assert len(pairs(root)) == 1
@@ -147,7 +149,7 @@ def main():
     broken = [(number, operations[number - 1], error) for number, _, error in results if error]
     for number, letter, error in broken[:20]:
         print(f"operation {number} ({letter}): {error[:1500]}")
-    if KIND == "full" and "disk-full" not in reasons:
+    if NO_SPACE and "disk-full" not in reasons:
         broken.append("a full disk was never named")
     sys.exit(f"{len(broken)} of {len(mine)} points failed" if broken else 0)
 

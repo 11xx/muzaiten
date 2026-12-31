@@ -38,7 +38,7 @@ std::string_view phaseName(Phase phase);
 
 enum class Status {
     Upgraded,
-    AlreadyOnCore,
+    AlreadyOnCore,     // With the reason not-checked when the pair could not be opened for a look.
     NothingToUpgrade,
     StaysOnOldStorage, // By the listener's choice.
     Refused,           // Nothing was changed. The condition is looked at again next time.

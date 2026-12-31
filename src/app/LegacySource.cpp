@@ -281,7 +281,7 @@ public:
                 for (std::int64_t written = 0; written < count;) {
                     const auto out = ::write(dst.get(), buffer.data() + written, static_cast<size_t>(count - written));
                     if (out < 0 && errno == EINTR) continue;
-                    if (out <= 0) fail("Cannot write the private copy");
+                    if (out <= 0) fail(errno == ENOSPC || errno == EDQUOT ? std::string(spaceMissing) : "Cannot write the private copy");
                     written += out;
                 }
                 offset += count;
@@ -304,7 +304,7 @@ public:
                 for (std::int64_t written = 0; written < count;) {
                     const auto out = ::write(output.get(), buffer.data() + written, static_cast<size_t>(count - written));
                     if (out < 0 && errno == EINTR) continue;
-                    if (out <= 0) fail("Cannot write the private copy");
+                    if (out <= 0) fail(errno == ENOSPC || errno == EDQUOT ? std::string(spaceMissing) : "Cannot write the private copy");
                     written += out;
                 }
             }
@@ -444,7 +444,7 @@ public:
             ? static_cast<std::uint64_t>(vfs.f_bavail) * static_cast<std::uint64_t>(vfs.f_frsize)
             : 0;
         if (!spaceValid || availBytes < static_cast<std::uint64_t>(2 * bytes + freeReserve))
-            fail("Insufficient free space for the private SQLite copies");
+            fail(std::string(spaceMissing));
         mkdirPrivate(m_path);
         const std::string markerPath = pathIn(m_path, ownerMarker());
         const Fd marker(::open(markerPath.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));

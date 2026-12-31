@@ -26,6 +26,8 @@ void settleAdoption(const StoreGeneration &generation);
 
 // The reason given for a store that another program holds open.
 inline constexpr std::string_view storeInUse = "An active SQLite connection owns the source";
+// The reason given when the private copy does not fit.
+inline constexpr std::string_view spaceMissing = "Insufficient free space for the private SQLite copies";
 
 struct CaptureOptions {
     std::string scratchParent;

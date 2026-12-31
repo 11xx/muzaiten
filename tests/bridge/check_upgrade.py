@@ -241,6 +241,55 @@ class Upgrade(unittest.TestCase):
         # A refusal is not a failure: the next start looks again.
         self.run_upgrade(status="upgraded")
 
+    def test_estimate_is_enough(self):
+        # The first releases had only the library. The other stores are created.
+        for release in ("2026.05.23", "2026.9.11"):
+            with self.subTest(release=release):
+                self.root = self.trial / release
+                self.selected = self.root / "data/generations/selected.cbor"
+                self.seed(RELEASES[release])
+                needed = self.run_upgrade("--check", status="ready")["space_needed"]
+                extra = {"preload": FAULTS, "UPGRADE_FAULT_FREE": str(-(-needed // 4096) * 4096)}
+                self.run_upgrade("--check", status="ready", **extra)
+                self.run_upgrade(status="upgraded", **extra)
+
+    def test_space_of_the_state_folder_is_checked(self):
+        self.seed(RELEASES["2026.05.23"])
+        extra = {"preload": FAULTS, "UPGRADE_FAULT_FREE": "4096", "UPGRADE_FAULT_FREE_BELOW": str(self.root / "state")}
+        for options in ((), ("--check",)):
+            outcome = self.run_upgrade(*options, status="refused", reason="space", **extra)
+            self.assertIn(f"free space in {self.root / 'state'} and finds", outcome["detail"])
+        self.run_upgrade(status="upgraded")
+
+    def test_missing_space_is_never_remembered(self):
+        self.seed()
+        self.assertIsNone(call(CALLER, self.root, "--kill", "clean"))
+        self.selected.unlink()
+        (self.root / "data/generations/.legacy-settled.json").unlink(missing_ok=True)
+        # The state of a switch that ended before it was published. Finishing it needs a private copy again.
+        state = self.area / "state.json"
+        recorded = json.loads(state.read_text())
+        recorded["conversion"]["runtime"] = "unpublished"
+        state.write_text(json.dumps(recorded))
+        for free in (30 << 20, 1 << 20):
+            self.run_upgrade(status="refused", reason="space", preload=FAULTS, UPGRADE_FAULT_FREE=str(free))
+        self.assertNotIn("failure", json.loads((self.area / "state.json").read_text()))
+        self.run_upgrade(status="upgraded")
+        content(self.root)
+
+    def test_own_leftovers_are_removed_before_space_is_measured(self):
+        self.seed()
+        needed = self.run_upgrade("--check", status="ready")["space_needed"]
+        self.assertIsNone(call(CALLER, self.root, "--kill", "verify"))
+        workspace = self.area / "workspace"
+        used = sum(path.lstat().st_blocks * 512 for path in workspace.rglob("*"))
+        self.assertGreater(used, 1 << 20)
+        # What the working files hold counts as free, because a run removes them.
+        self.run_upgrade("--check", status="ready", preload=FAULTS, UPGRADE_FAULT_FREE=str(needed - used + 8192))
+        self.run_upgrade(status="refused", reason="space", preload=FAULTS, UPGRADE_FAULT_FREE=str(30 << 20))
+        self.assertFalse(workspace.exists())
+        self.run_upgrade(status="upgraded")
+
     def test_busy_profile_waits(self):
         self.seed()
         held = sqlite3.connect(store(self.root, "history"))
@@ -344,13 +393,13 @@ class Upgrade(unittest.TestCase):
 
     def test_used_pair_without_its_pointer_is_kept(self):
         # A run that ended after the switch leaves the driver's own record of it behind.
-        for case in ("finished", "unsettled", "no receipt", "ended early", "runtime only", "pair only"):
+        for case in ("finished", "unsettled", "no receipt", "ended early", "runtime only", "pair only", "no phase", "odd phase"):
             with self.subTest(case=case):
                 self.root = self.trial / case
                 self.selected = self.root / "data/generations/selected.cbor"
                 self.area = self.root / "data/legacy-upgrade"
                 self.seed()
-                early = case in ("ended early", "runtime only", "pair only")
+                early = case not in ("finished", "unsettled", "no receipt")
                 self.assertEqual(call(CALLER, self.root, *(("--kill", "clean") if early else ())) is None, early)
                 pair = pairs(self.root)[0]
                 if case == "pair only":
@@ -366,6 +415,13 @@ class Upgrade(unittest.TestCase):
                     (self.root / "data/generations/.legacy-settled.json").unlink(missing_ok=True)
                 if case == "no receipt":
                     (self.root / "data/generations/.legacy-adoption.json").unlink()
+                if case.endswith("phase"):
+                    state = self.area / "state.json"
+                    recorded = json.loads(state.read_text())
+                    del recorded["conversion"]["runtime"]
+                    if case == "odd phase":
+                        recorded["conversion"]["runtime"] = 0
+                    state.write_text(json.dumps(recorded))
                 # Only a run reads the whole pair.
                 self.assert_kept(pair, checks=case != "pair only")
 
@@ -439,7 +495,7 @@ class Upgrade(unittest.TestCase):
                     self.assertEqual(profile.fingerprint(stage), before)
                 else:
                     self.assertFalse(list(self.area.glob("workspace/.muzaiten-restore*")))
-                self.run_upgrade(status="already-on-core")
+                self.run_upgrade(status="already-on-core", reason="not-checked")
 
     def test_reviewed_operation_with_a_similar_name_is_left_alone(self):
         self.seed()
@@ -476,12 +532,23 @@ class Upgrade(unittest.TestCase):
         def core_unreadable(selected):
             (pairs(self.root)[0] / "core.sqlite").write_bytes(b"not a database" * 100)
 
-        for damage in (truncated, dangling, conflicting, pair_missing, core_unreadable):
+        def ledger_missing(selected):
+            (pairs(self.root)[0] / "bridge-runtime/state/scrobble-delivery.sqlite").rename(self.trial / "ledger")
+
+        def runtime_library_missing(selected):
+            (pairs(self.root)[0] / "bridge-runtime/data/library.sqlite").rename(self.trial / "library")
+
+        def runtime_state_missing(selected):
+            (pairs(self.root)[0] / "bridge-runtime/state/state.sqlite").rename(self.trial / "state")
+
+        for damage in (truncated, dangling, conflicting, pair_missing, core_unreadable, ledger_missing,
+                       runtime_library_missing, runtime_state_missing):
             with self.subTest(damage=damage.__name__):
                 self.root = self.trial / damage.__name__
                 self.selected = self.root / "data/generations/selected.cbor"
                 self.seed()
-                call(CALLER, self.root)
+                # The working files of this upgrade still wait for their removal.
+                self.assertIsNone(call(CALLER, self.root, "--kill", "clean"))
                 self.edit_everything()
                 damage(self.selected)
                 before = profile.fingerprint(self.root)
@@ -490,6 +557,66 @@ class Upgrade(unittest.TestCase):
                     self.assertEqual((outcome["status"], outcome.get("reason")), ("refused", "damaged-selection"), outcome)
                     self.assertIn(str(self.root / "data"), outcome["detail"])
                 self.assertEqual(profile.fingerprint(self.root), before)
+
+    def test_pair_that_does_not_open_is_not_called_checked(self):
+        self.seed()
+        self.assertIsNone(call(CALLER, self.root, "--kill", "clean"))
+        (pair,) = pairs(self.root)
+        # A last reader that leaves takes the WAL index along.
+        with connect(pair / "core.sqlite") as db:
+            db.execute("SELECT count(*) FROM sqlite_master").fetchall()
+        before = profile.fingerprint(self.root)
+        for option in ((), ("--requested",), ("--check",)):
+            outcome = self.run_upgrade(*option, status="already-on-core", reason="not-checked")
+            self.assertIn("could not be checked", outcome["detail"])
+            self.assertEqual(profile.fingerprint(self.root), before)
+
+    def test_working_folder_is_checked_before_it_is_cleaned(self):
+        elsewhere = self.trial / "elsewhere"
+
+        def linked(workspace):
+            workspace.symlink_to(elsewhere)
+
+        def shared(workspace):
+            workspace.mkdir()
+            workspace.chmod(0o755)
+            (workspace / ".legacy-lineage.sqlite").write_bytes(b"mine")
+
+        def registry_folder(workspace):
+            (workspace / ".legacy-lineage.sqlite").mkdir(parents=True)
+            (workspace / ".legacy-lineage.sqlite/keep").write_bytes(b"mine")
+            workspace.chmod(0o700)
+
+        def registry_link(workspace):
+            workspace.mkdir(mode=0o700)
+            (workspace / ".legacy-lineage.sqlite-journal").symlink_to(elsewhere / "keep")
+
+        elsewhere.mkdir(mode=0o700)
+        for name in (".legacy-lineage.sqlite", "keep"):
+            (elsewhere / name).write_bytes(b"mine")
+        kept = profile.fingerprint(elsewhere)
+        for case in (linked, shared, registry_folder, registry_link):
+            for finished in (False, True):
+                with self.subTest(case=case.__name__, finished=finished):
+                    self.root = self.trial / f"{case.__name__}-{finished}"
+                    self.area = self.root / "data/legacy-upgrade"
+                    self.selected = self.root / "data/generations/selected.cbor"
+                    self.seed()
+                    workspace = self.area / "workspace"
+                    if finished:
+                        self.assertIsNone(call(CALLER, self.root, "--kill", "clean"))
+                        shutil.rmtree(workspace)
+                    else:
+                        self.area.mkdir(mode=0o700)
+                    case(workspace)
+                    before = profile.fingerprint(workspace)
+                    if finished:
+                        self.run_upgrade(status="already-on-core")
+                    else:
+                        outcome = self.run_upgrade(status="refused", reason="unsafe-profile")
+                        self.assertIn(str(workspace), outcome["detail"])
+                    self.assertEqual(profile.fingerprint(workspace), before)
+                    self.assertEqual(profile.fingerprint(elsewhere), kept)
 
     def test_profile_in_the_working_area_is_kept(self):
         places = {name: self.trial / "own" / name for name in ("data", "state", "cache", "config")}

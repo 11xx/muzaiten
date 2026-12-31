@@ -323,8 +323,11 @@ with these differences:
   Otherwise another file may have taken its place, and the tag is kept as
   evidence.
 - Free space is compared with an estimate from the size and row counts of the
-  databases before anything is written. It includes the delivery ledger and
-  its verification copy.
+  databases before any of them is copied. It includes the databases to create,
+  the delivery ledger and its verification copy. The file system of the State
+  directory is checked too. A run removes its own leftovers before it measures,
+  and `--check` counts the working files as free. Missing space is a refusal at
+  every step, with the reason `space` or `disk-full`.
 - Library settings whose names end a word with a kind of secret, such as
   `token`, `password` or `api-key`, stay behind. `mpd.password` is a State
   setting and is copied: it is already in the older State database of the same
@@ -355,18 +358,28 @@ with all of this evidence, and stays in place with the reason
 - there is no selection, rollback or settled receipt,
 - the generation directory is the one that was prepared, and the pair has the
   seal of its preparation,
-- the bridge runtime was never opened. `state.json` receives a stamp of its
-  files just before the selection is published. A switch without a stamp never
-  came as far as a selection.
+- the bridge runtime was never opened. `conversion.runtime` in `state.json` is
+  `unpublished` until just before the selection is published, and a stamp of the
+  runtime's files from then on. A value that is missing or malformed proves
+  nothing, and that runtime is not written again either.
 
 `withdrawLegacyPair` holds the locks of the workspace, the generations
 directory and the generation while it checks and moves. A busy lock ends the
 run and leaves the switch for the next one. A generation without an adoption
 receipt or a selection is left in place in the same way.
 
-The selection is read as the player reads it, and the selected pair is opened
-before the run reports that the library is on the new storage or cleans up. A
-damaged selection is refused with the reason `damaged-selection`.
+The selection is read as the player reads it. Before the run reports that the
+library is on the new storage or cleans up, it looks for what the player needs
+to start: the pair, the Library and State databases of the bridge runtime, and
+the delivery ledger when the adoption carries one. It then opens the pair. A
+damaged selection or a missing database is refused with the reason
+`damaged-selection`. A pair that is busy, or that was closed and has no WAL
+index for a reader, is reported as `already-on-core` with the reason
+`not-checked`, and nothing is cleaned.
+
+The workspace must be a directory that is private to this user and no link.
+That is checked on an open descriptor before anything in it is read or removed.
+The lineage registry and its journal are removed only as regular files.
 
 The upgrade removes only what carries its own marks from the workspace: the
 operation and generation in `state.json`, the owner record of a staged pair and

@@ -5,8 +5,11 @@
  * UPGRADE_FAULT_AT   the call to spoil, counted from 1.
  * UPGRADE_FAULT_KIND kill ends the process before the call. error fails this
  *                    call with EIO. full fails this and every later write with
- *                    ENOSPC, as a full disk does.
- * UPGRADE_FAULT_FREE the free bytes that every file system reports. */
+ *                    ENOSPC, as a full disk does. freed does the same, but
+ *                    64 MiB are free when somebody looks, as after a failed
+ *                    step removed its files.
+ * UPGRADE_FAULT_FREE the free bytes that every file system reports, or only
+ *                    the one of UPGRADE_FAULT_FREE_BELOW. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -38,7 +41,7 @@ static void prepare(void)
     root_length = root ? strlen(root) : 0;
     at = value ? strtol(value, NULL, 10) : 0;
     value = getenv("UPGRADE_FAULT_KIND");
-    kind = value ? value[0] : 'k';
+    kind = !value ? 'k' : strcmp(value, "freed") == 0 ? 'r' : value[0];
     real_write = dlsym(RTLD_NEXT, "write");
     if (log) log_fd = open(log, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
 }
@@ -52,7 +55,7 @@ static int judge(char letter)
     if (log_fd >= 0) (void)!real_write(log_fd, &letter, 1);
     if (at && call == at && kind == 'k') kill(getpid(), SIGKILL);
     if (at && call == at && kind == 'e') error = EIO;
-    if (at && call >= at && kind == 'f' && letter == 'w') error = ENOSPC;
+    if (at && call >= at && (kind == 'f' || kind == 'r') && letter == 'w') error = ENOSPC;
     pthread_mutex_unlock(&lock);
     return error;
 }
@@ -173,8 +176,10 @@ int statvfs(const char *path, struct statvfs *info)
     const int result = real(path, info);
     pthread_once(&once, prepare);
     const char *value = getenv("UPGRADE_FAULT_FREE");
-    const int full = kind == 'f' && at && calls >= at;
+    const char *only = getenv("UPGRADE_FAULT_FREE_BELOW");
+    if (only && strncmp(path, only, strlen(only)) != 0) value = NULL;
+    const int full = (kind == 'f' || kind == 'r') && at && calls >= at;
     if (result == 0 && (value || full))
-        info->f_bavail = info->f_bfree = full ? 0 : (fsblkcnt_t)strtoull(value, NULL, 10) / info->f_frsize;
+        info->f_bavail = info->f_bfree = full ? (kind == 'r' ? (64 << 20) / info->f_frsize : 0) : (fsblkcnt_t)strtoull(value, NULL, 10) / info->f_frsize;
     return result;
 }
