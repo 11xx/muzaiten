@@ -11,11 +11,15 @@ import sys
 import tempfile
 import time
 
-import dbus
-import dbus.mainloop.glib
-import dbus.service
-from gi.repository import GLib
-from Xlib import X, Xatom, display, protocol
+try:
+    import dbus
+    import dbus.mainloop.glib
+    import dbus.service
+    from gi.repository import GLib
+    from Xlib import X, Xatom, display, protocol
+except ImportError as missing:
+    print("skipped:", missing)
+    sys.exit(77)
 
 WATCHER = "org.kde.StatusNotifierWatcher"
 SAVER = "org.freedesktop.ScreenSaver"
