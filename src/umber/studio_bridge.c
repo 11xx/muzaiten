@@ -195,6 +195,7 @@ struct mzt_studio_bridge {
     /* Undo / compare / bypass state */
     bool has_baseline;
     mzt_studio_snapshot baseline;
+    bool drag_edited;
     bool has_compare_saved;
     mzt_studio_snapshot compare_saved;
     mzt_studio_snapshot undo_ring[MZT_STUDIO_UNDO_CAP];
@@ -477,6 +478,14 @@ static void push_undo(mzt_studio_bridge *b, const mzt_ui *ui) {
     mzt_studio_snapshot *undo = &b->undo_ring[b->undo_count++];
     capture_snapshot(ui, undo);
     undo->skin_edited = b->skin_edited;
+}
+
+/* A drag sends many values and is one edit, so one undo takes all of it back. */
+static void begin_value_edit(mzt_studio_bridge *b, const mzt_ui *ui, bool gesturing) {
+    if (gesturing && b->drag_edited) return;
+    push_undo(b, ui);
+    b->dirty_count++;
+    b->drag_edited = gesturing;
 }
 
 static bool pins_parent_dir(const mzt_studio_bridge *b, char *out, size_t cap) {
@@ -2222,6 +2231,7 @@ bool mzt_studio_bridge_apply_actions(mzt_studio_bridge *b, mzt_ui *ui, mzt_rende
     if (b == NULL || b->studio == NULL || ui == NULL) return false;
     bool changed = false;
     umber_studio_action act;
+    if (!umber_studio_value_gesture(b->studio)) b->drag_edited = false;
 
     while (umber_studio_poll_action(b->studio, &act) != UMBER_STUDIO_ACT_NONE) {
         changed = true;
@@ -2415,6 +2425,7 @@ bool mzt_studio_bridge_apply_actions(mzt_studio_bridge *b, mzt_ui *ui, mzt_rende
                 b->undo_count--;
                 restore_snapshot(ui, &b->undo_ring[b->undo_count]);
                 b->skin_edited = b->undo_ring[b->undo_count].skin_edited;
+                b->drag_edited = false;
                 if (b->dirty_count > 0) b->dirty_count--;
                 snprintf(b->diagnostic, sizeof(b->diagnostic), "Undid last edit");
             }
@@ -2426,6 +2437,7 @@ bool mzt_studio_bridge_apply_actions(mzt_studio_bridge *b, mzt_ui *ui, mzt_rende
                 restore_snapshot(ui, &b->baseline);
                 b->dirty_count = 0;
                 b->skin_edited = false;
+                b->drag_edited = false;
                 b->last_boxes_seq = 0ULL;
                 snprintf(b->diagnostic, sizeof(b->diagnostic), "Reset all edits to baseline");
             }
@@ -2450,6 +2462,7 @@ bool mzt_studio_bridge_apply_actions(mzt_studio_bridge *b, mzt_ui *ui, mzt_rende
                 capture_snapshot(ui, &b->baseline);
                 b->has_baseline = true;
                 b->dirty_count = 0;
+                b->drag_edited = false;
             } else {
                 snprintf(b->diagnostic, sizeof(b->diagnostic), "Save failed: %.120s", err);
             }
@@ -2578,11 +2591,10 @@ bool mzt_studio_bridge_apply_actions(mzt_studio_bridge *b, mzt_ui *ui, mzt_rende
                 int has_a = 0;
                 if (umber_studio_parse_hex_rgba(act.val, &rgba, &has_a)) {
                     bool gesturing = umber_studio_value_gesture(b->studio) != 0;
-                    if (!gesturing) push_undo(b, ui);
+                    begin_value_edit(b, ui, gesturing);
                     b->colour_bypassed[slot] = false;
                     mzt_ui_set_theme_color_override(ui, slot, true, rgba);
                     b->skin_edited = true;
-                    b->dirty_count++;
                     (void)umber_studio_patch_value(b->studio, act.item, act.val, b->dirty_count, 1, 0);
                     if (!gesturing) {
                         flash_node_rect(b, ui, flash_node_for_theme_slot(slot), "Theme Colour");
@@ -2603,12 +2615,11 @@ bool mzt_studio_bridge_apply_actions(mzt_studio_bridge *b, mzt_ui *ui, mzt_rende
                     umber_studio_set_clamp_notice(b->studio, "");
                 }
                 bool gesturing = umber_studio_value_gesture(b->studio) != 0;
-                if (!gesturing) push_undo(b, ui);
+                begin_value_edit(b, ui, gesturing);
                 mzt_skin sk = *mzt_ui_get_skin(ui);
                 write_skin_token_val(&sk, sksp->handle, v);
                 mzt_ui_set_skin(ui, &sk);
                 b->skin_edited = true;
-                b->dirty_count++;
                 b->last_boxes_seq = 0ULL;
                 char vbuf[24];
                 format_skin_token_val(sksp, v, vbuf, sizeof(vbuf));
@@ -2681,12 +2692,11 @@ bool mzt_studio_bridge_apply_actions(mzt_studio_bridge *b, mzt_ui *ui, mzt_rende
                     umber_studio_set_clamp_notice(b->studio, "");
                 }
                 bool gesturing = umber_studio_value_gesture(b->studio) != 0;
-                if (!gesturing) push_undo(b, ui);
+                begin_value_edit(b, ui, gesturing);
                 mzt_layout_config cfg = *mzt_ui_get_layout(ui);
                 if (act.item == H_LAY_ARTIST_W) cfg.artist_sidebar_width = v;
                 else cfg.right_sidebar_width = v;
                 mzt_ui_set_layout(ui, &cfg, false);
-                b->dirty_count++;
                 char vbuf[24];
                 snprintf(vbuf, sizeof(vbuf), "%d", (int)lroundf(v));
                 (void)umber_studio_patch_value(b->studio, act.item, vbuf, b->dirty_count,
