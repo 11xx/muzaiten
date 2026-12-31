@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <fcntl.h>
@@ -19,6 +20,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
@@ -125,6 +127,7 @@ public:
         NT_CASE(detectsReplacementAtSavedPath)
         NT_CASE(refusesMutatedNewSegmentDuringPublication)
         NT_CASE(pausesAutomaticRetriesOnDeterministicFailure)
+        NT_CASE(pausesAfterSlowCopy)
         NT_CASE(rollsOverSixteenSegmentsAndCleansScratch)
         NT_CASE(uiConfigSnapshotRoundTripAndStaleCleanup)
         NT_CASE(uiConfigRestoreDetectsCorruptionWithoutOverwriting)
@@ -142,6 +145,7 @@ public:
     void detectsReplacementAtSavedPath();
     void refusesMutatedNewSegmentDuringPublication();
     void pausesAutomaticRetriesOnDeterministicFailure();
+    void pausesAfterSlowCopy();
     void rollsOverSixteenSegmentsAndCleansScratch();
     void uiConfigSnapshotRoundTripAndStaleCleanup();
     void uiConfigRestoreDetectsCorruptionWithoutOverwriting();
@@ -548,6 +552,49 @@ void RecoveryDirectoryTest::pausesAutomaticRetriesOnDeterministicFailure()
     recovery.retry();
     NT_VERIFY(nt::waitFor([&] { return muzaiten::native::getBool(recovery.status(), "current"); }, 15000));
     NT_VERIFY(muzaiten::native::getString(recovery.status(), "error").empty());
+}
+
+// A copy that took long is not followed by another one right after the next
+// change. An explicit retry does not wait.
+void RecoveryDirectoryTest::pausesAfterSlowCopy()
+{
+    using namespace muzaiten::musicdata;
+
+    const auto area = m_root / "slow-copy";
+    NT_VERIFY(mkpath(area));
+
+    RecoveryFolder recovery(*m_owner, m_profile);
+    int copies = 0;
+    bool wasBusy = false;
+    auto changedConn = recovery.changed.connectScoped([&] {
+        const bool busy = muzaiten::native::getBool(recovery.status(), "busy");
+        // Holding the event loop delays the reply of the first copy.
+        if (busy && !wasBusy && ++copies == 1) std::this_thread::sleep_for(std::chrono::milliseconds(1300));
+        wasBusy = busy;
+    });
+    const auto chosen = recovery.choose(area.string());
+    NT_VERIFY2(chosen.empty(), chosen);
+    NT_VERIFY(nt::waitFor([&] { return muzaiten::native::getBool(recovery.status(), "current"); }, 15000));
+    NT_COMPARE(copies, 1);
+
+    auto body = object();
+    setMember(body, "id", stringValue(TypeId::mint("recording").format()));
+    setMember(body, "title", stringValue("Added after a slow copy"));
+    AdmitCatalogue batch;
+    batch.records.push_back({RecordKind::Recording, encodeRecord(body)});
+    std::optional<CoreResult<CoreCommandOutcome>> done;
+    auto req = m_owner->submit(m_owner->aliveToken(), CoreCommand{"slow-copy-1", std::move(batch), {}},
+        [&](CoreResult<CoreCommandOutcome> reply) { done = std::move(reply); });
+    NT_VERIFY(req.has_value());
+    NT_VERIFY(nt::waitFor([&] { return done.has_value(); }, 10000));
+    NT_VERIFY(done->has_value());
+    NT_WAIT(4000);
+    NT_COMPARE(copies, 1);
+    NT_VERIFY(muzaiten::native::getBool(recovery.status(), "newer"));
+
+    recovery.retry();
+    NT_VERIFY(nt::waitFor([&] { return muzaiten::native::getBool(recovery.status(), "current"); }, 15000));
+    NT_COMPARE(copies, 2);
 }
 
 // Rolling over a 16-segment chain must succeed via content-addressed scratch
