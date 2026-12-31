@@ -16,6 +16,8 @@
 #include "native/Json.h"
 #include "native/Utf8.h"
 
+#include <sqlite3.h>
+
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
@@ -125,8 +127,31 @@ Json readObject(const fs::path &file)
     return body ? std::move(*body) : Json::object();
 }
 
-// What earlier runs left for this one. Losing it costs a repeated attempt.
+// The files below a directory as the file system knows them. Opening a store
+// there changes it, reading a file does not.
+std::string treeStamp(const fs::path &root)
+{
+    std::vector<std::string> entries;
+    const auto add = [&](const fs::path &path) {
+        struct stat info{};
+        if (::lstat(path.c_str(), &info) != 0) failed("storage", "Cannot inspect " + path.string());
+        entries.push_back(std::format("{}\n{} {} {} {}.{} {}.{}", path.lexically_relative(root).string(), info.st_mode,
+            info.st_ino, info.st_size, info.st_mtim.tv_sec, info.st_mtim.tv_nsec, info.st_ctim.tv_sec, info.st_ctim.tv_nsec));
+    };
+    if (!present(root)) return "absent";
+    add(root);
+    for (const auto &entry : fs::recursive_directory_iterator(root)) add(entry.path());
+    std::ranges::sort(entries);
+    nj::Sha256Hasher hash;
+    for (const auto &entry : entries) hash.update(entry + '\n');
+    return hash.finalizeHex();
+}
+
+// What earlier runs left for this one. It also proves which working files and
+// which begun switch are the upgrade's own: without it they stay as they are.
 struct Memory {
+    std::string operation, generation; // Of the latest conversion.
+    std::string runtime; // Stamp of the bridge runtime, from just before the selection was published.
     bool keptByChoice = false;
     std::string failureVersion, failureReason, failureDetail;
     std::string attemptVersion;
@@ -145,6 +170,10 @@ struct Memory {
         const auto attempt = nj::getObjectOrEmpty(body, "attempt");
         memory.attemptVersion = nj::getString(attempt, "version");
         memory.attempts = nj::getInt(attempt, "count", 0);
+        const auto conversion = nj::getObjectOrEmpty(body, "conversion");
+        memory.operation = nj::getString(conversion, "operation");
+        memory.generation = nj::getString(conversion, "generation");
+        memory.runtime = nj::getString(conversion, "runtime");
         return memory;
     }
 
@@ -157,6 +186,8 @@ struct Memory {
                 {"at", std::chrono::duration_cast<std::chrono::seconds>(
                     std::chrono::system_clock::now().time_since_epoch()).count()}};
         if (attempts) body["attempt"] = Json{{"version", attemptVersion}, {"count", attempts}};
+        if (!operation.empty())
+            body["conversion"] = Json{{"operation", operation}, {"generation", generation}, {"runtime", runtime}};
         const auto staged = file.string() + ".tmp";
         const auto text = nj::dumpJson(body);
         {
@@ -461,17 +492,34 @@ private:
     StoreGeneration originals() const { return StoreGeneration::originals(options.profile); }
 
     enum class Standing { Original, Selected, Interrupted, RolledBack };
-    Standing standing() const
+    [[noreturn]] static void damaged(const std::string &found, const std::string &path)
     {
-        if (present(places.selected)) return Standing::Selected;
-        if (present(places.rollback)) return Standing::RolledBack;
-        return present(places.adoption) ? Standing::Interrupted : Standing::Original;
+        refuse("damaged-selection", "The library selection is damaged: " + found + " (" + path + "). Nothing was changed.");
     }
 
-    std::string storedOperation() const
+    // Reads the selection as the player does.
+    Standing standing() const
     {
-        const auto receipt = adoptionReceipt();
-        return nj::getString(nj::getObjectOrEmpty(receipt, "input"), "operation");
+        using enum StoreGeneration::LegacyAdoption;
+        const auto &profile = options.profile;
+        try {
+            switch (StoreGeneration::legacyAdoption(profile)) {
+            case None:
+                if (!present(places.selected)) return Standing::Original;
+                checkedResult(HistoryPath::validateNonLegacySelection(profile,
+                    checkedResult(HistoryPath::readSelectedGeneration(profile))));
+                return Standing::Selected;
+            case Interrupted: return Standing::Interrupted;
+            case Active:
+            case Settled: return Standing::Selected;
+            case RolledBack: return Standing::RolledBack;
+            }
+        } catch (const StorePaths::Refusal &refusal) {
+            damaged(refusal.what(), refusal.path);
+        } catch (const Failure &failure) {
+            damaged(failure.error.detail, places.selected.string());
+        }
+        std::abort();
     }
 
     Json adoptionReceipt() const
@@ -488,16 +536,30 @@ private:
     {
         switch (standing()) {
         case Standing::Selected:
+            if (selectedOpens()) clean();
             throw Ended{Status::AlreadyOnCore, {}, "This library is already on the new storage."};
         case Standing::RolledBack:
             if (!options.requested) staysOld();
             refuse("rolled-back", "This library went back to the old storage with legacy-bridge rollback. "
                 "Select the retained library again with legacy-bridge resume.");
-        case Standing::Interrupted:
-            if (!storedOperation().starts_with(operationPrefix))
-                refuse("reviewed-adoption", "A reviewed adoption is unfinished. Repeat its legacy-bridge confirm command.");
+        case Standing::Interrupted: {
+            const auto receipt = adoptionReceipt();
+            const auto input = nj::getObjectOrEmpty(receipt, "input");
+            const auto held = places.generations / nj::getString(receipt, "generation");
+            if (!nj::getBool(input, "unattended", false))
+                refuse("reviewed-adoption", "A reviewed adoption is unfinished. Repeat its legacy-bridge confirm command ("
+                    + held.string() + ").");
+            if (memory.operation != nj::getString(input, "operation") || memory.generation != held.filename()
+                || present(places.generations / legacySettledName))
+                keep(held, "The record of an unfinished switch is missing");
+            if (!runtimeUnused()) keep(held, "The library has been opened since it was prepared");
             return true;
+        }
         case Standing::Original:
+            if (!present(places.generations)) break;
+            for (const auto &entry : fs::directory_iterator(places.generations))
+                if (GenerationId::parse(entry.path().filename().string()) && entry.is_directory())
+                    keep(entry.path(), "Its adoption receipt is missing");
             break;
         }
         if (keepsOldStorage() && !options.requested) staysOld();
@@ -581,10 +643,6 @@ private:
     void upgrade()
     {
         report(Phase::Check);
-        if (standing() == Standing::Selected) {
-            clean();
-            throw Ended{Status::AlreadyOnCore, {}, "This library is already on the new storage."};
-        }
         memory = Memory::read(places.state);
         bool unfinished = admitStanding();
         std::vector<LegacySource::StoreSurvey> stores;
@@ -615,30 +673,33 @@ private:
             if (unfinished) finish();
             else convert(stores);
         } catch (const Ended &end) {
-            close(end);
-            throw;
+            throw close(end);
         }
         outcome.status = Status::Upgraded;
         outcome.detail = "This library is now on the new storage. The old databases are unchanged.";
         // The library is selected. Working files that resist are removed at a later start.
-        std::error_code ignored;
-        fs::remove(places.state, ignored);
-        cleanWorkspace();
+        try {
+            settle();
+        } catch (...) {
+        }
     }
 
     // Records how a run ended that did not select the pair.
-    void close(const Ended &end)
+    Ended close(Ended end)
     {
-        std::error_code ignored;
-        // A begun switch keeps every library closed. Only a busy profile leaves
-        // it for the next run.
+        // A begun switch keeps every library closed. A busy profile leaves it
+        // for the next run, and so does a pair that has to stay.
         if (end.status != Status::Refused) {
             try {
                 undoSwitch();
-            } catch (const Ended &) {
+            } catch (const Ended &other) {
+                if (other.status == Status::Refused && other.reason != "busy") end = other;
             }
         }
-        if (standing() != Standing::Interrupted) fs::remove_all(places.workspace, ignored);
+        try {
+            if (standing() == Standing::Original) cleanWorkspace(false);
+        } catch (...) {
+        }
         memory.attempts = 0;
         if (end.status == Status::Failed) {
             memory.failureVersion = muzaiten::buildVersion;
@@ -646,6 +707,19 @@ private:
             memory.failureDetail = end.detail;
         }
         (void)memory.store(places.state);
+        return end;
+    }
+
+    // The operation that the state file names as this upgrade's own.
+    LegacyPreparation own() const { return {places.workspace, memory.operation, {}, {}, {}, options.profile}; }
+
+    // Notes what the next run may take for its own, before it exists.
+    void own(const std::string &operation, const std::string &generation, const std::string &runtime = {})
+    {
+        memory.operation = operation;
+        memory.generation = generation;
+        memory.runtime = runtime;
+        if (!memory.store(places.state)) storageFailure("storage", "Cannot write " + places.state.string());
     }
 
     LegacySource::CaptureOptions captureOptions(std::uint64_t bytes, bool older = false) const
@@ -703,7 +777,7 @@ private:
     void convert(const std::vector<LegacySource::StoreSurvey> &stores)
     {
         guarded([&] {
-            fs::remove_all(places.workspace);
+            cleanWorkspace(false);
             privateDirectory(places.workspace);
             syncDirectory(places.area);
         });
@@ -720,7 +794,9 @@ private:
         if (admitStanding()) refuse("busy", "Another adoption of this library has begun.");
 
         outcome.operation = operationPrefix + nj::randomUuidV4();
+        own(outcome.operation, {});
         const auto command = preparation(*source, outcome.operation);
+        const StorePaths::UpgradeStaging staging(places.workspace, places.preparation(outcome.operation).filename().string());
         reading.advanced = counter(Phase::Convert, rows);
         CoreResult<Json> prepared;
         guarded([&] {
@@ -748,7 +824,10 @@ private:
         outcome.operation = nj::getString(nj::getObjectOrEmpty(receipt, "input"), "operation");
         outcome.generation = nj::getString(receipt, "generation");
         const auto digest = nj::getString(nj::getObjectOrEmpty(receipt, "input"), "source_digest");
-        if (present(places.preparation(outcome.operation) / preparationReceipt) && present(places.workspace / lineageRegistry)) {
+        // A pair whose selection may have been published is never written again.
+        if (memory.runtime.empty() && present(places.preparation(outcome.operation) / preparationReceipt)
+            && present(places.workspace / lineageRegistry)) {
+            const StorePaths::UpgradeStaging staging(places.workspace, places.preparation(outcome.operation).filename().string());
             auto reading = captureOptions(0);
             const auto source = capture(reading);
             if (nj::getString(source->preview(), "source_digest") == digest) {
@@ -758,8 +837,8 @@ private:
                 try {
                     return select(*source, preparation(*source, outcome.operation), reading);
                 } catch (const Ended &end) {
-                    // The interruption may have spoiled what it left. A new conversion settles it.
-                    if (end.status == Status::Stopped) throw;
+                    // What failed was taken back. A new conversion settles it.
+                    if (end.status != Status::Failed) throw;
                 }
             }
         }
@@ -772,13 +851,14 @@ private:
     void select(const LegacySource::Capture &source, const LegacyPreparation &command,
         const LegacySource::CaptureOptions &reading)
     {
+        own(command.operation, outcome.generation);
         report(Phase::Switch);
         try {
             guarded([&] { publish(source, command, reading); });
-        } catch (const Ended &) {
+        } catch (const Ended &end) {
             // The published selection decides, whatever came after it.
             if (standing() == Standing::Selected) return;
-            undoSwitch();
+            if (end.reason != "busy") undoSwitch();
             throw;
         }
     }
@@ -788,11 +868,15 @@ private:
     {
         const auto scratch = fs::path(source.path(Store::Library)).parent_path();
         std::optional<Ended> difference;
+        std::optional<fs::path> finished;
         const auto selected = selectLegacyPair(command, LegacyCutover::Confirm, outcome.preparationDigest, scratch,
             pairFence(reading),
             // The originals stay locked for the whole run. A tag file that
             // changed since it was read is the next scan's concern.
-            [&](const std::string &) { source.recheck(); },
+            [&](const std::string &) {
+                source.recheck();
+                if (finished) own(command.operation, outcome.generation, treeStamp(*finished));
+            },
             [&](const AppPaths::Profile &runtime) { initializeRuntime(source, command, runtime, true, reading); },
             [&](const AppPaths::Profile &runtime) {
                 LegacySource::retainPlaybackWitnesses(source, command, runtime, reading);
@@ -804,67 +888,116 @@ private:
                     fail(CoreErrorCode::Rejected, end.detail);
                 }
                 outcome.counts.insert(outcome.counts.end(), counts.begin(), counts.end());
+                finished = runtime.root;
             },
             {}, options.stopped);
         if (difference) throw *difference;
         if (!selected) coreFailure(selected.error());
     }
 
-    // Returns the profile to its original databases. The pair was never
-    // selected, so nothing a listener did can be in it. Each step leaves a
-    // standing that finish() or a new run understands.
+    // Whether the bridge runtime is as this upgrade left it. Its state is noted
+    // just before the selection is published. Without a note the switch never
+    // came that far, so nothing could open the pair.
+    bool runtimeUnused() const
+    {
+        return memory.runtime.empty() || memory.runtime == treeStamp(places.generations / memory.generation / "bridge-runtime");
+    }
+
+    [[noreturn]] void keep(const fs::path &place, const std::string &found) const
+    {
+        refuse("unproven-switch", "A new library is present that is not selected, and it may hold your changes. " + found
+            + ". It stays in " + place.string() + " and nothing was changed.");
+    }
+
+    // Returns the profile to its original databases. Moves the pair away only
+    // with proof that it is this upgrade's own and was never opened.
     void undoSwitch()
     {
+        if (standing() != Standing::Interrupted) return;
+        privateDirectory(places.workspace);
         guarded([&] {
-            if (standing() != Standing::Interrupted) return;
-            const auto generation = checkedResult(GenerationId::parse(nj::getString(adoptionReceipt(), "generation"))).text();
-            const auto held = places.generations / generation;
-            if (present(held)) {
-                privateDirectory(places.workspace);
-                const auto discarded = places.workspace / ("discarded-" + generation);
-                fs::remove_all(discarded);
-                fs::rename(held, discarded);
-                syncDirectory(places.workspace);
-                syncDirectory(places.generations);
-            }
-            fs::remove(places.adoption);
-            syncDirectory(places.generations);
-            fs::remove(places.generations / (generation + ".lock"));
+            const auto undone = withdrawLegacyPair(own(), memory.generation,
+                pairFence({}), [&] { return runtimeUnused(); });
+            if (!undone && undone.error().code == CoreErrorCode::RecoveryRequired)
+                keep(places.generations / memory.generation, undone.error().detail);
+            checkedResult(undone);
         });
     }
 
+    // Opens the selected pair as the player does. False while only its owner can.
+    bool selectedOpens() const
+    {
+        try {
+            const auto selected = checkedResult(HistoryPath::readSelectedGeneration(options.profile));
+            const auto pair = checkedResult(HistoryPath::checked(options.profile, selected.generation));
+            checkedResult(CoreStore::open(pair.corePath()));
+            checkedResult(HistoryStore::open(pair));
+            return true;
+        } catch (const Failure &failure) {
+            // A reader cannot create the WAL index that a clean close or a backup left out.
+            if (failure.error.code == CoreErrorCode::Busy || failure.error.sqliteResult == SQLITE_CANTOPEN) return false;
+            damaged(failure.error.detail, places.generations.string());
+        }
+    }
+
+    // Finishes the cleaning of an upgrade that ended after its switch.
     void clean() noexcept
     {
         try {
+            if (options.checkOnly || !present(places.state)) return;
             const Fd area(::open(places.area.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
             if (area.fd < 0 || ::flock(area.fd, LOCK_EX | LOCK_NB) != 0) return;
-            std::error_code ignored;
-            fs::remove(places.state, ignored);
-            cleanWorkspace();
+            memory = Memory::read(places.state);
+            settle();
         } catch (...) {
         }
     }
 
-    // Keeps the lineage registry and the preparation receipt of the adoption.
-    // They tell which original row became which record.
-    void cleanWorkspace() noexcept
+    void settle()
     {
-        try {
-            const Fd workspace(::open(places.workspace.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
-            if (workspace.fd < 0 || ::flock(workspace.fd, LOCK_EX | LOCK_NB) != 0) return;
-            const auto kept = places.preparation(storedOperation());
-            const auto removeOthers = [](const fs::path &directory, const std::vector<fs::path> &keep) {
-                std::vector<fs::path> extra;
-                for (const auto &entry : fs::directory_iterator(directory))
-                    if (std::ranges::find(keep, entry.path()) == keep.end()) extra.push_back(entry.path());
-                std::error_code ignored;
-                for (const auto &path : extra) fs::remove_all(path, ignored);
-            };
-            report(Phase::Clean);
-            removeOthers(places.workspace, {places.workspace / lineageRegistry, kept});
-            if (present(kept)) removeOthers(kept, {kept / preparationReceipt});
-        } catch (...) {
+        report(Phase::Clean);
+        cleanWorkspace(true);
+        fs::remove(places.state);
+    }
+
+    // The receipt that an earlier upgrade kept, alone in its directory.
+    static bool keptRecord(const fs::path &path)
+    {
+        const auto input = nj::getObjectOrEmpty(readObject(path / preparationReceipt), "input");
+        return nj::getBool(input, "unattended", false) && path.filename() == "prepared-" + nj::getString(input, "operation")
+            && std::ranges::distance(fs::directory_iterator(path), fs::directory_iterator()) == 1;
+    }
+
+    // Removes the working files that carry this upgrade's marks: its operation
+    // and its generation from the state file, the owner record of a staged pair
+    // and the marker of a private copy. Anything else stays and is reported.
+    // The registry and the receipt tell which original row became which record.
+    void cleanWorkspace(bool keepRecords)
+    {
+        if (!present(places.workspace)) return;
+        LegacySource::removeScratch(places.workspace.string());
+        const auto preparation = places.preparation(memory.operation);
+        if (!memory.operation.empty()) checkedResult(discardLegacyPreparation(own()));
+        std::vector<fs::path> entries;
+        for (const auto &entry : fs::directory_iterator(places.workspace)) entries.push_back(entry.path());
+        std::ranges::sort(entries);
+        outcome.leftAlone.clear();
+        for (const auto &path : entries) {
+            const auto name = path.filename().string();
+            const bool registry = name == lineageRegistry || name == std::string(lineageRegistry) + "-journal";
+            const bool own = registry || (!memory.operation.empty() && path == preparation
+                    && !present(path / "data/generations/selected.cbor"))
+                || (!memory.generation.empty() && name == "discarded-" + memory.generation);
+            if (own && keepRecords && registry) continue;
+            if (own && keepRecords && path == preparation) {
+                for (const auto *part : {"data", "state", "cache", "config"}) fs::remove_all(path / part);
+            } else if (own) {
+                fs::remove_all(path);
+            } else if (!keptRecord(path)) {
+                outcome.leftAlone.push_back(path.string());
+            }
         }
+        (void)::rmdir(places.workspace.c_str());
     }
 };
 
@@ -913,6 +1046,7 @@ Json Outcome::json() const
         body["space_available"] = static_cast<std::int64_t>(spaceAvailable);
     }
     body["absent_folders"] = absentFolders;
+    if (!leftAlone.empty()) body["left_alone"] = leftAlone;
     if (!counts.empty()) {
         auto &compared = body["counts"] = Json::object();
         for (const auto &item : counts)
@@ -953,7 +1087,7 @@ bool recordOldStorageChoice(const AppPaths::Profile &profile)
     try {
         const Places places(profile);
         privateDirectory(places.area);
-        Memory memory;
+        auto memory = Memory::read(places.state);
         memory.keptByChoice = true;
         return memory.store(places.state);
     } catch (const Ended &) {

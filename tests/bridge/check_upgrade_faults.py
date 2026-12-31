@@ -1,5 +1,7 @@
 """Spoil one disk operation of an upgrade at a time. Every next start must find
 exactly one complete library with the content that an undisturbed upgrade gives.
+A library that was used after the switch stays whole whatever became of the
+pointer that selects it.
 
 Usage: check_upgrade_faults.py CALLER FAULTS kill|error|full [PART/PARTS] [--every]
 
@@ -16,7 +18,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from upgrade_profile import RELEASES, call, content, originals, pairs, seed
+from upgrade_profile import RELEASES, call, connect, content, fingerprint, originals, pairs, seed
 
 CALLER, FAULTS = (Path(argument).resolve() for argument in sys.argv[1:3])
 KIND = sys.argv[3]
@@ -48,12 +50,41 @@ def unchanged(root, before):
     assert {name: now[name] for name in before} == before, "an original database changed"
 
 
+def used_pair_survives(root, states, reason):
+    """Uses the new library, spoils its pointer and starts the upgrade again."""
+    (pair,) = pairs(root)
+    generations = root / "data/generations"
+    with connect(pair / "bridge-runtime/data/library.sqlite") as db, db:
+        assert db.execute("UPDATE app_settings SET value='mine' WHERE key='library.view'").rowcount == 1
+    pointer = generations / "selected.cbor"
+    for state in states:
+        pointer.unlink(missing_ok=True)
+        # The harder case: no receipt tells that the switch was settled.
+        (generations / ".legacy-settled.json").unlink(missing_ok=True)
+        if state == "damaged":
+            pointer.write_bytes(b"truncated")
+        elif state == "dangling":
+            pointer.symlink_to(root / "nowhere")
+        before = fingerprint(generations)
+        for options in ((), ("--requested",)):
+            outcome = call(CALLER, root, *options)
+            expected = "unproven-switch" if state == "missing" else "damaged-selection"
+            assert (outcome["status"], outcome["reason"]) == ("refused", expected), (reason, state, outcome)
+            assert fingerprint(generations) == before, (reason, state, "the used library changed")
+
+
+STATES = ("missing", "damaged", "dangling")
+
+
 def trial(number, source, root, before, reference):
     copied(source, root)
     outcome = call(CALLER, root, preload=FAULTS, UPGRADE_FAULT_ROOT=str(root), UPGRADE_FAULT_AT=str(number),
                    UPGRADE_FAULT_KIND=KIND)
     unchanged(root, before)
     selected = (root / "data/generations/selected.cbor").exists()
+    record = root / "data/legacy-upgrade/state.json"
+    # An end just after the switch leaves the upgrade's record of it behind.
+    remembered = record.read_bytes() if selected and record.exists() else None
     if outcome is None:
         assert KIND == "kill"
         # A start after a crash asks for nothing.
@@ -69,10 +100,15 @@ def trial(number, source, root, before, reference):
     unchanged(root, before)
     assert len(pairs(root)) == 1
     assert content(root) == reference, "the content differs"
-    assert not (root / "data/legacy-upgrade/state.json").exists()
+    assert not record.exists()
+    assert "left_alone" not in final, final
     leftovers = [path for path in (root / "data/legacy-upgrade/workspace").rglob("*.sqlite")
                  if path.name != ".legacy-lineage.sqlite"]
     assert not leftovers, leftovers
+    if remembered:
+        record.write_bytes(remembered)
+    used_pair_survives(root, STATES if selected else (STATES[number % 3],), outcome and outcome.get("reason"))
+    unchanged(root, before)
     shutil.rmtree(root)
     return outcome and outcome.get("reason")
 

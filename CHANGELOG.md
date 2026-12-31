@@ -13,7 +13,9 @@
   one step and reads the databases of every earlier release. `--check` reports
   what would happen, the free space needed and the reason for a refusal
   without changing the profile. The old databases stay as they are, and an
-  interrupted upgrade continues or starts again with the next one.
+  interrupted upgrade continues or starts again with the next one. A damaged
+  library selection is refused by name, and a newer library that may hold your
+  changes always stays in place.
 - Moving to the new storage keeps the playback, radio, search ranking and
   recovery folder settings and the saved radio weight profiles.
 - Search finds Japanese names written in kanji by how they are read, without a

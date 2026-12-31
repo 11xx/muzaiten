@@ -118,6 +118,13 @@ def tree(root):
     return sorted(str(path.relative_to(root)) for path in root.rglob("*"))
 
 
+def fingerprint(root):
+    """Every file with its content. Files that locks and readers leave are no content."""
+    return {str(path.relative_to(root)): os.readlink(path) if path.is_symlink() else hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in root.rglob("*") if (path.is_symlink() or path.is_file()) and not path.name.endswith((".lock", "-shm"))
+            and not (path.name.endswith("-wal") and not path.stat().st_size)}
+
+
 def pairs(root):
     generations = root / "data/generations"
     return sorted(generations.glob("localgen_*/")) if generations.exists() else []

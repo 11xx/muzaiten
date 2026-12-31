@@ -59,6 +59,7 @@ constexpr std::int64_t maxCopyBytes = 16LL * 1024 * 1024 * 1024;
 constexpr std::int64_t maxPairBytes = 16 * maxCopyBytes;
 constexpr std::int64_t freeReserve = 64LL * 1024 * 1024;
 constexpr std::ptrdiff_t chunkBytes = 256 * 1024;
+constexpr auto captureScratch = "legacy-bridge";
 constexpr std::array stores{Store::Library, Store::Playlists, Store::History, Store::State};
 
 std::string replaceAll(std::string text, std::string_view from, std::string_view to)
@@ -446,6 +447,13 @@ public:
         const Fd marker(::open(markerPath.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
         if (marker.get() < 0 || ::fchmod(marker.get(), 0600) != 0)
             fail("Cannot mark the private scratch cut as owned");
+    }
+
+    // Takes over what an earlier process left, for removal only.
+    Scratch(const std::string &parent, const std::string &purpose)
+        : m_root(pathIn(parent, purpose)), m_path(pathIn(m_root, "cut")), m_lock(exclusiveDirectoryLock(m_root))
+    {
+        removeCut();
     }
 
     ~Scratch()
@@ -1109,6 +1117,16 @@ std::vector<StoreSurvey> survey(const StoreGeneration &generation, const Capture
     return result;
 }
 
+void removeScratch(const std::string &scratchParent)
+{
+    const auto root = pathIn(scratchParent, captureScratch);
+    if (!exists(root)) return;
+    { const Scratch stale(scratchParent, captureScratch); }
+    // An end before the marker was written leaves the cut empty.
+    (void)::rmdir(pathIn(root, "cut").c_str());
+    (void)::rmdir(root.c_str());
+}
+
 void inspectForStartup(Store store, const std::string &path, const std::string &scratchParent, bool legacyStores)
 {
     LockedStore source(store, path);
@@ -1164,7 +1182,7 @@ std::unique_ptr<Capture> capture(const StoreGeneration &generation, const Captur
     const std::string parent = options.scratchParent.empty()
         ? generation.profile().cache
         : options.scratchParent;
-    const auto scratchPath = StorePaths::resolvedPath(pathIn(parent, "legacy-bridge"));
+    const auto scratchPath = StorePaths::resolvedPath(pathIn(parent, captureScratch));
     for (const auto &dir : {generation.profile().state, generation.profile().data}) {
         if (options.scratchInProfile) continue;
         const auto sourceDir = StorePaths::resolvedPath(dir);
@@ -1172,7 +1190,7 @@ std::unique_ptr<Capture> capture(const StoreGeneration &generation, const Captur
             refuse("scratch", parent, "Choose scratch space outside the source data and state directories");
     }
     auto cut = std::unique_ptr<Capture>(new Capture);
-    cut->m_data->scratch = std::make_unique<Scratch>(parent, "legacy-bridge", bytes);
+    cut->m_data->scratch = std::make_unique<Scratch>(parent, captureScratch, bytes);
     auto copies = muzaiten::native::Json::object();
     muzaiten::native::Sha256Hasher digest;
     muzaiten::native::Sha256Hasher identity;

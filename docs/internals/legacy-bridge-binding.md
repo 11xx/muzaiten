@@ -322,12 +322,46 @@ with these differences:
   setting that would be lost.
 
 Publishing `selected.cbor` decides which library opens. A run that finds an
-adoption receipt of its own operation without a selection finishes that
-switch from the same cut. When the cut or the evidence changed, or the finish
-fails, it moves the unselected pair back into the workspace, removes the
-receipt and converts again. A failed or stopped run does the same without
-converting. An adoption begun with `confirm` is left to that command. Any other
-interrupted run is started again from an empty workspace.
+adoption receipt of its own operation without a selection finishes that switch
+from the same cut. When the cut changed, the finish fails or the selection may
+already have been published, it moves the unselected pair back into the
+workspace, removes the receipt and converts again. A failed or stopped run does
+the same without converting. An adoption begun with `confirm` is left to that
+command. Any other interrupted run is started again.
+
+A missing `selected.cbor` proves nothing about the pair. The pair is moved only
+with all of this evidence, and stays in place with the reason
+`unproven-switch` otherwise:
+
+- the adoption receipt says `"unattended": true` and names this home and this
+  workspace,
+- `state.json` names the operation and the generation of the receipt. It is
+  written before the switch begins and removed after the selection,
+- there is no selection, rollback or settled receipt,
+- the generation directory is the one that was prepared, and the pair has the
+  seal of its preparation,
+- the bridge runtime was never opened. `state.json` receives a stamp of its
+  files just before the selection is published. A switch without a stamp never
+  came as far as a selection.
+
+`withdrawLegacyPair` holds the locks of the workspace, the generations
+directory and the generation while it checks and moves. A busy lock ends the
+run and leaves the switch for the next one. A generation without an adoption
+receipt or a selection is left in place in the same way.
+
+The selection is read as the player reads it, and the selected pair is opened
+before the run reports that the library is on the new storage or cleans up. A
+damaged selection is refused with the reason `damaged-selection`.
+
+The upgrade removes only what carries its own marks from the workspace: the
+operation and generation in `state.json`, the owner record of a staged pair and
+the marker of a private copy. An unfinished stage is removed under the locks of
+the workspace and the generations directory, when its owner record names the
+operation and the directory's inode and no selection or receipt names its
+generation. Without that proof the stage and its record stay, and the upgrade
+goes on beside them. `left_alone` in the report names anything it leaves.
+A state root inside the workspace is refused, apart from the two staging roots
+of the running operation on its own thread.
 
 `legacy-upgrade/state.json` remembers a choice for the old storage, a failure
 with the version that failed, and the number of unfinished attempts. A failure
@@ -336,12 +370,13 @@ count as a failure. A refusal, such as a busy profile or missing space, is
 looked at again each time and is not recorded.
 
 After success the workspace keeps `.legacy-lineage.sqlite` and
-`prepared-OPERATION/legacy-preparation.json`. A new upgrade empties it.
+`prepared-OPERATION/legacy-preparation.json`.
 
 [`check_upgrade.py`](../../tests/bridge/check_upgrade.py) covers the outcomes and
 the schemas of every release.
 [`check_upgrade_faults.py`](../../tests/bridge/check_upgrade_faults.py) spoils one
-write, sync, rename or removal at a time.
+write, sync, rename or removal at a time, then uses the new library and removes
+or damages its pointer.
 
 ## Inspect a legacy library
 

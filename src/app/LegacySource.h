@@ -80,6 +80,9 @@ private:
 };
 
 std::unique_ptr<Capture> capture(const StoreGeneration &generation, const CaptureOptions &options = {});
+// Removes the private copies that an interrupted capture left below this
+// scratch directory. Refuses anything without the capture's own marker.
+void removeScratch(const std::string &scratchParent);
 void inspectForStartup(Store store, const std::string &path, const std::string &scratchParent, bool legacyStores = true);
 // Names the old databases whose contents differ from the adopted cut.
 std::string changedSinceAdoption(const StoreGeneration &generation, const Capture &source);

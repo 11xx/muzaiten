@@ -47,6 +47,18 @@ CoreResult<native::Json> selectLegacyPair(const LegacyPreparation &request, Lega
     const LegacyPairFence &fence, const LegacyRecheck &recheck,
     const PrepareLegacyRuntime &initializeRuntime, const PrepareLegacyRuntime &retainPlayback,
     const ReadLegacyPlaylistMatches &playlistMatches, const detail::PortableStop &stop);
+// Takes an unattended switch back that never published its selection: the pair
+// moves into the workspace as discarded-<generation> and the receipt goes.
+// Proves under the locks of the switch that the receipt is this operation's
+// own and the pair as it was prepared. Fails with RecoveryRequired and leaves
+// everything in place otherwise.
+CoreResult<void> withdrawLegacyPair(const LegacyPreparation &request, const std::string &generation,
+    const LegacyPairFence &fence, const std::function<bool()> &runtimeUnused);
+// Removes the unfinished stage of this operation under the locks of a switch.
+// Its record has to name the operation and the directory's inode, and no
+// selection or receipt its generation. Without that proof the stage stays, and
+// a new preparation goes on beside it.
+CoreResult<void> discardLegacyPreparation(const LegacyPreparation &request);
 CoreResult<native::Json> readLegacyFacts(const HistoryPath &path, std::string_view after);
 
 }

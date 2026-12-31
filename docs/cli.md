@@ -272,6 +272,12 @@ library is on the new storage, or that there is no old library. Exit 1 means it
 was refused or failed, with the reason. Add `--json` before `legacy-bridge` for
 the full report.
 
+A library is refused whose selection is damaged or missing: the new library may hold your
+changes, so the upgrade leaves it in place and names its folder. Keep that
+folder and restore `generations` from a [backup](data-safety.md#back-up-the-whole-profile)
+if you have one. Files that the upgrade did not make itself are never removed
+from its working folder. The report names them.
+
 ## Diagnostics
 
 With the player closed, use `muzaiten gui --check-storage`. Exit 0 includes

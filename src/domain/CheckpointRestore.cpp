@@ -4419,6 +4419,97 @@ CoreResult<native::Json> selectLegacyPair(const LegacyPreparation &command, Lega
     });
 }
 
+CoreResult<void> withdrawLegacyPair(const LegacyPreparation &command, const std::string &generation,
+    const LegacyPairFence &fence, const std::function<bool()> &runtimeUnused)
+{
+    return storeResult([&] {
+        const auto require = [](bool proven, const char *found) {
+            if (!proven) fail(CoreErrorCode::RecoveryRequired, found);
+        };
+        const Descriptor workspace(::open(command.workspace.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+        const auto workspaceStat = privateDirectory(workspace.fd);
+        const auto directory = checkedResult(HistoryPath::selectedFile(command.home)).parent_path();
+        const Descriptor parent(::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+        privateDirectory(parent.fd);
+        for (const auto fd : {workspace.fd, parent.fd})
+            if (::flock(fd, LOCK_EX | LOCK_NB) != 0) fail(CoreErrorCode::Busy, "Store generations are busy");
+        for (const auto *name : {selectedName, legacyRollbackName, legacySettledName, stageOwnerName, selectedTempName})
+            require(!entryExists(parent.fd, name), "The library has been selected before");
+
+        const auto raw = readAdoption(parent.fd);
+        const auto receipt = raw ? legacyReceipt(*raw) : native::Json::object();
+        const auto input = native::getObjectOrEmpty(receipt, "input");
+        require(native::getString(receipt, "schema") == "muzaiten-legacy-preparation/2" &&
+            native::getString(receipt, "generation") == generation && native::getString(receipt, "prior_selector") == "legacy" &&
+            native::getString(input, "operation") == command.operation && native::getBool(input, "unattended", false) &&
+            native::getString(input, "home") == command.home.installationPath() &&
+            directoryIdentityMatches(workspace.fd, workspaceStat, native::getString(input, "workspace_identity")),
+            "The adoption receipt belongs to another operation");
+        const auto id = checkedResult(GenerationId::parse(generation));
+        std::shared_ptr<GenerationLease> owner;
+        if (entryExists(parent.fd, generation.c_str())) {
+            const Descriptor held(::openat(parent.fd, generation.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+            require(directoryIdentityMatches(held.fd, privateDirectory(held.fd),
+                native::getString(receipt, "generation_identity")), "Another library took the place of the prepared one");
+            require(!entryExists(held.fd, activationReceiptName), "The library carries an activation receipt");
+            const auto target = checkedResult(HistoryPath::checked(command.home, id));
+            owner = GenerationLease::acquire(target.corePath(), false);
+            fence(target, [&](const std::string &actual) {
+                require(actual == native::getString(receipt, "pair_seal"), "The library has changed since it was prepared");
+                require(runtimeUnused(), "The library has been opened since it was prepared");
+                if (::renameat2(parent.fd, generation.c_str(), workspace.fd, ("discarded-" + generation).c_str(),
+                        RENAME_NOREPLACE) != 0)
+                    ioFailure("Cannot take the prepared pair back");
+                sync(workspace.fd);
+                sync(parent.fd);
+            });
+        }
+        if (::unlinkat(parent.fd, legacyAdoptionName, 0) != 0) ioFailure("Cannot take the adoption receipt back");
+        sync(parent.fd);
+        (void)::unlinkat(parent.fd, (generation + ".lock").c_str(), 0);
+    });
+}
+
+CoreResult<void> discardLegacyPreparation(const LegacyPreparation &command)
+{
+    return storeResult([&] {
+        const Descriptor workspace(::open(command.workspace.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+        privateDirectory(workspace.fd);
+        const auto generations = checkedResult(HistoryPath::selectedFile(command.home)).parent_path();
+        const Descriptor parent(::open(generations.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+        if (parent.fd < 0 && errno != ENOENT) ioFailure("Cannot open the store generations");
+        for (const auto fd : {workspace.fd, parent.fd})
+            if (fd >= 0 && ::flock(fd, LOCK_EX | LOCK_NB) != 0) fail(CoreErrorCode::Busy, "Store generations are busy");
+        const auto adoption = parent.fd >= 0 ? readAdoption(parent.fd) : std::nullopt;
+        const auto adopted = adoption ? native::getString(legacyReceipt(*adoption), "generation") : std::string();
+        const auto selected = parent.fd >= 0 ? readOptionalSelected(command.home) : std::nullopt;
+
+        const auto target = "prepared-" + command.operation;
+        const auto removed = [&](const FreshStageOwnerSlot &slot) {
+            const auto record = storeResult([&] {
+                return decodeFreshStageOwner(readPrivateFileAt(workspace.fd, slot.ownerName.c_str(), 4096,
+                    CoreErrorCode::UnsafePath, "Invalid restore staging ownership file").value());
+            });
+            if (!record || record->target != target || record->generation == adopted
+                || (selected && selected->generation.text() == record->generation)) return false;
+            const Descriptor stage(::openat(workspace.fd, record->stage.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+            struct stat info{};
+            if (stage.fd >= 0 && record->ino && ::fstat(stage.fd, &info) == 0 && info.st_ino == record->ino)
+                return fs::remove_all(command.workspace / record->stage) > 0;
+            // The record precedes its directory and holds the inode once that exists.
+            return ::unlinkat(workspace.fd, record->stage.c_str(), AT_REMOVEDIR) == 0 || errno == ENOENT;
+        };
+        for (const auto &slot : {primaryFreshStageOwnerSlot(), scopedFreshStageOwnerSlot(target)}) {
+            if (!entryExists(workspace.fd, slot.ownerName.c_str())) continue;
+            // An unproven stage and its record stay, under a name that no preparation reads.
+            if (!removed(slot) && ::renameat2(workspace.fd, slot.ownerName.c_str(), workspace.fd,
+                    (slot.ownerName + ".unproven-" + GenerationId::mint().text()).c_str(), RENAME_NOREPLACE) != 0)
+                ioFailure("Cannot set an unproven staging record aside");
+            clearFreshStageOwner(workspace.fd, slot, true);
+        }
+    });
+}
+
 CoreResult<native::Json> readLegacyFacts(const HistoryPath &path, std::string_view after)
 {
     return storeResult([&] {

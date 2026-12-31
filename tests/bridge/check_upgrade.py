@@ -1,5 +1,6 @@
 """One call takes an old profile to a selected Core and History pair."""
 
+import fcntl
 import hashlib
 import json
 import os
@@ -299,16 +300,205 @@ class Upgrade(unittest.TestCase):
         self.run_upgrade("--check", status="stays-on-old-storage")
         self.run_upgrade("--requested", status="upgraded")
 
-    def test_reviewed_adoption_is_left_alone(self):
+    def edit_everything(self):
+        """What a listener does with the new library, and the older player with the old one."""
+        (pair,) = pairs(self.root)
+        with connect(pair / "bridge-runtime/data/library.sqlite") as db, db:
+            self.assertEqual(db.execute("UPDATE app_settings SET value='mine' WHERE key='library.view'").rowcount, 1)
+        with connect(store(self.root, "library")) as db, db:
+            db.execute("UPDATE user_track_ratings SET rating_0_100=33")
+        self.before = originals(self.root)
+        return pair
+
+    def assert_kept(self, pair, reason="unproven-switch", checks=True):
+        before = profile.fingerprint(self.root / "data/generations")
+        for arguments in ((), ("--requested",)) + ((("--check",),) if checks else ()):
+            outcome = call(CALLER, self.root, *arguments)
+            self.assertEqual((outcome["status"], outcome.get("reason")), ("refused", reason), outcome)
+            self.assertIn(str(self.root / "data/generations"), outcome["detail"])
+            self.assertEqual(profile.fingerprint(self.root / "data/generations"), before)
+        self.assertEqual(pairs(self.root), [pair])
+
+    def test_used_pair_without_its_pointer_is_kept(self):
+        # A run that ended after the switch leaves the driver's own record of it behind.
+        for case in ("finished", "unsettled", "no receipt", "ended early", "runtime only", "pair only"):
+            with self.subTest(case=case):
+                self.root = self.trial / case
+                self.selected = self.root / "data/generations/selected.cbor"
+                self.area = self.root / "data/legacy-upgrade"
+                self.seed()
+                early = case in ("ended early", "runtime only", "pair only")
+                self.assertEqual(call(CALLER, self.root, *(("--kill", "clean") if early else ())) is None, early)
+                pair = pairs(self.root)[0]
+                if case == "pair only":
+                    with connect(pair / "history.sqlite") as db, db:
+                        db.execute("CREATE TABLE mine(x)")
+                elif case == "runtime only":
+                    with connect(pair / "bridge-runtime/state/state.sqlite") as db, db:
+                        db.execute("INSERT INTO settings VALUES('mine','1','x')")
+                else:
+                    self.edit_everything()
+                self.selected.unlink()
+                if case != "finished":
+                    (self.root / "data/generations/.legacy-settled.json").unlink(missing_ok=True)
+                if case == "no receipt":
+                    (self.root / "data/generations/.legacy-adoption.json").unlink()
+                # Only a run reads the whole pair.
+                self.assert_kept(pair, checks=case != "pair only")
+
+    def test_unused_pair_of_a_begun_switch_is_replaced(self):
         self.seed()
-        generations = self.root / "data/generations"
-        generations.mkdir(mode=0o700)
-        receipt = generations / ".legacy-adoption.json"
-        receipt.write_text(json.dumps({"generation": "x", "input": {"operation": "by-hand"}}))
-        outcome = self.run_upgrade("--requested", status="refused", reason="reviewed-adoption")
-        self.assertIn("legacy-bridge confirm", outcome["detail"])
-        self.assertTrue(receipt.exists())
+        self.assertIsNone(call(CALLER, self.root, "--kill", "clean"))
+        self.selected.unlink()
+        (self.root / "data/generations/.legacy-settled.json").unlink(missing_ok=True)
+        self.run_upgrade(status="upgraded")
+        content(self.root)
+
+    def test_busy_pair_is_not_taken_back(self):
+        self.seed()
+        self.assertIsNone(call(CALLER, self.root, "--kill", "clean"))
+        self.selected.unlink()
+        (self.root / "data/generations/.legacy-settled.json").unlink(missing_ok=True)
+        (pair,) = pairs(self.root)
+        with open(self.root / f"data/generations/{pair.name}.lock", "r+") as lease:
+            fcntl.flock(lease, fcntl.LOCK_EX)
+            self.run_upgrade(status="refused", reason="busy")
+            self.assertEqual(pairs(self.root), [pair])
+        self.run_upgrade(status="upgraded")
+        content(self.root)
+
+    def test_half_written_stage_needs_its_record(self):
+        def spoiled(stage, record):
+            # What a crash between two writes of a new store leaves.
+            core = next(stage.rglob("core.sqlite"))
+            core.write_bytes(core.read_bytes()[:5000])
+            (stage / "half-written.tmp").write_bytes(b"x")
+            return ()
+
+        def missing(stage, record):
+            record.unlink()
+            return stage,
+
+        def half_written(stage, record):
+            record.write_bytes(record.read_bytes()[:40])
+            return stage, record
+
+        def empty(stage, record):
+            record.write_bytes(b"")
+            return stage, record
+
+        def replaced(stage, record):
+            stage.rename(self.trial / "moved")
+            shutil.copytree(self.trial / "moved", stage)
+            shutil.rmtree(self.trial / "moved")
+            return stage, record
+
+        def forgotten(stage, record):
+            (self.area / "state.json").unlink()
+            return stage, record
+
+        for case in (spoiled, missing, half_written, empty, replaced, forgotten):
+            with self.subTest(case=case.__name__):
+                self.root = self.trial / case.__name__
+                self.area = self.root / "data/legacy-upgrade"
+                self.selected = self.root / "data/generations/selected.cbor"
+                self.seed()
+                self.assertIsNone(call(CALLER, self.root, "--kill", "verify"))
+                (stage,) = self.area.glob("workspace/.muzaiten-restore-localgen_*")
+                kept = case(stage, self.area / "workspace/.muzaiten-restore.owner")
+                before = profile.fingerprint(stage) if kept else None
+                outcome = self.run_upgrade(status="upgraded")
+                content(self.root)
+                left = outcome.get("left_alone", [])
+                self.assertEqual(len(left), len(kept), left)
+                if kept:
+                    self.assertIn(str(stage), left)
+                    self.assertEqual(profile.fingerprint(stage), before)
+                else:
+                    self.assertFalse(list(self.area.glob("workspace/.muzaiten-restore*")))
+                self.run_upgrade(status="already-on-core")
+
+    def test_reviewed_operation_with_a_similar_name_is_left_alone(self):
+        self.seed()
+        workspace = self.trial / "reviewed"
+        workspace.mkdir(mode=0o700)
+        command = ("--json", "legacy-bridge")
+        digest = json.loads(self.cli(*command, "inspect").stdout)["source_digest"]
+        prepared = json.loads(self.cli(*command, "prepare", workspace, "upgrade-jazz", digest).stdout)
+        confirm = (*command, "confirm", workspace, "upgrade-jazz", digest, prepared["preparation_digest"], "--prior", "legacy")
+        self.cli(*confirm)
+        # The state of a confirmation that ended just before it published the selection.
+        self.selected.unlink()
+        (self.root / "data/generations/.legacy-settled.json").unlink(missing_ok=True)
+        (pair,) = pairs(self.root)
+        self.assert_kept(pair, "reviewed-adoption")
+        self.assertIn("legacy-bridge confirm", call(CALLER, self.root)["detail"])
         self.assertFalse(self.area.exists())
+        self.assertEqual(json.loads(self.cli(*confirm).stdout)["selected"], pair.name)
+
+    def test_damaged_selection_is_reported(self):
+        def truncated(selected):
+            selected.write_bytes(b"truncated")
+
+        def dangling(selected):
+            selected.unlink()
+            selected.symlink_to(self.trial / "nowhere")
+
+        def conflicting(selected):
+            shutil.copy2(selected, selected.with_name(".legacy-rollback.cbor"))
+
+        def pair_missing(selected):
+            pairs(self.root)[0].rename(self.trial / "elsewhere")
+
+        def core_unreadable(selected):
+            (pairs(self.root)[0] / "core.sqlite").write_bytes(b"not a database" * 100)
+
+        for damage in (truncated, dangling, conflicting, pair_missing, core_unreadable):
+            with self.subTest(damage=damage.__name__):
+                self.root = self.trial / damage.__name__
+                self.selected = self.root / "data/generations/selected.cbor"
+                self.seed()
+                call(CALLER, self.root)
+                self.edit_everything()
+                damage(self.selected)
+                before = profile.fingerprint(self.root)
+                for option in ((), ("--requested",), ("--check",)):
+                    outcome = call(CALLER, self.root, *option)
+                    self.assertEqual((outcome["status"], outcome.get("reason")), ("refused", "damaged-selection"), outcome)
+                    self.assertIn(str(self.root / "data"), outcome["detail"])
+                self.assertEqual(profile.fingerprint(self.root), before)
+
+    def test_profile_in_the_working_area_is_kept(self):
+        places = {name: self.trial / "own" / name for name in ("data", "state", "cache", "config")}
+        ordinary = {f"XDG_{name.upper()}_HOME": str(path) for name, path in places.items()}
+        env = {key: value for key, value in os.environ.items() if not key.startswith("MUZAITEN_")} | ordinary
+
+        def upgrade(**extra):
+            result = subprocess.run([CTL, "--json", "legacy-bridge", "upgrade"], env=env | extra,
+                                    capture_output=True, text=True, timeout=60)
+            return json.loads(result.stdout)
+
+        area = places["data"] / "muzaiten/legacy-upgrade"
+        nested = area / "workspace/test-library"
+        nested.parent.mkdir(parents=True, mode=0o700)
+        for parent in (places["data"] / "muzaiten", area, area / "workspace"):
+            parent.chmod(0o700)
+        seed(nested, NEWEST, self.media)
+        refused = upgrade(MUZAITEN_STATE_ROOT=str(nested))
+        self.assertEqual((refused["status"], refused["reason"]), ("refused", "unsafe-profile"), refused)
+        # A name of the kind that the upgrade uses proves nothing either.
+        foreign = area / "workspace/prepared-upgrade-01234567-89ab-4cde-8f01-23456789abcd"
+        shutil.copytree(nested, foreign)
+        before = profile.fingerprint(nested), profile.fingerprint(foreign)
+        seed(self.root, NEWEST, self.media)
+        for name in ("library", "playlists", "history"):
+            shutil.move(store(self.root, name), places["data"] / "muzaiten")
+        (places["state"] / "muzaiten").mkdir(parents=True, mode=0o700)
+        shutil.move(store(self.root, "state"), places["state"] / "muzaiten")
+        outcome = upgrade()
+        self.assertEqual(outcome["status"], "upgraded", outcome)
+        self.assertEqual((profile.fingerprint(nested), profile.fingerprint(foreign)), before)
+        self.assertEqual(outcome["left_alone"], [str(foreign), str(nested)])
 
     def test_present_folders_are_read_and_absent_ones_never_block(self):
         self.seed()
@@ -320,8 +510,8 @@ class Upgrade(unittest.TestCase):
         gone = self.trial / "unplugged"
         with connect(store(self.root, "library")) as db, db:
             db.execute("UPDATE tracks SET file_size=?,file_mtime=?,codec='flac',rating_0_100=90,"
-                       "rating_source='musicbee-compatible' WHERE path=?",
-                       (info.st_size, int(info.st_mtime), str(song)))
+                       "scanned_at=datetime(?,'unixepoch'),rating_source='musicbee-compatible' WHERE path=?",
+                       (info.st_size, int(info.st_mtime), int(info.st_ctime) + 1, str(song)))
             for path in (gone, self.trial / "empty mount"):
                 db.execute("INSERT INTO scan_roots(path,created_at) VALUES(?,'x')", (str(path),))
             db.execute("INSERT INTO tracks(id,path,parent_dir,filename,file_size,file_mtime,scanned_at)"

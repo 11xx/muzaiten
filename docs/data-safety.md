@@ -59,6 +59,11 @@ and `umber/workspace.state` holds adjustments to your [layout](customizing.md).
 `~/.local/share/muzaiten/legacy-upgrade`. The databases of the old library stay
 beside them, unchanged. See [the command](cli.md#upgrade-an-old-library).
 
+Keep `generations` complete. The file `selected.cbor` in it tells which library
+opens. When it is lost or damaged, the upgrade refuses and leaves every library
+in place. Keep nothing of your own in `legacy-upgrade`, and do not use a folder
+inside it as a state root.
+
 ### Artwork cache
 
 Use **View > Artwork cache...** to set a disk budget and **View > Retry

@@ -82,6 +82,7 @@ struct Outcome {
     std::string reason, detail;
     std::vector<StoreState> stores;
     std::vector<std::string> absentFolders; // Enabled library folders whose rating tags could not be read.
+    std::vector<std::string> leftAlone; // Paths in the upgrade area that are not the upgrade's own.
     std::uint64_t spaceNeeded = 0, spaceAvailable = 0;
     std::vector<Count> counts;
     // The adoption that a later command names.

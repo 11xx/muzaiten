@@ -245,6 +245,8 @@ int runUpgrade(const std::vector<std::string> &arguments, bool json)
                 out << "Older schema: " << store.name << ' ' << store.version << ", converted from a private copy\n";
         for (const auto &folder : outcome.absentFolders)
             out << "Folder not present, its rating tags are not read: " << folder << '\n';
+        for (const auto &path : outcome.leftAlone)
+            out << "Left alone in the upgrade area: " << path << '\n';
     }
     if (outcome.status == Stopped) return 130;
     return good ? 0 : 1;

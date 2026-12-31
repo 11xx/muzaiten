@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <map>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 #ifdef __linux__
 #include <linux/fs.h>
@@ -100,6 +101,24 @@ fs::path ordinaryDataRoot(const AppPaths::Profile &profile)
     return roots.front();
 }
 
+namespace {
+thread_local const UpgradeStaging *upgradeStaging = nullptr;
+}
+
+UpgradeStaging::UpgradeStaging(const fs::path &directory, std::string name)
+    : workspace(resolvedPath(directory.string())), preparation(std::move(name)), outer(std::exchange(upgradeStaging, this))
+{
+}
+
+UpgradeStaging::~UpgradeStaging() { upgradeStaging = outer; }
+
+bool UpgradeStaging::admits(const fs::path &root)
+{
+    const auto name = root.filename().string();
+    return upgradeStaging && root.parent_path() == upgradeStaging->workspace
+        && (name == upgradeStaging->preparation || name.starts_with(".muzaiten-restore-"));
+}
+
 fs::path isolatedRoot(const AppPaths::Profile &profile)
 {
     if (profile.root.empty()) {
@@ -110,7 +129,8 @@ fs::path isolatedRoot(const AppPaths::Profile &profile)
     const auto ordinary = AppPaths::ordinaryProfile();
     for (const auto &path : {xdg.data, xdg.state, xdg.cache, xdg.config,
                              ordinary.data, ordinary.state, ordinary.cache}) {
-        if ((path == xdg.data || path == ordinary.data) && within(root, upgradeArea(path))) continue;
+        if ((path == xdg.data || path == ordinary.data) && within(root, upgradeArea(path))
+            && UpgradeStaging::admits(root)) continue;
         const auto target = resolvedPath(path);
         if (within(root, target) || within(target, root)) {
             throw Refusal(profile.root, "The isolated state root overlaps the ordinary profile");

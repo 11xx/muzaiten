@@ -46,6 +46,21 @@ bool within(const std::filesystem::path &path, const std::filesystem::path &root
 // The private area below a data directory in which an automatic upgrade works.
 // Being inside the profile keeps its last rename on one filesystem.
 std::filesystem::path upgradeArea(std::string_view dataDirectory);
+// Lets this thread use the two staging roots of one upgrade inside its
+// workspace. No other isolated profile may lie in an ordinary data directory.
+class UpgradeStaging {
+public:
+    UpgradeStaging(const std::filesystem::path &workspace, std::string preparation);
+    ~UpgradeStaging();
+    UpgradeStaging(const UpgradeStaging &) = delete;
+    UpgradeStaging &operator=(const UpgradeStaging &) = delete;
+    static bool admits(const std::filesystem::path &root);
+
+private:
+    const std::filesystem::path workspace;
+    const std::string preparation;
+    const UpgradeStaging *const outer;
+};
 std::filesystem::path ordinaryDataRoot(const AppPaths::Profile &profile);
 std::filesystem::path isolatedRoot(const AppPaths::Profile &profile);
 std::filesystem::path contained(std::string_view path, const std::filesystem::path &root);
