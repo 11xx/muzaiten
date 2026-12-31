@@ -1279,7 +1279,7 @@ bool GStreamerPlaybackBackend::preparedServiceOpeningUsable(const std::string &u
         && state != StreamContinuationState::Failed && state != StreamContinuationState::Rejected
         && (m_preparedSession->readerOpen()
             || (m_preparedSessionInfo.representation.mode == StreamRepresentation::Mode::Ranged
-                && state == StreamContinuationState::Completed));
+                && (state == StreamContinuationState::Completed || m_preparedSession->restReceived())));
 }
 
 void GStreamerPlaybackBackend::discardPreparedServiceOpening()
