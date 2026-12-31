@@ -131,7 +131,8 @@ public:
                 NT_VERIFY2(nt::waitFor([&] { return started && idle(); }, 15000),
                     "attempt " + std::to_string(attempt) + " did not run");
                 NT_VERIFY(!nj::getBool(recovery.status(), "current"));
-                NT_VERIFY(!nj::getString(recovery.status(), "error").empty());
+                const auto error = nj::getString(recovery.status(), "error");
+                NT_VERIFY2(error.contains(attempt == 0 ? " 1 attempt has failed" : " attempts have failed since "), error);
                 skippedSeconds += 86400;
             }
         }

@@ -1409,8 +1409,10 @@ std::string RecoveryFolder::failureText() const
 {
     const auto failures = nj::getObjectOrEmpty(m_choice, "failures");
     auto text = nj::getString(failures, "reason");
-    if (m_consecutiveFailures > 1)
-        text += std::format(" {} attempts have failed since {}.", m_consecutiveFailures, dayText(nj::getInt64(failures, "since", 0)));
+    if (const auto since = dayText(nj::getInt64(failures, "since", 0)); m_consecutiveFailures == 1)
+        text += std::format(" 1 attempt has failed, on {}.", since);
+    else
+        text += std::format(" {} attempts have failed since {}.", m_consecutiveFailures, since);
     std::int64_t completed = 0;
     const auto last = nj::getString(m_lastPoint, "completed");
     (void)std::from_chars(last.data(), last.data() + last.size(), completed);
