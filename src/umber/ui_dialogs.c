@@ -1020,7 +1020,9 @@ static void radio_reset_live_state(mzt_dialog_state *d) {
 void mzt_dialogs_close(mzt_ui *ui, SDL_Window *win) {
     if (ui == NULL) return;
     if (ui->dlg.active == MZT_DLG_RADIO_CUSTOM && ui->dlg.inputs[2].focused && ui->dlg.workflow_row >= 0) {
-        (void)radio_commit_weight_input(ui, ui->dlg.workflow_ipc, win, false);
+        /* The dialog's own message goes away with it. */
+        if (!radio_commit_weight_input(ui, ui->dlg.workflow_ipc, win, false))
+            mzt_ui_set_notice_ex(ui, "The Radio weight was not saved.", true, false, 5000);
     }
     edit_destroy(&ui->dlg);
     free(ui->dlg.confirm_items);
