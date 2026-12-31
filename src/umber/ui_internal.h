@@ -1411,6 +1411,7 @@ struct mzt_ui {
     mzt_layout_config layout;
     char layout_path[PATH_MAX];
     char base_layout_sha256[65];
+    bool workspace_locked; /* The saved adjustments belong to another layout. */
     bool layout_path_explicit;
     bool allow_legacy_overflow;
     bool workspace_dirty_runtime;

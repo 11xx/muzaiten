@@ -80,6 +80,7 @@ typedef struct mzt_workspace_load_result {
     bool loaded_base_from_disk;
     bool applied_workspace_state;
     bool base_hash_changed; /* True when user hand-edited .layout and it overrode workspace.state */
+    bool workspace_locked;  /* True when workspace.state still holds another layout and must not be written */
     char base_layout_path[PATH_MAX];
     char base_layout_sha256[65];
     char notice[160];

@@ -3439,7 +3439,7 @@ void mzt_ui_set_notice(mzt_ui *ui, const char *msg) {
 }
 
 bool mzt_ui_persist_workspace_runtime(mzt_ui *ui) {
-    if (ui == NULL) return false;
+    if (ui == NULL || ui->workspace_locked) return false;
     ui->layout.compact_menu = ui->menu_compact_menu;
     ui->layout.library_explorer_mode = ui->library_music_explorer;
     ui->layout.files_system_mode = mzt_files_outside_library(ui);
@@ -3531,6 +3531,7 @@ void mzt_ui_load_workspace_and_skin(mzt_ui *ui, const char *explicit_layout_path
     char err[256] = "";
     if (mzt_workspace_load(&ui->paths, ui->layout_path, fallback, &loaded, &wres, err, sizeof(err))) {
         memcpy(ui->base_layout_sha256, wres.base_layout_sha256, sizeof(ui->base_layout_sha256));
+        ui->workspace_locked = wres.workspace_locked;
         if (has_preset_override && !wres.loaded_base_from_disk && !wres.applied_workspace_state) {
             mzt_layout_apply_preset(&loaded, preset_override);
         }
@@ -4146,6 +4147,7 @@ bool mzt_ui_save_layout_to_config(mzt_ui *ui, char *err, size_t err_cap) {
         return false;
     }
     memcpy(ui->base_layout_sha256, new_sha, sizeof(ui->base_layout_sha256));
+    ui->workspace_locked = false;
     mzt_ui_set_notice(ui, "Saved layout to config");
     return true;
 }
@@ -4192,6 +4194,7 @@ bool mzt_ui_reset_layout_to_base(mzt_ui *ui, char *err, size_t err_cap) {
         return false;
     }
     memcpy(ui->base_layout_sha256, sha, sizeof(ui->base_layout_sha256));
+    ui->workspace_locked = false;
     mzt_ui_set_layout(ui, &base, false);
     /* The base names a skin too. Without this the next start shows another one. */
     if (strcmp(ui->skin.name, base.skin_name) != 0) (void)mzt_ui_load_skin_name(ui, base.skin_name, NULL, 0U);
