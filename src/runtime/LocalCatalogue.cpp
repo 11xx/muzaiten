@@ -1,6 +1,7 @@
 #include "runtime/LocalCatalogue.h"
 
 #include "core/FileRatingObservation.h"
+#include "core/GenreTags.h"
 #include "core/MediaRef.h"
 #include "db/AsyncStoreWorker.h"
 #include "db/Database.h"
@@ -967,17 +968,17 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
                 break;
             }
             case BrowseGroupMode::Genre: {
-                std::unordered_set<std::string> seen;
-                const auto collectGenres = [&](const Value *list) {
-                    for (const auto &item : musicdata::items(list)) {
-                        const std::string name = muzaiten::native::trimUnicode(musicdata::asText(item));
-                        const std::string folded = cachedFold(name);
-                        if (folded.empty() || !seen.insert(folded).second) continue;
-                        groups.push_back({"core-genre/" + folded, name, {}});
-                    }
-                };
-                collectGenres(member(file.performerFields, "genres"));
-                collectGenres(releaseField("genres"));
+                // The record keeps each tag as written. One value can name several genres.
+                MetadataBlob::FullMetadata tagged;
+                auto &values = tagged.tags["GENRE"];
+                for (const auto *list : {member(file.performerFields, "genres"), releaseField("genres")}) {
+                    for (const auto &item : musicdata::items(list))
+                        values.emplace_back(musicdata::asText(item));
+                }
+                for (auto &name : GenreTags::fromMetadata(tagged)) {
+                    const std::string folded = cachedFold(name);
+                    groups.push_back({"core-genre/" + folded, std::move(name), {}});
+                }
                 if (groups.empty())
                     groups.push_back({"core-unknown-genre", "Unknown genre", {}});
                 break;
