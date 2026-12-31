@@ -3367,6 +3367,78 @@ void PlayerCore::armStopAfterCompletions(int count)
     stopAfterChanged();
 }
 
+void PlayerCore::armStopAfterAlbum()
+{
+    std::vector<std::string> album;
+    if (m_queueIndex >= 0 && m_queueIndex < std::ssize(m_queue)) {
+        const Track &current = m_queue.at(m_queueIndex);
+        album.push_back(current.queueOccurrenceId);
+        // Songs without an album title do not form an album.
+        for (int row = m_queueIndex + 1; row < std::ssize(m_queue) && !current.albumTitle.empty(); ++row) {
+            const Track &track = m_queue.at(row);
+            if (track.albumTitle != current.albumTitle || track.albumArtistName != current.albumArtistName) break;
+            album.push_back(track.queueOccurrenceId);
+        }
+    }
+    if (album.empty()) armStopAfterCompletions(1);
+    else armStopAfterScope(StopAfterScope::Album, std::move(album));
+}
+
+void PlayerCore::armStopAfterQueueEnd()
+{
+    armStopAfterScope(StopAfterScope::QueueEnd, {});
+}
+
+void PlayerCore::armStopAfterScope(StopAfterScope scope, std::vector<std::string> album)
+{
+    disarmStopAfter(/*restoreGaplessPreparation=*/false);
+    m_backend->stabilizeGaplessHandoff();
+    m_stopAfterMode = StopAfterMode::NaturalCompletions;
+    m_stopAfterScope = scope;
+    m_stopAfterAlbum = std::move(album);
+    m_stopAfterRemainingCompletions = std::max(1, stopAfterScopeRemaining());
+    m_preservePreparedNextForStopAfter = m_stopAfterRemainingCompletions == 1;
+    prepareNext();
+    m_preservePreparedNextForStopAfter = false;
+    stopAfterChanged();
+}
+
+int PlayerCore::stopAfterScopeRemaining() const
+{
+    // Songs that the player adds itself do not move the end of the queue.
+    const std::unordered_set<std::string> album(m_stopAfterAlbum.begin(), m_stopAfterAlbum.end());
+    const auto inScope = [&](int row) {
+        const std::string &id = m_queue.at(row).queueOccurrenceId;
+        return m_stopAfterScope == StopAfterScope::Album ? album.contains(id)
+                                                         : !m_runtimeInjectedOccurrences.contains(id);
+    };
+    const bool shuffled = m_shuffleMode != ShuffleMode::Off;
+    int last = -1;
+    int unheard = 0;
+    for (int row = 0; row < std::ssize(m_queue); ++row) {
+        if (!inScope(row)) continue;
+        last = row;
+        if (row != m_queueIndex && !m_shuffleVisited.contains(row)) ++unheard;
+    }
+    if (m_queueIndex < 0) return std::max(1, last + 1);
+    const int remaining = shuffled
+        ? unheard + (unheard > 0 || inScope(m_queueIndex) ? 1 : 0)
+        : std::max(0, last - m_queueIndex + 1);
+    return m_stopAfterScope == StopAfterScope::QueueEnd ? std::max(1, remaining) : remaining;
+}
+
+void PlayerCore::recountStopAfter()
+{
+    if (m_stopAfterMode != StopAfterMode::NaturalCompletions || m_stopAfterScope == StopAfterScope::Count) return;
+    const int remaining = stopAfterScopeRemaining();
+    if (remaining == 0) {
+        disarmStopAfter(/*restoreGaplessPreparation=*/false);
+    } else if (remaining != m_stopAfterRemainingCompletions) {
+        m_stopAfterRemainingCompletions = remaining;
+        stopAfterChanged();
+    }
+}
+
 void PlayerCore::cancelStopAfter()
 {
     disarmStopAfter(/*restoreGaplessPreparation=*/false);
@@ -6009,6 +6081,7 @@ void PlayerCore::armBootPrefetchForRestoredCurrent()
 
 void PlayerCore::prepareNext()
 {
+    recountStopAfter();
     const bool stopGapless = m_stopAfterMode == StopAfterMode::NaturalCompletions
         && m_stopAfterRemainingCompletions == 1;
     if (stopGapless && m_preservePreparedNextForStopAfter) {
@@ -6266,6 +6339,8 @@ bool PlayerCore::consumeNaturalCompletion()
         return false;
     }
     if (m_stopAfterRemainingCompletions > 1) {
+        // An album or the queue is counted again once the next song is current.
+        if (m_stopAfterScope != StopAfterScope::Count) return false;
         --m_stopAfterRemainingCompletions;
         stopAfterChanged();
         return false;
@@ -6280,6 +6355,8 @@ void PlayerCore::disarmStopAfter(bool restoreGaplessPreparation)
     m_stopAfterDeadline = muzaiten::native::Deadline();
     m_stopAfterMode = StopAfterMode::None;
     m_stopAfterRemainingCompletions = 0;
+    m_stopAfterScope = StopAfterScope::Count;
+    m_stopAfterAlbum.clear();
     m_preservePreparedNextForStopAfter = false;
     m_backend->setGaplessStopPending(false);
     if (restoreGaplessPreparation) {
@@ -7558,7 +7635,8 @@ void PlayerCore::onPreparedTrackStarted()
         stopAfterTriggered();
         return;
     }
-    if (!service) prepareNext();
+    if (service) recountStopAfter();
+    else prepareNext();
 }
 
 void PlayerCore::onFinished()

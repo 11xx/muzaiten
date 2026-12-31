@@ -210,6 +210,10 @@ public:
     void armStopAfterMinutes(int minutes);
     void armStopAfterDuration(std::chrono::milliseconds duration);
     void armStopAfterCompletions(int count);
+    // Stop after the last song of the current album, or of the queue. The songs
+    // that remain are counted again whenever the queue or the position changes.
+    void armStopAfterAlbum();
+    void armStopAfterQueueEnd();
     void cancelStopAfter();
     void setVolume(double volume0To1);
     // Completes the one outstanding native-DSD takeover request. Stale UI timer
@@ -553,6 +557,12 @@ private:
     void handleStopAfterDeadlineWakeup();
     bool consumeNaturalCompletion();
     void disarmStopAfter(bool restoreGaplessPreparation);
+    enum class StopAfterScope { Count, Album, QueueEnd };
+    void armStopAfterScope(StopAfterScope scope, std::vector<std::string> album);
+    // Songs to play until the scope ends, with the current one. Zero when the
+    // listener has left the album.
+    int stopAfterScopeRemaining() const;
+    void recountStopAfter();
     void stageExistingAutoNext(const AutoNext &next);
     struct PreResolvedAutoNext {
         AutoNext target;
@@ -737,6 +747,8 @@ private:
     muzaiten::native::NativeTimer m_stopAfterTimer;
     StopAfterMode m_stopAfterMode = StopAfterMode::None;
     int m_stopAfterRemainingCompletions = 0;
+    StopAfterScope m_stopAfterScope = StopAfterScope::Count;
+    std::vector<std::string> m_stopAfterAlbum; // Occurrence IDs of its songs.
     bool m_preservePreparedNextForStopAfter = false;
     PathResolver m_resolvePath;
     TrackGuard m_trackGuard;

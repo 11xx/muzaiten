@@ -286,6 +286,7 @@ public:
         NT_CASE(toggleWhileWaitingForOutputPauses)
         NT_CASE(gaplessAdvanceMovesIndexWithoutReveal)
         NT_CASE(finishedAtEndOfQueueStops)
+        NT_CASE(stopAfterAlbumFollowsTheQueue)
         NT_CASE(trackFinishedEmittedOnBackendFinish)
         NT_CASE(trackFinishedEmittedOnGaplessAdvance)
         NT_CASE(backendFinishMarksNonGaplessAdvanceAutomatic)
@@ -420,6 +421,7 @@ public:
     void toggleWhileWaitingForOutputPauses();
     void gaplessAdvanceMovesIndexWithoutReveal();
     void finishedAtEndOfQueueStops();
+    void stopAfterAlbumFollowsTheQueue();
     void trackFinishedEmittedOnBackendFinish();
     void trackFinishedEmittedOnGaplessAdvance();
     void backendFinishMarksNonGaplessAdvanceAutomatic();
@@ -810,6 +812,89 @@ void PlayerCoreTest::gaplessAdvanceMovesIndexWithoutReveal()
     NT_COMPARE(std::get<1>(started.last()), true);  // scrobbler notified
     // End of queue: prepared next cleared.
     NT_COMPARE(m_backend->preparedUrls.back(), std::string());
+}
+
+void PlayerCoreTest::stopAfterAlbumFollowsTheQueue()
+{
+    using State = PlaybackBackend::State;
+    const auto songs = [](const std::string &album, int count) {
+        std::vector<Track> tracks;
+        for (int i = 1; i <= count; ++i) {
+            tracks.push_back(makeTrack("/" + album + std::to_string(i)));
+            tracks.back().albumTitle = album;
+        }
+        return tracks;
+    };
+    const auto start = [&] {
+        std::vector<Track> queue = songs("one", 4);
+        std::ranges::copy(songs("two", 2), std::back_inserter(queue));
+        m_core->resetQueue(queue);
+        m_core->playAt(0);
+    };
+    const auto remaining = [this] { return m_core->stopAfterStatus().remainingCompletions; };
+    // Plays on by itself and returns the songs that were heard to their end.
+    const auto playOut = [this] {
+        std::vector<std::string> heard;
+        while (m_backend->state() == State::Playing && heard.size() < 20) {
+            heard.push_back(m_core->currentTrack().path);
+            if (heard.size() % 2 && !m_backend->preparedUrls.back().empty()) m_backend->preparedTrackStarted();
+            else m_backend->finished();
+        }
+        return heard;
+    };
+
+    // A skipped song does not carry the stop into the next album.
+    start();
+    m_core->armStopAfterAlbum();
+    NT_COMPARE(remaining(), 4);
+    m_core->next();
+    NT_COMPARE(remaining(), 3);
+    NT_COMPARE(playOut(), (std::vector<std::string>{"/one2", "/one3", "/one4"}));
+    NT_COMPARE(m_core->stopAfterStatus().mode, PlayerCore::StopAfterMode::None);
+
+    // Songs added to play next are heard before the rest of the album.
+    start();
+    m_core->armStopAfterAlbum();
+    m_core->playTracksNext(songs("extra", 2));
+    NT_COMPARE(remaining(), 6);
+    m_core->removeRows({3});
+    NT_COMPARE(playOut(), (std::vector<std::string>{"/one1", "/extra1", "/extra2", "/one3", "/one4"}));
+
+    // Songs without an album title are not an album.
+    m_core->resetQueue(makeTracks({"/a", "/b"}));
+    m_core->playAt(0);
+    m_core->armStopAfterAlbum();
+    NT_COMPARE(remaining(), 1);
+
+    // Leaving the album gives up the stop.
+    start();
+    m_core->armStopAfterAlbum();
+    m_core->playAt(4, true, false, /*explicitJump=*/true);
+    NT_COMPARE(m_core->stopAfterStatus().mode, PlayerCore::StopAfterMode::None);
+
+    // The end is the end of the queue as it is then, without the player's own additions.
+    start();
+    m_core->setRepeatMode(RepeatMode::All);
+    m_core->armStopAfterQueueEnd();
+    NT_COMPARE(remaining(), 6);
+    m_core->playAt(4, true, false, /*explicitJump=*/true);
+    NT_COMPARE(remaining(), 2);
+    m_core->appendTracks(makeTracks({"/added"}));
+    m_core->injectTracks(makeTracks({"/autoplay"}));
+    NT_COMPARE(remaining(), 3);
+    NT_COMPARE(playOut(), (std::vector<std::string>{"/two1", "/two2", "/added"}));
+
+    // Shuffle stops once every song of the album was heard.
+    for (const unsigned seed : {1u, 2u, 3u, 4u}) {
+        m_core->setShuffleMode(ShuffleMode::Queue);
+        m_core->seedRandom(seed);
+        start();
+        m_core->armStopAfterAlbum();
+        const auto heard = playOut();
+        const std::unordered_set<std::string> all(heard.begin(), heard.end());
+        for (const char *path : {"/one1", "/one2", "/one3", "/one4"}) NT_VERIFY(all.contains(path));
+        NT_VERIFY(heard.back().starts_with("/one"));
+    }
 }
 
 void PlayerCoreTest::finishedAtEndOfQueueStops()
