@@ -4,6 +4,11 @@
 
 ### Added
 
+- `muzaiten legacy-bridge go-back` returns an upgraded library to the older
+  databases with the changes made since: ratings, playlists, queues, listens,
+  settings and songs they refer to. `--preview` lists by kind what goes back and
+  what stays, such as likes and dislikes, without writing anything. The older
+  databases as they were at the upgrade and the newer library are both kept.
 - Search finds Japanese names written in kanji by how they are read, without a
   sort name in the tags: `sakamoto` finds 坂本龍一, and `yonezu` finds 米津玄師.
   Arabic and Cyrillic names are found under more of their usual Latin

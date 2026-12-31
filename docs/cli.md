@@ -121,6 +121,20 @@ Quitting leaves a separately started player running. If normal shutdown
 fails, `muzaiten quit --force` also targets the separate player and its
 helpers. It can kill unresponsive processes and lose recent edits.
 
+## Return to the older library
+
+Quit the player first. These commands work on a library that was
+[upgraded from the older databases](data-safety.md#return-to-the-older-library).
+
+```sh
+muzaiten legacy-bridge go-back --preview
+muzaiten legacy-bridge go-back
+```
+
+The preview lists what goes back and what stays, with counts and the names of
+up to 50 songs per kind, and writes nothing. Add `--json` after `muzaiten` for
+one JSON reply. If the command is interrupted, run it again.
+
 ## Portable files
 
 Import and export work with the player open or closed. Use a new output

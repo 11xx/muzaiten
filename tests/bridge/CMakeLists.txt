@@ -43,6 +43,27 @@ muzaiten_add_native_helper(
     LIBS testlib::runtime testlib::domain testlib::search testlib::reco
 )
 
+muzaiten_add_native_helper(
+    TARGET test_legacy_return_caller
+    LINK_TEST_RUNNER
+    SOURCES legacy_return.cpp
+    INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}/.."
+    LIBS testlib::runtime testlib::domain
+)
+
+# Each part is a class of its own, so they run beside each other.
+foreach(part Edits Exchange Delivery RoundTrip)
+    add_test(NAME test_legacy_return_${part}
+        COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_return.py"
+            "$<TARGET_FILE:muzaiten>" "${MUZAITEN_RUNTIME_SYMLINK}" "${MUZAITEN_MUSICDATA_CONTRACT}"
+            "$<TARGET_FILE:test_legacy_delivery_authority>" "$<TARGET_FILE:test_legacy_return_caller>" LegacyReturn${part})
+    set_tests_properties(test_legacy_return_${part} PROPERTIES TIMEOUT 240 LABELS publication)
+    if(MUZAITEN_SANITIZERS)
+        set_tests_properties(test_legacy_return_${part} PROPERTIES
+            ENVIRONMENT "MUZAITEN_TEST_TIMEOUT_SCALE=${MUZAITEN_SANITIZER_TIMEOUT_SCALE}")
+    endif()
+endforeach()
+
 add_test(NAME test_legacy_migration_e2e
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_migration_e2e.py"
         "$<TARGET_FILE:muzaiten>" "${MUZAITEN_RUNTIME_SYMLINK}" "${MUZAITEN_MUSICDATA_CONTRACT}"

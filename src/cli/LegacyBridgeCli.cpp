@@ -1,6 +1,7 @@
 #include "cli/LegacyBridgeCli.h"
 
 #include "app/LegacyConversion.h"
+#include "app/LegacyReturn.h"
 #include "app/LegacySource.h"
 #include "app/StoreGeneration.h"
 #include "core/ConsoleWriter.h"
@@ -226,6 +227,7 @@ int runLegacyBridge(std::vector<std::string> arguments, bool json)
     const bool reconciling = verb == "reconcile-identities";
     const bool readingFacts = verb == "facts" && arguments.size() <= 1;
     const bool preparing = verb == "prepare";
+    const bool returning = verb == "go-back";
     std::optional<LegacyCutover> action;
     if (verb == "confirm") action = LegacyCutover::Confirm;
     if (verb == "recover-matches") action = LegacyCutover::RecoverMatches;
@@ -242,13 +244,14 @@ int runLegacyBridge(std::vector<std::string> arguments, bool json)
             resumedDigest = arguments[i + 1];
         else { badOptions = true; break; }
     }
-    if (!relinking && !reconciling && !readingFacts && !inspecting && ((!preparing && !action) || arguments.size() < required || badOptions ||
+    if (!relinking && !reconciling && !readingFacts && !inspecting && !returning && ((!preparing && !action) || arguments.size() < required || badOptions ||
             (action && (arguments[4] != "--prior" || arguments[5] != "legacy")))) {
         muzaiten::core::ConsoleWriter err(stderr);
         err << "Usage: muzaiten [--json] legacy-bridge inspect [--scratch DIRECTORY]\n"
             << "       muzaiten [--json] legacy-bridge prepare WORKSPACE OPERATION SOURCE_DIGEST [--media-root DIRECTORY]\n"
             << "       muzaiten [--json] legacy-bridge confirm|rollback|resume|recover-matches WORKSPACE OPERATION SOURCE_DIGEST PREPARATION_DIGEST --prior legacy [--media-root DIRECTORY]\n"
             << "       resume also accepts --current-source INSPECTED_SHA256 after reviewing the current legacy library\n"
+            << "       muzaiten [--json] legacy-bridge go-back [--preview]\n"
             << "       muzaiten [--json] legacy-bridge relink-preview [--include-differing]\n"
             << "       muzaiten [--json] legacy-bridge relink-confirm REVIEW_DIGEST [--include-differing]\n"
             << "       muzaiten [--json] legacy-bridge reconcile-identities\n"
@@ -284,6 +287,11 @@ int runLegacyBridge(std::vector<std::string> arguments, bool json)
                 "Choose the legacy profile with MUZAITEN_STORE_GENERATION=legacy.", true}},
                 "legacy-source"}, json);
         }
+        if (returning) return LegacyReturn::runGoBack(arguments, json, generation, options.stopped);
+        if (LegacyReturn::interrupted(generation.profile()))
+            return refuse({{{verb, generation.profile().data,
+                "A return to the older library was interrupted. Run legacy-bridge go-back again first.", true}},
+                "legacy-source"}, json);
         if (!inspecting) {
             generation.checkAdoptionProfile();
             const auto &workspace = arguments[0];

@@ -88,6 +88,33 @@ still needs the original databases where they were.
 If you run a copy beside the original, both can send listens that were
 waiting when you made the copy.
 
+## Return to the older library
+
+An upgraded library can go back to the older databases and take your changes
+along. Quit the player and run `muzaiten legacy-bridge go-back --preview` to
+see what goes back, then the same command without `--preview`.
+
+Ratings, playlists, queues, listens, waiting scrobbles, genre rules, music
+folders and player settings go back. Items you didn't change keep their old
+contents. Ratings show in half stars. A song added since the upgrade goes back
+when a rating, playlist or queue refers to it, and the next scan finds the
+rest. Likes and dislikes, song matches and preferred copies chosen since the
+upgrade have no place in the older databases. The preview lists them and they
+stay in the newer library.
+
+The command keeps two things in a dated `go-back-` folder in the data
+directory, with a matching one in the state directory:
+
+- `originals`, the older databases exactly as they were at the upgrade
+- `generations`, the newer library in full
+
+`legacy-return.json` in the data directory names both. Delete the folders once
+you no longer need them. They take as much space as the libraries they hold.
+
+The older databases must still be in place with the contents they had at the
+upgrade. If they are missing or changed, the command says which and the newer
+library stays in use.
+
 ## Recovery points
 
 For automatic copies of library records and history, open **Settings >

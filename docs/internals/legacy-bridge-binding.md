@@ -530,6 +530,59 @@ adoption behaves the same way.
 One runtime owns the delivery ledger through the kernel's lock on
 `.legacy-delivery.lock`. The process record inside the file is informative.
 
+### Go back with the changes
+
+```sh
+muzaiten [--json] legacy-bridge go-back [--preview]
+```
+
+`rollback` reopens the original databases as they are. `go-back` writes what
+changed since the adoption into copies of them and puts the copies in their
+place. It runs offline under the profile lease, takes no review arguments and
+reports schema `muzaiten-legacy-go-back/1`: `carried` maps a kind to its count,
+`stays` maps a kind to `count` and at most 50 `names`. The preview does all the
+work on private copies and stops before the exchange.
+
+It requires a selected pair that descends from the adoption, and original
+databases whose content digest equals `input.source_digest` of the adoption
+receipt.
+
+A change is recognized as follows:
+
+- ratings, radio choices and likes by a standing annotation from a writer other
+  than the adoption's `source_origin`
+- playlists and queues by comparison with the sections the adoption stored
+- listens and play counts by the origin of their record
+- play, queue removal and radio pick events by their position after the ones
+  the adoption put first
+- genre rules, settings and music folders by their present value
+- deliveries by the ledger, including acknowledgements it had not settled
+
+`LegacyReturn::carryChanges` writes only those rows. It runs a second time over
+the result, and a change left to carry refuses the return. A new rating takes
+the older form in `user_track_ratings`, with a pending tag write unless the file
+already holds it, and one rating event with source `go-back`.
+
+The exchange keeps its journal in `legacy-return.json` in the data directory
+(schema `muzaiten-legacy-return/1`):
+
+1. The checked copies are saved and synced in `go-back-DATE/updated`.
+2. The journal is written with `complete: false`.
+3. Each original moves to `go-back-DATE/originals` with its SQLite companions,
+   and its copy takes its place. `state.sqlite` uses a folder of the same name
+   in the state directory.
+4. `generations` moves into `go-back-DATE`. This rename is the switch. The
+   selected pair stays in use until then.
+5. The journal is marked complete and copied into `go-back-DATE`.
+
+A failure before the switch puts every original back. After a kill, the next
+`go-back` does the same and starts over, or completes the journal when the
+switch had happened. Other `legacy-bridge` commands refuse in between.
+
+`LegacyReturn::keepsOlderLibrary` tells whether a profile went back and has no
+newer selection. Such a profile uses the older databases by choice, so only a
+request may upgrade it again. That upgrade converts the updated databases anew.
+
 ### Review migrated local playback bindings
 
 This applies to an adoption whose scan gave files separate IDs. Scan the
