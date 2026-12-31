@@ -2975,6 +2975,13 @@ void GStreamerPlaybackBackend::aboutToFinishCallback(GstElement *playbin, void *
     auto *self = GraphCallbacks::backend(userData);
     if (!self) return;
     const auto &graph = *static_cast<GraphCallbacks::Ref *>(userData);
+    // playbin never ends the outgoing song once it holds a successor whose
+    // source cannot start. Without one the song drains to an ordinary EOS.
+    if (const auto prepared = graph->route.load();
+        prepared && graph->boundary.load() == prepared->generation) {
+        const auto state = prepared->session->continuationState();
+        if (state == StreamContinuationState::Failed || state == StreamContinuationState::Rejected) return;
+    }
     const auto generation = graph->boundary.exchange(GraphCallbacks::closed);
     if (generation != 0 && generation != GraphCallbacks::closed) {
         const auto handoff = graph->route.load();

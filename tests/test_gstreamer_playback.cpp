@@ -311,6 +311,7 @@ public:
         NT_DATA_CASE(exclusiveSourceReplacement)
         NT_CASE(nativeDsdStartWaitsForItsCard)
         NT_CASE(shortSuccessorCannotCancelPendingHandoff)
+        NT_CASE(brokenPreparedServiceSongLetsTheCurrentOneFinish)
         NT_CASE(lateStopSuppressionCancelsConsumedSuccessor)
         NT_CASE(gaplessHandoffsCommitEverySuccessorAtZero)
         NT_CASE(pipelineRebuildInvalidatesArmedHandoff)
@@ -2011,6 +2012,54 @@ public:
         NT_COMPARE(positionAtAdvance, std::int64_t{0});
         NT_TRY_COMPARE_WITH_TIMEOUT(finished.count(), std::size_t{1}, 5000);
         NT_COMPARE(errors.count(), std::size_t{0});
+    }
+
+    void brokenPreparedServiceSongLetsTheCurrentOneFinish()
+    {
+        nt::TempDir dir;
+        const auto path = dir.filePathString("song.wav");
+        NT_VERIFY(writeToneWav(path, 440.0, 3000));
+        const auto audio = nt::readFile(path);
+        NT_VERIFY(audio);
+        OwnedTcpServer server;
+        NT_VERIFY(server.listen());
+        server.onNewConnection([&] {
+            auto *socket = server.nextPendingConnection();
+            socket->onReadyRead([&, socket] {
+                if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
+                const bool prepared = socket->readAll().find("/prepared") != std::string::npos;
+                socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: "
+                              + std::to_string(audio->size()) + "\r\nConnection: close\r\n\r\n"
+                              + (prepared ? audio->substr(0, 24044) : *audio));
+                if (!prepared) socket->disconnectFromHost();
+            });
+        });
+        const auto base = "http://127.0.0.1:" + std::to_string(server.serverPort());
+        GStreamerPlaybackBackend backend;
+        backend.setStreamFetcherModeOverride(StreamFetcherMode::Host);
+        backend.setServiceSourceCheck([](const std::string &) { return true; });
+        backend.setSourceIdentity(MediaRef{"example.native", "current"}.toUri(), base + "/current");
+        nt::SignalSpy errors(backend.errorOccurred);
+        nt::SignalSpy finished(backend.finished);
+        std::int64_t furthestMs = 0;
+        backend.positionChanged.connect([&](std::int64_t ms) { furthestMs = std::max(furthestMs, ms); });
+        backend.play(base + "/current");
+        NT_TRY_VERIFY(backend.position() > 0);
+
+        PlaybackBackend::ServiceStreamInfo info;
+        info.openingKey = "prepared";
+        info.deliveryKind = "loopback-gateway";
+        info.representation.mode = StreamRepresentation::Mode::Sequential;
+        backend.prepareServiceOpening(base + "/prepared", info, true);
+        NT_TRY_VERIFY(backend.preparedServiceOpeningUsable(base + "/prepared", "prepared"));
+        const auto prepared = backend.m_preparedSession;
+        NT_VERIFY(backend.armServiceHandoff(1, PlaybackTiming::request()));
+        prepared->failSession(false, "Stream playback failed");
+
+        NT_TRY_COMPARE(finished.size(), std::size_t{1});
+        NT_VERIFY(errors.empty());
+        NT_VERIFY2(furthestMs >= 2500, std::to_string(furthestMs).c_str());
+        NT_COMPARE(backend.state(), PlaybackBackend::State::Stopped);
     }
 
     void lateStopSuppressionCancelsConsumedSuccessor()
