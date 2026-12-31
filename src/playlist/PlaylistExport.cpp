@@ -74,7 +74,8 @@ std::string write(const std::string &path, const std::vector<PlaylistItem> &item
                 || item.trackPath.find('\r') != std::string::npos) {
                 continue;
             }
-            std::string display = item.artistSnapshot + " - " + item.titleSnapshot;
+            std::string display = item.artistSnapshot.empty()
+                ? item.titleSnapshot : item.artistSnapshot + " - " + item.titleSnapshot;
             for (char &ch : display) {
                 if (ch == '\n' || ch == '\r') {
                     ch = ' ';
