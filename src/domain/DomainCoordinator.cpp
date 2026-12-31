@@ -24,7 +24,11 @@
 #include <future>
 #include <limits>
 #include <mutex>
+#include <linux/ioprio.h>
 #include <pthread.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #include <thread>
 
 namespace muzaiten::domain {
@@ -713,6 +717,13 @@ private:
 
 }
 
+// The calling thread leaves the processor and the disk to all others.
+static void giveWay()
+{
+    (void)::setpriority(PRIO_PROCESS, 0, 19);
+    (void)::syscall(SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0));
+}
+
 struct DomainCoordinator::RuntimeEvents {
     struct Entry {
         std::uint64_t serial;
@@ -789,6 +800,10 @@ struct DomainCoordinator::Lanes {
     // Import files are staged apart from paired reads, which hold both writers
     // until the reader lane has pinned its snapshots.
     NativeStoreLane<ReaderLane> stage;
+    // A copy of the library reads for minutes, while other paired reads answer
+    // a listener. Each copy has a new thread, because a thread that has lowered
+    // its priority cannot raise it again to pin the next snapshot.
+    std::unique_ptr<NativeStoreLane<ReaderLane>> copier;
 };
 
 DomainCoordinator::DomainCoordinator(HistoryPath path, DomainOpen mode, Ready ready,
@@ -823,7 +838,7 @@ void DomainCoordinator::markHistoryActive()
 void DomainCoordinator::scheduleHistoryIdleClose()
 {
     if (phase != Phase::Ready || historyIdleCloseMs <= 0
-        || pendingHistory > 0 || pendingEvents > 0 || propagationQueued || reading || importing) {
+        || pendingHistory > 0 || pendingEvents > 0 || propagationQueued || reading || copying || importing) {
         return;
     }
     historyIdleTimer.start(historyIdleCloseMs);
@@ -831,7 +846,7 @@ void DomainCoordinator::scheduleHistoryIdleClose()
 
 void DomainCoordinator::closeIdleHistory()
 {
-    if (phase != Phase::Ready || pendingHistory > 0 || pendingEvents > 0 || propagationQueued || reading || importing)
+    if (phase != Phase::Ready || pendingHistory > 0 || pendingEvents > 0 || propagationQueued || reading || copying || importing)
         return;
     const auto expectedEpoch = historyActivityEpoch->load(std::memory_order_relaxed);
     lanes->history.submit([epoch = historyActivityEpoch, expectedEpoch](HistoryLane &lane) {
@@ -1678,12 +1693,13 @@ CoreResult<DomainRequest> DomainCoordinator::readPair(muzaiten::native::AliveTok
     assertFrontend();
     if (phase != Phase::Ready)
         return std::unexpected(admissionError(false, false));
-    if (reading && pendingReads.size() >= maxPending)
+    const auto &active = accounting == PairReadAccounting::WalGrowth ? copying : reading;
+    if (active && pendingReads.size() >= maxPending)
         return std::unexpected(admissionError(true, true));
     auto cancelled = std::make_shared<std::atomic_bool>(false);
     PendingRead entry{resolveInterest(requester), !requester.isEmpty(),
         cancelled, std::move(scan), std::move(reply), std::move(finish), accounting};
-    if (reading) {
+    if (active) {
         pendingReads.push_back(std::move(entry));
     } else {
         startReadPair(std::move(entry));
@@ -1693,7 +1709,8 @@ CoreResult<DomainRequest> DomainCoordinator::readPair(muzaiten::native::AliveTok
 
 void DomainCoordinator::startReadPair(PendingRead entry)
 {
-    reading = entry.cancelled;
+    const bool copy = entry.accounting == PairReadAccounting::WalGrowth;
+    (copy ? copying : reading) = entry.cancelled;
     markHistoryActive();
     const auto stop = [cancelled = entry.cancelled, interest = entry.interest] {
         return cancelled->load() || !interest.alive();
@@ -1717,7 +1734,8 @@ void DomainCoordinator::startReadPair(PendingRead entry)
         }
         pinned.wait();
     }, {}, [fence] { fence->resumed.set_value(); });
-    lanes->reader.submit([path = selected, owner = generationLease.lock(), fence,
+    if (copy) lanes->copier = std::make_unique<NativeStoreLane<ReaderLane>>(*m_loop, "mzt-copy-lane");
+    (copy ? *lanes->copier : lanes->reader).submit([path = selected, owner = generationLease.lock(), fence,
         drained, resumed, scan = std::move(entry.scan), finish = std::move(entry.finish), stop, result, start,
         accounting = entry.accounting](ReaderLane &) {
         struct Unpin {
@@ -1742,6 +1760,7 @@ void DomainCoordinator::startReadPair(PendingRead entry)
                 const PairedReadTiming timing{pinStart - start, ReadClock::now() - pinStart, pinStart, wal};
                 unpin.release();
                 resumed.wait();
+                if (accounting == PairReadAccounting::WalGrowth) giveWay();
                 if (stop()) detail::fail(CoreErrorCode::Cancelled, "Paired read cancelled");
                 if (scan) {
                     const auto scanned = scan(PairedRead(core, history, position, timing), stop);
@@ -1756,12 +1775,13 @@ void DomainCoordinator::startReadPair(PendingRead entry)
             }
             return cut;
         });
-    }, [this, life = m_alive.token(), interest = entry.interest, result, fence,
+    }, [this, life = m_alive.token(), interest = entry.interest, result, fence, copy,
         reply = std::move(entry.reply)]
         (std::optional<CoreError> error) {
         fence->releasePin();
         if (!life.alive()) return;
-        reading.reset();
+        (copy ? copying : reading).reset();
+        if (copy) lanes->copier->stop();
         if (!error && *result) updatePairedCut(**result);
         if (!life.alive()) return;
         if (interest.alive() && reply) {
@@ -1778,16 +1798,19 @@ void DomainCoordinator::startReadPair(PendingRead entry)
 void DomainCoordinator::drainPendingReads()
 {
     const auto life = m_alive.token();
-    while (life.alive() && phase == Phase::Ready && !reading && !pendingReads.empty()) {
-        auto next = std::move(pendingReads.front());
-        pendingReads.pop_front();
+    while (life.alive() && phase == Phase::Ready) {
+        const auto free = std::ranges::find_if(pendingReads, [&](const PendingRead &entry) {
+            return !(entry.accounting == PairReadAccounting::WalGrowth ? copying : reading);
+        });
+        if (free == pendingReads.end()) break;
+        auto next = std::move(*free);
+        pendingReads.erase(free);
         if (next.cancelled->load() || (next.hasRequester && !next.interest.alive())) {
             if (next.interest.alive() && next.reply)
                 next.reply(std::unexpected(CoreError{CoreErrorCode::Cancelled, "Paired read cancelled"}));
             continue;
         }
         startReadPair(std::move(next));
-        break;
     }
 }
 
@@ -1857,7 +1880,7 @@ void DomainCoordinator::releaseIdleMemory()
         if (lane.store) lane.store->shrinkMemory();
         AllocatorTuning::reclaimUnusedMemory();
     });
-    const bool historyIdle = pendingHistory == 0 && pendingEvents == 0 && !propagationQueued && !reading && !importing;
+    const bool historyIdle = pendingHistory == 0 && pendingEvents == 0 && !propagationQueued && !reading && !copying && !importing;
     const auto expectedEpoch = historyActivityEpoch->load(std::memory_order_relaxed);
     lanes->history.forEachLane([epoch = historyActivityEpoch, expectedEpoch, historyIdle](HistoryLane &lane) {
         if (historyIdle && epoch->load(std::memory_order_relaxed) == expectedEpoch) {
@@ -1896,18 +1919,20 @@ void DomainCoordinator::stop(CoreError reason)
     phase = Phase::Closing;
     openingCancelled->store(true);
     if (reading) reading->store(true);
+    if (copying) copying->store(true);
     if (importing) importing->store(true);
     auto queued = std::exchange(pendingReads, {});
     for (auto &entry : queued) {
         entry.cancelled->store(true);
     }
     openingError = std::move(reason);
-    stoppingLanes = 4;
+    stoppingLanes = lanes->copier ? 5 : 4;
     const auto stopped = [this, life = m_alive.token()] { if (life.alive()) laneStopped(); };
     lanes->core.stop(stopped);
     lanes->history.stop(stopped);
     lanes->reader.stop(stopped);
     lanes->stage.stop(stopped);
+    if (lanes->copier) lanes->copier->stop(stopped);
     if (!destroying) {
         const auto life = m_alive.token();
         for (auto &entry : queued) {

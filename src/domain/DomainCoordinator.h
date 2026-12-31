@@ -128,7 +128,9 @@ public:
     // Reserves both writer queues through both snapshots' first table reads.
     // The optional scan runs off the frontend with writers free to proceed.
     // Additional reads while one is active queue FIFO up to the pending limit,
-    // after which admission returns Busy.
+    // after which admission returns Busy. A read that accounts for WAL growth
+    // copies the library: it has its own thread, which gives way to all others,
+    // and only another such read waits for it.
     // Finish runs on the reader lane after both snapshots close.
     CoreResult<DomainRequest> readPair(muzaiten::native::AliveToken requester, Scan scan, ReadReply reply, FinishRead finish = {},
         PairReadAccounting accounting = PairReadAccounting::Timing);
@@ -245,7 +247,7 @@ private:
     int walRetryMs = 0;
     std::shared_ptr<std::atomic<std::uint64_t>> historyActivityEpoch = std::make_shared<std::atomic<std::uint64_t>>(0);
     std::shared_ptr<std::atomic<std::uint64_t>> coreCommitEpochCounter = std::make_shared<std::atomic<std::uint64_t>>(0);
-    std::shared_ptr<std::atomic_bool> reading, importing;
+    std::shared_ptr<std::atomic_bool> reading, copying, importing;
     std::deque<PendingRead> pendingReads;
     std::vector<std::function<void()>> closeCallbacks;
     CoreError openingError{CoreErrorCode::Cancelled, "Generation owner closed during startup"};
