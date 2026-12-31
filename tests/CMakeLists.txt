@@ -991,6 +991,13 @@ add_test(NAME test_features_indexes
 add_test(NAME test_umber_scrobblers COMMAND muzaiten-umber --backend cpu --smoke-scrobblers)
 set_tests_properties(test_umber_scrobblers PROPERTIES ENVIRONMENT
     "SDL_VIDEO_DRIVER=offscreen;SDL_AUDIO_DRIVER=dummy;MUZAITEN_DEMO_SILENT_AUDIO=1")
+# The fixtures link the desktop's own objects, without the sanitizer runtime.
+if(NOT MUZAITEN_SANITIZERS)
+    add_test(NAME test_umber_fixtures COMMAND bash
+        "${CMAKE_CURRENT_SOURCE_DIR}/check_umber_access.sh" "${CMAKE_BINARY_DIR}")
+    set_tests_properties(test_umber_fixtures PROPERTIES
+        SKIP_RETURN_CODE 77 TIMEOUT 240 ENVIRONMENT "CC=${CMAKE_C_COMPILER}")
+endif()
 add_test(NAME test_gui_launcher COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/check_gui_launcher.py" "$<TARGET_FILE:muzaiten>")
 add_test(NAME test_storage_cli COMMAND "${Python3_EXECUTABLE}" -IB

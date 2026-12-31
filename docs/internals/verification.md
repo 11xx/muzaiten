@@ -138,8 +138,7 @@ The following checks use synthetic data and silent playback.
 
 ```sh
 tools/test-session build ctest --test-dir build --no-tests=error --output-on-failure \
-  -R '^(test_playback_analysis|test_gstreamer_playback|test_runtime_ipc_v2)$'
-bash tests/check_umber_access.sh
+  -R '^(test_playback_analysis|test_gstreamer_playback|test_runtime_ipc_v2|test_umber_fixtures)$'
 ```
 
 The extension service seek test also verifies that spectrum frames advance
