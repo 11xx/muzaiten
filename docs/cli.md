@@ -161,7 +161,7 @@ muzaiten radio-taste import taste.json --name Evening --dry-run
 ```
 
 Drop `--dry-run` to write after checking the preview. Close the player
-before importing weights. Importing saves a profile without selecting it.
+before changing weights or profiles. Importing saves a profile without selecting it.
 Learned weights require `--allow-learned` on export. Taste export requires
 `--opt-in` even for a preview. Add `--decades` to include eras. Use
 `--replace` only to overwrite a file or a named profile or seed.

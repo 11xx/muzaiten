@@ -968,6 +968,14 @@ public:
         NT_COMPARE(bytes(storage), before);
         NT_COMPARE(run(recipient, {"import", exported, "--dry-run"}), 0);
         NT_COMPARE(bytes(storage), before);
+        const std::string profileName = profile.name;
+        for (const std::vector<std::string> &change : std::vector<std::vector<std::string>>{
+                 {"set", TrackScorer::weightsToJson(profile.weights)}, {"save", "Night"},
+                 {"apply", profileName}, {"remove", profileName}}) {
+            NT_VERIFY2(run(recipient, change) == 1, change.front() + " ran beside the app");
+            NT_COMPARE(bytes(storage), before);
+        }
+        NT_COMPARE(run(recipient, {"list"}), 0);
         runningApp.unlock();
         NT_COMPARE(run(recipient, {"import", exported}), 1);
         NT_COMPARE(bytes(storage), before);
