@@ -4,6 +4,7 @@
 #include "db/Database.h"
 #include "fs/LinkRoot.h"
 #include "native/Crypto.h"
+#include "scanner/TagRating.h"
 #include "scanner/TagRatingWriter.h"
 #include "scanner/TagReader.h"
 
@@ -65,6 +66,12 @@ void RatingTagSyncWorker::run()
         const TagRatingWriteResult write = writer.writeRating(writePath.preferredPath, desired);
         if (write.ok) {
             const Track reread = reader.read(writePath.preferredPath);
+            if (reread.rating0To100 != Rating::normalized0To100(desired)) {
+                database.recordRatingWriteFailure(track.path, desired, "failed",
+                                                  "File changed during rating write");
+                ++summary.failed;
+                continue;
+            }
             if (!database.updateScannedTrackRating(track.path, reread.rating0To100, reread.ratingSource, reread.fileSize, reread.fileMtime)
                 || !database.clearPendingTrackRatingWrite(track.path, desired)) {
                 ++summary.failed;

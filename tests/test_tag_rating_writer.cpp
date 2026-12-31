@@ -4,11 +4,28 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <initializer_list>
 #include <string>
 #include <string_view>
 
+#include <dlfcn.h>
 #include <sys/stat.h>
+
+namespace {
+
+// Runs when the writer creates its copy, which is after it opened the song.
+std::function<void()> whileStaging;
+
+} // namespace
+
+extern "C" int mkostemps(char *pattern, int suffixLength, int flags)
+{
+    if (whileStaging) whileStaging();
+    using Function = int (*)(char *, int, int);
+    static const auto real = reinterpret_cast<Function>(::dlsym(RTLD_NEXT, "mkostemps"));
+    return real(pattern, suffixLength, flags);
+}
 
 namespace {
 
@@ -67,6 +84,7 @@ public:
         NT_CASE(unusualMp3HeaderKeepsItsVersion)
         NT_CASE(flacKeepsCommentSpellingAndOrder)
         NT_CASE(matchingRatingLeavesTheFileAlone)
+        NT_CASE(replacedFileIsNotReportedAsRated)
     NT_END_SUITE()
 
     void mp3KeepsItsVersionAndOtherFrames()
@@ -137,6 +155,19 @@ public:
         NT_COMPARE(::stat(path("rated.mp3").c_str(), &info), 0);
         NT_VERIFY(info.st_ino == inode);
         NT_VERIFY(std::filesystem::last_write_time(path("rated.mp3")) == before);
+    }
+
+    void replacedFileIsNotReportedAsRated()
+    {
+        NT_VERIFY(dir.writeFile("swapped.mp3", id3v23(frame("TXXX", "\0RATING\0""80\0"s)) + mp3Audio()));
+        NT_VERIFY(dir.writeFile("new.mp3", id3v23(frame("TXXX", "\0RATING\0""20\0"s)) + mp3Audio()));
+
+        whileStaging = [this] { std::filesystem::rename(path("new.mp3"), path("swapped.mp3")); };
+        const auto written = TagRatingWriter().writeRating(path("swapped.mp3"), 80);
+        whileStaging = {};
+
+        NT_VERIFY(!written.ok);
+        NT_COMPARE(written.error, std::string("File changed during rating write"));
     }
 
 private:

@@ -1565,6 +1565,8 @@
 - Ratings are written to more MP3, Ogg and FLAC files and drives. Other tags,
   permissions and attributes stay, and a file that refuses the rating is left as
   it was.
+  A song replaced by another program meanwhile keeps its rating waiting, and the
+  access rules of the folder are not added to the song.
 - Albums can be rated on the new storage, and album ratings from an older
   library are shown.
 - Each genre in a tag is listed separately on the new storage.
