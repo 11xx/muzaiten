@@ -783,13 +783,20 @@ void CoreAuthorityResolverTest::picardTaggedMultiCodecUnifiesUnderAuthorityUuidV
     NT_COMPARE(runTool(ctlBin, {"--json", "authority", "status"}, out, err), 0);
     NT_COMPARE(muzaiten::native::getInt(parseObj(out), "pending_recording_mbids"), 1);
 
-    // Resolve pending MBIDs and apply bindings so recording-mbid-bucket/1 unifies both local files
-    // directly under deterministic UUIDv8 TypeId::forAuthorityRecord("musicbrainz-recording:" + kUuidSame).
+    // The answer is saved while its files are not linked yet, as after an interrupted run.
+    NT_COMPARE(runTool(ctlBin, {"--json", "authority", "resolve", "--pending", "--no-apply-bindings",
+        "--base-url", server.musicBrainzBaseUrl(), "--min-interval-ms", "0"}, out, err), 0);
+    NT_COMPARE(muzaiten::native::getInt(parseObj(out), "same"), 1);
+    NT_COMPARE(muzaiten::native::getInt(parseObj(out), "binding_additions"), 0);
+
+    // The next pending run has nothing to look up. Its bindings unify both local files through
+    // recording-mbid-bucket/1 directly under deterministic UUIDv8
+    // TypeId::forAuthorityRecord("musicbrainz-recording:" + kUuidSame).
     NT_COMPARE(runTool(ctlBin, {"--json", "authority", "resolve", "--pending",
         "--base-url", server.musicBrainzBaseUrl(), "--min-interval-ms", "0"}, out, err), 0);
     const Json resJson = parseObj(out);
     NT_VERIFY2(muzaiten::native::getBool(resJson, "ok"), out);
-    NT_COMPARE(muzaiten::native::getInt(resJson, "same"), 1);
+    NT_COMPARE(muzaiten::native::getInt(resJson, "requested_count"), 0);
     NT_VERIFY2(muzaiten::native::getInt(resJson, "binding_additions") >= 2, out);
 
     const std::string authorityEntity = md::TypeId::forAuthorityRecord(
