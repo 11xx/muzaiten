@@ -298,6 +298,7 @@ public:
         NT_CASE(missingPatchUpdatesRowsWithoutQueueReset)
         NT_CASE(repeatAllWrapsAtEndOfQueue)
         NT_CASE(repeatAllGaplesslyPreparesFirstTrack)
+        NT_CASE(removingLoadingSongKeepsTransportIntent)
         NT_CASE(repeatOneReplaysCurrentTrack)
         NT_CASE(shuffleVisitsEveryTrackOnceThenStops)
         NT_CASE(shufflePreviousRetracesHistory)
@@ -438,6 +439,7 @@ public:
     void missingPatchUpdatesRowsWithoutQueueReset();
     void repeatAllWrapsAtEndOfQueue();
     void repeatAllGaplesslyPreparesFirstTrack();
+    void removingLoadingSongKeepsTransportIntent();
     void repeatOneReplaysCurrentTrack();
     void shuffleVisitsEveryTrackOnceThenStops();
     void shufflePreviousRetracesHistory();
@@ -1157,6 +1159,34 @@ void PlayerCoreTest::repeatAllWrapsAtEndOfQueue()
     m_core->playAt(1);
     m_core->next();
     NT_COMPARE(m_core->queueIndex(), 0);
+}
+
+void PlayerCoreTest::removingLoadingSongKeepsTransportIntent()
+{
+    // The song waits for its sound device or fills its buffer.
+    m_core->resetQueue(makeTracks({"/a", "/b"}));
+    m_core->playAt(0);
+    m_backend->waitForOutput();
+    m_core->removeRows({0});
+    NT_COMPARE(m_backend->playedUrls, (std::vector<std::string>{fileUrl("/a"), fileUrl("/b")}));
+    NT_VERIFY(m_backend->loadedPausedUrls.empty());
+
+    // The song is being fetched from its service.
+    DeferredMediaResolver resolver;
+    m_core->setMediaResolver(&resolver);
+    const auto clearResolver = nt::makeScopeGuard([this] { m_core->setMediaResolver(nullptr); });
+    for (const bool paused : {false, true}) {
+        m_core->resetQueue({makeTrack(MediaRef{"ext.demo", "song"}.toUri()), makeTrack("/next")});
+        m_core->playAt(0);
+        NT_VERIFY(m_core->hasPendingServiceResolution());
+        if (paused) m_core->pause();
+        m_backend->playedUrls.clear();
+        m_core->removeRows({0});
+        NT_COMPARE(m_core->currentTrack().path, std::string("/next"));
+        const std::vector<std::string> next{fileUrl("/next")};
+        NT_COMPARE(paused ? m_backend->loadedPausedUrls : m_backend->playedUrls, next);
+        NT_VERIFY((paused ? m_backend->playedUrls : m_backend->loadedPausedUrls).empty());
+    }
 }
 
 void PlayerCoreTest::repeatAllGaplesslyPreparesFirstTrack()
@@ -2196,8 +2226,11 @@ void PlayerCoreTest::supersededPlayRejectsLateResolve()
     m_core->playAt(0);
     m_core->removeRows({0});
     NT_VERIFY(resolver.cancelled.contains(1));
+    // The song behind the removed one plays, and the late reply changes nothing.
+    NT_COMPARE(m_backend->playedUrls, std::vector<std::string>{fileUrl("/local")});
     resolver.complete(0);
-    NT_VERIFY(m_backend->playedUrls.empty());
+    NT_COMPARE(m_backend->playedUrls, std::vector<std::string>{fileUrl("/local")});
+    m_backend->playedUrls.clear();
 
     m_core->playAt(1);
     const int pending = resolver.requests.size() - 1;
