@@ -8146,7 +8146,7 @@ static bool smoke_s3e_secondary_workflows(mzt_renderer *rnd) {
     mzt_dialogs_open_rating_review(ui, NULL, ipc, NULL);
     (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
     if (!smoke_reply(peer, ipc, smoke_command_id(wire, "rating-review-list"), "\"ok\":true,\"items\":["
-        "{\"title\":\"Review song\",\"path\":\"/fixtures/song.flac\",\"token\":\"checked-basis\","
+        "{\"title\":\"Review song\",\"path\":\"/fixtures/song.flac\",\"review_token\":\"checked-basis\","
         "\"can_apply\":true,\"can_keep_file\":true,\"intended_rating\":80,\"observed_rating\":40}]") ||
         !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
         !smoke_click_dialog_text(ui, ipc, &frame, "Review song") ||
@@ -8155,7 +8155,7 @@ static bool smoke_s3e_secondary_workflows(mzt_renderer *rnd) {
     (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
     request = smoke_find_command(wire, "rating-review-resolve");
     const mzt_json *args = mzt_json_get(request, "args");
-    selected = strcmp(mzt_json_str(mzt_json_get(args, "token"), ""), "checked-basis") == 0 &&
+    selected = strcmp(mzt_json_str(mzt_json_get(args, "review_token"), ""), "checked-basis") == 0 &&
         strcmp(mzt_json_str(mzt_json_get(args, "action"), ""), "apply") == 0;
     mzt_json_free(request);
     if (!selected || !smoke_reply(peer, ipc, smoke_command_id(wire, "rating-review-resolve"), "\"ok\":true,\"resolved\":true")) goto done;
@@ -8276,7 +8276,7 @@ static bool smoke_classic_rating_flow(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_st
     if (list_id == 0U || !smoke_reply(peer, ipc, list_id,
             "\"ok\":true,\"items\":[{\"title\":\"Blue in Green\","
             "\"path\":\"/music/Miles Davis/Kind of Blue/03 Blue in Green.flac\","
-            "\"recording\":\"recording_blue\",\"token\":\"tok-blue\","
+            "\"recording\":\"recording_blue\",\"review_token\":\"tok-blue\","
             "\"observed_rating\":60,\"intended_rating\":100,"
             "\"can_apply\":true,\"can_keep_file\":true}],"
             "\"splits\":[{\"link\":\"split-link-1\",\"left\":\"Take A\",\"right\":\"Take B\",\"split\":false}]")) {
@@ -8325,7 +8325,7 @@ static bool smoke_classic_rating_flow(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_st
     mzt_json *req = smoke_find_command(wire, "rating-review-resolve");
     const mzt_json *args = mzt_json_get(req, "args");
     bool keep_ok = strcmp(mzt_json_str(mzt_json_get(args, "action"), ""), "keep_file") == 0 &&
-                   strcmp(mzt_json_str(mzt_json_get(args, "token"), ""), "tok-blue") == 0;
+                   strcmp(mzt_json_str(mzt_json_get(args, "review_token"), ""), "tok-blue") == 0;
     mzt_json_free(req);
     uint64_t resolve_id = smoke_command_id(wire, "rating-review-resolve");
     if (!keep_ok || resolve_id == 0U ||
@@ -8360,7 +8360,7 @@ static bool smoke_classic_rating_flow(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_st
     list_id = smoke_command_id(wire, "rating-review-list");
     if (list_id == 0U || !smoke_reply(peer, ipc, list_id,
             "\"ok\":true,\"items\":[{\"title\":\"Blue in Green\",\"path\":\"/music/03 Blue in Green.flac\","
-            "\"token\":\"tok-corr\",\"observed_missing\":true,\"intended_rating\":null,"
+            "\"review_token\":\"tok-corr\",\"observed_missing\":true,\"intended_rating\":null,"
             "\"can_apply\":true,\"can_keep_file\":false}]") ||
         !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
         !smoke_classic_rating_hits_ok(ui, &frame) ||

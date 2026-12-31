@@ -3383,7 +3383,7 @@ void RuntimeIpcV2Test::secondaryWorkflowsCore()
     }
     NT_VERIFY(ok(request(std::string("rating-review-list"))));
     for (const auto &action : {std::string("apply"), std::string("keep_file")}) {
-        const auto stale = request(std::string("rating-review-resolve"), {{std::string("action"), action}, {std::string("token"), std::string("stale")}});
+        const auto stale = request(std::string("rating-review-resolve"), {{std::string("action"), action}, {std::string("review_token"), std::string("stale")}});
         NT_COMPARE(jStr(stale, std::string("code")), std::string("stale-precondition"));
     }
     NT_VERIFY(!ok(request(std::string("rating-review-resolve"), {{std::string("action"), std::string("split_recording")}})));

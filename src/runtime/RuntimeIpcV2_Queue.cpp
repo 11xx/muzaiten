@@ -197,7 +197,8 @@ Json ratingReviewRowJson(const muzaiten::domain::RatingReviewRow &row)
 {
     return Json{
         {"id", static_cast<std::int64_t>(row.target.id)},
-        {"token", reviewToken(row)},
+        // Replies hide the value of a field named "token".
+        {"review_token", reviewToken(row)},
         {"path", row.path},
         {"file", row.target.file},
         {"recording", row.recording},
@@ -2274,7 +2275,7 @@ Json RuntimeIpcV2::handleRatingReview(const Json &args, bool resolve)
     auto *service = m_core.m_ratingSyncService;
     if (!service || !service->isolated()) return makeError("Core rating review is unavailable");
     const auto action = nj::getString(args, "action");
-    const auto token = nj::getString(args, "token");
+    const auto token = nj::getString(args, "review_token");
     const auto recording = nj::getString(args, "recording");
     const auto path = nj::getString(args, "path");
     const auto split = nj::getString(args, "split");

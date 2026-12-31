@@ -10987,11 +10987,11 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
             return true;
         }
         char token[400], path[3076], recording[772], split[772], args[5100];
-        if (!mzt_json_quote(workflow_text(row, "token"), token, sizeof(token)) ||
+        if (!mzt_json_quote(workflow_text(row, "review_token"), token, sizeof(token)) ||
             !mzt_json_quote(d->workflow_path, path, sizeof(path)) ||
             !mzt_json_quote(d->workflow_recording, recording, sizeof(recording)) ||
             !mzt_json_quote(d->review_split, split, sizeof(split))) return true;
-        snprintf(args, sizeof(args), "{\"action\":\"%s\",\"token\":%s,\"path\":%s,\"recording\":%s,"
+        snprintf(args, sizeof(args), "{\"action\":\"%s\",\"review_token\":%s,\"path\":%s,\"recording\":%s,"
             "\"split\":%s,\"before\":%" PRId64 "}", h->aux ? "keep_file" : "apply", token, path, recording,
             split, d->review_before);
         if (mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_ACTION, "rating-review-resolve", args))

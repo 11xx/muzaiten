@@ -239,6 +239,9 @@
 
 ### Reliability
 
+- **Apply to file** and **Keep file** under **Library > Rating tags > Review
+  pending ratings...** work. Each answer was refused because the rating had
+  supposedly changed, so it stayed in the list.
 - **Apply selected changes** and **Update Playlist from Queue** keep every song
   of the playlist when the save is refused. The new songs go in before any song
   comes out, and the window says why a save was refused. On the older storage a
