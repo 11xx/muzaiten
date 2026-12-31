@@ -1374,6 +1374,7 @@ add_executable(muzaiten-umber
     src/umber/ui_input.c
     src/umber/ui_access.c
     src/umber/ui_access_actions.c
+    src/umber/ui_key_labels.c
     src/umber/access_host.c
     src/umber/main.c
 )

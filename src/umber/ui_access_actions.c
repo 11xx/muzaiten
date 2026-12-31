@@ -244,6 +244,21 @@ static const char *semantic(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win, const ush
     return NULL;
 }
 
+bool mzt_access_pressable(const mzt_ui *ui, const ush_access_tree *tree, const ush_access_node *node) {
+    if (!enabled(node) || (!(node->actions & USH_ACCESS_ACTIVATE) &&
+                           !((node->actions & USH_ACCESS_FOCUS) && !strcmp(node->role, "slider")))) return false;
+    const double x = node->x + node->width / 2.0, y = node->y + node->height / 2.0;
+    if (x >= tree->width || y >= tree->height) return false;
+    for (size_t i = tree->count; i > 0; --i) {
+        if (!(tree->nodes[i - 1].flags & USH_ACCESS_MODAL)) continue;
+        if (!inside(tree, node, &tree->nodes[i - 1])) return false;
+        break;
+    }
+    return at_point(tree, x, y) == node || (node->actions & USH_ACCESS_TEXT) ||
+           mzt_access_player_id(node->id) || !strncmp(node->id, "frame/tab[", 10) ||
+           (ui->view <= MZT_VIEW_FILES && mzt_access_table_row(ui, node->id) >= 0);
+}
+
 const char *mzt_access_action(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win,
                               const ush_access_tree *tree, const ush_access_request *r) {
     if (!ui || !ipc || !tree || !tree->nodes || !tree->count) return "unavailable";

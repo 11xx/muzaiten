@@ -863,6 +863,7 @@ typedef enum mzt_menu_action {
     MZT_ACT_LIB_MPD,
 
     /* View */
+    MZT_ACT_VIEW_KEY_LABELS,
     MZT_ACT_VIEW_TAB_BAR,
     MZT_ACT_VIEW_CUSTOMIZE_TABS,
     MZT_ACT_VIEW_PANEL_ORDER,
@@ -1002,6 +1003,16 @@ typedef struct mzt_menu_def {
 
 void mzt_build_top_extension_items(mzt_ui *ui, const mzt_ipc_state *st);
 void mzt_ctx_sync_track_flags(mzt_ui *ui, const mzt_ipc_state *st);
+/* A letter on every control in sight (ui_key_labels.c). */
+typedef struct mzt_key_labels mzt_key_labels;
+void mzt_key_labels_open(mzt_ui *ui);
+void mzt_key_labels_close(mzt_ui *ui);
+void mzt_key_labels_destroy(mzt_ui *ui);
+bool mzt_key_labels_visible(const mzt_ui *ui);
+bool mzt_key_labels_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Window *win);
+void mzt_key_labels_emit(mzt_ui *ui, const mzt_ipc_state *st, float vw, float vh);
+void mzt_key_label_text(size_t index, size_t count, char out[3]);
+
 const mzt_menu_def *mzt_get_menu_def(int menu_idx);
 const mzt_menu_def *mzt_visible_menu_def(int menu_idx, const mzt_ipc_state *ipc);
 const mzt_menu_def *mzt_stop_after_menu(const mzt_ipc_state *ipc);
@@ -2310,6 +2321,8 @@ struct mzt_ui {
     int rating_col_slot;
     float last_list_viewport_h;
     float last_table_w;
+
+    mzt_key_labels *key_labels;
 
     /* Per-frame Umber command + clip + text scratch buffers */
     umber_command cmds[MAX_COMMANDS];
