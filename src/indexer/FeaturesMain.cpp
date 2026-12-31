@@ -1825,6 +1825,20 @@ FileAnalysis analyzeCandidate(const Candidate &candidate, DecodeGate &gate, cons
     return analysis;
 }
 
+// Asks workers that still run to stop, so that their threads can be joined
+// while an exception unwinds. Does nothing once every worker is done.
+void stopRunningWorkers(std::mutex &mutex, const std::size_t &running, std::condition_variable &ready)
+{
+    {
+        std::lock_guard lock(mutex);
+        if (running == 0) {
+            return;
+        }
+        g_stopRequested.store(true, std::memory_order_relaxed);
+    }
+    ready.notify_all();
+}
+
 // staging, when given, runs a reader pool ahead of the decode workers; each
 // worker then waits for its candidate's bytes and feeds them to ffmpeg.
 void analyzePending(const std::vector<Candidate> &pending, int jobs, DecodeGate &gate, const DecodeLimits &limits,
@@ -1917,6 +1931,23 @@ void analyzePending(const std::vector<Candidate> &pending, int jobs, DecodeGate 
         });
     }
 
+    // Runs on every way out. A completion that throws, for example on a full
+    // disk, ends the scan: the workers stop first and the error then propagates.
+    const auto finish = muzaiten::native::makeScopeGuard([&] {
+        stopRunningWorkers(mutex, runningWorkers, ready);
+        for (std::thread &worker : workers) {
+            worker.join();
+        }
+        if (staging != nullptr) {
+            // After a stop, a reader blocked on the budget has no decode slot
+            // left to release it; closing the buffer is what wakes it.
+            staging->buffer.close();
+            for (std::thread &reader : readers) {
+                reader.join();
+            }
+        }
+    });
+
     int analyzed = 0;
     while (true) {
         std::unique_lock lock(mutex);
@@ -1935,18 +1966,6 @@ void analyzePending(const std::vector<Candidate> &pending, int jobs, DecodeGate 
         }
         if (runningWorkers == 0) {
             break;
-        }
-    }
-
-    for (std::thread &worker : workers) {
-        worker.join();
-    }
-    if (staging != nullptr) {
-        // After a stop, a reader blocked on the budget has no decode slot
-        // left to release it; closing the buffer is what wakes it.
-        staging->buffer.close();
-        for (std::thread &reader : readers) {
-            reader.join();
         }
     }
 }
@@ -2763,6 +2782,13 @@ void analyzeFeatureRepresentatives(const std::vector<StaleRep> &representatives,
         });
     }
 
+    const auto finish = muzaiten::native::makeScopeGuard([&] {
+        stopRunningWorkers(mutex, runningWorkers, ready);
+        for (std::thread &worker : workers) {
+            worker.join();
+        }
+    });
+
     int processed = 0;
     while (true) {
         std::unique_lock lock(mutex);
@@ -2783,10 +2809,6 @@ void analyzeFeatureRepresentatives(const std::vector<StaleRep> &representatives,
         if (runningWorkers == 0) {
             break;
         }
-    }
-
-    for (std::thread &worker : workers) {
-        worker.join();
     }
 }
 
