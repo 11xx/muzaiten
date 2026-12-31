@@ -741,7 +741,7 @@ the IDs of surviving rows, including repeated recordings. Removed rows become
 former occurrences. A replacement that keeps no song starts a new document
 and retires the last one, so a save costs as much as the queue it edits.
 Songs of an earlier current queue reopen that queue's document with their
-own IDs.
+own IDs. Portable exports leave out current queues that have ended.
 
 `ops_queue_doc` holds the queue's role, lookup key, cursor, play-next boundary,
 source playlist and name, and ring order. At most one current document is

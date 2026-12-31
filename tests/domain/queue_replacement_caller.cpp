@@ -75,7 +75,7 @@ Queue currentQueue(const HistoryPath &pair)
     return result;
 }
 
-void exercise(DomainCoordinator &owner, const HistoryPath &pair)
+void exercise(DomainCoordinator &owner, const HistoryPath &pair, const nt::TempDir &scratch)
 {
     const auto album = replace(owner, "album", {song({}, "First"), song({}, "Second")});
     const auto first = currentQueue(pair);
@@ -90,6 +90,21 @@ void exercise(DomainCoordinator &owner, const HistoryPath &pair)
     const auto second = currentQueue(pair);
     require(second.id != first.id, "A new queue was added to the history of the last one");
     require(second.songs == other, "The new queue lost its songs");
+
+    // A library export carries the current queue and not the ones before it.
+    const auto file = scratch.filePath("library.mlb");
+    take(await<PairedCut>([&](auto done) {
+        take(owner.submit(owner.aliveToken(), ExportPortable{Carrier::Mlb, file, {}}, done));
+    }));
+    const auto peerPair = take(HistoryPath::checked(AppPaths::resolveProfile(), GenerationId::mint()));
+    muzaiten::test::ProcessCoordinator peer;
+    take(await<void>([&](auto ready) {
+        peer = muzaiten::test::makeProcessCoordinator(peerPair, DomainOpen::InitializePair, ready);
+    }));
+    const auto imported = take(await<PortableImportOutcome>([&](auto done) {
+        take(peer->submit(peer->aliveToken(), ImportPortable{file, {}}, done));
+    }));
+    require(imported.playlists == 1, "The export carried a queue that had ended");
 
     // Going back to the first queue finds its songs under their own IDs.
     const auto back = replace(owner, "back", {song(edited[0], "Second"), song(edited[1], "Third")});
@@ -115,7 +130,7 @@ int main()
         take(await<void>([&](auto ready) {
             owner = muzaiten::test::makeProcessCoordinator(pair, DomainOpen::InitializePair, ready);
         }));
-        exercise(*owner, pair);
+        exercise(*owner, pair, scratch);
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 1;
