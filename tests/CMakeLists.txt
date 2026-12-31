@@ -1150,6 +1150,9 @@ set_tests_properties(test_headless_runtime_sliced_ipc PROPERTIES
     ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1"
 )
 
+add_test(NAME test_completions COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_completions.py" "$<TARGET_FILE:muzaiten>")
+
 muzaiten_add_native_test(
     TARGET test_runtime_ipc_client
     SOURCES test_runtime_ipc_client.cpp

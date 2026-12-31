@@ -1733,6 +1733,15 @@ install(PROGRAMS tools/playlist-import/muzaiten-import
 install(FILES packaging/org.11xx.muzaiten.desktop
     DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/applications
 )
+install(FILES packaging/completions/muzaiten
+    DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/bash-completion/completions
+)
+install(FILES packaging/completions/_muzaiten
+    DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/zsh/site-functions
+)
+install(FILES packaging/completions/muzaiten.fish
+    DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/fish/vendor_completions.d
+)
 install(FILES packaging/org.11xx.muzaiten.metainfo.xml
     DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/metainfo
 )

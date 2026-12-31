@@ -1,0 +1,17 @@
+#compdef muzaiten
+local -a list
+local command=
+integer at
+for ((at = 2; at < CURRENT; at++)); do
+    case ${words[at]} in
+        --state-root | --data-dir | --state-dir | --cache-dir | --config-dir) ((at++)) ;;
+        -*) ;;
+        *) command=${words[at]}; break ;;
+    esac
+done
+if [[ -z $command ]]; then
+    list=(${${(f)"$(${words[1]} help --words 2>/dev/null)"}%% *})
+elif ((at + 1 == CURRENT)); then
+    list=(${=${(M)${(f)"$(${words[1]} help --words 2>/dev/null)"}:#$command *}#* })
+fi
+(($#list)) && compadd -a list || _files
