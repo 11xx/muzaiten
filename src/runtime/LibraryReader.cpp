@@ -9,6 +9,7 @@
 #include <vector>
 #include "runtime/CoreErrorClassify.h"
 #include "runtime/HistoryFilterIndex.h"
+#include "runtime/TrackOrderCache.h"
 #include "runtime/LocalCatalogue.h"
 
 #include "app/LegacyConversion.h"
@@ -314,6 +315,7 @@ public:
         , routing(std::make_shared<RoutingState>())
         , scanActivity(std::make_shared<ScanActivityState>())
         , historyFilter(std::make_shared<HistoryFilterCache>())
+        , trackOrders(std::make_shared<TrackOrderCache>())
     {
         if (!coreFile.empty()) catalogue = std::make_unique<AsyncStoreWorker<ReadStores>>(loop, std::move(ownerAlive), 1,
             [paths = std::move(paths), coreFile] { return std::make_unique<ReadStores>(paths, coreFile); });
@@ -324,6 +326,7 @@ public:
     std::shared_ptr<RoutingState> routing;
     std::shared_ptr<ScanActivityState> scanActivity;
     std::shared_ptr<HistoryFilterCache> historyFilter;
+    std::shared_ptr<TrackOrderCache> trackOrders;
     muzaiten::native::AliveGuard projectionContext;
     Async::Revision buildRevision = 0;
 
@@ -750,13 +753,14 @@ Async::RequestId LibraryReader::enqueue(muzaiten::native::AliveToken context, As
                                         std::function<void(Stores &)> work, Completion done)
 {
     return m_impl->workers.submitCancellable(std::move(context), revision,
-        [work = std::move(work), catalogue = m_catalogue, historyFilter = m_impl->historyFilter](
+        [work = std::move(work), catalogue = m_catalogue, historyFilter = m_impl->historyFilter,
+         trackOrders = m_impl->trackOrders](
             ReadStores &owned, const auto &cancelled) {
             owned.openLegacy();
             muzaiten::native::SqliteErrorCapture nativeFailures;
             Stores stores{owned.library, owned.playlists, *owned.history, owned.featureStore(),
                 owned.paths.selectedHistory.get(), owned.delivery.get(), catalogue.get(), &owned.core,
-                [&owned] { return owned.ensureDelivery(); }, historyFilter.get(), cancelled};
+                [&owned] { return owned.ensureDelivery(); }, historyFilter.get(), trackOrders.get(), cancelled};
             work(stores);
             if (!nativeFailures.error().empty())
                 throw AsyncStoreFault(Async::classifyStorageMessage(nativeFailures.error(), "library_read"));

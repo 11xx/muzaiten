@@ -31,6 +31,7 @@ class PlaylistDatabase;
 class ListenHistoryStore;
 class FeatureStore;
 class HistoryFilterCache;
+class TrackOrderCache;
 class ServiceRoutingTable;
 namespace muzaiten::domain { class CorePath; class HistoryPath; struct PersonalView; }
 
@@ -58,6 +59,7 @@ public:
         CoreCache *coreCache = nullptr;
         std::function<ScrobbleDeliveryStore *()> ensureDelivery = {};
         HistoryFilterCache *filterCache = nullptr;
+        TrackOrderCache *trackOrders = nullptr;
         // True once the request that owns these stores is cancelled or superseded.
         std::function<bool()> cancelled = {};
 

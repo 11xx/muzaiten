@@ -812,13 +812,8 @@ bool isAsciiDigit(char ch) noexcept
     return ch >= '0' && ch <= '9';
 }
 
-int compareNaturalWithLocale(std::string_view a, std::string_view b, locale_t loc)
+int compareNaturalFolded(std::string_view fa, std::string_view fb, locale_t loc)
 {
-    if (a == b) {
-        return 0;
-    }
-    const std::string fa = isPureAscii(a) ? toLowerAscii(a) : caseFold(a);
-    const std::string fb = isPureAscii(b) ? toLowerAscii(b) : caseFold(b);
     if (fa == fb) {
         return 0;
     }
@@ -891,6 +886,14 @@ int compareNaturalWithLocale(std::string_view a, std::string_view b, locale_t lo
     }
 }
 
+int compareNaturalWithLocale(std::string_view a, std::string_view b, locale_t loc)
+{
+    if (a == b) {
+        return 0;
+    }
+    return compareNaturalFolded(naturalSortKey(a), naturalSortKey(b), loc);
+}
+
 } // namespace
 
 bool isCollationLocaleAvailable(const char *localeName) noexcept
@@ -910,6 +913,16 @@ int compareCollate(std::string_view a, std::string_view b)
 int compareCollate(std::string_view a, std::string_view b, const char *localeName)
 {
     return collateWithLocale(a, b, resolveCollationLocale(localeName));
+}
+
+std::string naturalSortKey(std::string_view text)
+{
+    return isPureAscii(text) ? toLowerAscii(text) : caseFold(text);
+}
+
+int compareNaturalSortKeys(std::string_view a, std::string_view b)
+{
+    return compareNaturalFolded(a, b, defaultCollationLocale());
 }
 
 int compareNaturalCaseInsensitive(std::string_view a, std::string_view b)

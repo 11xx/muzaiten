@@ -2334,6 +2334,65 @@ std::vector<Track> Database::allTracks(const std::vector<std::string> &albumTitl
     return tracks;
 }
 
+bool Database::visitTrackKeys(const std::string &albumArtist, const std::vector<std::string> &albumTitleFilters,
+                              const std::function<bool(std::int64_t id, MusicSort::TrackKeys keys)> &visit) const
+{
+    MUZAITEN_ASSERT_NOT_GUI("Database::visitTrackKeys");
+    const auto filters = nonEmptyFilters(albumTitleFilters);
+    std::string sql = std::string("SELECT t.id, t.title, t.artist_name, t.album_artist_name, t.album_title, t.filename, "
+        "t.date, t.original_date, t.track_number, t.disc_number, t.duration_ms, t.file_mtime, t.file_size, "
+        "t.rating_0_100, utr.rating_0_100, p.status ") + kTrackSelectFrom
+        + "WHERE t.missing = 0 AND " + visibleTrackPredicate("t", m_showGuessedPlaceholders);
+    if (!albumArtist.empty()) sql += " AND t.album_artist_name = ?";
+    if (hasScanRoots(m_db)) sql += " AND " + enabledLibraryRootPredicate("t", enabledLibraryRoots());
+    if (prepareExclusionFilter()) sql += " AND mzt_path_excluded(t.path) = 0";
+    if (!filters.empty()) sql += " AND t.album_title IN (" + SqlUtil::sqlPlaceholders(filters.size()) + ")";
+    sql += " ORDER BY ";
+    if (albumArtist.empty()) sql += "lower(t.album_artist_name), ";
+    sql += "lower(t.album_title), t.disc_number, t.track_number, lower(t.title)";
+    auto query = SqlUtil::prepare(m_db, sql, &m_lastError);
+    if (!query) return false;
+    int bindIdx = 1;
+    if (!albumArtist.empty()) SqlUtil::bindText(*query, bindIdx++, albumArtist);
+    for (const std::string &filter : filters) SqlUtil::bindText(*query, bindIdx++, filter);
+    bool hadError = false;
+    while (SqlUtil::stepChecked(*query, &hadError, &m_lastError)) {
+        MusicSort::TrackKeys keys;
+        keys.title = SqlUtil::columnString(*query, 1);
+        keys.artistName = SqlUtil::columnString(*query, 2);
+        keys.albumArtistName = SqlUtil::columnString(*query, 3);
+        keys.albumTitle = SqlUtil::columnString(*query, 4);
+        keys.filename = SqlUtil::columnString(*query, 5);
+        keys.date = SqlUtil::columnString(*query, 6);
+        keys.originalDate = SqlUtil::columnString(*query, 7);
+        keys.trackNumber = query->columnInt(8);
+        keys.discNumber = query->columnInt(9);
+        keys.durationMs = query->columnInt64(10);
+        keys.fileMtime = query->columnInt64(11);
+        keys.fileSize = query->columnInt64(12);
+        keys.effectiveRating0To100 = LegacyRating::effective(
+            query->columnIsNull(13) ? Rating::unset : query->columnInt(13),
+            !query->columnIsNull(14), query->columnInt(14), SqlUtil::columnString(*query, 15));
+        if (!visit(query->columnInt64(0), std::move(keys))) return false;
+    }
+    return !hadError;
+}
+
+std::vector<Track> Database::tracksForIds(const std::vector<std::int64_t> &ids) const
+{
+    MUZAITEN_ASSERT_NOT_GUI("Database::tracksForIds");
+    std::vector<Track> tracks;
+    tracks.reserve(ids.size());
+    auto query = SqlUtil::prepare(m_db, trackSelectPrefix() + "WHERE t.id = ?", &m_lastError);
+    if (!query) return tracks;
+    for (const std::int64_t id : ids) {
+        query->reset();
+        query->bind(1, id);
+        if (SqlUtil::step(*query)) tracks.push_back(readTrackRow(*query));
+    }
+    return tracks;
+}
+
 Track Database::trackForPath(const std::string &path) const
 {
     MUZAITEN_ASSERT_NOT_GUI("Database::trackForPath");

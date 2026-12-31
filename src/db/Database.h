@@ -3,6 +3,7 @@
 #include "core/Album.h"
 #include "core/Artist.h"
 #include "core/MetadataBlob.h"
+#include "core/MusicSort.h"
 #include "core/ScanRoot.h"
 #include "core/Track.h"
 #include "core/TrackFingerprint.h"
@@ -180,6 +181,7 @@ public:
     // placeholders (metadata_scanned=0 with a guessed album_artist_name); off keeps
     // the browse real-data only. Drives the "show guessed metadata" setting.
     void setGuessedPlaceholdersVisible(bool visible) { m_showGuessedPlaceholders = visible; }
+    [[nodiscard]] bool guessedPlaceholdersVisible() const { return m_showGuessedPlaceholders; }
     // Flags the given track paths as missing (file no longer present).
     int markTracksMissing(const std::vector<std::string> &paths);
     // Returns the exact paths whose flag changed, or nullopt on rollback.
@@ -321,6 +323,14 @@ public:
     std::vector<Track> tracksForArtist(const std::string &albumArtist, const std::string &albumTitleFilter = {}) const;
     std::vector<Track> tracksForArtist(const std::string &albumArtist, const std::vector<std::string> &albumTitleFilters) const;
     std::vector<Track> allTracks(const std::vector<std::string> &albumTitleFilters = {}) const;
+    // The tracks of allTracks(), or of tracksForArtist() when an album artist
+    // is given, in the same order. A row holds only what sorting and filtering
+    // need, and its id reads the whole track back through tracksForIds().
+    // Returns false when the read failed or the visitor stopped it.
+    bool visitTrackKeys(const std::string &albumArtist, const std::vector<std::string> &albumTitleFilters,
+                        const std::function<bool(std::int64_t id, MusicSort::TrackKeys keys)> &visit) const;
+    // Preserves input order. Rows that no longer exist are left out.
+    std::vector<Track> tracksForIds(const std::vector<std::int64_t> &ids) const;
     // Lightweight row set for building the search index: all non-missing local
     // tracks, folded (CJK romaji + sort-reading enrichment) for matching.
     std::vector<Search::SearchRecord> allTracksForSearch() const;

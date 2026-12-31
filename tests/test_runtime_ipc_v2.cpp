@@ -1034,6 +1034,15 @@ void RuntimeIpcV2Test::fullV2SurfaceEndToEnd()
     }));
 
     // 10. Rate by path, rate-album, track-flags-set + track-flags-get
+    const auto lowestRatedFirst = [&] {
+        const Json page = client.request(std::string("library-tracks"), {
+            {std::string("sort"), std::string("rating")}, {std::string("dir"), std::string("asc")},
+        });
+        std::vector<std::string> paths;
+        for (const Json &row : jArr(page, std::string("tracks"))) paths.push_back(jStr(row, std::string("path")));
+        return paths;
+    };
+    NT_VERIFY(lowestRatedFirst().back() != fx.track1Path);
     const Json rateRep = client.request(std::string("rate"), {
         {std::string("path"), fx.track1Path},
         {std::string("rating"), 80},
@@ -1043,6 +1052,8 @@ void RuntimeIpcV2Test::fullV2SurfaceEndToEnd()
         {std::string("path"), fx.track1Path},
     });
     NT_COMPARE(jInt(jObj(ratedDetails, std::string("rating")), std::string("effective_rating")), 80);
+    // A page that was read before the rating is ordered anew.
+    NT_COMPARE(lowestRatedFirst().back(), fx.track1Path);
 
     const Json rateAlbRep = client.request(std::string("rate-album"), {
         {std::string("album_artist"), std::string("Artist Alpha")},

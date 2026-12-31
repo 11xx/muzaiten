@@ -566,6 +566,21 @@ muzaiten_add_native_test(
     LIBS testlib::db
 )
 
+muzaiten_add_native_test(
+    TARGET test_track_order
+    SOURCES test_track_order.cpp
+    LIBS testlib::db
+)
+
+muzaiten_add_native_test(
+    TARGET test_track_order_replies
+    SOURCES test_track_order_replies.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 60
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+
 # Standalone CLI search path (build/load/refresh the cache, query the engine).
 muzaiten_add_native_test(
     TARGET test_search_cli

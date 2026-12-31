@@ -64,10 +64,11 @@ struct TrackedTable {
 
 const std::vector<TrackedTable> &trackedTables()
 {
-    // Keep these inputs aligned with the local/MPD search projections and visibility predicates.
+    // Keep these inputs aligned with the local/MPD search projections and visibility predicates,
+    // and with the columns that order a track listing (MusicSort::TrackKeys).
     static const std::vector<TrackedTable> tables{
         {"tracks", {"path", "filename", "title", "artist_name", "album_artist_name", "album_title",
-                    "date", "duration_ms", "sample_rate_hz", "bitrate_kbps", "channels", "codec",
+                    "date", "original_date", "duration_ms", "sample_rate_hz", "bitrate_kbps", "channels", "codec",
                     "rating_0_100", "track_number", "disc_number", "file_mtime", "file_size", "bit_depth",
                     "title_sort", "artist_sort", "album_artist_sort", "album_sort", "missing", "metadata_scanned"}},
         {"user_track_ratings", {"track_path", "rating_0_100"}},
@@ -150,15 +151,25 @@ bool Database::ensureSearchRevision()
         if (hadError) return false;
     }
     const std::string stepSql = revisionStepSql();
-    const auto hasCurrentTrigger = [&](const std::string &name) {
+    const auto hasCurrentTrigger = [&](const std::string &name, const std::string &condition = {}) {
         const auto it = installed.find(name);
-        return it != installed.end() && it->second.find(stepSql) != std::string::npos;
+        return it != installed.end() && it->second.find(stepSql) != std::string::npos
+            && it->second.find(condition) != std::string::npos;
+    };
+    const auto changeCondition = [](const TrackedTable &table) {
+        std::vector<std::string> changed;
+        changed.reserve(table.columns.size());
+        for (const auto &column : table.columns) {
+            changed.push_back("OLD." + column + " IS NOT NEW." + column);
+        }
+        return joinStrings(changed, " OR ");
     };
     const std::vector<std::string> operations{"INSERT", "UPDATE", "DELETE"};
     bool complete = identityValid;
     for (const auto &table : trackedTables()) {
         for (const auto &operation : operations) {
-            complete = complete && hasCurrentTrigger(triggerName(table.name, operation));
+            complete = complete && hasCurrentTrigger(triggerName(table.name, operation),
+                operation == "UPDATE" ? changeCondition(table) : std::string());
         }
     }
     bool haveMpdRevision = mpdStateValid;
@@ -190,16 +201,11 @@ bool Database::ensureSearchRevision()
             if (!SqlUtil::execStmt(*ins, &m_lastError)) return false;
         }
         for (const auto &table : trackedTables()) {
-            std::vector<std::string> changed;
-            changed.reserve(table.columns.size());
-            for (const auto &column : table.columns) {
-                changed.push_back("OLD." + column + " IS NOT NEW." + column);
-            }
             for (const auto &operation : operations) {
                 const std::string name = triggerName(table.name, operation);
                 if (!exec("DROP TRIGGER IF EXISTS " + name)) return false;
                 const std::string when = operation == "UPDATE"
-                    ? " WHEN " + joinStrings(changed, " OR ") : std::string();
+                    ? " WHEN " + changeCondition(table) : std::string();
                 if (!exec("CREATE TRIGGER " + name + " AFTER " + operation + " ON " + table.name + when
                           + " BEGIN UPDATE search_content_state SET " + stepSql + " WHERE singleton=1; END")) {
                     return false;
@@ -228,13 +234,7 @@ bool Database::ensureSearchRevision()
         }
         for (const auto &operation : operations) {
             const std::string trackCondition = operation == "UPDATE"
-                ? " WHEN OLD.source_id IS NOT NEW.source_id OR " + [&] {
-                    std::vector<std::string> changed;
-                    for (const auto &column : trackedTables().back().columns) {
-                        changed.push_back("OLD." + column + " IS NOT NEW." + column);
-                    }
-                    return joinStrings(changed, " OR ");
-                }() : std::string();
+                ? " WHEN OLD.source_id IS NOT NEW.source_id OR " + changeCondition(trackedTables().back()) : std::string();
             const std::string sourceCondition = operation == "UPDATE"
                 ? " WHEN (OLD.kind='mpd' OR NEW.kind='mpd') AND "
                   "(OLD.enabled IS NOT NEW.enabled OR OLD.kind IS NOT NEW.kind OR OLD.id IS NOT NEW.id)"
