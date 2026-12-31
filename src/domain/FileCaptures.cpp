@@ -1038,8 +1038,8 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
         const auto updatedAssignments = encodeRecord(assignments);
         if (updatedAssignments.size() > 256 * 1024)
             fail(CoreErrorCode::ResourceRefused, "File assignments exceed the byte limit");
-        write(db, R"(UPDATE ops_file_capture SET version=?2,byte_size=?3,mtime_seconds=?4,mtime_nanoseconds=?5,
-            assignments=?6,comparable=?7 WHERE file_rid=?1)", file.rid, version, signature.size, signature.mtimeSeconds,
+        write(db, R"(UPDATE main.ops_file_capture SET version=?2,byte_size=?3,mtime_seconds=?4,mtime_nanoseconds=?5,
+            assignments=mzt_pack(?6),comparable=?7 WHERE file_rid=?1)", file.rid, version, signature.size, signature.mtimeSeconds,
             *signature.mtimeNanoseconds, ByteView(updatedAssignments), ByteView(comparison));
         if (Query(db, "SELECT 1 FROM sqlite_master WHERE name='ops_file_summary'").next()) {
             Query bumpSummary(db, "UPDATE ops_file_summary SET version=?2 WHERE file_rid=?1", file.rid, version);
@@ -1191,7 +1191,8 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
     const auto assigned = encodeRecord(assignments);
     if (assigned.size() > 256 * 1024) fail(CoreErrorCode::ResourceRefused, "File assignments exceed the byte limit");
     const auto references = encodeRecord(evidenceBySubject);
-    write(db, R"(INSERT INTO ops_file_capture VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+    write(db, R"(INSERT INTO main.ops_file_capture
+        VALUES(?1,?2,?3,?4,?5,?6,?7,mzt_pack(?8),?9,?10,?11,?12,mzt_pack(?13),?14)
         ON CONFLICT(file_rid) DO UPDATE SET version=excluded.version,byte_size=excluded.byte_size,
         mtime_seconds=excluded.mtime_seconds,mtime_nanoseconds=excluded.mtime_nanoseconds,
         recording=excluded.recording,track=excluded.track,assignments=excluded.assignments,evidence=excluded.evidence,

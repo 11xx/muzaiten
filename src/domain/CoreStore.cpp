@@ -9,6 +9,7 @@
 #include "core/ScanReadWitness.h"
 #include "domain/CatalogueObservationInterface.h"
 #include "domain/CoreSchema.h"
+#include "domain/RecordPacking.h"
 #include "domain/CheckpointGenreSettings.h"
 #include "domain/HistoryRecords.h"
 #include "domain/FilePlacementsSql.h"
@@ -80,6 +81,7 @@ Database::Database(const std::filesystem::path &file, DatabaseAccess access,
     check(sqlite3_busy_timeout(get(), 1500));
     reuse = writable;
     if (writable) check(sqlite3_db_config(get(), SQLITE_DBCONFIG_ENABLE_QPSG, 1, nullptr));
+    check(installRecordPacking(get()));
     const auto effective = profile.value_or(writable ? CacheProfile::WritableOwner : CacheProfile::TransientReader);
     const char *cachePragma = "PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA cache_size=-2048";
     const char *mmapPragma = "PRAGMA mmap_size=0";
@@ -855,7 +857,7 @@ void upgrade(const Database &db, const GenerationId &generation, const std::func
         }
         for (const auto &[rid, encoded] : updatedArtworks) {
             if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Core schema upgrade cancelled");
-            write(db, "UPDATE record SET body=?2 WHERE rid=?1", rid, musicdata::ByteView(encoded));
+            write(db, "UPDATE main.record SET body=mzt_pack(?2) WHERE rid=?1", rid, musicdata::ByteView(encoded));
         }
 
         // Retire legacy Draft 5 similar-cover links whose rule is not pdq-close/2
@@ -888,7 +890,7 @@ void upgrade(const Database &db, const GenerationId &generation, const std::func
                 write(db, "DELETE FROM link_parent WHERE child=?1 OR parent=?1", rid);
                 write(db, "DELETE FROM cites WHERE revision_rid=?1", rid);
                 write(db, "DELETE FROM link WHERE rid=?1", rid);
-                write(db, "DELETE FROM record WHERE rid=?1", rid);
+                write(db, "DELETE FROM main.record WHERE rid=?1", rid);
             }
             GraphChanges remainingChanges;
             for (const auto keyRow : affectedKeys) {
@@ -1015,6 +1017,7 @@ void initializeCoreSchema(const Database &db, std::string_view generation, std::
     write(db, "INSERT INTO identity(public_id,required_kind) VALUES(?1,'listener'),(?2,'origin')", listener, origin);
     write(db, "INSERT INTO principal_trust VALUES(?1,'own-origin')", db.inserted());
     db.exec(("PRAGMA application_id=" + std::to_string(applicationId)).c_str());
+    db.check(viewPackedRecords(db.get()));
 }
 }
 

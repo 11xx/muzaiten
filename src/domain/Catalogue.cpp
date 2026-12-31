@@ -197,7 +197,7 @@ void Admission::references(RecordKind kind, const Value &body)
 void Admission::save(RowId rid, std::string_view kind, ByteView raw)
 {
     requireCatalogue(raw.size() <= CatalogueBatch::maxRecordBytes, "Core joined record exceeds the record limit");
-    write(db, R"(INSERT INTO record VALUES(?1,?2,?3)
+    write(db, R"(INSERT INTO main.record VALUES(?1,?2,mzt_pack(?3))
         ON CONFLICT(rid) DO UPDATE SET body=excluded.body)", rid, kind, raw);
     dirty = true;
 }

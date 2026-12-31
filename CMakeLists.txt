@@ -759,6 +759,7 @@ muzaiten_configure_library(muzaiten_store_paths)
 target_link_libraries(muzaiten_store_paths PRIVATE muzaiten_musicdata muzaiten_native ${MUZAITEN_SQLITE_TARGET})
 
 add_library(muzaiten_domain STATIC
+    src/domain/RecordPacking.cpp
     src/domain/CoreStore.cpp
     src/domain/CoreCommands.cpp
     src/domain/IdentityConversion.cpp
@@ -804,7 +805,7 @@ set_target_properties(muzaiten_domain PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC
 muzaiten_configure_library(muzaiten_domain)
 target_link_libraries(muzaiten_domain
     PUBLIC muzaiten_musicdata muzaiten_store_paths muzaiten_native muzaiten_core_native
-    PRIVATE ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB PkgConfig::TAGLIB muzaiten_helper_paths ${CMAKE_DL_LIBS}
+    PRIVATE ${MUZAITEN_SQLITE_TARGET} PkgConfig::ZSTD PkgConfig::GLIB PkgConfig::TAGLIB muzaiten_helper_paths ${CMAKE_DL_LIBS}
 )
 
 # On-demand FFmpeg audio frame verification module loaded lazily via dlopen so

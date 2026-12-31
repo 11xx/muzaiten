@@ -650,7 +650,7 @@ IndexedRecordingSources decodeGroup(std::string_view canonical, ByteView bytes)
 
 bool persistGroup(const Database &db, const IndexedRecordingSources &entry)
 {
-    write(db, R"(INSERT INTO ops_source_group VALUES(?1,?2)
+    write(db, R"(INSERT INTO main.ops_source_group VALUES(?1,mzt_pack(?2))
         ON CONFLICT(canonical) DO UPDATE SET body=excluded.body WHERE body!=excluded.body)",
         entry.canonical, ByteView(encodeGroup(entry)));
     return sqlite3_changes(db.get()) != 0;
@@ -658,7 +658,7 @@ bool persistGroup(const Database &db, const IndexedRecordingSources &entry)
 
 bool eraseGroup(const Database &db, std::string_view canonical)
 {
-    write(db, "DELETE FROM ops_source_group WHERE canonical=?1", canonical);
+    write(db, "DELETE FROM main.ops_source_group WHERE canonical=?1", canonical);
     return sqlite3_changes(db.get()) != 0;
 }
 
