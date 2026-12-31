@@ -496,11 +496,13 @@ class CoreAuthorityResolverTest final {
 public:
     NT_SUITE(CoreAuthorityResolverTest)
         NT_CASE(musicBrainzFourOutcomesRetryAndEtagCache)
+        NT_CASE(interruptedLookupKeepsSavedRecords)
         NT_CASE(picardTaggedMultiCodecUnifiesUnderAuthorityUuidV8AndMahafInterop)
         NT_CASE(optInAcoustIdLookupEmitsCandidateLinksOnly)
     NT_END_SUITE()
 
     void musicBrainzFourOutcomesRetryAndEtagCache();
+    void interruptedLookupKeepsSavedRecords();
     void picardTaggedMultiCodecUnifiesUnderAuthorityUuidV8AndMahafInterop();
     void optInAcoustIdLookupEmitsCandidateLinksOnly();
 };
@@ -628,6 +630,35 @@ void CoreAuthorityResolverTest::musicBrainzFourOutcomesRetryAndEtagCache()
     NT_COMPARE(muzaiten::native::getInt(statusJson, "resolved_redirect"), 1);
     NT_COMPARE(muzaiten::native::getInt(statusJson, "resolved_not_found"), 1);
     NT_COMPARE(muzaiten::native::getInt(statusJson, "resolved_unavailable"), 1);
+}
+
+void CoreAuthorityResolverTest::interruptedLookupKeepsSavedRecords()
+{
+    MockAuthorityServer server;
+    NT_VERIFY(server.port() > 0);
+    const std::string ctlBin = envStr("MUZAITEN_BINARY");
+    NT_VERIFY2(!ctlBin.empty() && nt::fileExists(ctlBin), "MUZAITEN_BINARY required");
+
+    nt::TempDir state;
+    NT_VERIFY(state.isValid());
+    nt::ScopedEnv rootEnv("MUZAITEN_STATE_ROOT", state.pathString());
+    auto genEnv = nt::ScopedEnv::unset("MUZAITEN_STORE_GENERATION");
+    const auto generation = domain::GenerationId::mint();
+    const auto stores = StoreGeneration::select();
+    NT_VERIFY(initializePair(stores.profile(), generation));
+    ::setenv("MUZAITEN_STORE_GENERATION", generation.text().c_str(), 1);
+
+    // The pause before the second request outlasts the command.
+    const auto stopped = nt::runProcess(ctlBin, {"--json", "authority", "resolve",
+        "--mbid", kUuidSame, "--mbid", kUuidRateLimited,
+        "--base-url", server.musicBrainzBaseUrl(), "--min-interval-ms", "60000"}, 5000);
+    NT_VERIFY(stopped.timedOut);
+    NT_COMPARE(server.rateLimitHits(), 0);
+
+    std::string out;
+    std::string err;
+    NT_COMPARE(runTool(ctlBin, {"--json", "authority", "status"}, out, err), 0);
+    NT_VERIFY2(muzaiten::native::getInt(parseObj(out), "resolved_same") == 1, out);
 }
 
 void CoreAuthorityResolverTest::picardTaggedMultiCodecUnifiesUnderAuthorityUuidV8AndMahafInterop()
