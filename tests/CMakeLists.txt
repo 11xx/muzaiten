@@ -1271,6 +1271,12 @@ muzaiten_add_native_test(
     TIMEOUT 120
 )
 
+muzaiten_add_native_test(
+    TARGET test_restore_large_records
+    SOURCES test_restore_large_records.cpp
+    LIBS testlib::domain ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB
+)
+
 # Offline matcher benchmark tool (dev only; not a registered test). Needs a real
 # library.sqlite copy: ./playlist_match_bench <library.sqlite> <playlist.jsonl ...>
 # Off by default so a normal build pays nothing; enable with

@@ -256,6 +256,7 @@ Restore verifies the selected chain against the checkpoint budgets, including
 512 MiB of serialized input, 2 GiB of decoded input and a 1,280 MiB verifier
 memory budget. It stages the entire chain in a temporary SQLite database
 with a shared 2 GiB limit for records, identity witnesses and indexes.
+The stage takes each record the checkpoint reader takes, up to a 4 MiB frame.
 Writable admission uses records of up to 1 MiB and requires additional
 space for the staged Core and History pair. A verified point can still
 exceed a restore stage or writable admission limit.
