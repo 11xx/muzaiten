@@ -1139,6 +1139,10 @@ muzaiten_add_native_helper(
 )
 endif()
 
+add_test(NAME test_storage_parity COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_storage_parity.py" "$<TARGET_FILE:muzaiten>")
+set_tests_properties(test_storage_parity PROPERTIES TIMEOUT 120)
+
 add_test(NAME test_headless_runtime_sliced_ipc
     COMMAND "${Python3_EXECUTABLE}" -IB
         "${CMAKE_CURRENT_SOURCE_DIR}/check_headless_runtime.py"
