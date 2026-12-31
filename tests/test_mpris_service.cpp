@@ -332,6 +332,11 @@ public:
         NT_COMPARE(bval, true);
         NT_VERIFY(getBoolProp(client.bus, svcName.c_str(), kPlayerIface, "CanPause", bval));
         NT_COMPARE(bval, true);
+        // The flag covers PlayPause, too, so it stays true while the song is paused.
+        service.setPlaybackState(PlaybackBackend::State::Paused);
+        NT_VERIFY(getBoolProp(client.bus, svcName.c_str(), kPlayerIface, "CanPause", bval));
+        NT_COMPARE(bval, true);
+        service.setPlaybackState(PlaybackBackend::State::Playing);
         NT_VERIFY(getBoolProp(client.bus, svcName.c_str(), kPlayerIface, "CanSeek", bval));
         NT_COMPARE(bval, true);
         NT_VERIFY(getBoolProp(client.bus, svcName.c_str(), kPlayerIface, "CanControl", bval));
