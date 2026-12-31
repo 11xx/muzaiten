@@ -18,7 +18,7 @@ using muzaiten::native::Json;
 
 namespace ExtensionCatalogue::Wire {
 namespace {
-constexpr std::size_t textBytes = 4096, tokenBytes = 64, keyBytes = 512, cursorBytes = 512;
+constexpr std::size_t textBytes = 4096, tokenBytes = 64, keyBytes = 512;
 constexpr std::size_t listLimit = 64, pageLimit = 200, resultBytes = 2 * 1024 * 1024;
 constexpr int maxDepth = 12;
 

@@ -49,6 +49,15 @@ bool validCollectionKind(const Json *value)
     return s == "finite" || s == "generated" || s == "unknown";
 }
 
+// A null token ends the collection, as in every other paged reply.
+bool validQueueCursor(const Json *value)
+{
+    if (!value || value->is_null()) return true;
+    if (!value->is_string()) return false;
+    const auto &token = value->get_ref<const std::string &>();
+    return !token.empty() && token.size() <= ExtensionCatalogue::Wire::cursorBytes;
+}
+
 void appendCollectionKind(Json &out, const Json &response)
 {
     if (muzaiten::native::getBool(response, "is_dynamic", false)) out["collection_kind"] = "generated";
@@ -2803,10 +2812,9 @@ void ExtensionHost::invokeCatalogueAction(ExtensionCatalogue::ActionSelection se
                 const Json *dynamicVal = muzaiten::native::findField(response, "is_dynamic");
                 const Json *kind = muzaiten::native::findField(response, "collection_kind");
                 const size_t expectedSize = 5u + (nextVal != nullptr) + (dynamicVal != nullptr) + (kind != nullptr);
-                const std::string nextToken = (nextVal && nextVal->is_string()) ? nextVal->get<std::string>() : std::string();
                 if (!validCollectionKind(kind) || response.size() != expectedSize || !rawItems->is_array()
                     || rawItems->empty() || rawItems->size() > 5000
-                    || (nextVal && (!nextVal->is_string() || nextToken.empty() || nextToken.size() > 256))
+                    || !validQueueCursor(nextVal)
                     || (dynamicVal && !dynamicVal->is_boolean()))
                     return reply(Json{{"error", "Extension returned an invalid catalogue queue outcome."}});
                 for (const auto &entry : *rawItems) {
@@ -2816,7 +2824,7 @@ void ExtensionHost::invokeCatalogueAction(ExtensionCatalogue::ActionSelection se
                 }
                 Json out = {{"queue", expected}, {"items", *rawItems}};
                 appendCollectionKind(out, response);
-                if (nextVal) out["next"] = nextToken;
+                if (nextVal && !nextVal->is_null()) out["next"] = *nextVal;
                 if (dynamicVal) out["is_dynamic"] = dynamicVal->get<bool>();
                 return reply(std::move(out));
             }
@@ -2943,10 +2951,9 @@ void ExtensionHost::invokeDirectCatalogueAction(ExtensionCatalogue::DirectAction
                 const Json *dynamicVal = muzaiten::native::findField(response, "is_dynamic");
                 const Json *kind = muzaiten::native::findField(response, "collection_kind");
                 const size_t expectedSize = 5u + (nextVal != nullptr) + (dynamicVal != nullptr) + (kind != nullptr);
-                const std::string nextToken = (nextVal && nextVal->is_string()) ? nextVal->get<std::string>() : std::string();
                 if (!validCollectionKind(kind) || response.size() != expectedSize || !rawItems->is_array()
                     || rawItems->empty() || rawItems->size() > 5000
-                    || (nextVal && (!nextVal->is_string() || nextToken.empty() || nextToken.size() > 256))
+                    || !validQueueCursor(nextVal)
                     || (dynamicVal && !dynamicVal->is_boolean()))
                     return reply(Json{{"error", "Extension returned an invalid catalogue queue outcome."}});
                 for (const auto &entryObj : *rawItems) {
@@ -2956,7 +2963,7 @@ void ExtensionHost::invokeDirectCatalogueAction(ExtensionCatalogue::DirectAction
                 }
                 Json out = {{"queue", expected}, {"items", *rawItems}};
                 appendCollectionKind(out, response);
-                if (nextVal) out["next"] = nextToken;
+                if (nextVal && !nextVal->is_null()) out["next"] = *nextVal;
                 if (dynamicVal) out["is_dynamic"] = dynamicVal->get<bool>();
                 return reply(std::move(out));
             }
@@ -3018,7 +3025,7 @@ ExtensionCatalogue::Cursor ExtensionHost::seedDetailContinuationCursor(Catalogue
 {
     using namespace ExtensionCatalogue;
     assert(std::this_thread::get_id() == d->ownerThread);
-    if (wireCursor.empty() || wireCursor.size() > 256) return {};
+    if (wireCursor.empty() || wireCursor.size() > Wire::cursorBytes) return {};
     auto wire = Wire::encode(Detail{detailRef, detailKind, {}, std::clamp(limit, 1, 200)}, session.connection);
     if (!wire) return {};
     d->abandonCatalogue(&newOwner, std::string("stale_navigation"));
