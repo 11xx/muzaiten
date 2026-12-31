@@ -772,9 +772,20 @@ bool retireScannerMembership(const Database &db, RowId file, const LinkKey &key,
     return false;
 }
 
-// A new copy can be scanned before the folder it left. Content matching decides
-// about copies that a scan saw side by side, so a move takes over an earlier
-// copy only where no such decision exists.
+// A new copy can be scanned before the folder it left. That it is the same file
+// shows in the inode, which a rename into another folder keeps.
+bool renamedAcrossRoots(const Database &db, RowId former, RowId candidate)
+{
+    Query same(db, R"(SELECT f.file_device,c.file_device FROM ops_binding_content f, ops_binding_content c
+        WHERE f.file_rid=?1 AND c.file_rid=?2 AND f.file_inode=c.file_inode
+            AND (SELECT root FROM ops_file_placement WHERE file_rid=?1)<>(SELECT root FROM ops_file_placement WHERE file_rid=?2))",
+        former, candidate);
+    return same.next() && !same.null(0) && !same.null(1)
+        && muzaiten::fs_identity::deviceStringsMatchPersisted(same.text(0), same.text(1));
+}
+
+// Content matching decides about copies that a scan saw side by side, so a move
+// takes over an earlier copy only where no such decision exists.
 bool comparedCopies(const Database &db, const std::string &former, RowId candidate, GraphBudget &budget)
 {
     Query capture(db, "SELECT recording FROM ops_file_capture WHERE file_rid=?1", candidate);
@@ -850,7 +861,8 @@ std::string_view planMove(const Database &db, RowId former, const ApplyFileBindi
                 || !coverage.complete(candidates.integer(13))
                 || !currentRoot(candidates.text(5), candidates.text(14), candidates.text(15))
                 || (candidates.integer(1) < old.integer(2)
-                    && (!command.localContentMatch || comparedCopies(db, std::string(old.text(10)), file, budget)))
+                    && (!command.localContentMatch || !renamedAcrossRoots(db, former, file)
+                        || comparedCopies(db, std::string(old.text(10)), file, budget)))
                 || !corroborates(old.bytes(7), candidates.bytes(3), exact)
                 || std::max(old.integer(8), duration) - std::min(old.integer(8), duration)
                     > std::max<RowId>(3000, std::min(old.integer(8), duration) / 50)
@@ -2290,6 +2302,15 @@ bool binding::FileContentProof::isZeroMd5(std::string_view hex, std::uint64_t by
         remaining -= chunk;
     }
     return hash.finalizeHex() == hex;
+}
+
+bool binding::FileContentProof::isSilentFlac(const ContentMatch &audio)
+{
+    if (audio.basis != ContentBasis::FlacStreamInfoMd5) return false;
+    const auto bytesPerSample = static_cast<std::uint64_t>((audio.bitDepth + 7) / 8);
+    const auto samples = audio.frames * audio.channels;
+    return isZeroMd5(audio.sha256, bytesPerSample > 0 && samples <= std::numeric_limits<std::uint64_t>::max() / bytesPerSample
+        ? samples * bytesPerSample : std::numeric_limits<std::uint64_t>::max());
 }
 
 bool binding::FileContentProof::isSilentWaveFile(std::string_view path)

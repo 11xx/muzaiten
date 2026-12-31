@@ -329,7 +329,8 @@ enum class LockedRead { Unavailable, Short, Complete };
 // descriptor of a file drops every POSIX lock this process has on it, and with
 // them the protection of open SQLite connections. The descriptor therefore
 // stays open until the file has been deleted, which SQLite only does to a
-// sidecar once its last connection is gone.
+// sidecar once its last connection is gone. Past the limit no other file is
+// read, and its cache is compiled again instead.
 LockedRead readLockedFile(const std::string &path, void *out, std::size_t size, struct stat *infoOut = nullptr)
 {
     struct Held {
@@ -337,13 +338,14 @@ LockedRead readLockedFile(const std::string &path, void *out, std::size_t size, 
         ino_t inode;
         int fd;
     };
+    constexpr std::size_t maxHeld = 64;
     static std::mutex mutex;
     static auto &held = *new std::vector<Held>; // outlives threads that stamp during exit
 
+    std::scoped_lock lock(mutex);
     struct stat named{};
     if (::stat(path.c_str(), &named) != 0 || !S_ISREG(named.st_mode)) return LockedRead::Unavailable;
 
-    std::scoped_lock lock(mutex);
     auto it = std::ranges::find_if(held, [&](const Held &h) {
         return h.device == named.st_dev && h.inode == named.st_ino;
     });
@@ -354,9 +356,14 @@ LockedRead readLockedFile(const std::string &path, void *out, std::size_t size, 
             ::close(h.fd);
             return true;
         });
+        if (held.size() >= maxHeld) return LockedRead::Unavailable;
         const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd < 0) return LockedRead::Unavailable;
-        it = held.insert(held.end(), {named.st_dev, named.st_ino, fd});
+        // The path can name another file by now. The descriptor is kept as what it opened.
+        struct stat opened{};
+        const bool known = ::fstat(fd, &opened) == 0;
+        it = held.insert(held.end(), {opened.st_dev, opened.st_ino, fd});
+        if (!known || opened.st_dev != named.st_dev || opened.st_ino != named.st_ino) return LockedRead::Unavailable;
     }
 
     struct stat info{};

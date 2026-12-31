@@ -250,6 +250,8 @@ void saveFullOrderChange(const Database &db, RowId row, Value &header, const Ord
         auto *episodes = editMember(trace->second, "episodes");
         auto *spent = episodes ? std::get_if<Value::Array>(&episodes->data) : nullptr;
         if (!spent) fail(CoreErrorCode::Storage, "Invalid saved playlist trace");
+        // A former song can still have its last episode open, from a later version of the source.
+        if (!spent->empty() && !member(spent->back(), "closed")) continue;
         spent->push_back(std::move(episode));
     }
 

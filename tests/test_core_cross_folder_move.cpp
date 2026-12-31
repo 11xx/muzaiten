@@ -169,11 +169,13 @@ class CoreCrossFolderMoveTest final {
 public:
     NT_SUITE(CoreCrossFolderMoveTest)
         NT_CASE(newFolderScannedFirst)
+        NT_CASE(copyInAnotherFolderIsNoMove)
         NT_CASE(comparedCopyKeepsItsOwnRecording)
         NT_CASE(disabledMatchingKeepsCopiesApart)
     NT_END_SUITE()
 
     void newFolderScannedFirst();
+    void copyInAnotherFolderIsNoMove();
     void comparedCopyKeepsItsOwnRecording() { deleteOriginal(true); }
     void disabledMatchingKeepsCopiesApart() { deleteOriginal(false); }
 
@@ -201,6 +203,26 @@ void CoreCrossFolderMoveTest::newFolderScannedFirst()
 
     NT_COMPARE(library.presentFile(recording), std::string("moved.flac"));
     NT_COMPARE(library.text("SELECT reason FROM ops_binding_loss"), std::string("qualified"));
+    NT_VERIFY(library.fixture.shutdown());
+}
+
+// A copy is another file on the disk, so deleting the original later is not a move.
+void CoreCrossFolderMoveTest::copyInAnotherFolderIsNoMove()
+{
+    Library library;
+    const fs::path other = library.media.filePath("Other");
+    fs::create_directories(other);
+    NT_VERIFY(writeSongs(library.root, 3));
+    NT_VERIFY(library.start() && library.addRoot(other));
+    NT_VERIFY(library.scan());
+    const auto recording = library.recording(song(library.root, 1));
+    fs::copy_file(song(library.root, 1), other / "copy.flac");
+    NT_VERIFY(library.scan(other));
+    fs::remove(song(library.root, 1));
+    NT_VERIFY(library.scan());
+
+    NT_COMPARE(library.presentFile(recording), std::string());
+    NT_COMPARE(library.text(moveRevisions), std::string("0"));
     NT_VERIFY(library.fixture.shutdown());
 }
 

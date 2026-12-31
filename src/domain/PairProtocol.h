@@ -46,6 +46,8 @@ struct PairProtocol {
     static void start(CoreStore &core, const HistoryCall &history);
     static void recover(CoreStore &core, const HistoryCall &history, const std::function<bool()> &cancelled = {},
         bool restoring = false);
+    // Whether a reader still keeps a store in rollback mode.
+    static bool walPending(const CoreStore &core, const HistoryCall &history);
     static CrossStoreOutcome execute(CoreStore &core, const HistoryCall &history,
         const CrossStoreCommand &command, const std::function<bool()> &cancelled);
     static PortableImportOutcome importPortable(CoreStore &core, const HistoryCall &history,
