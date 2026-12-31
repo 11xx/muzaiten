@@ -1121,6 +1121,7 @@ std::vector<TrackScorer::Candidate> RadioSources::candidatePool(
     std::vector<TrackScorer::Candidate> pool;
     pool.reserve(rows.size());
     for (const RadioCandidateRow &row : rows) {
+        if (isExcluded(row.artistName, row.albumTitle)) continue;
         pool.push_back(candidateFromRow(row, genreAliases, ignoredRadioGenres, resolvedSongKeys));
     }
     // User taste flags are path-scoped storage but radio applies them at the
@@ -1145,6 +1146,7 @@ std::vector<TrackScorer::Candidate> RadioSources::fallbackPool(
     const auto rows = m_selected ? localCandidateRows(limit) : m_library->radioFallbackCandidates(limit);
     pool.reserve(rows.size());
     for (const RadioCandidateRow &row : rows) {
+        if (isExcluded(row.artistName, row.albumTitle)) continue;
         pool.push_back(candidateFromRow(row, genreAliases, ignoredRadioGenres, resolvedSongKeys));
     }
     pool = RadioFilters::excludeFlaggedCandidates(
@@ -1302,7 +1304,42 @@ std::unordered_map<std::string, TrackScorer::Affinity> RadioSources::localAffini
     return {};
 }
 
+struct RadioSources::Exclusions {
+    std::vector<ArtistQueryMatcher> artists;
+    std::unordered_set<std::string> albums;
+};
+
+bool RadioSources::isExcluded(std::string_view artist, std::string_view album) const
+{
+    if (!m_exclusions) {
+        namespace nj = muzaiten::native;
+        auto read = std::make_shared<Exclusions>();
+        const auto saved = m_library
+            ? nj::parseJsonArray(m_library->setting("taste.exclusions")).value_or(nj::Json::array())
+            : nj::Json::array();
+        for (const auto &entry : saved) {
+            const std::string kind = nj::getString(entry, "kind");
+            const std::string value = nj::getString(entry, "value");
+            if (kind == "artist") read->artists.emplace_back(value);
+            else if (kind == "album") read->albums.insert(FoldKey::fold(value));
+        }
+        read->albums.erase(std::string{});
+        m_exclusions = std::move(read);
+    }
+    return std::ranges::any_of(m_exclusions->artists, [&](const ArtistQueryMatcher &excluded) {
+        return excluded.matchesSingleField(artist);
+    }) || (!m_exclusions->albums.empty() && m_exclusions->albums.contains(FoldKey::fold(album)));
+}
+
 Track RadioSources::bestCopyForPick(const Track &track, const std::unordered_set<std::string> &blockedPaths) const
+{
+    // A running session holds the candidates it started with, so a name
+    // excluded since then is refused here.
+    Track best = bestCopy(track, blockedPaths);
+    return best.path.empty() || isExcluded(best.artistName, best.albumTitle) ? Track{} : best;
+}
+
+Track RadioSources::bestCopy(const Track &track, const std::unordered_set<std::string> &blockedPaths) const
 {
     if (m_selected) {
         if (!m_selected->core || track.path.empty() || track.hasServiceSource()) return {};

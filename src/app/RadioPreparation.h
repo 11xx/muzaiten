@@ -14,6 +14,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -88,6 +89,10 @@ public:
 
 private:
     struct Selected;
+    struct Exclusions;
+    // Artists and albums the listener keeps out of Radio, by name.
+    bool isExcluded(std::string_view artist, std::string_view album) const;
+    Track bestCopy(const Track &track, const std::unordered_set<std::string> &blockedPaths) const;
     bool ensureCatalogueSnapshot(bool allowCompile) const;
     const SelectedRadioLibrary::Files &localFiles() const;
     const SelectedRadioLibrary::File *localFile(const std::string &path) const;
@@ -100,6 +105,8 @@ private:
         const std::unordered_map<std::string, std::string> &keys,
         const std::unordered_set<std::string> &noLearn) const;
     std::shared_ptr<Selected> m_selected;
+    // Read once: each use of these sources is one draw or one preparation.
+    mutable std::shared_ptr<const Exclusions> m_exclusions;
     const Database *m_library = nullptr;
     const FeatureStore *m_features = nullptr;
     const ListenHistoryStore *m_history = nullptr;

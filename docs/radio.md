@@ -43,7 +43,8 @@ to genre. You can still start Radio without downloading anything.
 Open **Radio > Taste profile...** to see the artists, genres and songs
 behind your recommendations. Use **Start radio** to play from that mix.
 In **Exclusions**, choose a kind, type an artist, genre or track and
-choose **Exclude**. **Remove** lets it back in.
+choose **Exclude**. **Remove** lets it back in. Excluding an artist also
+leaves out songs that credit them next to someone else.
 
 On a Library song's menu, **Never pick in radio** keeps it out of Radio.
 **Don't learn from this track** keeps your listening to that song from
