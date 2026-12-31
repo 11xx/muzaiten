@@ -2189,16 +2189,26 @@ Json RuntimeIpcV2::handleQueuePlaylistSync(const Json &args, const std::string &
             return makeError("Failed to update playlist from queue");
         }
     } else {
-        const std::vector<PlaylistItem> currentItems = m_core.m_playlistDb->items(playlistId);
+        PlaylistDatabase &db = *m_core.m_playlistDb;
+        // One transaction, so a failed write leaves the playlist as it was.
+        if (!db.beginBatch()) {
+            return makeError(db.lastError());
+        }
+        const auto failed = [&db] {
+            const std::string error = db.lastError();
+            db.rollbackBatch();
+            return makeError(error.empty() ? "Failed to update playlist from queue" : error);
+        };
+        const std::vector<PlaylistItem> currentItems = db.items(playlistId);
         std::unordered_map<std::string, std::vector<std::int64_t>> idsByPath;
-        std::unordered_set<std::int64_t> allCurrentIds;
         for (const PlaylistItem &item : currentItems) {
-            allCurrentIds.insert(item.id);
             idsByPath[item.trackPath].push_back(item.id);
         }
         std::unordered_map<std::string, std::size_t> cursorByPath;
         std::unordered_set<std::int64_t> keptIds;
         std::vector<std::int64_t> desiredIds;
+        std::vector<std::size_t> newSlots;
+        std::vector<PlaylistItem> newItems;
         desiredIds.reserve(static_cast<std::size_t>(liveQueue.size()));
         for (const Track &t : liveQueue) {
             if (t.path.empty()) continue;
@@ -2211,24 +2221,29 @@ Json RuntimeIpcV2::handleQueuePlaylistSync(const Json &args, const std::string &
                 }
             }
             if (itemId <= 0) {
-                itemId = m_core.m_playlistDb->addItem(playlistId, playlistItemFromTrack(t));
-                if (itemId <= 0) {
-                    return makeError(m_core.m_playlistDb->lastError());
-                }
+                newSlots.push_back(desiredIds.size());
+                newItems.push_back(playlistItemFromTrack(t));
+            } else {
+                keptIds.insert(itemId);
             }
-            keptIds.insert(itemId);
             desiredIds.push_back(itemId);
         }
-        for (const std::int64_t existingId : allCurrentIds) {
-            if (!keptIds.contains(existingId)) {
-                if (!m_core.m_playlistDb->removeItem(existingId)) {
-                    return makeError(m_core.m_playlistDb->lastError());
-                }
-            }
+        if (!newItems.empty()) {
+            const std::vector<std::int64_t> newIds = db.appendItems(playlistId, newItems);
+            if (newIds.size() != newItems.size()) return failed();
+            for (std::size_t i = 0; i < newIds.size(); ++i) desiredIds[newSlots[i]] = newIds[i];
         }
-        if (!desiredIds.empty() && !m_core.m_playlistDb->reorderItems(playlistId, desiredIds)) {
-            return makeError(m_core.m_playlistDb->lastError());
+        // Each removal renumbers every row after it. The rows to remove go to the
+        // end first and leave from there, so nothing is renumbered.
+        const auto kept = desiredIds.size();
+        for (const PlaylistItem &item : currentItems) {
+            if (!keptIds.contains(item.id)) desiredIds.push_back(item.id);
         }
+        if (!db.reorderItems(playlistId, desiredIds)) return failed();
+        for (auto last = desiredIds.size(); last > kept; --last) {
+            if (!db.removeItem(desiredIds[last - 1])) return failed();
+        }
+        if (!db.commitBatch()) return failed();
         notifyPlaylistsChanged();
     }
     return Json{
