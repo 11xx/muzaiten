@@ -250,6 +250,10 @@
   last good copy. The attempts get rarer, down to one a day, also across
   restarts of the player. The first window that opens says it when none was
   open, and an open **Recovery & checkpoints...** follows a copy by itself.
+- **Save folder** in **Recovery & checkpoints...** keeps the recovery folder when
+  you save the folder that is shown, or the one around it. It created a second
+  **Muzaiten Recovery** inside the first, and the earlier points were gone from
+  the page. A folder that lies in another one because of this stays in use.
 - Recovery copies go on after a recovery folder did not answer for a moment, and
   no sleep or change of the clock makes the wait for the next copy longer.
 - On the older storage, a finished listen that cannot be saved at once, because

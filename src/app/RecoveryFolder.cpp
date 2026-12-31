@@ -223,9 +223,12 @@ std::optional<struct stat> recoveryMarkerFile(const fs::path &path)
     }
 }
 
+constexpr auto kArchiveName = "Muzaiten Recovery";
+constexpr auto kMarkerName = ".muzaiten-recovery-folder";
+
 std::string folderMarker(const fs::path &folder, bool create)
 {
-    const auto path = folder / ".muzaiten-recovery-folder";
+    const auto path = folder / kMarkerName;
     const auto name = nativeName(path);
     const std::string nameStd = name;
     auto info = recoveryMarkerFile(path);
@@ -1060,16 +1063,29 @@ bool RecoveryFolder::save(const Json &choice)
         0600).has_value();
 }
 
-std::string RecoveryFolder::choose(const std::string &parent)
+fs::path RecoveryFolder::archiveAt(const fs::path &directory)
+{
+    std::error_code error;
+    if (directory.filename() == kArchiveName || fs::exists(fs::symlink_status(directory / kMarkerName, error)))
+        return directory;
+    return directory / kArchiveName;
+}
+
+std::string RecoveryFolder::choose(const std::string &directory)
 {
     if (m_stopped || m_job) return "Wait for the current recovery operation to finish.";
-    if (parent.empty()) return "Choose an existing directory for Muzaiten Recovery.";
+    if (directory.empty()) return "Choose an existing directory for Muzaiten Recovery.";
     std::error_code error;
-    const auto location = fs::canonical(StorePaths::absolute(parent), error);
+    const auto location = fs::canonical(StorePaths::absolute(directory), error);
     if (error || !fs::is_directory(location, error))
-        return std::format("Cannot open {} as a directory. Reconnect its volume or choose another existing directory.", parent);
+        return std::format("Cannot open {} as a directory. Reconnect its volume or choose another existing directory.", directory);
     try {
-        const auto folder = location / "Muzaiten Recovery";
+        const auto folder = archiveAt(location);
+        if (nativeName(folder) == pathOf(m_choice) && destination()) {
+            // The same archive goes on, with what is known about its last copy.
+            retry();
+            return {};
+        }
         if (!outsideAppStorage(folder, m_profile))
             return "Choose a location outside application data, cache, state and configuration.";
         if (::mkdir(folder.c_str(), 0700) != 0 && errno != EEXIST)

@@ -122,6 +122,7 @@ class RecoveryDirectoryTest final {
 public:
     NT_SUITE(RecoveryDirectoryTest)
         NT_DATA_CASE(acceptsExistingParent)
+        NT_CASE(keepsTheArchiveThatIsSavedAgain)
         NT_CASE(refusesUnsafeChoices)
         NT_CASE(completesInterruptedMarker)
         NT_CASE(detectsReplacementAtSavedPath)
@@ -142,6 +143,7 @@ public:
     void initTestCase();
     void acceptsExistingParent_data();
     void acceptsExistingParent();
+    void keepsTheArchiveThatIsSavedAgain();
     void refusesUnsafeChoices();
     void completesInterruptedMarker();
     void detectsReplacementAtSavedPath();
@@ -240,6 +242,51 @@ void RecoveryDirectoryTest::acceptsExistingParent()
     NT_COMPARE(muzaiten::native::getString(*saved, "folder"), destination);
     NT_COMPARE(muzaiten::native::getString(*saved, "stateDirectory"), m_profile.state);
     NT_COMPARE(muzaiten::native::getString(*saved, "identity"), *identity);
+}
+
+// The archive and the directory around it name the same place, so saving what
+// the page shows keeps the location and what is known about the last copy.
+void RecoveryDirectoryTest::keepsTheArchiveThatIsSavedAgain()
+{
+    using muzaiten::native::getObjectOrEmpty;
+    using muzaiten::native::getString;
+    const auto parent = (m_root / "saved-again").string();
+    NT_VERIFY(mkpath(parent));
+    RecoveryFolder recovery(*m_owner, m_profile);
+    NT_COMPARE(recovery.choose(parent), std::string());
+    const auto current = [&] { return muzaiten::native::getBool(recovery.status(), "current"); };
+    NT_VERIFY(nt::waitFor(current, 15000));
+    const auto last = getObjectOrEmpty(recovery.status(), "last");
+    for (const auto &saved : {child(parent), child(parent) + "/", parent}) {
+        NT_COMPARE(recovery.choose(saved), std::string());
+        NT_COMPARE(getString(recovery.status(), "folder"), child(parent));
+        NT_VERIFY(getObjectOrEmpty(recovery.status(), "last") == last);
+        NT_VERIFY(nt::waitFor(current, 15000));
+        NT_VERIFY(getObjectOrEmpty(recovery.status(), "last") == last);
+    }
+    NT_VERIFY(!nt::fileExists(child(child(parent))));
+
+    // An archive that lies in another one stays there, and so does the outer one.
+    const auto inner = child(child(parent));
+    NT_COMPARE(::mkdir(inner.c_str(), 0700), 0);
+    const std::string identity = "2b0f7a52-5f0e-4f6c-9d53-0f6f3d1c8a11";
+    NT_VERIFY(writeMarker(inner, identity));
+    NT_COMPARE(recovery.choose(inner), std::string());
+    NT_COMPARE(getString(recovery.status(), "folder"), inner);
+    NT_COMPARE(readFileBytesStr(marker(inner)), identity);
+    NT_VERIFY(nt::waitFor(current, 15000));
+    NT_COMPARE(recovery.choose(inner), std::string());
+    NT_COMPARE(getString(recovery.status(), "folder"), inner);
+    NT_VERIFY(!nt::fileExists(child(inner)));
+    NT_VERIFY(nt::waitFor(current, 15000));
+    for (const auto &archive : {inner, child(parent)}) {
+        const auto found = discoverCheckpoints(archive);
+        NT_VERIFY2(found.has_value(), found ? "" : found.error().detail);
+        NT_COMPARE(found->lineages.size(), std::size_t(1));
+        NT_COMPARE(found->lineages.front().points.size(), std::size_t(1));
+    }
+    NT_COMPARE(recovery.choose(parent), std::string());
+    NT_COMPARE(getString(recovery.status(), "folder"), child(parent));
 }
 
 // Refused paths leave the prior choice intact and do not initialize a marker

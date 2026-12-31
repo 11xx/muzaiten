@@ -5488,7 +5488,9 @@ Json RuntimeIpcV2::handleRecoveryFolderSet(const Json &args)
     if (decline || path.empty()) {
         m_core.m_database->removeSetting("recovery.folder");
     } else {
-        const std::string cleaned = cleanDirPath(path);
+        std::string cleaned = cleanDirPath(path);
+        if (const std::string archive = fromFsPath(RecoveryFolder::archiveAt(toFsPath(cleaned))); pathIsDir(archive))
+            cleaned = archive;
         if (!pathIsDir(cleaned)) {
             return makeError("Recovery folder does not exist or is not a directory",
                              "invalid-request");

@@ -21,7 +21,9 @@ public:
     ~RecoveryFolder();
 
     muzaiten::native::Json status() const;
-    std::string choose(const std::string &parent);
+    std::string choose(const std::string &directory);
+    // The archive that a chosen directory stands for: itself, or the one inside it.
+    static std::filesystem::path archiveAt(const std::filesystem::path &directory);
     std::string decline();
     void retry();
     std::string exportFile(const std::string &path);

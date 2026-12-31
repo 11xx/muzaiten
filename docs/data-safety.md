@@ -221,7 +221,8 @@ For the older databases the page says **No automatic copies of this library**.
 For automatic copies of library records and history, open **Settings >
 Recovery & checkpoints...**. Enter an existing folder you own outside the
 profile, preferably on another drive. **Save folder** creates a private
-**Muzaiten Recovery** directory inside it. **Current work protected**
+**Muzaiten Recovery** directory inside it. If that directory exists, it is used
+again, whether you enter it or the folder around it. **Current work protected**
 means the last verified point covers the current library and history.
 
 A copy that fails is tried again by itself: after 1, 5 and 30 minutes, then
