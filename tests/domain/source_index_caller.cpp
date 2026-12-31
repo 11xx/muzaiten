@@ -5205,7 +5205,7 @@ void qualifyMovedAndRatedBindings(const std::string &scratch)
                 require(pub->publish() == scanner::RatingFilePublication::State::Published,
                     "Could not publish bounce file");
                 const auto saved = area + "/saved-"s + prefix;
-                const auto stranger = media(dirPath(area), "stranger-"s + prefix + ".flac"s);
+                const auto stranger = media(dirPath(area), "stranger-"s + prefix + ".flac"s, 550);
                 retag(stranger, "Independent Interim Capture", "8", {});
                 require(renamePath(dstPath, saved) && renamePath(stranger, dstPath),
                     "Could not swap interim stranger into bounce target");

@@ -818,7 +818,7 @@ bool replacement(const Database &db, RowId file, const Query &old, const Complet
     const bool replacedInode = hasPriorProof && !proof.null(4) && !proof.null(5)
         && (!muzaiten::fs_identity::deviceStringsMatchPersisted(proof.text(4), std::to_string(command.witness.device))
             || proof.text(5) != std::to_string(command.witness.inode));
-    return replacedInode && !hasWhole && !samePcm && !sameMbid
+    return replacedInode && !hasWhole && !sameAudio && !sameMbid
         && (oldTitle != newTitle || (oldMbid && !newMbid));
 }
 
