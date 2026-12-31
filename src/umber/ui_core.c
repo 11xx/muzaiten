@@ -12962,8 +12962,39 @@ void mzt_ui_commit_scrob_inline(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win) {
                                                    NULL, name ? NULL : trimmed, NULL)) {
             mzt_ui_set_notice_ex(ui, "Could not send the scrobbler edit.", true, false, 5000);
         }
+        if (!name) {
+            cat_copy(ui->scrob_draft_id, sizeof(ui->scrob_draft_id), pane->inline_id);
+            cat_copy(ui->scrob_draft, sizeof(ui->scrob_draft), trimmed);
+        }
     }
     mzt_ui_cancel_scrob_inline(ui, win);
+}
+
+static void open_scrob_inline(mzt_ui *ui, mzt_history_pane *pane, const mzt_ipc_state *st, int row, int field) {
+    const mzt_scrobbler_dest *dest = &st->scrobblers[row];
+    mzt_blur_all_text_inputs(ui);
+    pane->inline_row = row;
+    pane->inline_field = field;
+    pane->inline_connection = st->connection_generation;
+    pane->inline_revision = st->scrobblers_revision;
+    cat_copy(pane->inline_id, sizeof(pane->inline_id), dest->id);
+    cat_copy(pane->inline_kind, sizeof(pane->inline_kind), dest->kind);
+    cat_copy(pane->inline_original, sizeof(pane->inline_original), inline_value(dest, field));
+    (void)p6_text_input_set_text(&pane->inline_input, pane->inline_original);
+    p6_text_input_set_focused(&pane->inline_input, true, (uint64_t)SDL_GetTicks());
+}
+
+void mzt_ui_reopen_scrob_address(mzt_ui *ui, const mzt_ipc_state *st, const char *id) {
+    mzt_history_pane *pane = mzt_ui_active_history_pane(ui);
+    if (pane == NULL || pane->inline_row >= 0 || mzt_ui_active_history_subtab(ui) != 1 || st == NULL ||
+        st->conn != MZT_CONN_CONNECTED || !st->scrobblers_loaded || strcmp(ui->scrob_draft_id, id) != 0) return;
+    /* The rows stay listed during a refresh, and an open edit is checked after it. */
+    for (size_t i = 0; i < st->scrobbler_count; ++i) {
+        if (strcmp(st->scrobblers[i].id, id) != 0 || !mzt_scrobbler_inline_editable(&st->scrobblers[i])) continue;
+        open_scrob_inline(ui, pane, st, (int)i, 1);
+        (void)p6_text_input_set_text(&pane->inline_input, ui->scrob_draft);
+        return;
+    }
 }
 
 static int thresh_clamp(int val, int lo, int hi) {
@@ -13678,17 +13709,7 @@ bool mzt_ui_handle_history_hit(mzt_ui *ui, const mzt_hist_hit *hit, const mzt_ip
                 return true;
             }
             mzt_ui_commit_scrob_inline(ui, ipc, win);
-            const mzt_scrobbler_dest *dest = &st->scrobblers[hit->index];
-            mzt_blur_all_text_inputs(ui);
-            pane->inline_row = hit->index;
-            pane->inline_field = field;
-            pane->inline_connection = st->connection_generation;
-            pane->inline_revision = st->scrobblers_revision;
-            cat_copy(pane->inline_id, sizeof(pane->inline_id), dest->id);
-            cat_copy(pane->inline_kind, sizeof(pane->inline_kind), dest->kind);
-            cat_copy(pane->inline_original, sizeof(pane->inline_original), inline_value(dest, field));
-            (void)p6_text_input_set_text(&pane->inline_input, pane->inline_original);
-            p6_text_input_set_focused(&pane->inline_input, true, (uint64_t)SDL_GetTicks());
+            open_scrob_inline(ui, pane, st, hit->index, field);
             pane->inline_box = hit->rect;
             mzt_sync_text_input_mode(ui, win);
         }

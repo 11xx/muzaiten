@@ -218,6 +218,10 @@
   If an old copy cannot be removed yet, **Scrobbler Credentials** says where it
   is, and removal is tried again when the player starts or the vault is
   unlocked.
+- `Ctrl+V` pastes into the token and password fields of dialogs. A line break at
+  the end of the copied text is left out.
+- **Scrobbler Credentials** keeps what you typed when the connection to the
+  player ends while it saves, and says that the change may or may not be saved.
 - Saving a Last.fm username in **Scrobbler Credentials** keeps the stored API
   key.
 - Detect a broken connection to an extension while the play buffer is

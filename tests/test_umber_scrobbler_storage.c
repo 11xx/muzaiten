@@ -333,8 +333,153 @@ static void test_edits_while_waiting(fixture *fx) {
     /* A request that will never be answered does not lock the dialog. */
     CHECK(control(fx, MZT_DHIT_BTN, "Save credentials") == NULL);
     CHECK(mzt_ipc_workflow_request(fx->ipc, MZT_WORKFLOW_ACTION, "scrobblers-status", "{}"));
-    CHECK(shows(fx, "The player did not answer.") && control(fx, MZT_DHIT_BTN, "Save credentials") != NULL);
+    CHECK(shows(fx, "The player did not answer") && control(fx, MZT_DHIT_BTN, "Save credentials") != NULL);
     CHECK(d->scrob_token_pw.byte_len == strlen(TOKEN "-next"));
+}
+
+static const mzt_dlg_hit *address_field(const fixture *fx) {
+    const mzt_dialog_state *d = &fx->ui->dlg;
+    for (int i = 0; i < d->hit_count; ++i) {
+        if (d->hits[i].kind == MZT_DHIT_TEXT_INPUT && d->hits[i].index == 1) return &d->hits[i];
+    }
+    return NULL;
+}
+
+/* A successful Add for the one destination that the player lists. */
+#define ADDED "\"ok\":true,\"id\":\"" KOITO "\",\"token_set\":true,\"storage_backend\":\"keyring\""
+
+static void start_add(fixture *fx) {
+    status(fx, "none", "");
+    open_dialog(fx, NULL);
+    type_token(fx);
+}
+
+static void test_pending_add_keeps_its_service(fixture *fx) {
+    start_add(fx);
+    const mzt_dlg_hit *service = control(fx, MZT_DHIT_COMBO, "ListenBrainz");
+    CHECK(service != NULL);
+    const gishur_box box = service->rect;
+    press(fx, "Save credentials");
+    CHECK(control(fx, MZT_DHIT_COMBO, "ListenBrainz") == NULL);
+    press_at(fx, box);
+    CHECK(!fx->ui->dlg.combo.open);
+    reply(fx, "scrobbler-add", ADDED);
+}
+
+/* An address changed after an Add was sent stays visible until it is saved. */
+static void test_added_address(fixture *fx) {
+    mzt_dialog_state *d = &fx->ui->dlg;
+    start_add(fx);
+    CHECK(p6_text_input_set_text(&d->inputs[1], ""));
+    press(fx, "Save credentials");
+    mzt_json *sent = request(fx, "scrobbler-add");
+    CHECK(sent != NULL && strcmp(argument(sent, "endpoint"), "https://api.listenbrainz.org/1") == 0);
+    mzt_json_free(sent);
+    CHECK(address_field(fx) != NULL);
+    press_at(fx, address_field(fx)->rect);
+    CHECK(d->inputs[1].focused && p6_text_input_set_text(&d->inputs[1], "https://moved.test"));
+    reply(fx, "scrobbler-add", ADDED);
+    CHECK(address_field(fx) != NULL && d->inputs[1].focused);
+    shot(fx, "added-address-changed");
+    forget(fx);
+    press(fx, "Save credentials");
+    sent = request(fx, "scrobbler-credentials-set");
+    CHECK(sent != NULL && strcmp(argument(sent, "endpoint"), "https://moved.test") == 0);
+    mzt_json_free(sent);
+    reply(fx, "scrobbler-credentials-set", "\"ok\":true,\"id\":\"" KOITO "\",\"token_set\":true");
+    CHECK(address_field(fx) == NULL && !d->inputs[1].focused && d->scrob_token_pw.focused);
+
+    /* The service's own address was sent, so an unchanged field is not a new address. */
+    for (int field = 0; field < 2; ++field) {
+        start_add(fx);
+        CHECK(p6_text_input_set_text(&d->inputs[1], ""));
+        press(fx, "Save credentials");
+        mzt_dialogs_blur_inputs(fx->ui);
+        p6_text_input_set_focused(&d->inputs[field], true, 0U);
+        reply(fx, "scrobbler-add", ADDED);
+        CHECK(address_field(fx) == NULL && !d->inputs[field].focused && d->scrob_token_pw.focused);
+        forget(fx);
+        press(fx, "Save credentials");
+        sent = request(fx, "scrobbler-credentials-set");
+        CHECK(sent != NULL && mzt_json_get(mzt_json_get(sent, "args"), "endpoint") == NULL);
+        mzt_json_free(sent);
+        reply(fx, "scrobbler-credentials-set", "\"ok\":true,\"id\":\"" KOITO "\"");
+    }
+}
+
+/* The form opened before says nothing about the user of a new destination. */
+static void test_partial_add_sends_the_user_again(fixture *fx) {
+    static const char *const users[] = {"listener", ""};
+    for (size_t i = 0U; i < 2U; ++i) {
+        status(fx, "keyring", "");
+        open_dialog(fx, KOITO);
+        start_add(fx);
+        CHECK(p6_text_input_set_text(&fx->ui->dlg.inputs[2], "listener"));
+        press(fx, "Save credentials");
+        reply(fx, "scrobbler-add", "\"ok\":false,\"id\":\"" KOITO "\",\"error\":\"Added without a token.\"");
+        CHECK(p6_text_input_set_text(&fx->ui->dlg.inputs[2], users[i]));
+        forget(fx);
+        press(fx, "Save credentials");
+        mzt_json *sent = request(fx, "scrobbler-credentials-set");
+        CHECK(sent != NULL && mzt_json_get(mzt_json_get(sent, "args"), "username") != NULL);
+        CHECK(strcmp(argument(sent, "username"), users[i]) == 0);
+        mzt_json_free(sent);
+        reply(fx, "scrobbler-credentials-set", ADDED);
+        forget(fx);
+        press(fx, "Save credentials");
+        sent = request(fx, "scrobbler-credentials-set");
+        CHECK(sent != NULL && mzt_json_get(mzt_json_get(sent, "args"), "username") == NULL);
+        mzt_json_free(sent);
+        reply(fx, "scrobbler-credentials-set", "\"ok\":true,\"id\":\"" KOITO "\"");
+    }
+}
+
+static void test_refused_text_is_no_edit(fixture *fx) {
+    static char full[sizeof(((mzt_dialog_state *)0)->scrob_token_buf)];
+    p6_password_field *token = &fx->ui->dlg.scrob_token_pw;
+    status(fx, "keyring", "");
+    open_dialog(fx, KOITO);
+    memset(full, 'x', sizeof(full));
+    CHECK(p6_password_insert_utf8(token, full, token->backing_cap) == P6_OK);
+    press(fx, "Save credentials");
+    CHECK(mzt_dialogs_handle_text_input(fx->ui, "y", 1U) && token->byte_len == token->backing_cap);
+    reply(fx, "scrobbler-credentials-set", ADDED);
+    CHECK(token->byte_len == 0U);
+}
+
+static void test_paste(fixture *fx) {
+    p6_password_field *token = &fx->ui->dlg.scrob_token_pw;
+    status(fx, "keyring", "");
+    open_dialog(fx, KOITO);
+    type_token(fx);
+    press(fx, "Save credentials");
+    CHECK(SDL_InitSubSystem(SDL_INIT_VIDEO) && SDL_SetClipboardText("-pasted\n"));
+    CHECK(mzt_dialogs_handle_key(fx->ui, SDLK_V, SDL_KMOD_LCTRL, fx->ipc, NULL));
+    reply(fx, "scrobbler-credentials-set", ADDED);
+    CHECK(token->byte_len == strlen(TOKEN "-pasted"));
+    CHECK(memcmp(token->backing_buf, TOKEN "-pasted", token->byte_len) == 0);
+    /* Several lines are no token. */
+    CHECK(SDL_SetClipboardText("one\ntwo"));
+    CHECK(mzt_dialogs_handle_key(fx->ui, SDLK_V, SDL_KMOD_LCTRL, fx->ipc, NULL));
+    CHECK(token->byte_len == strlen(TOKEN "-pasted"));
+}
+
+/* Without a connection the outcome is open and the draft stays. */
+static void test_lost_connection(fixture *fx) {
+    p6_password_field *token = &fx->ui->dlg.scrob_token_pw;
+    status(fx, "keyring", "");
+    open_dialog(fx, KOITO);
+    type_token(fx);
+    press(fx, "Save credentials");
+    receive(fx);
+    close(fx->peer);
+    (void)mzt_ipc_poll(fx->ipc, 0);
+    CHECK(mzt_ipc_get_state(fx->ipc)->conn != MZT_CONN_CONNECTED);
+    CHECK(shows(fx, "the change may or may not be saved") && !shows(fx, "Saving..."));
+    shot(fx, "connection-lost");
+    CHECK(token->byte_len == strlen(TOKEN));
+    press(fx, "Save credentials");
+    CHECK(fx->ui->dlg.active == MZT_DLG_SCROBBLE_CREDS && token->byte_len == strlen(TOKEN));
 }
 
 static void test_lastfm(fixture *fx) {
@@ -473,6 +618,11 @@ static void test_list_asks_and_marks_the_address(fixture *fx) {
     CHECK(fx->ui->dlg.active == MZT_DLG_NONE);
     mzt_json *sent = request(fx, "scrobbler-credentials-set");
     CHECK(sent == NULL);
+    /* The typed address is back in the list, ready for another edit. */
+    const mzt_history_pane *pane = mzt_ui_active_history_pane(fx->ui);
+    CHECK(pane->inline_row == 0 && pane->inline_field == 1 && pane->inline_input.focused);
+    CHECK(strcmp(p6_text_input_text(&pane->inline_input), HOME_SERVER) == 0);
+    shot(fx, "edit-kept");
 
     unencrypted_status(fx, "https://koito.test/1", false);
     edit_address(fx);
@@ -484,7 +634,7 @@ static void test_list_asks_and_marks_the_address(fixture *fx) {
     mzt_json_free(sent);
     CHECK(consents(fx, "scrobbler-credentials-set"));
     reply(fx, "scrobbler-credentials-set", "\"ok\":true,\"id\":\"" KOITO "\"");
-    CHECK(fx->ui->dlg.active == MZT_DLG_NONE);
+    CHECK(fx->ui->dlg.active == MZT_DLG_NONE && pane->inline_row < 0);
 
     unencrypted_status(fx, HOME_SERVER "/1", true);
     CHECK(shows(fx, "Not encrypted"));
@@ -517,13 +667,18 @@ int main(void) {
     test_move(&fx);
     test_add_retries_the_same_destination(&fx);
     test_edits_while_waiting(&fx);
+    test_pending_add_keeps_its_service(&fx);
+    test_added_address(&fx);
+    test_partial_add_sends_the_user_again(&fx);
+    test_refused_text_is_no_edit(&fx);
+    test_paste(&fx);
     test_lastfm(&fx);
     test_add_asks_before_a_plain_http_address(&fx);
     test_list_asks_and_marks_the_address(&fx);
+    test_lost_connection(&fx);
 
     mzt_ui_post_draw_scrub(fx.ui);
     mzt_ipc_destroy(fx.ipc);
-    close(fx.peer);
     mzt_ui_destroy(fx.ui);
     mzt_renderer_destroy(fx.renderer);
     puts("test_umber_scrobbler_storage: PASS");
