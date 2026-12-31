@@ -2227,7 +2227,7 @@ bool mzt_ipc_ingest_json_line(mzt_ipc *c, const char *json_line);
 bool mzt_ipc_prefer_track(mzt_ipc *c, const char *path, const char *preference);
 bool mzt_ipc_prefer_track_ex(mzt_ipc *c, const char *path, const char *conn_id,
                              const char *preference);
-bool mzt_ipc_rate_album(mzt_ipc *c, const char *album_artist, const char *album_title,
+bool mzt_ipc_rate_album(mzt_ipc *c, const char *album_artist, const char *album_title, const char *album_key,
                         int rating0to100, bool clear);
 bool mzt_ipc_radio_status(mzt_ipc *c);
 bool mzt_ipc_radio_toggle(mzt_ipc *c, const char *artist, const char *seed_path);

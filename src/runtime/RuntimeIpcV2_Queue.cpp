@@ -1890,14 +1890,15 @@ Json RuntimeIpcV2::handleRateAlbum(const Json &args)
             if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return Json::object();
             return makeError("Deferred IPC reply is unavailable");
         }
-        auto submitRelease = [this, albumArtist, albumTitle, rating, clear, reply = std::move(reply)](const std::string &subject) mutable {
-            if (subject.empty()) {
+        auto rate = [this, albumArtist, albumTitle, rating, clear, reply = std::move(reply)](
+                        std::string album, std::vector<std::string> releases) mutable {
+            if (releases.empty()) {
                 reply(makeError("No Core release found for this album", "not-found"));
                 return;
             }
-            m_core.m_ratingSyncService->editPersonalAnnotation(
-                subject, {}, rating, std::nullopt,
-                [this, subject, albumArtist, albumTitle, rating, clear, reply = std::move(reply)](std::string editId, std::string error) mutable {
+            m_core.m_ratingSyncService->rateReleases(std::move(releases), rating,
+                [this, album = std::move(album), albumArtist, albumTitle, rating, clear, reply = std::move(reply)](
+                    std::string editId, std::string error) mutable {
                     if (!error.empty()) {
                         reply(makeError(error));
                         return;
@@ -1905,7 +1906,7 @@ Json RuntimeIpcV2::handleRateAlbum(const Json &args)
                     ++m_libraryRevision;
                     publishDomainEvent("library", {"album_rating"});
                     reply(Json{
-                        {"release", subject},
+                        {"release", album},
                         {"album_artist", albumArtist},
                         {"album_title", albumTitle},
                         {"rating", clear ? Rating::unset : rating},
@@ -1914,29 +1915,36 @@ Json RuntimeIpcV2::handleRateAlbum(const Json &args)
                     });
                 });
         };
-        if (!releaseId.empty()) {
-            submitRelease(releaseId);
-            return Json::object();
-        }
+        // An album is found by its key first. The key of an album without an
+        // identifier changes with its tags, so the names remain a second way.
         LibraryReader::CatalogueQuery q;
-        q.page = LibraryReader::CatalogueQuery::Page::Albums;
-        q.artist = albumArtist;
+        q.page = LibraryReader::CatalogueQuery::Page::Tracks;
+        q.allArtists = true;
         q.showPlaceholders = false;
+        if (!releaseId.empty()) q.albums.push_back(releaseId);
+        if (!albumTitle.empty()) q.albums.push_back(albumTitle);
         auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
         ensureLibraryReader()->localCatalogue(
             ctx->token(), 1, std::move(q),
-            [ctx, albumTitle, submitRelease = std::move(submitRelease)](Async::Result<LibraryReader::CatalogueRows> res) mutable {
-                std::string matchedRelease;
+            [ctx, releaseId, albumArtist, albumTitle, rate = std::move(rate)](Async::Result<LibraryReader::CatalogueRows> res) mutable {
+                std::string album;
+                std::set<std::string> byKey, byName;
                 if (res.ok() && res.value) {
-                    const std::string albumTitleStd = albumTitle;
-                    for (const Album &a : res.value->albums) {
-                        if (a.title == albumTitleStd && a.browseId.starts_with("release_")) {
-                            matchedRelease = a.browseId;
-                            break;
-                        }
+                    for (const Track &track : res.value->tracks) {
+                        if (!track.localCatalogue || track.localCatalogue->release.empty()) continue;
+                        const auto &identity = *track.localCatalogue;
+                        if (!releaseId.empty() && identity.albumKey == releaseId) byKey.insert(identity.release);
+                        if (track.albumTitle != albumTitle || track.albumArtistName != albumArtist) continue;
+                        byName.insert(identity.release);
+                        if (album.empty()) album = identity.albumKey;
                     }
                 }
-                submitRelease(matchedRelease);
+                if (!byKey.empty() || releaseId.starts_with("release_")) {
+                    album = releaseId;
+                    if (byKey.empty()) byKey.insert(releaseId);
+                    byName = std::move(byKey);
+                }
+                rate(std::move(album), {byName.begin(), byName.end()});
             });
         return Json::object();
     }
