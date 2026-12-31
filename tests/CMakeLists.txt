@@ -1065,6 +1065,12 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_sink_opener
+    SOURCES test_sink_opener.cpp
+    LIBS testlib::player testlib::playback PkgConfig::GSTREAMER
+)
+
+muzaiten_add_native_test(
     TARGET test_host_stream_fetcher
     SOURCES test_host_stream_fetcher.cpp
     LIBS testlib::player testlib::playback PkgConfig::GSTREAMER

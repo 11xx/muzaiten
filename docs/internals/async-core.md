@@ -62,6 +62,11 @@ event loop. A GStreamer state transition that deadlocks can still stall the
 runtime, including transport and IPC. Thread isolation is not a cure for that
 backend defect.
 
+Opening the audio device is not a reason for such a stall. `SinkOpener` opens
+it on a thread of its own before the pipeline needs it, and the start waits in
+the same place as it does for an earlier pipeline to close. A pause that gives
+the device back still closes it on the runtime thread.
+
 ## Extensions
 
 [Extensions](../extensions.md) run in separate processes. Their media have stable

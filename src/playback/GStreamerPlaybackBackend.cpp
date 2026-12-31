@@ -43,6 +43,8 @@ namespace {
 
 constexpr int kRetirementWorkers = 2;
 constexpr int kTransitionTimeoutMs = 15000;
+// Bluetooth and network speakers take several seconds.
+constexpr int kSinkTimeoutMs = 20000;
 
 void initializeGStreamer()
 {
@@ -426,6 +428,8 @@ GStreamerPlaybackBackend::GStreamerPlaybackBackend(InitPolicy initPolicy, muzait
     , m_externalMoveTimer(*m_loop)
     , m_transitionTimer(*m_loop)
     , m_seekWatchdog(*m_loop)
+    , m_sinkOpener(*m_loop, [this] { sinkAnswered(); })
+    , m_sinkTimer(*m_loop)
 {
     assertRuntimeEntry();
     StartupTiming::mark("audio_backend_start");
@@ -442,6 +446,11 @@ GStreamerPlaybackBackend::GStreamerPlaybackBackend(InitPolicy initPolicy, muzait
     m_pollTimer.setInterval(100);
     m_pollTimer.onTimeout([this, alive]() {
         if (alive) poll();
+    });
+    m_sinkTimer.setSingleShot(true);
+    m_sinkTimer.setInterval(kSinkTimeoutMs);
+    m_sinkTimer.onTimeout([this, alive]() {
+        if (alive) sinkTimedOut();
     });
     m_openingTimer.setInterval(100);
     m_openingTimer.onTimeout([this, alive]() {
@@ -758,7 +767,7 @@ void GStreamerPlaybackBackend::openPlaybin(const std::string &url, State target,
 
 bool GStreamerPlaybackBackend::waitForRetirement(const std::string &url, State target, bool native)
 {
-    if (canOpenAfterRetirement(native)) return false;
+    if (canOpenAfterRetirement(native) && (native || openSink())) return false;
     m_waitingStart = WaitingStart{url, target, native};
     finishTargetTransition();
     updateState(target == State::Playing ? State::Buffering : State::Paused);
@@ -778,6 +787,47 @@ void GStreamerPlaybackBackend::retirementFinished(bool exclusive)
     resumeWaitingStart();
 }
 
+bool GStreamerPlaybackBackend::openSink()
+{
+    if (m_audioSink == nullptr || clockedNullOutput() || m_sinkOpener.open(m_audioSink)) return true;
+    // The device counts as in use from here on, so nothing else opens it before
+    // this graph has let go of it.
+    m_graphActivated = true;
+    if (!m_sinkTimer.isActive()) m_sinkTimer.start();
+    return false;
+}
+
+void GStreamerPlaybackBackend::sinkAnswered()
+{
+    m_sinkTimer.stop();
+    if (std::exchange(m_resumeAfterSink, false)) {
+        if (m_softPaused) resume();
+    } else if (m_waitingStart) {
+        resumeWaitingStart();
+    } else if (m_softPaused && m_audioSink != nullptr) {
+        // The pause was meant to leave the device to others.
+        m_retirements.submitDetached([sink = GST_ELEMENT(gst_object_ref(m_audioSink))] {
+            gst_element_set_state(sink, GST_STATE_NULL);
+            gst_object_unref(sink);
+        });
+    }
+}
+
+void GStreamerPlaybackBackend::sinkTimedOut()
+{
+    if (!m_sinkOpener.pending()) return;
+    m_resumeAfterSink = false;
+    m_waitingStart.reset();
+    failPendingTimingOpen();
+    recordFailureState("playback_error", std::string("The audio device is not responding"));
+    m_targetState = State::Error;
+    finishTargetTransition();
+    // The graph goes with its device. The next start builds another.
+    rebuildPipeline(false);
+    updateState(State::Error);
+    errorOccurred(m_lastErrorMessage, OutputFailure::OpenFailed);
+}
+
 void GStreamerPlaybackBackend::resumeWaitingStart()
 {
     if (!m_waitingStart || !canOpenAfterRetirement(m_waitingStart->native)) return;
@@ -795,6 +845,12 @@ void GStreamerPlaybackBackend::resumeWaitingStart()
                 return;
             }
             if (m_nextTimingAttempt) PlaybackTiming::mark(m_nextTimingAttempt, "pipeline-ready");
+        }
+        if (!openSink()) {
+            m_waitingStart = start;
+            std::scoped_lock lock(m_mutex);
+            m_preparedUri = prepared;
+            return;
         }
         openPlaybin(start.url, start.target, std::max<std::int64_t>(0, start.seekMs), prepared);
         return;
@@ -1998,6 +2054,10 @@ void GStreamerPlaybackBackend::pause()
         updateState(State::Paused);
         return;
     }
+    if (std::exchange(m_resumeAfterSink, false)) {
+        updateState(State::Paused);
+        return;
+    }
     if (!hasSource()) return;
     if (m_waitingForOutput) {
         // Nothing is open; only the intent for the endpoint's return changes.
@@ -2154,6 +2214,7 @@ void GStreamerPlaybackBackend::resume()
         }
         return;
     }
+    if (m_resumeAfterSink) return;
     if (m_softPaused) {
         const bool direct = m_profile.mode == std::string("bit-perfect") || m_dsdActive;
         bool present = true;
@@ -2191,6 +2252,11 @@ void GStreamerPlaybackBackend::resume()
             m_resumeOnOutput = true;
             updateState(State::Buffering);
             publishOutputStatus();
+            return;
+        }
+        if (!m_dsdActive && !openSink()) {
+            m_resumeAfterSink = true;
+            updateState(State::Buffering);
             return;
         }
         if (!authorizeSourceOpen(m_playingUri, State::Playing, m_resumePositionMs)) return;
@@ -2464,6 +2530,7 @@ void GStreamerPlaybackBackend::clearSource(State finalState)
     clearNativePositionRestore();
     if (m_playbin != nullptr) {
         if (hadSource) rebuildPipeline(finalState == State::Stopped);
+        else if (m_sinkOpener.pending()) rebuildPipeline(false);
         else gst_element_set_state(m_playbin, GST_STATE_NULL);
     }
     stopReadAhead();
@@ -3406,6 +3473,9 @@ void GStreamerPlaybackBackend::removeAudioSinkProbe()
 void GStreamerPlaybackBackend::releaseAudioSink()
 {
     ++m_sinkRun;
+    m_sinkOpener.cancel();
+    m_sinkTimer.stop();
+    m_resumeAfterSink = false;
     if (m_audioSink != nullptr) {
         if (m_currentDeviceHandler != 0) {
             g_signal_handler_disconnect(m_audioSink, m_currentDeviceHandler);
@@ -4097,9 +4167,10 @@ void GStreamerPlaybackBackend::invalidateGaplessAdvanceLocked()
 void GStreamerPlaybackBackend::poll()
 {
     pollBus();
-    // During a network open, preroll owns the stream. Timeline queries may
-    // travel upstream and wait for the same bytes the deadline is watching.
-    if (m_serviceSource && (m_waitingForTargetState || m_seekInFlight)) {
+    // Until the pipeline has reached its state it has no position to tell. A
+    // query would wait for the lock that starting holds while it asks the
+    // device for its formats, or for the bytes that a network open waits for.
+    if (m_waitingForTargetState || (m_serviceSource && m_seekInFlight)) {
         checkServiceProgress();
         return;
     }
