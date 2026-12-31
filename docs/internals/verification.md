@@ -55,6 +55,17 @@ legacy-migration witnesses (`test_legacy_source` and
 (`test_legacy_upgrade` and the tests that start with that name), and the
 multi-format file-publication matrix.
 
+`make try-out` runs the checks marked `listener`: what a person would try by
+hand before a release, with songs generated for the run. A real window gets
+real key presses in Search, and songs with different sample rates, channels and
+codecs play one after another. A queue is saved over its playlist, Radio starts
+from a song with one star, renamed folders are scanned, and random sessions
+compare each step with a model. `test_shared_output_routing` records what a
+private PipeWire graph plays and measures its pitch. It needs the PipeWire
+plugin of GStreamer. `GST_PLUGIN_PATH` can name a folder that holds a copy when
+the system has none. Signing in to a service and the sound of real speakers
+stay manual.
+
 The `test_local_catalogue_browse_scale` specialist check reads artists and
 albums from synthetic Core placements without audio-file scan setup.
 

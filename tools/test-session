@@ -10,6 +10,8 @@ shift
 # session is an ordinary user without capabilities, who still owns root's files.
 identity=()
 if [ "$(id -u)" = 0 ]; then identity=(--unshare-user --uid 1000 --gid 1000 --cap-drop ALL); fi
+plugins=()
+if [ -n "${GST_PLUGIN_PATH:-}" ]; then plugins=(--setenv GST_PLUGIN_PATH "$GST_PLUGIN_PATH"); fi
 # The private /tmp comes before the checkout and the build tree, because either
 # may live there.
 exec bwrap "${identity[@]}" --die-with-parent --unshare-net --unshare-ipc --unshare-pid \
@@ -22,6 +24,6 @@ exec bwrap "${identity[@]}" --die-with-parent --unshare-net --unshare-ipc --unsh
     --setenv XDG_CONFIG_HOME /tmp/config --setenv XDG_STATE_HOME /tmp/state \
     --setenv XDG_CONFIG_DIRS /tmp/config-dirs --setenv XDG_DATA_DIRS /usr/share \
     --setenv MUZAITEN_STATE_ROOT /tmp/profile --setenv QT_QPA_PLATFORM offscreen \
-    --setenv MUZAITEN_DEMO_SILENT_AUDIO 1 --setenv GIO_USE_VFS local \
+    --setenv MUZAITEN_DEMO_SILENT_AUDIO 1 --setenv GIO_USE_VFS local "${plugins[@]}" \
     --setenv DBUS_SYSTEM_BUS_ADDRESS unix:path=/tmp/run/no-system-bus \
     -- dbus-run-session -- "$@"

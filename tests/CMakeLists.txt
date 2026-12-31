@@ -1638,6 +1638,9 @@ add_test(NAME test_moved_songs COMMAND "${Python3_EXECUTABLE}" -IB
 add_test(NAME test_moved_songs_large COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/check_moved_songs.py" "${MUZAITEN_RUNTIME_SYMLINK}" --large)
 set_tests_properties(test_moved_songs test_moved_songs_large PROPERTIES TIMEOUT 120)
+add_test(NAME test_evening COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_evening.py" "${MUZAITEN_RUNTIME_SYMLINK}" "$<TARGET_FILE:muzaiten>")
+set_tests_properties(test_evening PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
 
 muzaiten_add_native_test(
     TARGET test_runtime_ipc_client
@@ -2269,6 +2272,12 @@ set_tests_properties(test_version test_cli_version test_han_notices test_arch_pr
     test_gui_launcher test_storage_cli test_runtime_timing test_umber_boot test_umber_control test_front_command
     test_lastfm_build_credentials test_lastfm_build_inputs
     PROPERTIES LABELS publication)
+
+# What a listener would try by hand before a release (make try-out).
+set_property(TEST test_evening test_moved_songs test_moved_songs_large test_random_sessions
+    test_random_sessions_core test_extension_service_gapless_core test_extension_service_gapless_leases
+    test_shared_output_routing test_playlist_queue_save test_radio_stored_ratings
+    APPEND PROPERTY LABELS listener)
 
 # Tests that claim the singleton MPRIS bus name in a shared test-session or
 # assert real-time GStreamer/PipeWire playback timing windows must not contend

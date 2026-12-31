@@ -29,7 +29,7 @@ endif
 # CMake chooses the number of compile jobs itself.
 .NOTPARALLEL:
 
-.PHONY: help configure build build-release seed-build rebuild prepare-landing test test-all test-asan test-release smoke run dev install uninstall clean distclean
+.PHONY: help configure build build-release seed-build rebuild prepare-landing test test-all test-asan test-release try-out smoke run dev install uninstall clean distclean
 
 BUILD_DIR                  ?= build
 RELEASE_BUILD_DIR          ?= build-release
@@ -88,6 +88,7 @@ help:
 		'  make test       Prepare and verify the landing witnesses' \
 		'  make test-all   Build and run all retained CTests' \
 		'  make test-asan  Build and run CTests under ASan+UBSan in $(ASAN_BUILD_DIR)' \
+		'  make try-out    Use the player as a listener would, with generated songs' \
 		'  make test-release  Verify package, compatibility, and file-publication checks' \
 		'  make smoke      Start the existing build offscreen with a private profile' \
 		'  make run        Launch the existing build with --verbose (XDG dirs)' \
@@ -180,6 +181,12 @@ rebuild: clean build
 
 test: prepare-landing
 	tools/test-session "$(BUILD_DIR)" python3 -IB tools/check-landing.py "$(BUILD_DIR)"
+
+# What a listener would try by hand, with generated songs. GST_PLUGIN_PATH may
+# name a folder with the PipeWire plugin when the system has none.
+try-out:
+	@$(MAKE) --no-print-directory build BUILD_TESTING=ON
+	tools/test-session "$(BUILD_DIR)" $(CTEST) --test-dir "$(BUILD_DIR)" -L '^listener$$' -j"$(TEST_JOBS)" --no-tests=error --output-on-failure
 
 test-release:
 	@$(MAKE) --no-print-directory build BUILD_TESTING=ON
