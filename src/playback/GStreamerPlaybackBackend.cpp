@@ -3780,8 +3780,8 @@ void GStreamerPlaybackBackend::waitForPreferredEndpoint()
     if (m_waitingForOutput || m_playbin == nullptr || !hasSource()) {
         return;
     }
-    if (softPausedInError()) {
-        // A failed restore waits for an explicit play or resume, not for the output.
+    if (m_state == State::Error) {
+        // A failure waits for an explicit play or resume, not for the output.
         return;
     }
     if (m_softPaused) {

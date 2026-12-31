@@ -333,6 +333,7 @@ public:
         NT_CASE(lateErrorAfterRestoreFailureDoesNotRecover)
         NT_DATA_CASE(endpointReturnDoesNotResumeAfterRestoreFailure)
         NT_CASE(endpointReturnStillResumesAfterArmedRestoreCompletes)
+        NT_CASE(failedSongStaysFailedWhenTheOutputLeaves)
         NT_CASE(zeroPositionPrerollDeadlineIsNotARestoreFailure)
         NT_CASE(zeroPositionPrerollErrorIsReportedAsItsPipelineError)
         NT_CASE(nativeRestoreRetargetedToZeroSeeksToZero)
@@ -1703,6 +1704,41 @@ public:
         NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
         NT_VERIFY(!backend.m_softPaused);
         backend.stop();
+    }
+
+    // A song that failed while its preferred output was there keeps its error when
+    // that output leaves, and the output's return starts nothing.
+    void failedSongStaysFailedWhenTheOutputLeaves()
+    {
+        nt::TempDir dir;
+        const std::string broken = dir.filePathString("broken.flac");
+        NT_VERIFY(nt::writeFile(broken, "invalid audio"));
+        const std::string endpoint = "muzaiten-test-sink";
+        GStreamerPlaybackBackend backend;
+        nt::SignalSpy errors(backend.errorOccurred);
+        backend.play(fileUrlStd(broken));
+        NT_TRY_COMPARE(backend.state(), PlaybackBackend::State::Error);
+        NT_COMPARE(errors.count(), std::size_t{1});
+        const std::string message = backend.lastErrorMessage();
+        NT_VERIFY(!message.empty());
+
+        // The endpoint monitor never runs here, so the endpoint counts as present
+        // until it is removed below.
+        backend.m_sinkFactory = "pipewiresink";
+        backend.m_profile.mode = "shared";
+        backend.m_profile.sharedEndpoint = endpoint;
+        backend.m_profile.sharedEndpointFallback = false;
+        int stateEvents = 0;
+        backend.stateChanged.connect([&stateEvents](PlaybackBackend::State) { ++stateEvents; });
+        backend.handleEndpointRemoved(endpoint);
+        NT_COMPARE(backend.state(), PlaybackBackend::State::Error);
+        NT_VERIFY(!backend.m_waitingForOutput);
+        backend.handleEndpointAdded(endpoint);
+        NT_WAIT(200);
+        NT_COMPARE(stateEvents, 0);
+        NT_COMPARE(backend.state(), PlaybackBackend::State::Error);
+        NT_COMPARE(backend.lastErrorMessage(), message);
+        NT_COMPARE(errors.count(), std::size_t{1});
     }
 
     // A resume at position zero arms a preroll that holds no position. The deadline
