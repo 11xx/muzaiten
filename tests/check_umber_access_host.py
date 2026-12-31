@@ -1,8 +1,10 @@
 """Exercise the live Umber desktop over isolated Linux accessibility and agent connections."""
 
+import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import stat
 import subprocess as sp
@@ -43,6 +45,11 @@ def isolated(binary):
 
 
 if sys.argv[1:2] != ["--inside"]:
+    missing = [name for name in ("dbus", "gi") if importlib.util.find_spec(name) is None]
+    missing += [name for name in ("xdotool",) if shutil.which(name) is None]
+    if missing:
+        print("skipped: needs", *missing)
+        sys.exit(77)
     isolated(Path(sys.argv[1] if len(sys.argv) > 1 else "build/muzaiten-umber").resolve(strict=True))
     sys.exit(0)
 
@@ -115,6 +122,10 @@ def exercise(mode):
             return next((n for n in walk(window) if n.get_role_name() == role
                          and (name is None or n.get_name() == name)), None)
 
+        def window_tabs():
+            # A dialog can have tabs of its own, even with the same names.
+            return [n for n in walk(window) if n.get_accessible_id().startswith("frame/tab[")]
+
         if mode == "queue":
             assert not endpoint.exists()
             row = until(lambda: find("list item", "So What"))
@@ -134,7 +145,7 @@ def exercise(mode):
             until(lambda: state(field, "FOCUSED"))
         else:
             until(lambda: find("menu item" if mode == "menu" else "dialog"))
-            assert not find("page tab") and not find("list item", "So What")
+            assert not window_tabs() and not find("list item", "So What")
             if mode == "auth":
                 field = find("password text", "Vault passphrase")
                 assert field and not field.get_description() and not field.get_accessible_id()
@@ -148,7 +159,7 @@ def exercise(mode):
                 assert request(op="act.activate", node="frame/tab[search]", revision=before["revision"])["error"]["name"] == "unavailable"
             else:
                 sp.run(["xdotool", "key", "Escape"], check=True, timeout=3)
-            until(lambda: find("page tab", "Queue"))
+            until(window_tabs)
             if mode == "auth":
                 assert request(op="act.activate", node="frame/tab[search]")["ok"]
                 until(lambda: state(find("page tab", "Search"), "SELECTED"))
@@ -175,7 +186,9 @@ os.environ["AT_SPI_BUS_ADDRESS"] = addr
 conn = dbus.bus.BusConnection(addr)
 name = "org.a11y.atspi.Registry"
 if not conn.name_has_owner(name):
-    registry = sp.Popen(["/usr/lib/at-spi2-registryd"])
+    # Distributions differ in where they put the helpers of at-spi2-core.
+    registry = sp.Popen([next(path for path in ("/usr/lib/at-spi2-registryd", "/usr/libexec/at-spi2-registryd")
+                              if os.access(path, os.X_OK))])
 until(lambda: conn.name_has_owner(name))
 desktop = Atspi.get_desktop(0)
 assert desktop.get_child_count() == 0
