@@ -1710,6 +1710,19 @@ CoreResult<DomainRequest> DomainCoordinator::readPair(muzaiten::native::AliveTok
 void DomainCoordinator::startReadPair(PendingRead entry)
 {
     const bool copy = entry.accounting == PairReadAccounting::WalGrowth;
+    if (copy) {
+        // The writers wait for this thread, so it has to exist before they are reserved.
+        try {
+            lanes->copier = std::make_unique<NativeStoreLane<ReaderLane>>(*m_loop, "mzt-copy-lane");
+        } catch (const std::exception &) {
+            muzaiten::native::postGuarded(*m_loop, m_alive.token(),
+                [interest = entry.interest, reply = std::move(entry.reply)] {
+                    if (interest.alive() && reply)
+                        reply(std::unexpected(CoreError{CoreErrorCode::ResourceRefused, "Cannot start the thread for a copy"}));
+                });
+            return;
+        }
+    }
     (copy ? copying : reading) = entry.cancelled;
     markHistoryActive();
     const auto stop = [cancelled = entry.cancelled, interest = entry.interest] {
@@ -1734,7 +1747,6 @@ void DomainCoordinator::startReadPair(PendingRead entry)
         }
         pinned.wait();
     }, {}, [fence] { fence->resumed.set_value(); });
-    if (copy) lanes->copier = std::make_unique<NativeStoreLane<ReaderLane>>(*m_loop, "mzt-copy-lane");
     (copy ? *lanes->copier : lanes->reader).submit([path = selected, owner = generationLease.lock(), fence,
         drained, resumed, scan = std::move(entry.scan), finish = std::move(entry.finish), stop, result, start,
         accounting = entry.accounting](ReaderLane &) {

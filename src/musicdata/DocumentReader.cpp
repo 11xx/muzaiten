@@ -369,12 +369,12 @@ void StrictRead::remember(RecordKind kind, const Value &body, NodeId node)
         && kind != Link && kind != Evidence && kind != Ext))
         return;
     // An identity occurs once per document, so only a later document of the chain reads what this one adds.
-    if (newest && !immutable.contains(node))
-        return;
     if (repeatsKnown && !repeated.contains(std::hash<std::string_view>{}(identity(node)))) {
         requireRule(segment == 1, "MLB-CHAIN");
         return;
     }
+    if (newest && !immutable.contains(node))
+        return;
     const auto record = recordName(kind);
     auto fields = std::pmr::vector<ImmutableField>(&memory);
     const auto makeField = [&](std::string_view name, std::string_view nestedName, const Value &value) {
@@ -1022,9 +1022,9 @@ std::vector<ClaimDiagnostic> StrictRead::diagnostics()
     return result;
 }
 
-// A document that this pass cannot read ends the pass. The strict read refuses
-// the same document, at the latest there, with its own rule.
-void findRepeats(StrictRead &state, std::size_t ancestorCount, const ReaderOptions &options, const auto &streamAt)
+// Without a complete pass the strict read keeps the fields of every record. A
+// document that cannot be read here may be readable for the strict read.
+void findRepeats(StrictRead &state, std::size_t ancestorCount, const ReaderOptions &options)
 {
     struct Identities final : RecordVisitor {
         StrictRead &state;
@@ -1039,13 +1039,11 @@ void findRepeats(StrictRead &state, std::size_t ancestorCount, const ReaderOptio
     } identities(state);
     try {
         for (std::size_t index = 1; index <= ancestorCount; ++index)
-            traverseDocument(streamAt(index), options.structure, &identities);
+            traverseDocument(options.preview(index), options.structure, &identities);
     } catch (const CodecError &error) {
         if (oneOf(error.what(), "RESOURCE-REFUSED|CANCELLED|TRANSFORM-IO"))
             throw;
-    } catch (const std::bad_alloc &) {
-        throw;
-    } catch (...) {
+        return;
     }
     state.repeatsKnown = true;
 }
@@ -1057,8 +1055,8 @@ try {
     state.observer = observer;
     bundle |= ancestorCount != 0;
     auto &remaining = remainingDecoded ? *remainingDecoded : options.structure.decodedBudget;
-    if (options.reopens && ancestorCount != 0)
-        findRepeats(state, ancestorCount, options, streamAt);
+    if (options.preview && ancestorCount != 0)
+        findRepeats(state, ancestorCount, options);
     try {
         for (std::size_t index = 0; ; ++index) {
             Carrier carrier{};
@@ -1183,13 +1181,14 @@ DocumentRead readDocumentFile(const std::filesystem::path &input, ReaderOptions 
     std::span<const std::filesystem::path> ancestors)
 {
     std::ifstream stream;
-    options.reopens = true;
-    return readSequence(ancestors.size(), options, [&](std::size_t index) -> std::istream & {
+    const auto open = [&](std::size_t index) -> std::istream & {
         stream = std::ifstream(index == ancestors.size() ? input : ancestors[index], std::ios::binary);
         if (!stream)
             throw CodecError("FRAME-IO");
         return stream;
-    });
+    };
+    options.preview = open;
+    return readSequence(ancestors.size(), options, open);
 }
 
 }

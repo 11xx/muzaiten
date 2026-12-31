@@ -3,6 +3,8 @@
 #include "core/AllocatorTuning.h"
 #include "core/ScanReadWitness.h"
 #include "domain/CheckpointInventory.h"
+#include "domain/PairProtocol.h"
+#include "native/Crypto.h"
 #include "musicdata/DocumentReadInternal.h"
 #include "musicdata/TransformIO.h"
 #include "musicdata/TypeId.h"
@@ -759,9 +761,7 @@ void readChain(const fs::path &directory, const CheckpointManifest &manifest, st
     std::optional<CountedInput> counted;
     std::optional<OutputStage::DescriptorIdentity> stageIdentityBefore;
     std::istream stream(nullptr);
-    auto reader = context.options.reader;
-    reader.reopens = true;
-    (void)readObserved(length - 1, reader, [&](std::size_t i) -> std::istream & {
+    const auto open = [&](std::size_t i, std::uint64_t &count) -> std::istream & {
         context.checkpoint();
         stream.exceptions(std::ios::goodbit);
         stream.rdbuf(nullptr);
@@ -781,10 +781,25 @@ void readChain(const fs::path &directory, const CheckpointManifest &manifest, st
             input.emplace(segmentPath(directory, manifest.segments[i]));
             source = &*input;
         }
-        counted.emplace(*source, context.report.serializedBytes, context.options.limits.serializedBytes, context.options.cancelled);
+        counted.emplace(*source, count, context.options.limits.serializedBytes, context.options.cancelled);
         stream.rdbuf(&*counted);
         stream.exceptions(std::ios::badbit);
         return stream;
+    };
+    // The preview has a limit of its own, so that each segment counts once.
+    std::uint64_t previewed = 0;
+    auto reader = context.options.reader;
+    reader.preview = [&](std::size_t i) -> std::istream & {
+        try {
+            return open(i, previewed);
+        } catch (const Failure &failure) {
+            // The strict read names a segment that is missing or unsafe.
+            if (failure.error.code != CoreErrorCode::RecoveryRequired && failure.error.code != CoreErrorCode::Storage) throw;
+            throw CodecError("FRAME-IO");
+        }
+    };
+    (void)readObserved(length - 1, reader, [&](std::size_t i) -> std::istream & {
+        return open(i, context.report.serializedBytes);
     }, &verify, true, remainingDecoded);
     if (staged && verifiedStage) {
         if (!hashing || !stageIdentityBefore
@@ -1167,6 +1182,7 @@ struct Publication {
     std::unique_ptr<CheckpointInventory> inventory;
     std::optional<Descriptor> lock;
     std::optional<CheckpointManifest> prior, priorDraft;
+    std::optional<CheckpointKnown> known;
     Clock::duration priorVerify{};
     bool unchanged = false;
 };
@@ -1182,6 +1198,12 @@ auto checkpointFileVersions(const fs::path &directory, const CheckpointManifest 
     observe(directory / manifestName);
     for (const auto &segment : manifest.segments) observe(segmentPath(directory, segment));
     return files;
+}
+
+std::string pointDigest(const CheckpointManifest &manifest)
+{
+    const auto &digest = manifest.segments.back().digest;
+    return muzaiten::native::toHex(std::span<const std::uint8_t>(digest.data(), digest.size()));
 }
 
 bool rollsOver(const Publication &work)
@@ -1253,11 +1275,32 @@ void openDestination(Publication &work, const PairedCut &cut, const std::functio
     if (rollsOver(work) && !work.inventory->keepsEveryBody()) throw CheckpointInventory::BodyNeeded{};
     const auto start = Clock::now();
     // An automatic copy of a point that is already published has nothing to add.
-    work.unchanged = work.mode == CheckpointMode::Rollover && !advanced(cut, work.prior->cut);
+    // The stamps prove that. Equal counters without them need the comparison.
+    const auto &source = work.outcome.source;
+    work.unchanged = work.mode == CheckpointMode::Rollover && !advanced(cut, work.prior->cut) && work.known
+        && !source.coreStamp.empty() && !source.historyStamp.empty()
+        && work.known->source == CheckpointSource{pointDigest(*work.prior), source.coreStamp, source.historyStamp};
+    if (work.unchanged && !work.known->files.empty()) {
+        auto files = checkpointFileVersions(directory, *work.prior);
+        if (std::ranges::equal(files, work.known->files, [](const auto &now, const auto &then) {
+                return now.first == then.first && scanWitnessMatchesPersisted(then.second, now.second);
+            })) {
+            work.prior->localListener = work.outcome.manifest.localListener;
+            work.outcome.verifiedFiles = std::move(files);
+            return;
+        }
+    }
+    work.outcome.filesRead = true;
     readPrior(work, directory, stop);
     // The graph of a verified chain is large and the copy needs another one later.
     muzaiten::AllocatorTuning::reclaimUnusedMemory();
     work.priorVerify = Clock::now() - start;
+}
+
+std::string lastStamp(const auto &store)
+{
+    Query row(PairProtocol::sql(store), "SELECT token FROM ops_stamp ORDER BY serial DESC LIMIT 1");
+    return row.next() ? std::string(row.text(0)) : std::string();
 }
 
 void captureCheckpoint(Publication &work, const PairedRead &read, const std::function<bool()> &stop)
@@ -1265,6 +1308,16 @@ void captureCheckpoint(Publication &work, const PairedRead &read, const std::fun
     auto &manifest = work.outcome.manifest;
     manifest.capturedAtMs = now();
     CheckpointInventory::identify(read, manifest);
+    work.outcome.source.coreStamp = lastStamp(read.core);
+    work.outcome.source.historyStamp = lastStamp(read.history);
+    // The snapshots stay pinned while the published chain is read, which can take
+    // long on a slow drive.
+    const std::function<void()> check = work.mode == CheckpointMode::Compact ? [] {}
+        : CheckpointInventory::pinnedCheck(read, work.limits, work.outcome.metrics, stop);
+    const std::function<bool()> limited = [&, calls = 0U]() mutable {
+        if (calls++ % 1024 == 0) check();
+        return stop && stop();
+    };
     if (work.mode != CheckpointMode::Compact && work.progress) work.progress(CheckpointPhase::Pinned);
     const auto attempt = [&](bool everyBody) {
         work.lock.reset();
@@ -1273,8 +1326,10 @@ void captureCheckpoint(Publication &work, const PairedRead &read, const std::fun
         work.inventory = std::make_unique<CheckpointInventory>(work.limits.scratchBytes, everyBody);
         // Compaction reads the published chain only, after the stores are released.
         if (work.mode == CheckpointMode::Compact) return;
-        openDestination(work, read.cut, stop);
+        openDestination(work, read.cut, limited);
+        check();
         if (work.unchanged) return;
+        work.outcome.compared = true;
         if (!everyBody && rollsOver(work)) throw CheckpointInventory::BodyNeeded{};
         work.inventory->capture(read, work.limits, work.outcome.metrics, stop);
     };
@@ -1338,7 +1393,7 @@ void writeCheckpoint(Publication &work, const PairedCut &cut, const std::functio
             const bool changed = advanced(cut, prior->cut);
             const bool different = inventory.compareAdvance(stop);
             if (!changed && different)
-                fail(CoreErrorCode::RecoveryRequired, "Store data changed without an advancing source frontier");
+                fail(CoreErrorCode::RecoveryRequired, checkpointDiverged);
             inventory.validatePassages(stop);
             if (!changed && !prior->localListener.empty()) {
                 work.outcome.manifest = *prior;
@@ -1483,7 +1538,8 @@ void writeCheckpoint(Publication &work, const PairedCut &cut, const std::functio
 
 CoreResult<DomainRequest> checkpoint(DomainCoordinator &owner, muzaiten::native::AliveToken requester, fs::path directory,
     CheckpointMode mode, std::function<void(CoreResult<CheckpointOutcome>)> reply, CheckpointLimits limits,
-    CheckpointProgress progress, std::optional<CheckpointDirectoryIdentity> expectedDirectory)
+    CheckpointProgress progress, std::optional<CheckpointDirectoryIdentity> expectedDirectory,
+    std::optional<CheckpointKnown> known)
 {
     const auto initialized = result([&] {
         checkLimits(limits);
@@ -1495,6 +1551,7 @@ CoreResult<DomainRequest> checkpoint(DomainCoordinator &owner, muzaiten::native:
         work->mode = mode;
         work->limits = limits;
         work->progress = std::move(progress);
+        work->known = std::move(known);
         return work;
     });
     if (!initialized) return std::unexpected(initialized.error());
@@ -1512,6 +1569,7 @@ CoreResult<DomainRequest> checkpoint(DomainCoordinator &owner, muzaiten::native:
             return result([&] {
                 InventoryReleaseGuard release{work->inventory};
                 writeCheckpoint(*work, cut, stop);
+                work->outcome.source.point = pointDigest(work->outcome.manifest);
                 work->lock.reset();
             });
         }, mode == CheckpointMode::Compact ? PairReadAccounting::Timing : PairReadAccounting::WalGrowth);

@@ -89,6 +89,10 @@ public:
     ~CheckpointInventory() override;
 
     static void identify(const PairedRead &read, CheckpointManifest &manifest);
+    // Refuses with an error once the pinned read exceeds its time or the growth
+    // of the WAL files that it causes. The arguments have to outlive the check.
+    static std::function<void()> pinnedCheck(const PairedRead &read, const CheckpointLimits &limits,
+        CheckpointMetrics &metrics, const std::function<bool()> &cancelled);
     // A previous point that is already replayed keeps the bodies of unchanged
     // records out of the scratch database.
     void capture(const PairedRead &read, const CheckpointLimits &limits,

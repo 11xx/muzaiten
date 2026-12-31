@@ -30,6 +30,9 @@ enum class CheckpointMode { Advance, Compact, Rollover };
 enum class CheckpointPhase { Pinned, BeforeSegment, SegmentDurable, BeforeManifest, ManifestVisible, SegmentStaged };
 using CheckpointProgress = std::function<void(CheckpointPhase)>;
 
+// The stores hold other records than the last point although their counters are equal.
+inline constexpr const char *checkpointDiverged = "Store data changed without an advancing source frontier";
+
 struct CheckpointLimits {
     // Time depends on what else the machine does. The growth of the WAL files is
     // what a pinned read costs, and has its own limit.
@@ -48,12 +51,32 @@ struct CheckpointMetrics {
     std::uint64_t storedBodies = 0;
 };
 
+// Names the exact writes that a point holds. Each write leaves a random stamp in
+// its store, so equal stamps prove the same state where equal counters do not: a
+// library restored from a backup counts on from older numbers.
+struct CheckpointSource {
+    std::string point; // SHA-256 of the point's last segment
+    std::string coreStamp, historyStamp;
+
+    bool operator==(const CheckpointSource &) const = default;
+};
+
+struct CheckpointKnown {
+    CheckpointSource source;
+    // The files as they were when the point was last read. Without them the
+    // files of the point are read again.
+    std::map<std::filesystem::path, ScanReadWitness> files;
+};
+
 struct CheckpointOutcome {
     CheckpointManifest manifest;
     CheckpointMetrics metrics;
     // File identities for the manifest and each verified member of its current chain.
     std::map<std::filesystem::path, ScanReadWitness> verifiedFiles;
+    CheckpointSource source;
     bool published = false;
+    // The stores or the files of the point were read, not only recognized.
+    bool compared = false, filesRead = false;
 };
 
 struct CheckpointDirectoryIdentity {
@@ -71,11 +94,13 @@ struct CheckpointFileExportOutcome {
 // pinned cut. Compact republishes the effective state of the existing chain as
 // a standalone root. Rollover publishes a standalone root when possible and
 // otherwise keeps the earliest verified ancestor prefix needed for closure plus
-// one consolidated child segment.
+// one consolidated child segment. A rollover of a known state reads the files
+// of its point only, or nothing when these are unchanged too.
 CoreResult<DomainRequest> checkpoint(DomainCoordinator &owner, muzaiten::native::AliveToken requester,
     std::filesystem::path directory, CheckpointMode mode,
     std::function<void(CoreResult<CheckpointOutcome>)> reply, CheckpointLimits limits = {},
-    CheckpointProgress progress = {}, std::optional<CheckpointDirectoryIdentity> expectedDirectory = {});
+    CheckpointProgress progress = {}, std::optional<CheckpointDirectoryIdentity> expectedDirectory = {},
+    std::optional<CheckpointKnown> known = {});
 
 // Exports a standalone one-file recovery checkpoint at outputFile without
 // replacing an existing path or altering any configured recovery folder. Fails

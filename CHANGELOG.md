@@ -242,6 +242,9 @@
 - A large library gets its second and every later recovery copy. The check of a
   copy that builds on an earlier one needed more memory than it may use, so only
   the first copy could finish.
+- A library that was set back to a backup and then changed is not taken for the
+  library of the last recovery copy. The copy is kept, and **Settings >
+  Recovery & checkpoints...** asks for another folder for new copies.
 - When recovery copies keep failing, the window says so, and **Settings >
   Recovery & checkpoints...** names the reason in plain words with the date of the
   last good copy. The attempts get rarer, down to one a day, also across

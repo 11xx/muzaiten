@@ -16,10 +16,11 @@ struct ReaderOptions {
     // The graph of a million flat records needs about 350 MiB.
     std::size_t retainedBudget = 512ULL << 20;
     std::optional<RevisionIdentity> currentRevision;
-    // The caller can open each document of a chain more than once. Later documents
-    // are then read first for their identities, and the chain keeps the fields of
-    // those records only instead of the fields of every record.
-    bool reopens = false;
+    // Opens a document of the chain apart from the strict read, for a caller that
+    // can open it more than once. Later documents are then read first for their
+    // identities, and the chain keeps the fields of those records only instead of
+    // the fields of every record.
+    std::function<std::istream &(std::size_t)> preview;
     std::function<bool()> cancelled;
 };
 

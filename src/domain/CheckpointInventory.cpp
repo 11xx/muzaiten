@@ -1719,21 +1719,15 @@ void CheckpointInventory::identify(const PairedRead &read, CheckpointManifest &m
     manifest.localListener = coreInstallation.listener;
 }
 
-void CheckpointInventory::capture(const PairedRead &read, const CheckpointLimits &limits,
+std::function<void()> CheckpointInventory::pinnedCheck(const PairedRead &read, const CheckpointLimits &limits,
     CheckpointMetrics &metrics, const std::function<bool()> &cancelled)
 {
-    const auto coreOrigin = checkedResult(read.core.installation()).writerOrigin;
-    const auto &core = PairProtocol::sql(read.core);
-    const auto &history = PairProtocol::sql(read.history);
-    const std::string coreWal = std::string(sqlite3_db_filename(core.get(), "main")) + "-wal";
-    const std::string historyWal = std::string(sqlite3_db_filename(history.get(), "main")) + "-wal";
+    const auto wal = [](const auto &store) {
+        return std::string(sqlite3_db_filename(PairProtocol::sql(store).get(), "main")) + "-wal";
+    };
     if (!read.timing.walAtPin) fail(CoreErrorCode::Storage, "Checkpoint WAL baseline is unavailable");
-    const auto baseline = *read.timing.walAtPin;
-    const auto start = Clock::now();
-    const auto deadline = read.timing.pinStarted + limits.pinnedTime;
-    metrics.drain = std::chrono::duration_cast<std::chrono::milliseconds>(read.timing.drain);
-    metrics.pin = std::chrono::duration_cast<std::chrono::milliseconds>(read.timing.pin);
-    const Check check = [&] {
+    return [&limits, &metrics, &cancelled, coreWal = wal(read.core), historyWal = wal(read.history),
+        baseline = *read.timing.walAtPin, deadline = read.timing.pinStarted + limits.pinnedTime] {
         cancel(cancelled);
         const auto growth = [](auto now, auto before) { return now > before ? now - before : 0; };
         metrics.walGrowthBytes = std::max(metrics.walGrowthBytes,
@@ -1743,6 +1737,18 @@ void CheckpointInventory::capture(const PairedRead &read, const CheckpointLimits
         if (Clock::now() >= deadline)
             fail(CoreErrorCode::ResourceRefused, "Pinned checkpoint exceeded its time limit");
     };
+}
+
+void CheckpointInventory::capture(const PairedRead &read, const CheckpointLimits &limits,
+    CheckpointMetrics &metrics, const std::function<bool()> &cancelled)
+{
+    const auto coreOrigin = checkedResult(read.core.installation()).writerOrigin;
+    const auto &core = PairProtocol::sql(read.core);
+    const auto &history = PairProtocol::sql(read.history);
+    const auto start = Clock::now();
+    metrics.drain = std::chrono::duration_cast<std::chrono::milliseconds>(read.timing.drain);
+    metrics.pin = std::chrono::duration_cast<std::chrono::milliseconds>(read.timing.pin);
+    const Check check = pinnedCheck(read, limits, metrics, cancelled);
     ScanProgress coreProgress(core, check), historyProgress(history, check);
     try {
         check();

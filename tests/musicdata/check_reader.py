@@ -3,11 +3,14 @@
 from collections import Counter
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
+import select
 import subprocess
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
+import threading
 
 from check_structure import Fixture, header, identity, memory_limit, stress_documents
 
@@ -379,6 +382,28 @@ def witnesses(native, fixture, selected=None):
         next_header = segment(2, 1, full_data, listeners=[listener])
         chain_check("chain-immutable-conflict", [next_header, annotation(1, recording, value=51)], "MLB-CHAIN",
                     full_root)
+        # The tip cannot be read the first time that it is opened. The same conflict
+        # is still found when it is read the second time.
+        if selected in (None, "chain-conflict-after-failed-read"):
+            tip_data = fixture.document("mlb", next_header, annotation(1, recording, value=51))
+            pipe = native.directory / "tip-pipe"
+            os.mkfifo(pipe)
+
+            def feed():
+                with open(pipe, "wb", buffering=0) as end:
+                    end.write(b"unreadable" * 8)
+                    ended = select.poll()
+                    ended.register(end, 0)
+                    ended.poll()  # The reader has closed the pipe.
+                with open(pipe, "wb") as end:
+                    end.write(tip_data)
+
+            writer = threading.Thread(target=feed, daemon=True)
+            writer.start()
+            native.check_file("chain-conflict-after-failed-read", pipe, "MLB-CHAIN", "--base", full_root)
+            writer.join(5)
+            assert not writer.is_alive()
+            count += 1
         # The fields of a record are kept only when a later document repeats it, so a
         # small tip needs little more memory than its root alone.
         many = [annotation(number, recording) for number in range(1, 401)]

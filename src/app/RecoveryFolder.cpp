@@ -95,6 +95,8 @@ std::string plainReason(CoreErrorCode code, const std::string &detail)
     case CoreErrorCode::ResourceRefused:
         return "There is not enough disk space or memory for the copy.";
     case CoreErrorCode::RecoveryRequired:
+        if (detail == checkpointDiverged)
+            return "The library was set back to an earlier state, so it does not continue the last copy. Choose another folder for new copies.";
         return "A file of the last copy is damaged, missing or changed.";
     case CoreErrorCode::UnsafePath:
         return detail;
@@ -1001,15 +1003,12 @@ RecoveryFolder::RecoveryFolder(DomainCoordinator &owner, AppPaths::Profile profi
         m_owner.observeDurableFrontiers(m_alive.token(), [this](const Cut &cut) { observe(cut); });
         // Defer the initial launch check so startup UI and store initialization
         // do not immediately compete with a background checkpoint rollover.
-        m_savedPointUsable = true;
-        if (!acceptSavedPoint()) {
-            const auto now = m_clock.elapsedMs();
-            m_firstDirty = now;
-            m_latestDirty = now;
-            m_retryAfter = now + startupDelayMs;
-            restoreFailures();
-            schedule();
-        }
+        const auto now = m_clock.elapsedMs();
+        m_firstDirty = now;
+        m_latestDirty = now;
+        m_retryAfter = now + startupDelayMs;
+        restoreFailures();
+        schedule();
     }
 }
 
@@ -1281,7 +1280,7 @@ void RecoveryFolder::destinationChanged()
         watchDestination();
         if (!changedFiles && !m_unavailable) return;
         m_verified.reset();
-        m_savedPointUsable = false;
+        m_readFilesAgain = true;
         m_unavailable = false;
         m_error.clear();
         resetFailureBackoff();
@@ -1320,7 +1319,7 @@ void RecoveryFolder::observe(const Cut &cut)
     const auto hadNewer = m_live && !meetsCut(m_lastPoint, *m_live);
     m_live = cut;
     if (pathOf(m_choice).empty() || m_stopped) return;
-    if (!current() && !acceptSavedPoint()) markDirty();
+    if (!current()) markDirty();
     if (wasCurrent != current() || hadNewer != !meetsCut(m_lastPoint, cut)) changed();
 }
 
@@ -1330,26 +1329,22 @@ void RecoveryFolder::resetFailureBackoff()
     m_retryAfter = 0;
 }
 
-bool RecoveryFolder::acceptSavedPoint()
+std::optional<CheckpointKnown> RecoveryFolder::knownPoint() const
 {
-    if (!m_savedPointUsable || !m_live) return false;
-    m_savedPointUsable = false;
-    const auto files = nj::getObjectOrEmpty(m_choice, "files");
+    const auto source = nj::getObjectOrEmpty(m_choice, "source");
+    CheckpointKnown known{{nj::getString(source, "point"), nj::getString(source, "core"), nj::getString(source, "history")}, {}};
+    if (known.source.point.empty()) return {};
     const auto age = wallMs() - nj::getInt64(m_choice, "verified", 0);
-    if (files.empty() || age < 0 || age > savedPointMs || !meetsCut(m_lastPoint, *m_live) || !destination())
-        return false;
-    decltype(m_fileVersions) versions;
-    for (const auto &[path, text] : files.items()) {
-        const auto observed = scanPathWitness(path);
-        if (!scanWitnessMatchesPersisted(witnessFrom(nj::getStringOr(text)), observed)) return false;
-        versions.emplace(path, observed);
+    if (m_readFilesAgain || age < 0 || age > savedPointMs) return known;
+    for (const auto &[path, text] : nj::getObjectOrEmpty(m_choice, "files").items()) {
+        const auto version = witnessFrom(nj::getStringOr(text));
+        if (!version) {
+            known.files.clear();
+            break;
+        }
+        known.files.emplace(path, *version);
     }
-    m_fileVersions = std::move(versions);
-    m_verified = m_live;
-    m_firstDirty.reset();
-    m_timer.stop();
-    watchDestination();
-    return true;
+    return known;
 }
 
 void RecoveryFolder::restoreFailures()
@@ -1442,7 +1437,7 @@ void RecoveryFolder::start()
     m_startedAt = m_clock.elapsedMs();
     const auto folder = StorePaths::absolute(pathOf(m_choice));
     auto sent = checkpoint(m_owner, m_alive.token(), folder, CheckpointMode::Rollover,
-        [this](auto result) { finish(std::move(result)); }, {}, {}, *selected);
+        [this](auto result) { finish(std::move(result)); }, {}, {}, *selected, knownPoint());
     if (sent) m_job = std::move(*sent);
     else {
         finish(std::unexpected(std::move(sent.error())));
@@ -1475,7 +1470,10 @@ void RecoveryFolder::finish(CoreResult<CheckpointOutcome> result)
         m_retryAfter = now + pause;
         m_choice.erase("failures");
         m_choice["nextCopy"] = wallMs() + pause;
-        m_choice["verified"] = wallMs();
+        if (result->filesRead || result->compared) m_choice["verified"] = wallMs();
+        m_readFilesAgain = false;
+        m_choice["source"] = Json{{"point", result->source.point}, {"core", result->source.coreStamp},
+            {"history", result->source.historyStamp}};
         auto files = Json::object();
         for (const auto &[file, version] : m_fileVersions)
             if (version) files[file.string()] = witnessText(*version);
@@ -1520,7 +1518,7 @@ void RecoveryFolder::retry()
     m_cancelled = false;
     resetFailureBackoff();
     m_verified.reset();
-    m_savedPointUsable = false;
+    m_readFilesAgain = true;
     destinationChanged();
     if (!m_unavailable) markDirty(true);
     changed();

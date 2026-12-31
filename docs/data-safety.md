@@ -222,6 +222,9 @@ once. When copies keep failing, the window says so, and **Recovery &
 checkpoints...** shows the reason, the number of attempts and the date of the
 last good copy.
 
+After you set the library back to an earlier backup, choose another folder for
+new copies. The copies in the old folder stay as they are and can be restored.
+
 Select a point and leave **Destination directory** blank to **Verify
 selected**. To restore, enter a new directory name under a private parent
 outside the archive and active profile. **Verify only** checks the choice.

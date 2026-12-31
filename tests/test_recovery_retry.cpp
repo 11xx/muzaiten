@@ -64,6 +64,10 @@ public:
         NT_CASE(copiesAgainOnceTheDriveIsBack)
         NT_CASE(answersOtherReadsDuringACopy)
         NT_CASE(startsWithTheVerifiedCopy)
+        NT_CASE(refusesAnotherLibraryAtEqualCounters)
+        NT_CASE(countsEachSegmentOnceTowardsTheLimit)
+        NT_CASE(limitsTheReadOfThePublishedChain)
+        NT_CASE(survivesACopyThatCannotStart)
         NT_CASE(failuresGetRarerAcrossStarts)
     NT_END_SUITE()
 
@@ -177,28 +181,156 @@ public:
     }
 
     // The files of the last copy and the library are as they were, so the next
-    // start reads neither. A file that was touched is copied over at once.
+    // start reads neither. A file that was touched is read again.
     void startsWithTheVerifiedCopy()
     {
         const auto drive = root / "kept";
         NT_COMPARE(::mkdir(drive.c_str(), 0700), 0);
-        {
-            RecoveryFolder first(*owner, profile);
-            const auto chosen = first.choose(drive.string());
-            NT_VERIFY2(chosen.empty(), chosen);
-            NT_VERIFY(nt::waitFor([&] { return nj::getBool(first.status(), "current"); }, 15000));
+        const auto first = copy(*owner, drive);
+        NT_VERIFY2(first.has_value(), first ? "" : first.error().detail);
+        NT_VERIFY(first->published && first->compared && !first->source.coreStamp.empty() && !first->source.historyStamp.empty());
+
+        const auto kept = copy(*owner, drive, {}, CheckpointKnown{first->source, first->verifiedFiles});
+        NT_VERIFY(kept.has_value() && !kept->published && !kept->compared && !kept->filesRead);
+        NT_VERIFY(kept->source == first->source && kept->verifiedFiles == first->verifiedFiles);
+        const auto reread = copy(*owner, drive, {}, CheckpointKnown{first->source, {}});
+        NT_VERIFY(reread.has_value() && !reread->published && !reread->compared && reread->filesRead);
+
+        // A reading of the same counters without the stamps proves nothing.
+        auto other = first->source;
+        other.coreStamp = "another write";
+        const auto compared = copy(*owner, drive, {}, CheckpointKnown{other, first->verifiedFiles});
+        NT_VERIFY(compared.has_value() && !compared->published && compared->compared && compared->filesRead);
+
+        const auto chosen = root / "kept-folder";
+        NT_COMPARE(::mkdir(chosen.c_str(), 0700), 0);
+        for (int start = 0; start < 2; ++start) {
+            RecoveryFolder recovery(*owner, profile);
+            if (start == 0) NT_COMPARE(recovery.choose(chosen.string()), std::string());
+            NT_COMPARE(copiesWithin(recovery, 60), 1);
+            NT_VERIFY(nj::getBool(recovery.status(), "current"));
         }
-        {
-            RecoveryFolder second(*owner, profile);
-            NT_VERIFY(nj::getBool(second.status(), "current"));
-            NT_COMPARE(copiesWithin(second, 60), 0);
-        }
+    }
+
+    // Two edits after the same backup give the library the same counters with
+    // other holdings. The copy of the first is not a copy of the second.
+    void refusesAnotherLibraryAtEqualCounters()
+    {
+        const auto base = root / "restored";
+        NT_COMPARE(::mkdir(base.c_str(), 0700), 0);
+        const AppPaths::Profile own{base.string(), (base / "data").string(), (base / "state").string(),
+            (base / "cache").string(), (base / "config").string()};
+        NT_COMPARE(::mkdir(own.state.c_str(), 0700), 0);
+        const auto drive = root / "restored-copies";
+        NT_COMPARE(::mkdir(drive.c_str(), 0700), 0);
+        const auto path = HistoryPath::checked(own, GenerationId::mint());
+        NT_VERIFY(path.has_value());
+        const auto ignore = [&](DomainOpen mode, const std::string &genre, const auto &then) {
+            std::optional<CoreResult<void>> ready;
+            auto store = muzaiten::test::makeProcessCoordinator(*path, mode, [&](CoreResult<void> result) { ready = std::move(result); });
+            NT_VERIFY(nt::waitFor([&] { return ready.has_value(); }, 10000));
+            NT_VERIFY2(ready->has_value(), *ready ? "" : ready->error().detail);
+            if (!genre.empty()) {
+                bool done = false;
+                NT_VERIFY(store->submit(store->aliveToken(), EditIgnoredRadioGenre{genre, true, false},
+                    [&](auto result) { NT_VERIFY(result.has_value()); done = true; }).has_value());
+                NT_VERIFY(nt::waitFor([&] { return done; }, 10000));
+            }
+            then(*store);
+            bool closed = false;
+            store->close([&] { closed = true; });
+            NT_VERIFY(nt::waitFor([&] { return closed; }, 10000));
+        };
+        ignore(DomainOpen::InitializePair, {}, [](auto &) {});
+        fs::copy(own.data, base / "backup", fs::copy_options::recursive);
+        const auto current = [&] {
+            for (const auto &entry : fs::recursive_directory_iterator(drive))
+                if (entry.path().filename() == "current.cbor") return nt::readFile(entry.path());
+            return std::optional<std::string>();
+        };
+        ignore(DomainOpen::ExistingPair, "jazz", [&](auto &store) {
+            RecoveryFolder recovery(store, own);
+            NT_COMPARE(recovery.choose(drive.string()), std::string());
+            NT_VERIFY(nt::waitFor([&] { return nj::getBool(recovery.status(), "current"); }, 15000));
+        });
+        const auto saved = current();
+        fs::remove_all(own.data);
+        fs::copy(base / "backup", own.data, fs::copy_options::recursive);
+        for (const auto &entry : fs::recursive_directory_iterator(own.data))
+            NT_COMPARE(::chmod(entry.path().c_str(), entry.is_directory() ? 0700 : 0600), 0);
+        NT_COMPARE(::chmod(own.data.c_str(), 0700), 0);
+        ignore(DomainOpen::ExistingPair, "rock", [&](auto &store) {
+            RecoveryFolder recovery(store, own);
+            (void)copiesWithin(recovery, 30);
+            const auto status = recovery.status();
+            NT_VERIFY(!nj::getBool(status, "current"));
+            NT_VERIFY2(nj::getString(status, "error").contains("set back to an earlier state"), nj::getString(status, "error"));
+        });
+        NT_VERIFY(saved.has_value() && current() == saved);
+    }
+
+    // The files of a chain are read twice, and their size counts once.
+    void countsEachSegmentOnceTowardsTheLimit()
+    {
+        const auto drive = root / "sizes";
+        NT_COMPARE(::mkdir(drive.c_str(), 0700), 0);
+        NT_VERIFY(copy(*owner, drive).has_value());
+        ignoreGenre("dub");
+        const auto second = copy(*owner, drive);
+        NT_VERIFY(second.has_value() && second->manifest.segments.size() == 2);
+        CheckpointLimits limits;
+        limits.serializedBytes = 0;
         for (const auto &entry : fs::recursive_directory_iterator(drive))
-            if (entry.path().extension() == ".mlb") fs::last_write_time(entry.path(), fs::file_time_type::clock::now());
-        RecoveryFolder third(*owner, profile);
-        NT_VERIFY(!nj::getBool(third.status(), "current"));
-        NT_COMPARE(copiesWithin(third, 60), 1);
-        NT_VERIFY(nj::getBool(third.status(), "current"));
+            if (entry.path().extension() == ".mlb") limits.serializedBytes += entry.file_size();
+        const auto verified = verifyCheckpoint(drive, second->manifest.lineage, limits);
+        NT_VERIFY2(verified.has_value(), verified ? "" : verified.error().detail);
+        --limits.serializedBytes;
+        NT_VERIFY(!verifyCheckpoint(drive, second->manifest.lineage, limits).has_value());
+    }
+
+    // The snapshots stay pinned while the published files are read. The limit
+    // ends that read before the damage at the end of a file is found.
+    void limitsTheReadOfThePublishedChain()
+    {
+        const auto drive = root / "limits";
+        NT_COMPARE(::mkdir(drive.c_str(), 0700), 0);
+        const auto first = copy(*owner, drive);
+        NT_VERIFY(first.has_value());
+        CheckpointLimits limits;
+        limits.pinnedTime = std::chrono::milliseconds(0);
+        const auto refused = [&](const std::optional<CheckpointKnown> &known) {
+            const auto late = copy(*owner, drive, limits, known);
+            NT_VERIFY(!late.has_value());
+            NT_COMPARE(late.error().detail, std::string("Pinned checkpoint exceeded its time limit"));
+        };
+        refused(CheckpointKnown{first->source, first->verifiedFiles});
+        refused(CheckpointKnown{first->source, {}});
+        for (const auto &entry : fs::recursive_directory_iterator(drive))
+            if (entry.path().extension() == ".mlb") fs::resize_file(entry.path(), entry.file_size() - 1);
+        refused({});
+    }
+
+    // Without a thread for the copy the library stays usable, and the next copy works.
+    void survivesACopyThatCannotStart()
+    {
+        const auto drive = root / "no-thread";
+        NT_COMPARE(::mkdir(drive.c_str(), 0700), 0);
+        const auto scan = [](const PairedRead &, const auto &) -> CoreResult<void> { return {}; };
+        std::optional<CoreResult<PairedCut>> reply;
+        {
+            rlimit before{};
+            NT_COMPARE(::getrlimit(RLIMIT_NOFILE, &before), 0);
+            const rlimit none{0, before.rlim_max};
+            NT_COMPARE(::setrlimit(RLIMIT_NOFILE, &none), 0);
+            const auto sent = owner->readPair(owner->aliveToken(), scan, [&](CoreResult<PairedCut> cut) { reply = std::move(cut); },
+                {}, PairReadAccounting::WalGrowth);
+            NT_COMPARE(::setrlimit(RLIMIT_NOFILE, &before), 0);
+            NT_VERIFY(sent.has_value());
+        }
+        NT_VERIFY(nt::waitFor([&] { return reply.has_value(); }, 10000));
+        NT_VERIFY(!reply->has_value() && reply->error().code == CoreErrorCode::ResourceRefused);
+        ignoreGenre("noise");
+        NT_VERIFY(copy(*owner, drive).has_value());
     }
 
     // Half an hour with a refused copy costs a few attempts, however often the
@@ -242,6 +374,25 @@ public:
     }
 
 private:
+    static CoreResult<CheckpointOutcome> copy(DomainCoordinator &store, const fs::path &folder, CheckpointLimits limits = {},
+        std::optional<CheckpointKnown> known = {})
+    {
+        std::optional<CoreResult<CheckpointOutcome>> outcome;
+        const auto sent = checkpoint(store, store.aliveToken(), folder, CheckpointMode::Rollover,
+            [&](CoreResult<CheckpointOutcome> result) { outcome = std::move(result); }, limits, {}, {}, std::move(known));
+        NT_VERIFY2(sent.has_value(), sent ? "" : sent.error().detail);
+        NT_VERIFY(nt::waitFor([&] { return outcome.has_value(); }, 20000));
+        return std::move(*outcome);
+    }
+
+    void ignoreGenre(const std::string &genre)
+    {
+        bool done = false;
+        NT_VERIFY(owner->submit(owner->aliveToken(), EditIgnoredRadioGenre{genre, true, false},
+            [&](auto result) { NT_VERIFY(result.has_value()); done = true; }).has_value());
+        NT_VERIFY(nt::waitFor([&] { return done; }, 10000));
+    }
+
     // Moves the clock on in steps of ten seconds and counts the copies that start.
     int copiesWithin(RecoveryFolder &recovery, int seconds)
     {
