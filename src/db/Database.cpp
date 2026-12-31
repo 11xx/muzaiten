@@ -364,8 +364,9 @@ RadioCandidateRow readRadioCandidateRow(const SqliteStmt &stmt)
             pos = next + 1;
         }
     }
-    const std::string original = SqlUtil::columnString(stmt, 8);
-    row.year = parseLeadingYear(!original.empty() ? std::string_view(original) : stmt.columnTextView(9));
+    // An original date without a readable year says nothing; the release date still does.
+    row.year = parseLeadingYear(stmt.columnTextView(8));
+    if (row.year == 0) row.year = parseLeadingYear(stmt.columnTextView(9));
     const int scannedRating = stmt.columnIsNull(10) ? Rating::unset : stmt.columnInt(10);
     row.hasUserRating = !stmt.columnIsNull(11);
     row.effectiveRating0To100 = LegacyRating::effective(scannedRating,

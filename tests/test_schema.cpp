@@ -69,6 +69,7 @@ public:
         NT_CASE(genreAliasesRoundTripAndMigrationIsIdempotent)
         NT_CASE(genreTagsSplitsAndFolds)
         NT_CASE(contentGroupPinsRoundTrip)
+        NT_CASE(radioYearFallsBackToTheReleaseDate)
     NT_END_SUITE()
 
     void failedMigrationRollsBackCreatedTables();
@@ -114,6 +115,7 @@ public:
     void genreAliasesRoundTripAndMigrationIsIdempotent();
     void genreTagsSplitsAndFolds();
     void contentGroupPinsRoundTrip();
+    void radioYearFallsBackToTheReleaseDate();
 };
 
 namespace {
@@ -1740,6 +1742,28 @@ void SchemaTest::contentGroupPinsRoundTrip()
     NT_COMPARE(database.contentGroupPin(42), std::string("/music/pinned.dsf"));
     NT_VERIFY2(database.removeContentGroupPin(42), database.lastError());
     NT_COMPARE(database.contentGroupPin(42), std::string());
+}
+
+void SchemaTest::radioYearFallsBackToTheReleaseDate()
+{
+    nt::TempDir temp;
+    NT_VERIFY(temp.isValid());
+
+    Database database(uniqueConn("schema-radio-year-"));
+    NT_VERIFY2(database.open(temp.filePathString("library.sqlite")), database.lastError());
+    const auto yearFor = [&](const std::string &originalDate, const std::string &date) {
+        Track track = makeTrack(temp, "01.flac", -1);
+        track.originalDate = originalDate;
+        track.date = date;
+        NT_VERIFY2(database.upsertTrack(track), database.lastError());
+        const auto rows = database.radioCandidatesForPaths({track.path});
+        return rows.size() == 1 ? rows.front().year : -1;
+    };
+    NT_COMPARE(yearFor("1972-05-01", "2004"), 1972);
+    NT_COMPARE(yearFor("", "2004"), 2004);
+    NT_COMPARE(yearFor("0000", "2004"), 2004);
+    NT_COMPARE(yearFor("ca. 1972", "2004-03"), 2004);
+    NT_COMPARE(yearFor("unknown", ""), 0);
 }
 
 NT_MAIN(SchemaTest)
