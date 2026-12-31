@@ -54,6 +54,7 @@ public:
         NT_CASE(emptyFoldedLiteralRunDoesNotBecomeAWildcard)
         NT_CASE(foldedWildcardLookalikesRemainLiteral)
         NT_CASE(asciiGlobMatchingRemainsCaseInsensitive)
+        NT_CASE(repeatedStarsActLikeOne)
         NT_CASE(pathScopeDoesNotMatchTitle)
         NT_CASE(anyFieldScopeMatchesTitle)
         NT_CASE(matchAppliesExclusionsAndLowersTotal)
@@ -168,6 +169,18 @@ public:
         const SearchRecord r = foldedRec("Live in London 2003", "/m/a.flac");
         NT_VERIFY(ExcludeMatcher({"LIVE*2003", ExcludeScope::AnyField}).matches(r));
         NT_VERIFY(!ExcludeMatcher({"STUDIO*2003", ExcludeScope::AnyField}).matches(r));
+    }
+
+    void repeatedStarsActLikeOne()
+    {
+        const SearchRecord song = foldedRec("Song", "/music/song.flac");
+        for (const char *glob : {"*", "**", "***", "*****"})
+            NT_VERIFY2(!ExcludeMatcher({glob, ExcludeScope::Path}).matches(song), glob);
+        const ExcludeMatcher suffix({"**.mp3", ExcludeScope::Path});
+        NT_VERIFY(suffix.matches(foldedRec("Song", "/music/song.mp3")));
+        NT_VERIFY(!suffix.matches(foldedRec("Song", "/music/song.mp3.flac")));
+        NT_VERIFY(ExcludeMatcher({"**/podcasts/**", ExcludeScope::Path})
+                      .matches(foldedRec("Song", "/music/podcasts/song.flac")));
     }
 
     void pathScopeDoesNotMatchTitle()
