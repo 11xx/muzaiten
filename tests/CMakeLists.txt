@@ -1413,6 +1413,12 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_history_event_burst
+    SOURCES test_history_event_burst.cpp
+    LIBS testlib::core testlib::domain testlib::musicdata PkgConfig::GLIB
+)
+
+muzaiten_add_native_test(
     TARGET test_history_affinity_projection
     SOURCES test_history_affinity_projection.cpp
     LIBS testlib::reco testlib::search testlib::domain testlib::musicdata
