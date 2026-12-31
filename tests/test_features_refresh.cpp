@@ -36,6 +36,7 @@ public:
         NT_CASE(generatedFixtureMatrixWritesSchemaV5Features)
         NT_CASE(groupIdsStayStableWhenLibraryGrows)
         NT_CASE(incrementalRegroupSplitsAndMergesAffectedGroup)
+        NT_CASE(retaggedSongKeepsItsGroup)
         NT_CASE(contentGroupLookupIsIndexed)
         NT_CASE(powerOptionsReportEffectiveJobs)
         NT_CASE(cancelPersistsCompletedRowsAndRerunSkipsThem)
@@ -60,6 +61,7 @@ public:
     void generatedFixtureMatrixWritesSchemaV5Features();
     void groupIdsStayStableWhenLibraryGrows();
     void incrementalRegroupSplitsAndMergesAffectedGroup();
+    void retaggedSongKeepsItsGroup();
     void contentGroupLookupIsIndexed();
     void powerOptionsReportEffectiveJobs();
     void cancelPersistsCompletedRowsAndRerunSkipsThem();
@@ -1076,6 +1078,72 @@ void IndexerScanTest::incrementalRegroupSplitsAndMergesAffectedGroup()
         NT_VERIFY(r.has_value() && *r);
         NT_COMPARE(transient->columnInt(0), 0);
     }
+}
+
+// Claim: a song whose tags change keeps its group, so its sound comparison
+// stays. New audio in the same file gets a new group and loses the old one.
+void IndexerScanTest::retaggedSongKeepsItsGroup()
+{
+    requireTool("ffmpeg");
+
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    const std::string song = dir.filePathString("song.flac");
+    const std::string next = dir.filePathString("next.flac");
+    const std::string library = dir.filePathString("library.sqlite");
+    const std::string features = dir.filePathString("features.sqlite");
+    ffmpeg({"-f", "lavfi", "-i", "sine=frequency=440:duration=12:sample_rate=44100", song});
+    const auto refresh = [&] {
+        std::filesystem::remove(library);
+        createLibrary(library, {song});
+        return runIndexer({"refresh", "--library", library, "--features", features,
+                           "--state", dir.filePathString("state.sqlite"), "--json"});
+    };
+    const auto count = [&](const std::string &table) {
+        auto db = openReadOnly(features);
+        NT_VERIFY(db.has_value());
+        auto query = db->prepare("SELECT COUNT(*) FROM " + table);
+        NT_VERIFY(query.has_value());
+        NT_VERIFY(query->step().value_or(false));
+        return query->columnInt(0);
+    };
+    const auto group = [&] {
+        auto db = openReadOnly(features);
+        NT_VERIFY(db.has_value());
+        return groupFor(*db, song);
+    };
+    const auto replaceSong = [&](std::int64_t mtime) {
+        std::filesystem::rename(next, song);
+        NT_VERIFY(setFileMtime(song, mtime));
+    };
+
+    refresh();
+    const std::int64_t original = group();
+    {
+        auto db = muzaiten::native::SqliteDb::open(features);
+        NT_VERIFY(db.has_value());
+        std::string error;
+        NT_VERIFY2(execSql(*db,
+            "INSERT INTO semantic_generations(id, capability, model, checkpoint_sha256, feature_revision,"
+            " vector_dim, created_at, active) VALUES(1, 'clap', 'm', 'a', 'r', 2, 0, 1)", &error), error);
+        NT_VERIFY2(execSql(*db, "INSERT INTO embeddings(content_group_id, generation_id, dim, vector)"
+                                " VALUES(" + std::to_string(original) + ", 1, 2, x'00')", &error), error);
+    }
+
+    ffmpeg({"-i", song, "-c", "copy", "-metadata", "RATING=80", next});
+    replaceSong(1'700'000'000);
+    NT_COMPARE(muzaiten::native::getInt(refresh(), "scanned"), 1);
+    NT_COMPARE(group(), original);
+    NT_COMPARE(count("embeddings"), 1);
+    NT_COMPARE(count("content_groups"), 1);
+    NT_COMPARE(count("features"), 1);
+
+    ffmpeg({"-f", "lavfi", "-i", "anoisesrc=color=pink:duration=20:amplitude=0.2:sample_rate=44100:seed=3", next});
+    replaceSong(1'700'000'100);
+    NT_COMPARE(muzaiten::native::getInt(refresh(), "scanned"), 1);
+    NT_VERIFY(group() != original);
+    NT_COMPARE(count("embeddings"), 0);
+    NT_COMPARE(count("features"), 1);
 }
 
 void IndexerScanTest::contentGroupLookupIsIndexed()
