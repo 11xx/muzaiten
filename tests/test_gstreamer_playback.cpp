@@ -369,6 +369,7 @@ public:
         NT_CASE(profileFlagsControlSoftVolumeAndReplayGain)
         NT_CASE(dsdSongKeepsItsPlaceWhileTheDeviceIsMissing)
         NT_CASE(completeStreamOpeningIsNotCopiedAgain)
+        NT_DATA_CASE(serviceSeekBetweenPrerollAndPlayingIsKept)
         NT_CASE(localRestoreSeekRoutesThroughIssueSeekAndCoalescesScrubs)
         NT_CASE(gstreamerInitUsesPrivateAudioPluginRegistry)
     NT_END_SUITE()
@@ -3389,6 +3390,73 @@ public:
             NT_COMPARE(static_cast<const void *>(backend.m_openings.m_entries.at("whole").bytes.data()), stored);
         }
         backend.discardPreparedServiceOpening();
+    }
+
+    // The player reads the preroll of a song and, a moment later, that it plays.
+    // A seek in between must not wait for a preroll that is already over.
+    void serviceSeekBetweenPrerollAndPlayingIsKept_data()
+    {
+        nt::addRow("sequential", false);
+        nt::addRow("ranged", true);
+    }
+
+    void serviceSeekBetweenPrerollAndPlayingIsKept()
+    {
+        const auto ranged = nt::fetch<bool>();
+        nt::TempDir dir;
+        const std::string path = dir.filePathString("tone.wav");
+        NT_VERIFY(writeToneWav(path, 440.0, 30000));
+        const std::string wav = nt::readFile(path).value();
+        OwnedTcpServer server;
+        NT_VERIFY(server.listen());
+        server.onNewConnection([&] {
+            auto *socket = server.nextPendingConnection();
+            socket->onReadyRead([&, socket] {
+                if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
+                const auto range = parseRangeHeader(socket->readAll());
+                const auto first = range ? static_cast<std::size_t>(range->first) : 0;
+                socket->write(std::string(range ? "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes "
+                                                  + std::to_string(first) + "-" + std::to_string(wav.size() - 1) + "/"
+                                                  + std::to_string(wav.size()) + "\r\n"
+                                                : "HTTP/1.1 200 OK\r\n")
+                              + "Content-Type: audio/wav\r\nETag: \"v1\"\r\nContent-Length: "
+                              + std::to_string(wav.size() - first) + "\r\nConnection: close\r\n\r\n" + wav.substr(first));
+                socket->disconnectFromHost();
+            });
+        });
+        GStreamerPlaybackBackend backend;
+        backend.setStreamFetcherModeOverride(StreamFetcherMode::Host);
+        backend.setServiceSourceCheck([](const std::string &) { return true; });
+        nt::SignalSpy errors(backend.errorOccurred);
+        const std::string url = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/song";
+        PlaybackBackend::ServiceStreamInfo info;
+        info.deliveryKind = "loopback-gateway";
+        info.durationMs = 30000;
+        if (ranged) {
+            info.representation.mode = StreamRepresentation::Mode::Ranged;
+            info.representation.contentLength = static_cast<std::int64_t>(wav.size());
+            info.representation.etag = "\"v1\"";
+        }
+        backend.setSourceIdentity(MediaRef{"example.start", "song"}.toUri(), url);
+        backend.setServiceStreamInfo(url, info);
+        backend.play(url);
+        // The step from the preroll to PLAYING needs this lock. Holding it keeps
+        // the pipeline in between, where it is for a moment on every start.
+        GST_STATE_LOCK(backend.m_playbin);
+        const auto prerolled = [&backend] {
+            GstState current = GST_STATE_NULL;
+            gst_element_get_state(backend.m_playbin, &current, nullptr, 0);
+            return current == GST_STATE_PAUSED;
+        };
+        NT_TRY_VERIFY_WITH_TIMEOUT(prerolled(), 5000);
+        NT_WAIT(200);
+        backend.pollBus();
+        NT_VERIFY(backend.m_waitingForTargetState);
+        backend.seek(16000);
+        GST_STATE_UNLOCK(backend.m_playbin);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.state() == PlaybackBackend::State::Playing && backend.position() >= 16300, 6000);
+        NT_COMPARE(errors.count(), std::size_t{0});
+        backend.stop();
     }
 
     void localRestoreSeekRoutesThroughIssueSeekAndCoalescesScrubs()

@@ -1061,6 +1061,7 @@ bool GStreamerPlaybackBackend::loadUri(const std::string &uri, State targetState
                                        const std::string &preparedNextUri)
 {
     if (m_outputFailureRevision) clearFailureState();
+    m_prerollReported = false;
     m_serviceProgress.invalidate();
     clearNativePositionRestore();
     clearSeekInFlight();
@@ -2290,6 +2291,7 @@ void GStreamerPlaybackBackend::resume()
         }
         beginTargetTransition(State::Playing);
         // Preroll asynchronously; bus messages drive the held-position seek.
+        m_prerollReported = false;
         applyStreamTarget();
         queuePositionRestore(m_resumePositionMs);
         return;
@@ -2674,8 +2676,10 @@ void GStreamerPlaybackBackend::seek(std::int64_t positionMs)
         return;
     }
 
-    // A newly authorized service source must preroll before it can seek.
-    if (m_serviceSource && m_waitingForTargetState && !m_serviceProgress.isValid() && positionMs > 0) {
+    // A newly authorized service source must preroll before it can seek. Once
+    // that is reported nothing would come to run a held seek.
+    if (m_serviceSource && m_waitingForTargetState && !m_prerollReported && !m_serviceProgress.isValid()
+        && positionMs > 0) {
         std::shared_ptr<HostStreamSession> session;
         {
             std::scoped_lock locker(m_mutex);
@@ -4608,6 +4612,7 @@ void GStreamerPlaybackBackend::handleMessage(GstMessage *message)
         break;
     }
     case GST_MESSAGE_ASYNC_DONE:
+        if (GST_MESSAGE_SRC(message) == GST_OBJECT(m_playbin)) m_prerollReported = true;
         // Native PipeWire needs its PLAYING buffer pool before FLUSH_START.
         // Other sinks restore position directly from the PAUSED preroll.
         if (m_pendingSeekMs >= 0 && GST_MESSAGE_SRC(message) == GST_OBJECT(m_playbin)) {

@@ -446,6 +446,8 @@ private:
     // Soft-pause: the pipeline is driven to READY (releasing the audio device)
     // while we remember the position for a seamless seek on resume.
     bool m_softPaused = false;
+    // The open pipeline has announced its first preroll.
+    bool m_prerollReported = false;
     std::int64_t m_resumePositionMs = 0;
     // Pending seek to apply once the pipeline prerolls after a soft-pause resume.
     std::int64_t m_pendingSeekMs = -1;
