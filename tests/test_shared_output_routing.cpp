@@ -122,6 +122,7 @@ public:
         NT_CASE(requestedTargetDistinguishesAbsentStreamFromUntargetedStream)
         NT_CASE(appOpenedStreamDoesNotInheritFallback)
         NT_CASE(formatReopenDoesNotInheritFallback)
+        NT_DATA_CASE(formatChangeKeepsThePitch)
         NT_DATA_CASE(mixerMoveSurvivesReopen)
         NT_CASE(preferredEndpointHoldsThroughDeviceChurn)
         NT_DATA_CASE(missingPreferredEndpointWaits)
@@ -268,6 +269,34 @@ public:
 
         m_modules[m_main] = m_graph->addSink(m_main);
         NT_COMPARE(awaitRoute(m_main), m_main);
+        NT_COMPARE(errors.count(), std::size_t{0});
+        backend.stop();
+    }
+
+    void formatChangeKeepsThePitch_data()
+    {
+        nt::addRow("pulse", std::string("pulse"));
+        nt::addRow("native", std::string("pipewire"));
+    }
+
+    // Two songs with the same tone at different sample rates, joined without a
+    // gap: the second one is heard at its own speed.
+    void formatChangeKeepsThePitch()
+    {
+        const auto &transport = nt::fetch<std::string>();
+        SKIP_UNLESS_TRANSPORT(transport);
+        GStreamerPlaybackBackend backend;
+        backend.setProfile(transportProfile(transport));
+        nt::SignalSpy errors(backend.errorOccurred);
+        nt::SignalSpy advanced(backend.preparedTrackStarted);
+        backend.play(url("short-8k"));
+        backend.prepareNext(url("long-16k"));
+        NT_COMPARE(awaitRoute(m_main), m_main);
+        NT_TRY_COMPARE_WITH_TIMEOUT(advanced.count(), std::size_t{1}, 10000);
+        NT_WAIT(1500);
+        NT_COMPARE(awaitRoute(m_main), m_main);
+        const double pitch = m_graph->pitch(m_main);
+        NT_VERIFY2(pitch > 430.0 && pitch < 450.0, std::to_string(pitch));
         NT_COMPARE(errors.count(), std::size_t{0});
         backend.stop();
     }

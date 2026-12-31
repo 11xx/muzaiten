@@ -6373,7 +6373,15 @@ void PlayerCore::prepareNext()
     // end-of-queue) preload nothing and are handled in onFinished. A radio pick
     // stays a proposal the owner may still decline at the boundary, which a
     // backend already playing it could not honour.
-    if (!gapless || isDsdTrack(m_currentTrack) || isDsdTrack(candidate)) {
+    // A song in another format opens the output anew when it could not keep its
+    // quality otherwise.
+    const auto differs = [](int before, int after) { return before > 0 && after > 0 && before != after; };
+    const bool reopens = gapless && !m_currentTrack.hasServiceSource() && !candidate.hasServiceSource()
+        && (differs(m_currentTrack.sampleRateHz, candidate.sampleRateHz)
+            || differs(m_currentTrack.channels, candidate.channels)
+            || differs(m_currentTrack.bitDepth, candidate.bitDepth))
+        && !m_backend->followsFormatChanges();
+    if (!gapless || reopens || isDsdTrack(m_currentTrack) || isDsdTrack(candidate)) {
         m_preparedContext = decisionContext();
         m_backendGaplessCleared = true;
         m_backend->setGaplessStopPending(stopGapless);

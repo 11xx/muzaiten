@@ -169,6 +169,9 @@ public:
         }
     }
 
+    bool followsFormatChanges() const override { return followsFormats; }
+
+    bool followsFormats = true;
     std::vector<std::string> playedUrls;
     std::vector<std::string> loadedPausedUrls;
     std::vector<std::int64_t> loadedPausedPositions;
@@ -280,6 +283,7 @@ class PlayerCoreTest final {
 public:
     NT_SUITE(PlayerCoreTest)
         NT_CASE(playAtStartsTrackAndPreparesNext)
+        NT_CASE(anotherFormatReopensAnOutputThatKeepsItsOwn)
         NT_CASE(appendAndPlayJumpsToExistingEntry)
         NT_CASE(playTracksNextInsertsAfterCurrent)
         NT_CASE(queueMutationStabilizesAudibleSuccessorBeforeReordering)
@@ -431,6 +435,7 @@ public:
     NT_END_SUITE()
 
     void init();
+    void anotherFormatReopensAnOutputThatKeepsItsOwn();
     void playAtStartsTrackAndPreparesNext();
     void appendAndPlayJumpsToExistingEntry();
     void playTracksNextInsertsAfterCurrent();
@@ -597,6 +602,35 @@ void PlayerCoreTest::init()
 {
     m_backend = new FakeBackend;
     m_core = std::make_unique<PlayerCore>(m_backend);
+}
+
+// Joined songs share one output stream. When that stream keeps the format it was
+// opened with, a song in another format starts on its own.
+void PlayerCoreTest::anotherFormatReopensAnOutputThatKeepsItsOwn()
+{
+    auto tracks = makeTracks({"/a", "/b", "/c", "/d"});
+    for (auto &track : tracks) {
+        track.sampleRateHz = 44100;
+        track.channels = 2;
+        track.bitDepth = 16;
+    }
+    tracks[2].sampleRateHz = 96000;
+    tracks[3].sampleRateHz = 0;
+    for (const bool follows : {true, false}) {
+        m_backend->followsFormats = follows;
+        m_core->resetQueue(tracks);
+        m_core->playAt(0);
+        NT_COMPARE(m_backend->preparedUrls.back(), fileUrl("/b"));
+        m_core->playAt(1);
+        NT_COMPARE(m_backend->preparedUrls.back(), follows ? fileUrl("/c") : std::string());
+        if (!follows) {
+            m_backend->finished();
+            NT_COMPARE(m_backend->playedUrls.back(), fileUrl("/c"));
+        }
+        // A format that is not known is no reason for a gap.
+        m_core->playAt(2);
+        NT_COMPARE(m_backend->preparedUrls.back(), fileUrl("/d"));
+    }
 }
 
 void PlayerCoreTest::playAtStartsTrackAndPreparesNext()

@@ -1585,6 +1585,10 @@
 
 - A song that starts on PipeWire can no longer freeze the player when PipeWire
   connects it very quickly.
+- On PipeWire a song no longer plays too fast or too slow when it follows one
+  with another sample rate. Songs with different sample rates, channels or bit
+  depths start one after the other, and the others still join without a gap.
+- A damaged file counts as one failed song and gives one error message.
 - Early jumps in a song take effect, also in a streamed song that has just
   started, and changing the output keeps the listening position.
 - Pausing just before the next song, or while a service loads one, keeps the
