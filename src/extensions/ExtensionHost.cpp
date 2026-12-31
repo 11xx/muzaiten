@@ -689,6 +689,18 @@ void ExtensionHost::Impl::checkLaunch(const std::string &id, const muzaiten::nat
     }
 }
 
+// Quitting ends the check of a new release before it can pass or fail. The
+// previous release returns at the next start, and the new one may be tried again.
+void ExtensionHost::Impl::keepUpdateRetryable()
+{
+    for (const auto &[id, entry] : entries) {
+        auto record = releaseRecordFor(releases, id);
+        if (!record.contains("probation") || !record["probation"].is_object()) continue;
+        record["probation"]["quit"] = true;
+        releases.save(id, record);
+    }
+}
+
 void ExtensionHost::Impl::rollbackRelease(const std::string &id, const std::string &code)
 {
     auto *entry = find(id);
@@ -707,12 +719,15 @@ void ExtensionHost::Impl::rollbackRelease(const std::string &id, const std::stri
     invalidateSignIn(*entry);
     replaceProcess(*entry, std::string("Restoring the previous extension release"));
     clearBinding(*entry);
+    const bool releaseFailed = !muzaiten::native::getBool(probation, "quit", false);
     const bool adoptRollback = muzaiten::native::getBool(probation, "adopt_local", false)
         || muzaiten::native::getBool(record, "restore_adopt_local", false);
     if (!probation.empty()) {
         if (adoptRollback) {
-            copyField(record, "failed_version", record, "version");
-            record["rollback_reason"] = code;
+            if (releaseFailed) {
+                copyField(record, "failed_version", record, "version");
+                record["rollback_reason"] = code;
+            }
             copyField(record, "restore_approval", probation, "approval");
             copyField(record, "restore_from", record, "approved_files");
             record["restore_adopt_local"] = true;
@@ -734,8 +749,10 @@ void ExtensionHost::Impl::rollbackRelease(const std::string &id, const std::stri
             copyField(previous, "previous_digest", record, "installed_digest");
             copyField(previous, "highest", record, "highest");
             copyField(previous, "highest_digest", record, "highest_digest");
-            copyField(previous, "failed_version", record, "version");
-            previous["rollback_reason"] = code;
+            if (releaseFailed) {
+                copyField(previous, "failed_version", record, "version");
+                previous["rollback_reason"] = code;
+            }
             copyField(previous, "restore_approval", probation, "approval");
             copyField(previous, "restore_from", record, "approved_files");
             previous.erase("auto_reason");
@@ -4422,6 +4439,7 @@ void ExtensionHost::shutdown(std::chrono::milliseconds budget, std::function<voi
     d->releaseTimer.stop();
     d->autoDispatch.stop();
     d->releases.cancelDownload();
+    d->keepUpdateRetryable();
     if (d->activationCheck) d->activationCheck->cancel();
     const auto pendingLaunches = std::exchange(d->pendingLaunchCompletions, {});
     for (const auto &[k, cb] : pendingLaunches) {

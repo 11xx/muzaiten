@@ -530,6 +530,7 @@ public:
     void resolveLaunchCompletion(const std::string &id, bool ok, const std::string &code);
     void finishLaunch(const std::string &id);
     void checkLaunch(const std::string &id, const muzaiten::native::Deadline &deadline);
+    void keepUpdateRetryable();
     void rollbackRelease(const std::string &id, const std::string &code);
     void resumeReleaseApprovals();
     void startReportStorage();

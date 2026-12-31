@@ -241,6 +241,7 @@ public:
     NT_CASE(declinedOptionalCapabilityIsNotNewAgain)
     NT_CASE(unseenCapabilityStillNeedsReview)
     NT_CASE(installsBelowSymlinkedDataFolder)
+    NT_CASE(quittingDuringLaunchCheckLeavesReleaseUsable)
     NT_END_SUITE()
 
     void manifestValidation()
@@ -845,6 +846,61 @@ public:
     fs::create_directory_symlink(real / "moved", stored, ec);
     NT_VERIFY(!ec);
     NT_VERIFY(ExtensionReleaseStore(fx.paths.managedRoot).records().empty());
+}
+
+// Claim: quitting before a new release has passed its launch check restores the
+// previous release without recording a failure. Rejects blaming the release.
+    void quittingDuringLaunchCheckLeavesReleaseUsable()
+{
+    HostFixture fx;
+    fx.timing.launchProbationMs = 60000;
+    NT_VERIFY(fx.start());
+    const std::string ext = "example.solver";
+    const fs::path slow = fx.temp.filePath("slow-start");
+    std::string helper = shellHelperScript();
+    helper.insert(helper.find('\n') + 1, "if [ \"$1\" = 2 ] && [ -e '" + slow.string() + "' ]; then sleep 30; fi\n");
+    const auto buildRelease = [&](const std::string &version) {
+        const nj::Json manifest{
+            {"manifest_version", 1}, {"id", ext}, {"name", "Solver Fixture"}, {"version", version},
+            {"executable", "helper"}, {"args", nj::Json::array({version})},
+            {"protocol_versions", nj::Json::array({1})}, {"capabilities", nj::Json::array()},
+        };
+        return writeUnsignedRelease(fx.temp.filePath("archives"), ext, version, {
+            {ext + ".extension.json", manifest.dump()},
+            {"helper", helper},
+        });
+    };
+    const auto active = [&] {
+        const auto text = nt::readFile(fs::path(fx.paths.managedRoot) / ext / "active.json");
+        return nj::parseJsonObject(text.value_or("{}")).value_or(nj::Json::object());
+    };
+    const auto v1 = fx.installLocal(buildRelease("1").archivePath);
+    NT_VERIFY2(nj::getBool(v1, "ok"), v1.dump());
+    NT_VERIFY2(fx.host->setEnabled(ext, true), fx.host->lastError());
+
+    NT_VERIFY(writeFile(slow, ""));
+    const auto archive = buildRelease("2").archivePath;
+    fx.host->releaseCommand("install", nj::Json{{"archive", archive.string()}, {"confirm_unsigned", true}}, [](nj::Json) {});
+    NT_VERIFY(nt::waitFor([&] {
+        const auto st = fx.status(ext);
+        return active().contains("probation") && st && st->state == ExtensionStatus::State::Starting;
+    }, 5000));
+    NT_COMPARE(nj::getString(active(), "version"), std::string("2"));
+    NT_VERIFY(fx.close());
+
+    fx.timing.launchProbationMs = 5000;
+    std::error_code ec;
+    NT_VERIFY(fs::remove(slow, ec) && !ec);
+    NT_VERIFY(fx.start());
+    NT_VERIFY(nt::waitFor([&] {
+        return nj::getString(active(), "version") == "1" && !active().contains("restore_approval");
+    }, 5000));
+    NT_COMPARE(nj::getString(active(), "failed_version"), std::string());
+    NT_COMPARE(nj::getString(active(), "rollback_reason"), std::string());
+
+    const auto again = fx.installLocal(archive);
+    NT_VERIFY2(nj::getBool(again, "ok"), again.dump());
+    NT_COMPARE(nj::getString(active(), "version"), std::string("2"));
 }
 
 };
