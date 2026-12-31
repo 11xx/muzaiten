@@ -6,6 +6,7 @@
 #include "app/AppPaths.h"
 #include "app/LegacyConversion.h"
 #include "app/LegacySource.h"
+#include "app/AutomaticBackup.h"
 #include "app/RecoveryFolder.h"
 #include "app/StoreGeneration.h"
 #include "app/StorePathChecks.h"

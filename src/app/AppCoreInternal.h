@@ -3,6 +3,7 @@
 #include "app/AppCore.h"
 
 #include "app/AppPaths.h"
+#include "app/AutomaticBackup.h"
 #include "app/LegacyConversion.h"
 #include "app/LegacySource.h"
 #include "app/RecoveryFolder.h"

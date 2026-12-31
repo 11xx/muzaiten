@@ -675,6 +675,16 @@ static float dlg_ckpt_measure_error_h(mzt_ui *ui, const char *text, float w) {
     return two_lines ? 44.0f : 28.0f;
 }
 
+static const char *dlg_ckpt_backup_text(mzt_ui *ui, int64_t at) {
+    char when[64];
+    time_t seconds = (time_t)at;
+    struct tm local;
+    if (localtime_r(&seconds, &local) == NULL || strftime(when, sizeof(when), "%e %b %Y, %H:%M", &local) == 0U) {
+        return "Backed up";
+    }
+    return mzt_arena_printf(ui, "Backed up %s", when[0] == ' ' ? when + 1 : when);
+}
+
 static uint32_t dlg_emit_ckpt_folder_card(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t elem,
                                           float bx, float *io_y, float bw, uint16_t bclip) {
     const mzt_theme *th = ui->theme;
@@ -702,6 +712,7 @@ static uint32_t dlg_emit_ckpt_folder_card(mzt_ui *ui, const mzt_ipc_state *ipc, 
         const char *freshness = status->unavailable ? "Recovery folder unavailable"
             : status->error[0] != '\0' ? "Checkpoint update failed"
             : status->canceled ? "Checkpoint update canceled"
+            : status->backup_at > 0 ? dlg_ckpt_backup_text(ui, status->backup_at)
             : status->current ? "Current work protected"
             : status->busy ? "Updating checkpoint..."
             : "Recovery point not current";
@@ -807,7 +818,9 @@ static uint32_t dlg_emit_ckpt_points_card(mzt_ui *ui, const mzt_ipc_state *ipc, 
     mzt_emit_fill_xywh(ui, elem, bx + 1.0f, ry, bw - 2.0f, 1.0f, 0.0f, th->border_subtle, bclip);
     if (!has_points) {
         gishur_box emp = dlg_ed_box(bx + 12.0f, ry + 9.0f, bw - 24.0f, 20.0f);
-        mzt_emit_text(ui, elem++, &emp, "Choose a private recovery folder to discover checkpoints.",
+        bool daily = ipc != NULL && ipc->recovery_status.backup_at > 0;
+        mzt_emit_text(ui, elem++, &emp, daily ? "Daily backups are restored with: muzaiten backup restore"
+                                              : "Choose a private recovery folder to discover checkpoints.",
                       STYLE_SMALL, th->text_secondary, false, false, bclip);
         ry += 38.0f;
     } else {

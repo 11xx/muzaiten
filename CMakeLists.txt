@@ -557,6 +557,7 @@ set(MUZAITEN_MPRIS_SOURCES
 set(MUZAITEN_RUNTIME_SOURCES
     src/app/DesktopControl.cpp
     src/app/PortableIpc.cpp
+    src/app/AutomaticBackup.cpp
     src/app/ProfileBackup.cpp
     src/app/RecoveryFolder.cpp
     src/app/AppCore.cpp

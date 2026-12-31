@@ -77,6 +77,7 @@ class HistoryWriter;
 class ServiceRoutingTable;
 class SettingsStore;
 class WalCheckpointer;
+class AutomaticBackup;
 class RecoveryFolder;
 class RuntimeIpcV2;
 
@@ -526,6 +527,8 @@ private:
     muzaiten::native::EventLoop *m_loop = nullptr;
     std::unique_ptr<muzaiten::domain::DomainCoordinator> m_catalogueOwner;
     std::unique_ptr<RecoveryFolder> m_recoveryFolder;
+    // The older storage has this one instead.
+    std::unique_ptr<AutomaticBackup> m_automaticBackup;
 
     std::vector<std::string> m_storageWarnings;
     // Counts the frontend shows the runtime has accepted; a release reports the
@@ -557,6 +560,7 @@ private:
     void restorePlaybackModes();
     void updateMprisCapabilities();
     void updateRecoveryBulkActivity();
+    void startAutomaticBackup();
     void notifyScrobblersTrackStarted(const Track &track);
     muzaiten::native::Json submitQueueTracks(const std::vector<Track> &tracks, QueuePlacement placement, bool play = false,
                                              int replaceStartIndex = 0, const std::string &actorId = {});

@@ -605,6 +605,12 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_automatic_backup
+    SOURCES test_automatic_backup.cpp
+    LIBS testlib::runtime testlib::domain
+)
+
+muzaiten_add_native_test(
     TARGET test_library_wal
     SOURCES test_library_wal.cpp
     LIBS testlib::runtime

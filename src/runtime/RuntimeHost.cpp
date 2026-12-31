@@ -1517,6 +1517,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                             }
                         });
                     }
+                    if (!state->stopping && state->core && !pair) state->core->startAutomaticBackup();
                     if (!state->stopping && state->core) {
                         state->core->markStartupComplete();
                     }

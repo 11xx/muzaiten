@@ -119,6 +119,65 @@ class Backup(unittest.TestCase):
         self.assertEqual((other / "config/keybindings.dsl").read_text(), "# changed\n")
         self.assertFalse([p for p in other.rglob(".restore-*")])
 
+    def test_daily_backup_into_the_chosen_folder(self):
+        send = self.start()
+        paths = self.make_library(send)
+        self.assertTrue(send("rate", rating=70, path=paths[1])["ok"])
+        mine = Path(self.cli("backup", "create", self.folder)["folder"])
+
+        def status(ready):
+            deadline = time.monotonic() + 20
+            while True:
+                found = send("checkpoints-list").get("recovery_status", {})
+                if ready(found):
+                    return found
+                self.assertLess(time.monotonic(), deadline, found)
+                time.sleep(.1)
+
+        self.assertEqual(status(lambda s: True), {})
+        self.assertTrue(send("recovery-folder-set", path=str(self.folder))["ok"])
+        self.assertTrue(status(lambda s: s.get("backup_at"))["current"])
+        self.assertNotIn("message", send("checkpoints-list"))
+        own, = (self.folder / "Muzaiten Backups").iterdir()
+        first, = own.iterdir()
+        self.cli("backup", "verify", first)
+        self.assertEqual(rows(first, "data/library.sqlite", "SELECT rating_0_100 FROM user_track_ratings"), [(70,)])
+
+        # Choosing the folder again makes no second one on the same day.
+        self.assertTrue(send("recovery-folder-set", path=str(self.folder))["ok"])
+        status(lambda s: s.get("backup_at") and not s["busy"])
+        self.assertEqual(list(own.iterdir()), [first])
+
+        # Old ones go, but only from the directory of this profile, and only backups.
+        for day in range(1, 29):
+            shutil.copytree(first, own / f"muzaiten-backup-202402{day:02}-120000")
+        foreign = self.folder / "Muzaiten Backups/other-12345678/muzaiten-backup-20240101-120000"
+        shutil.copytree(first, foreign)
+        (own / "notes").mkdir()
+        (own / "muzaiten-backup-20240101-120000").mkdir()
+        shutil.rmtree(first)
+        self.assertTrue(send("recovery-folder-set", path=str(self.folder))["ok"])
+        self.assertEqual(status(lambda s: s.get("backups"))["backups"], 9)
+        names = sorted(p.name for p in own.iterdir())
+        self.assertEqual(names[:2], ["muzaiten-backup-20240101-120000", "muzaiten-backup-20240211-120000"], names)
+        self.assertEqual(names[2:9], ["muzaiten-backup-20240218-120000"]
+                         + [f"muzaiten-backup-202402{day}-120000" for day in range(23, 29)], names)
+        self.assertEqual(names[-1], "notes")
+        self.assertTrue(foreign.exists() and mine.exists())
+
+        # A folder that is gone is reported, and an empty choice switches it off.
+        self.folder.rename(self.home / "unplugged")
+        self.assertIn("not there", status(lambda s: s.get("unavailable") or self.look_again(send))["error"])
+        self.assertTrue(send("recovery-folder-set", decline=True)["ok"])
+        self.assertEqual(status(lambda s: True), {})
+
+    def look_again(self, send):
+        """A look runs once an hour, so choose a folder that exists for the choice only."""
+        self.folder.mkdir()
+        self.assertTrue(send("recovery-folder-set", path=str(self.folder))["ok"])
+        self.folder.rmdir()
+        time.sleep(1.5)
+
     def test_refusals_leave_nothing_behind(self):
         self.assertIn("no library", self.cli("backup", "create", self.folder, code=1)["error"])
         send = self.start()
