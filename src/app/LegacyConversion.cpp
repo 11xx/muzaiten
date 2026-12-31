@@ -2334,7 +2334,7 @@ CoreResult<Json> confirmLegacyRelink(const StoreGeneration &generation, const st
         const auto lockPath = IpcSocket::lockPath(generation.profile().state);
         StorePaths::privateFile(StorePaths::absolute(lockPath));
         muzaiten::native::LockFile lock{std::filesystem::path(lockPath)};
-        lock.setStaleLockTimeMs(0);
+        lock.setKernelOwnership();
         if (!lock.tryLock()) fail(CoreErrorCode::Busy, "Muzaiten or an offline owner holds the profile lock");
 
         const auto state = StorePaths::absolute(generation.runtimeProfile().state);

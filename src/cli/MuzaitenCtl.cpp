@@ -1543,6 +1543,7 @@ int runRadioProfileExchange(const std::string &verb, std::vector<std::string> ar
     const auto generation = StoreGeneration::process();
     const std::string stateDir = AppPaths::stateDir(generation.profile(), true);
     muzaiten::native::LockFile instanceLock{std::filesystem::path(IpcSocket::lockPath(stateDir))};
+    instanceLock.setKernelOwnership();
     if (!exporting && !dryRun) {
         if (!muzaiten::native::ensureDir(std::filesystem::path(stateDir))) {
             return fail("Could not prepare the muzaiten state directory");

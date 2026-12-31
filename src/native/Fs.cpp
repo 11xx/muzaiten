@@ -867,12 +867,20 @@ bool LockFile::tryLock(std::string_view role)
             ::close(fd);
             return false;
         }
-        if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
-            if (sameFileNode(path_, st)) {
-                (void)::unlink(path_.c_str());
-            }
+        // Another starter can hold the new file first. One that only inspects
+        // it lets go at once. One that keeps it owns the lock and the file.
+        bool held = ::flock(fd, LOCK_EX | LOCK_NB) == 0;
+        for (int wait = 0; !held && errno == EWOULDBLOCK && wait < 50; ++wait) {
+            ::usleep(1000);
+            held = ::flock(fd, LOCK_EX | LOCK_NB) == 0;
+        }
+        if (!held) {
             ::close(fd);
             return false;
+        }
+        if (!sameFileNode(path_, st)) {
+            ::close(fd);
+            continue;
         }
         const std::string payload = lockRecord(role);
         if (!writeAllFd(fd, std::span<const uint8_t>(

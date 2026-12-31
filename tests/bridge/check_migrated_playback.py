@@ -2,9 +2,9 @@
 
 from contextlib import closing
 from datetime import datetime, timezone
+import fcntl
 import json
 import os
-import socket
 import sqlite3
 from pathlib import Path
 import sys
@@ -132,11 +132,10 @@ def check_reviewed_relinks(exercise, *, differing):
             assert all(value in plain for value in (str(path), "compatible", "Legacy", "Current", digest)), plain
             assert relink("relink-confirm", "0" * 64, expected=2)["code"] == "StaleRevision"
             lock = case.state / "muzaiten.lock"
-            lock.write_text(f"{os.getpid()}\n{Path('/proc/self/comm').read_text().strip()}\n{socket.gethostname()}\n")
-            try:
+            with lock.open("w") as owner:
+                fcntl.flock(owner, fcntl.LOCK_EX)
                 assert relink("relink-confirm", digest, expected=2)["code"] == "Busy"
                 assert lock.is_file()
-            finally:
                 lock.unlink()
         assert prep.fingerprint(case.root) == before
 

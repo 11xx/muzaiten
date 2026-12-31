@@ -966,7 +966,7 @@ std::unique_ptr<Capture> capture(const StoreGeneration &generation, const Captur
             refuse("profile", instancePath, "The runtime ownership file is unsafe");
     }
     auto instance = std::make_unique<muzaiten::native::LockFile>(std::filesystem::path(instancePathStd));
-    instance->setStaleLockTimeMs(0);
+    instance->setKernelOwnership();
     if (!instance->tryLock())
         refuse("profile", instancePath, "Muzaiten or an offline owner holds the profile lock");
 

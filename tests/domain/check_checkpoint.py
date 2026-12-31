@@ -615,7 +615,7 @@ def used_activation_and_reconciliation(root):
             held.kill()
             held.communicate(timeout=15)
 
-    # An aged runtime lock file must not be treated as time-stale (setStaleLockTime(0)).
+    # A held runtime lock keeps its owner however old the file is and whatever it records.
     state_b = app_b.profile / "state"
     state_b.mkdir(mode=0o700, exist_ok=True)
     lock_b = state_b / "muzaiten.lock"
@@ -623,12 +623,12 @@ def used_activation_and_reconciliation(root):
     lock_b.write_text(lock_body)
     old_time = time.time() - 120
     os.utime(lock_b, (old_time, old_time))
-    try:
+    with lock_b.open() as owner:
+        fcntl.flock(owner, fcntl.LOCK_EX)
         run(*base_act, "op-aged-lock", "--own-library", "--link-listeners", env=env_b,
             status=4, contains="active muzaiten instance")
         assert lock_b.is_file() and lock_b.read_text() == lock_body
-    finally:
-        lock_b.unlink(missing_ok=True)
+        lock_b.unlink()
 
     # Confirmed --link-listeners activates a fresh generation, preserves prior, replays, and rejects stale confirmation.
     linked = json.loads(run(*base_act, "op-link", "--own-library", "--link-listeners", env=env_b))

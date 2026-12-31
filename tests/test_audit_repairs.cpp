@@ -9,6 +9,8 @@
 #include "projections/CatalogueSnapshot.h"
 #include "projections/MappedProjection.h"
 
+#include <thread>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -207,6 +209,31 @@ public:
             NT_VERIFY(contender.tryLock());
             NT_VERIFY(!lock.tryLock());
             contender.unlock();
+        }
+
+        // Starters of both kinds race for a fresh file. Whoever wins keeps it,
+        // and nothing left behind blocks the next one.
+        for (int round = 0; round < 600; ++round) {
+            muzaiten::native::LockFile byRecord(lockPath), byKernel(lockPath);
+            byRecord.setStaleLockTimeMs(0);
+            byKernel.setKernelOwnership();
+            std::atomic<int> ready{0};
+            const auto start = [&ready](muzaiten::native::LockFile &lock) {
+                ++ready;
+                while (ready < 2) std::this_thread::yield();
+                return lock.tryLock();
+            };
+            bool recordWon = false;
+            std::jthread other([&] { recordWon = start(byRecord); });
+            const bool kernelWon = start(byKernel);
+            other.join();
+            NT_VERIFY(!(recordWon && kernelWon));
+            if (recordWon || kernelWon) NT_VERIFY(std::filesystem::exists(lockPath));
+            byRecord.unlock();
+            byKernel.unlock();
+            muzaiten::native::LockFile next(lockPath);
+            next.setStaleLockTimeMs(0);
+            NT_VERIFY(next.tryLock());
         }
 
         // 4. External live lock record without flock whose PID, app name, host,
