@@ -1345,6 +1345,21 @@ private:
     bool m_fingerprint;
 };
 
+// A decoder that cannot run would fail every song, and a recorded failure is
+// final for that file. So the run stops before the first song instead.
+void requireDecoder()
+{
+    muzaiten::native::ProcessSpec spec;
+    spec.executable = "ffmpeg";
+    spec.args = {"-hide_banner", "-version"};
+    const auto result = muzaiten::native::runSync(spec, std::chrono::seconds{30}, {}, 64 * 1024, stopRequested);
+    if (result.ok() || result.cancelled) {
+        return;
+    }
+    const std::string detail = result.error.empty() ? compactProcessErrorText(result.stderrData) : result.error;
+    fail(std::format("ffmpeg is needed to analyze songs and could not be run{}{}", detail.empty() ? "" : ": ", detail));
+}
+
 // Decodes `path` to the canonical stream and drains ffmpeg's stdout as it
 // arrives, straight into one sample buffer. With hashPcm the same bytes feed
 // the decode_hash on the way in, so no second full-length copy of the stream
@@ -1805,6 +1820,7 @@ void analyzePending(const std::vector<Candidate> &pending, int jobs, DecodeGate 
     if (pending.empty()) {
         return;
     }
+    requireDecoder();
     std::string chromaprintErr;
     if (!muzaiten::features::AudioFingerprint::preload(&chromaprintErr)) {
         fail(chromaprintErr);
@@ -2673,6 +2689,7 @@ void analyzeFeatureRepresentatives(const std::vector<StaleRep> &representatives,
     if (representatives.empty()) {
         return;
     }
+    requireDecoder();
 
     const std::size_t workerCount = static_cast<std::size_t>(std::max(1, jobs));
     const std::size_t maxCompleted = workerCount;
