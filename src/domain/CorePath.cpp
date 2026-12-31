@@ -1191,7 +1191,7 @@ bool HistoryPath::createdNew(const AppPaths::Profile &profile)
     const auto selected = readSelectedGeneration(profile);
     if (!selected) return false;
     auto root = selected->generation;
-    for (int hop = 0; hop <= kMaxActivationLineageDepth; ++hop) {
+    for (int hop = 0; hop < kMaxActivationLineageDepth; ++hop) {
         const auto activation = readActivationSelectionReceipt(profile, root);
         if (!activation) break;
         root = activation->priorGeneration;

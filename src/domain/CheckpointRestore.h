@@ -166,6 +166,11 @@ CoreResult<CheckpointRestoreOutcome> restoreCheckpoint(const RestoreCheckpoint &
 // what an earlier interrupted call left, which is removed first.
 CoreResult<GenerationId> createNewInstallation(const AppPaths::Profile &profile, ActivationProgress progress = {});
 
+// Whether this entry of the generations directory is the new installation that
+// the staging record names, stopped before its selection was published. False
+// without a sound record.
+bool isUnpublishedInstallation(const AppPaths::Profile &profile, std::string_view entry);
+
 CoreResult<CheckpointRestorePreview> previewCheckpointRestore(const PreviewCheckpointRestore &command,
     CheckpointLimits limits = {}, const std::function<bool()> &cancelled = {});
 

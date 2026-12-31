@@ -8,6 +8,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -19,7 +20,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parent / "bridge"))
 import check_playable_at_once as base
 
-CALLER, FAULTS = (Path(sys.argv.pop(1)).resolve() for _ in range(2))
+CALLER, FAULTS, HOLD = (Path(sys.argv.pop(1)).resolve() for _ in range(3))
 until = base.until
 ONE, TWO, THREE = "Morning Tide", "Harbour Lights", "Low Water"
 
@@ -317,9 +318,92 @@ class Refusals(Profile):
         self.generations.chmod(0o700)
         self.refuses(self.data / "")
 
+    def test_an_unfinished_file_that_is_linked_stays_as_it_is(self):
+        self.start()
+        self.created()
+        stores = self.data / "library.sqlite", self.state / "state.sqlite", self.state / "scrobble-delivery.sqlite"
+        copy = self.trial / "copy.sqlite"
+
+        def link(path):
+            path.rename(copy)
+            os.link(copy, path)
+
+        def alias(path):
+            path.rename(copy)
+            path.symlink_to(copy)
+
+        for store in stores:
+            journal = store.with_name(store.name + "-journal")
+            for name, linked, how in (("hard link", store, link), ("symbolic link", store, alias), ("journal", journal, link)):
+                with self.subTest(store.name, linked=name):
+                    kept = {path: path.read_bytes() for path in stores}
+                    # A closed file in the mode that a first start leaves, with a journal beside it.
+                    for path in stores:
+                        path.unlink()
+                        with closing(sqlite3.connect(path)) as written:
+                            written.executescript("CREATE TABLE first(value); DROP TABLE first")
+                        path.chmod(0o600)
+                        path.with_name(path.name + "-journal").write_bytes(bytes(512))
+                        path.with_name(path.name + "-journal").chmod(0o600)
+                    how(linked)
+                    before = self.tree()
+                    self.start(expected=2)
+                    self.start(expected=2, generation="selected")
+                    self.assertEqual({path: self.tree()[path] for path in before}, before)
+                    copy.unlink()
+                    for path in stores:
+                        path.unlink(missing_ok=True)
+                        path.with_name(path.name + "-journal").unlink(missing_ok=True)
+                        path.write_bytes(kept[path])
+                        path.chmod(0o600)
+        self.start()
+
 
 class OrdinaryRefusals(Refusals):
     ordinary = True
+
+    def stop(self, step):
+        """A creation stopped at this step, in this profile."""
+        for directory in (self.root, *(self.root / name for name in ("data", "state", "cache", "config")), self.data):
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        killed = subprocess.run([CALLER, "create-phase", self.root, step], env=self.env, timeout=30)
+        self.assertEqual(killed.returncode, -signal.SIGKILL)
+        (self.root / "data/generations").rename(self.generations)
+
+    def test_only_a_creation_that_was_never_published_makes_way_for_the_older_storage(self):
+        for step in ("after-receipt-publish", "after-stage-promote"):
+            with self.subTest(step):
+                self.stop(step)
+                self.start(generation=None)
+                self.assertTrue((self.data / "playlists.sqlite").is_file())
+                shutil.rmtree(self.data)
+        # Quarantined by the creation after it, before the record says so and after.
+        for step in ("after-reclaim-quarantine", "after-reclaim-owner-marked"):
+            with self.subTest(step):
+                self.stop("after-stage-promote")
+                self.generations.rename(self.root / "data/generations")
+                self.stop(step)
+                self.start(generation=None)
+                shutil.rmtree(self.data)
+
+        self.stop("after-stage-promote")
+        record, staged = self.generations / ".muzaiten-restore.owner", self.generations / ".selected.cbor.tmp"
+        sound, pointer = record.read_bytes(), staged.read_bytes()
+        other = pointer.replace(b"localgen_0", b"localgen_1")
+        self.assertNotEqual(other, pointer)
+        for name, owner, selection in (("published, then lost", sound, None), ("another library staged", sound, other),
+                                       ("empty record", b"", pointer), ("damaged record", sound[:-1], pointer),
+                                       ("no record", None, pointer)):
+            with self.subTest(name):
+                for path, content in ((record, owner), (staged, selection)):
+                    path.unlink(missing_ok=True)
+                    if content is not None:
+                        path.write_bytes(content)
+                        path.chmod(0o600)
+                before = self.tree()
+                self.assertIn("selection of this profile's library is missing", self.start(generation=None, expected=2))
+                self.assertFalse((self.data / "playlists.sqlite").exists())
+                self.assertEqual({path: self.tree()[path] for path in before}, before)
 
 
 class Interrupted(Profile):
@@ -334,6 +418,27 @@ class Interrupted(Profile):
             if code:
                 self.assertIn("Cannot own this profile", out + err)
         self.created()
+
+    def test_a_start_that_looked_before_the_library_was_published_opens_it(self):
+        mark = self.trial / "held"
+        for listing in (1, 2):
+            with self.subTest(listing=listing):
+                env = dict(self.env, MUZAITEN_STORE_GENERATION="core", LD_PRELOAD=str(HOLD), HOLD_AT=str(listing),
+                           HOLD_DIRECTORY=str(self.data), HOLD_MARK=str(mark))
+                held = subprocess.Popen([str(base.APP), "--startup-probe"], env=env, stdout=subprocess.PIPE,
+                                        stderr=subprocess.STDOUT, text=True)
+                try:
+                    until(mark.exists, "the held start")
+                    # It has seen no selection, and finds the files of the library that another start made.
+                    self.start()
+                    self.assertTrue((self.data / "library.sqlite").is_file())
+                finally:
+                    mark.unlink(missing_ok=True)
+                    said = held.communicate(timeout=30)[0]
+                self.assertEqual(held.returncode, 0, said)
+                self.created()
+                shutil.rmtree(self.root)
+                self.root.mkdir(mode=0o700)
 
     def test_a_profile_in_use_is_refused_in_time(self):
         self.state.mkdir(mode=0o700)

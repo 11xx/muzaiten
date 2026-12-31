@@ -4659,6 +4659,24 @@ CoreResult<CheckpointRestoreOutcome> restoreCheckpoint(const RestoreCheckpoint &
     });
 }
 
+bool isUnpublishedInstallation(const AppPaths::Profile &profile, std::string_view entry)
+{
+    return storeResult([&] {
+        const Descriptor generationsFd(::open((StorePaths::absolute(profile.data) / "generations").c_str(),
+            O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+        if (generationsFd.fd < 0) return false;
+        const auto raw = readPrivateFileAt(generationsFd.fd, stageOwnerName, 4096, CoreErrorCode::UnsafePath,
+            "Invalid activation staging ownership file");
+        if (!raw) return false;
+        const auto owner = decodeUsedStageOwner(*raw);
+        if (!owner.priorGeneration.empty()) return false;
+        if (entry == usedStageName(owner.stage) || entry == reclaimStageName(owner.stage)) return true;
+        // The staged pointer is durable before the directory gets its final name.
+        // Publishing renames it away, and a reclaim removes the directory first.
+        return entry == owner.stage && hasMatchingStagedPointer(generationsFd.fd, owner);
+    }).value_or(false);
+}
+
 CoreResult<GenerationId> createNewInstallation(const AppPaths::Profile &profile, ActivationProgress progress)
 {
     return storeResult([&] {

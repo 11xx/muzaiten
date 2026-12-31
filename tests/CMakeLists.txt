@@ -1089,11 +1089,13 @@ add_test(NAME test_ordinary_checkpoint_successor
         "$<TARGET_FILE:test_domain_checkpoint_caller>")
 set_tests_properties(test_ordinary_checkpoint_successor PROPERTIES TIMEOUT 120 LABELS publication)
 
+add_library(test_hold_listing MODULE hold_listing.c)
+target_link_libraries(test_hold_listing PRIVATE ${CMAKE_DL_LIBS})
 foreach(part NewLibrary NewOrdinaryLibrary Refusals OrdinaryRefusals Interrupted)
     add_test(NAME test_new_installation_${part}
         COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/test_new_installation.py"
             "$<TARGET_FILE:muzaiten>" "${MUZAITEN_RUNTIME_SYMLINK}" "$<TARGET_FILE:test_domain_checkpoint_caller>"
-            "$<TARGET_FILE:test_legacy_upgrade_faults>" ${part})
+            "$<TARGET_FILE:test_legacy_upgrade_faults>" "$<TARGET_FILE:test_hold_listing>" ${part})
     set_tests_properties(test_new_installation_${part} PROPERTIES TIMEOUT 180 LABELS publication
         ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1")
 endforeach()

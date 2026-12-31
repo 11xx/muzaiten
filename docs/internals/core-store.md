@@ -28,7 +28,9 @@ point into a used library, with no earlier generation. Its generation holds
 `new-installation.cbor` in place of a restore receipt. A stopped creation
 leaves either a private stage, which the next start removes, or a complete
 library. When that receipt exists and the selector does not, startup without
-an explicit request refuses instead of opening older storage.
+an explicit request refuses instead of opening older storage. Only a
+generation that the staging record names, and that still has a staging name or
+a staged pointer, was never published and does not count.
 
 A pair without an adoption keeps Core's operational settings, state and
 delivery databases at the profile's ordinary `library.sqlite`, `state.sqlite`

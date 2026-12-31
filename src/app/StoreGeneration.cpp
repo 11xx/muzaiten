@@ -169,17 +169,19 @@ void refuseExistingLibrary(const AppPaths::Profile &profile)
 }
 
 // A new installation leaves its receipt only inside its generation, so without
-// this a lost pointer would open the older storage, empty.
-void refuseLostSelection(const std::string &generations)
+// this a lost pointer would open the older storage, empty. Only the one that
+// was never published does not count.
+void refuseLostSelection(const AppPaths::Profile &profile)
 {
-    if (entryPresent(child(generations, ".muzaiten-restore.owner"))) return; // Never published.
+    const auto generations = child(profile.data, "generations");
     std::error_code ec;
     std::filesystem::directory_iterator entries(generations, ec);
     if (ec && ec != std::errc::no_such_file_or_directory)
         throw StoreGeneration::Refusal(generations, "Cannot tell whether this directory holds a library");
     for (const auto &entry : entries)
         if (entry.symlink_status(ec).type() == std::filesystem::file_type::directory
-            && entryPresent(child(entry.path().native(), muzaiten::domain::newInstallationName)))
+            && entryPresent(child(entry.path().native(), muzaiten::domain::newInstallationName))
+            && !muzaiten::domain::isUnpublishedInstallation(profile, entry.path().filename().native()))
             throw StoreGeneration::Refusal(child(generations, selectedGenerationName),
                 "The selection of this profile's library is missing");
 }
@@ -801,6 +803,27 @@ struct DirectoryLease {
     const int fd;
 };
 
+// The files are the profile's own, as the storage check asks before SQLite may
+// open them: no link of any kind, and nothing outside the profile.
+bool ownStores(const AppPaths::Profile &profile, const std::vector<std::string> &stores)
+{
+    try {
+        if (profile.root.empty()) StorePaths::ordinaryDataRoot(profile);
+        else validateDarkProfile(profile, {});
+        for (const auto &store : stores) {
+            const auto directory = std::filesystem::path(store).parent_path();
+            StorePaths::checkDatabase(store, StorePaths::resolvedPath(directory.native()), true);
+            for (const auto *suffix : {"", "-journal"}) {
+                struct stat info{};
+                if (::lstat((store + suffix).c_str(), &info) != 0 || info.st_uid != ::geteuid()) return false;
+            }
+        }
+        return true;
+    } catch (const StoreGeneration::Refusal &) {
+        return false;
+    }
+}
+
 // SQLite makes a new file with a rollback journal before it switches to its
 // write-ahead log. A player stopped then leaves a journal beside the settings,
 // state or delivery file of a new library, which the storage check refuses.
@@ -812,6 +835,7 @@ void finishFirstStores(const AppPaths::Profile &profile)
     if (unfinished.empty() || !muzaiten::domain::HistoryPath::createdNew(profile)) return;
     const DirectoryLease lease(profile.state);
     if (!lease.lock(LOCK_EX)) return; // Its owner is still writing.
+    if (!ownStores(profile, unfinished)) return; // The storage check refuses them.
     for (const auto &path : unfinished) {
         sqlite3 *store = nullptr;
         // This rolls an unfinished transaction back, then removes the journal.
@@ -830,12 +854,21 @@ void StoreGeneration::createIfRequested()
     finishFirstStores(profile);
     if (storeRequest() != "core") return;
     const auto selected = child(child(profile.data, "generations"), selectedGenerationName);
+    // A selection is published before its player makes the first of these files,
+    // so another start made them when there is a selection now.
+    const auto refuseUnlessPublished = [&] {
+        try {
+            refuseExistingLibrary(profile);
+        } catch (const Refusal &) {
+            if (!entryPresent(selected)) throw;
+        }
+    };
     if (!entryPresent(selected)) {
         if (const auto stage = muzaiten::domain::HistoryPath::checkNotUnpublishedFreshRestoreStage(profile); !stage)
             throw Refusal(profile.installationPath(), stage.error().detail);
         if (profile.root.empty()) StorePaths::ordinaryDataRoot(profile);
         else validateDarkProfile(profile, {});
-        refuseExistingLibrary(profile);
+        refuseUnlessPublished();
     }
     const auto state = AppPaths::stateDir(profile, true);
     const DirectoryLease lease(state);
@@ -843,7 +876,7 @@ void StoreGeneration::createIfRequested()
     // Another start may be creating the library, or may just have published it.
     for (const auto deadline = std::chrono::steady_clock::now() + 10s;;) {
         const bool present = entryPresent(selected);
-        if (!present) refuseExistingLibrary(profile);
+        if (!present) refuseUnlessPublished();
         if (lease.lock(present ? LOCK_SH : LOCK_EX)) {
             if (present) return;
             break;
@@ -902,7 +935,7 @@ StoreGeneration StoreGeneration::select(const std::vector<std::string> &explicit
                 request = "selected";
             } else {
                 checkInterrupted(true);
-                refuseLostSelection(parent);
+                refuseLostSelection(profile);
             }
         } else if (request.empty() || request == "legacy") {
             selectorLease = std::make_shared<LegacySource::ProfileLease>(StoreGeneration(profile), false);
