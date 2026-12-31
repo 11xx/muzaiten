@@ -10,6 +10,9 @@ is not listed, [open an issue](https://github.com/11xx/muzaiten/issues).
   the same path can lose its rating. Its old rating stays in the library.
   ([#621](https://github.com/11xx/muzaiten/issues/621),
   [#622](https://github.com/11xx/muzaiten/issues/622))
+- When one of two identical copies of a song is renamed, the renamed copy starts
+  without the plays and playlist places of its old name.
+- A file replaced by another song shows the play count of the song before.
 - Ratings cannot be saved into M4A files on the new storage. They stay in the
   library. ([#24](https://github.com/11xx/muzaiten/issues/24))
 - Songs without tags are listed under an unknown artist, even when their folders
@@ -102,6 +105,8 @@ is not listed, [open an issue](https://github.com/11xx/muzaiten/issues).
   ([#172](https://github.com/11xx/muzaiten/issues/172))
 - A scrobbler keeps showing its last error after it has recovered. Press
   **Test**. ([#163](https://github.com/11xx/muzaiten/issues/163))
+- On the new storage, a listen that ends while the disk is full is not saved.
+  The older storage keeps it and tries again.
 
 ## Window and access
 
