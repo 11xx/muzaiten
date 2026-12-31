@@ -53,11 +53,12 @@ constexpr std::int64_t startupDelayMs = 15000;
 constexpr std::int64_t maximumDelayMs = 60000;
 constexpr std::int64_t retryDelayMs = 30000;
 
-bool isTransientResourceRefusal(const CoreError &error)
+// A full disk, a drive that stops answering and a busy store can all recover
+// without a new choice from the listener. A full disk and an exceeded limit
+// both arrive as ResourceRefused.
+bool isTemporaryFailure(const CoreError &error)
 {
-    if (error.code != CoreErrorCode::ResourceRefused) return false;
-    return error.detail.find("WAL growth") != std::string::npos
-        || error.detail.find("time limit") != std::string::npos;
+    return error.code == CoreErrorCode::Storage || error.code == CoreErrorCode::ResourceRefused;
 }
 
 std::string pathOf(const Json &choice) { return nj::getString(choice, "folder"); }
@@ -1263,6 +1264,7 @@ void RecoveryFolder::start()
         return;
     }
     m_cancelled = false;
+    m_cancelRequested = false;
     m_error.clear();
     m_startedAt = m_clock.elapsedMs();
     const auto folder = StorePaths::absolute(pathOf(m_choice));
@@ -1311,33 +1313,30 @@ void RecoveryFolder::finish(CoreResult<CheckpointOutcome> result)
     } else {
         const auto code = result.error().code;
         if (code == CoreErrorCode::RecoveryRequired) m_verified.reset();
-        m_cancelled = code == CoreErrorCode::Cancelled && !m_unavailable;
-        if (!m_cancelled && !m_unavailable) m_error = result.error().detail;
+        m_cancelled = code == CoreErrorCode::Cancelled && m_cancelRequested;
+        if (code != CoreErrorCode::Cancelled && !m_unavailable) m_error = result.error().detail;
         if (m_cancelled) {
             m_firstDirty.reset();
+        } else if (code == CoreErrorCode::Cancelled) {
+            // The destination went away while the job ran. A destination that
+            // is back has already asked for the next one.
         } else if (code == CoreErrorCode::Busy) {
             // Another paired reader can briefly occupy the only read lane.
             ++m_consecutiveFailures;
             const int shift = std::min(m_consecutiveFailures - 1, 3);
             m_retryAfter = m_clock.elapsedMs() + (retryDelayMs << shift);
             if (!m_firstDirty) markDirty();
-        } else if (modifiedAfterVerify || isTransientResourceRefusal(result.error())
-            || code == CoreErrorCode::Storage) {
-            // Transient resource pressure or post-verification modification uses
-            // bounded exponential backoff before pausing automatic retries.
+        } else if (modifiedAfterVerify || isTemporaryFailure(result.error())) {
+            // The last delay repeats. A copy that succeeds runs after every
+            // change, so one attempt in each interval costs less than that.
             ++m_consecutiveFailures;
             static constexpr std::array<std::int64_t, 3> backoffMs{60000, 300000, 1800000};
-            if (m_consecutiveFailures <= static_cast<int>(backoffMs.size())) {
-                m_retryAfter = m_clock.elapsedMs() + backoffMs[static_cast<std::size_t>(m_consecutiveFailures - 1)];
-                if (modifiedAfterVerify && !m_firstDirty) markDirty();
-            } else {
-                m_pausedOnFailure = true;
-                m_firstDirty.reset();
-                m_timer.stop();
-            }
+            const auto step = std::min(static_cast<std::size_t>(m_consecutiveFailures), backoffMs.size()) - 1;
+            m_retryAfter = m_clock.elapsedMs() + backoffMs[step];
+            if (!m_firstDirty) markDirty();
         } else {
-            // Deterministic structural or budget refusals repeat identically until
-            // the destination changes or the user explicitly requests a retry.
+            // Structural refusals repeat identically until the destination
+            // changes or the user explicitly requests a retry.
             m_pausedOnFailure = true;
             m_firstDirty.reset();
             m_timer.stop();
@@ -1393,7 +1392,9 @@ std::string RecoveryFolder::exportFile(const std::string &path)
 
 void RecoveryFolder::cancel()
 {
-    if (m_job) m_job->cancel();
+    if (!m_job) return;
+    m_cancelRequested = true;
+    m_job->cancel();
 }
 
 void RecoveryFolder::setBulkActivity(bool active)

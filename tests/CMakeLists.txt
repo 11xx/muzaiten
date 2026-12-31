@@ -1221,6 +1221,13 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_recovery_retry
+    SOURCES test_recovery_retry.cpp
+    LIBS testlib::runtime testlib::domain
+    TIMEOUT 60
+)
+
+muzaiten_add_native_test(
     TARGET test_recovery_directory
     SOURCES test_recovery_directory.cpp
     LIBS testlib::runtime testlib::domain
