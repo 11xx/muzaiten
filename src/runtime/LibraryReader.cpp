@@ -36,6 +36,7 @@
 #include "projections/CatalogueCompiler.h"
 #include "projections/HistoryAffinityProjection.h"
 #include "reco/SelectedRadioLibrary.h"
+#include "search/SearchSource.h"
 #include "scanner/DirectoryExclusion.h"
 #include "scrobble/ListenHistoryStore.h"
 
@@ -1746,6 +1747,15 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
         const auto deltaSnap = deltaHandle
             ? deltaHandle->snapshot()
             : muzaiten::projections::CatalogueDelta::Snapshot{};
+        // An order by rating reads the store, as the shown ratings do. Rating
+        // edits leave a saved index current, and only a running search worker
+        // adds them to the shared delta.
+        const auto ratings = [&] {
+            muzaiten::projections::CatalogueDelta stored;
+            if (query.applySlice && query.sortField == MusicSort::SortField::Rating)
+                stored.applyStoredRatings(*mappedBrowse, Search::readStoredRatings(core, cancelled));
+            return stored.snapshot();
+        }();
 
         if (query.page == Page::Albums) {
             const auto attachMappedAlbumRatings = [&](const std::vector<BrowseAlbum> &ownedAlbums) -> bool {
@@ -1933,7 +1943,7 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                     if ((ti & 4095u) == 0 && cancelled()) return {};
                     const auto &tr = allTracks[ti];
                     if ((tr.flags & muzaiten::projections::TrackFlagMpd) != 0) continue;
-                    const int eff = effectivePackedTrackRating(*mappedBrowse, deltaSnap, tr);
+                    const int eff = effectivePackedTrackRating(*mappedBrowse, ratings, tr);
                     if (eff < 0) continue;
                     const auto it = candByBrowseId.find(mappedBrowse->string(tr.albumKey));
                     if (it == candByBrowseId.end()) continue;
@@ -2003,7 +2013,7 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
 
         if (query.applySlice) {
             const auto cmpIdx = [&](std::uint32_t idxA, std::uint32_t idxB) {
-                return comparePackedTracksStrict(*mappedBrowse, deltaSnap,
+                return comparePackedTracksStrict(*mappedBrowse, ratings,
                     query.sortField, query.sortDescending, query.reverseGroups, idxA, idxB);
             };
             const auto materializePage = [&](const std::vector<std::uint32_t> &rows, int start, int end) -> bool {
