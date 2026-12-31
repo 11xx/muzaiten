@@ -371,146 +371,193 @@ constexpr int radioStartClientTimeoutMs = 35000;
 constexpr int semanticQueryTimeoutMs = 10 * 60 * 1000;
 constexpr int defaultSemanticSearchLimit = 20;
 
+constexpr std::string_view usage =
+    "Usage: muzaiten [--json] <command> [args]\n"
+    "       muzaiten gui [--ui umber] [GUI flags]\n"
+    "       muzaiten features <command> [args]\n"
+    "\n"
+    "Commands:\n"
+    "  gui [--ui umber]        open the Umber desktop\n"
+    "  features                maintain and inspect audio features\n"
+    "  status                  show the current track and player state\n"
+    "  play | pause | stop     transport control\n"
+    "  play-pause | toggle     toggle playback\n"
+    "  next | prev             queue navigation\n"
+    "  seek <pos>              absolute seconds or mm:ss; +N / -N seeks relative\n"
+    "  volume <pct>            absolute 0-100; +N / -N adjusts relative\n"
+    "  repeat <off|one|all>    set playback repeat mode\n"
+    "  shuffle <off|queue|library|radio>  set playback shuffle mode\n"
+    "  rate <stars>            rate the current track: 0-5 (halves allowed)\n"
+    "  rate raw <0-100>        rate on the raw 0-100 scale\n"
+    "  rate clear              remove the user rating\n"
+    "  queue [--offset N] [--limit N] [--around-current]\n"
+    "                          list the queue or a viewport slice (current row marked with >)\n"
+    "  runtime start|status|stop  start, inspect, or cleanly stop the standalone runtime\n"
+    "  telemetry-query status|enable|disable|artwork [--missing] [--limit N] [--view queue|current] [--json]\n"
+    "                          inspect or toggle debug telemetry and explain artwork resolution\n"
+    "  import FILE [--base FILE ...]  import portable data into the selected library\n"
+    "  export playlist ID FILE | history LISTENER FILE | library FILE\n"
+    "  proposals PLAYLIST [DIGEST [FIRST]]  inspect imported order proposals\n"
+    "  matches RECORDING  inspect qualified recording matches\n"
+    "  match accept|withdraw RECORDING OTHER BASIS\n"
+    "  identity fingerprint [--all | --file ID | --path PATH] [--features-db PATH] [--force]\n"
+    "                          compute or import MDM chromaprint/1 audio evidence (works offline)\n"
+    "  identity match [--all | --file ID] [--no-auto-link]\n"
+    "                          match local Chromaprint evidence and link identical audio (works offline)\n"
+    "  identity matches [--state candidate|accepted|rejected|retracted|all]\n"
+    "  identity accept|reject|retract <REC_A> <REC_B>\n"
+    "  identity convert-extension-observations [--dry-run | --apply --confirm-digest <sha256>] [--extensions-path <dir>]\n"
+    "                          preview or apply offline additive conversion of stored extension observations\n"
+    "  authority status        show MusicBrainz authority and AcoustID resolution coverage (works offline)\n"
+    "  authority resolve [--mbid UUID | --pending] [--base-url URL] [--cache-dir DIR] [--limit N] [--no-apply-bindings]\n"
+    "                          resolve MusicBrainz recording MBIDs and unify authority recordings\n"
+    "  authority lookup-acoustid [--file ID | --pending] [--api-key KEY] [--base-url URL] [--limit N]\n"
+    "                          opt-in AcoustID lookup emitting candidate-only identifier links\n"
+    "  queue <index|occurrence> | jump <index|occurrence> [--revision N]\n"
+    "  prefer <like|dislike|clear> [--recording ID | --occurrence ID]\n"
+    "  rate also takes --recording ID, --file ID, or --occurrence ID, and --revision N\n"
+    "  play-file, enqueue and start-radio take --recording ID or --file ID\n"
+    "  search [opts] [text]    fold-aware library search (TSV; works offline)\n"
+    "  search --cache-info    resolve the search cache and report its decision as JSON\n"
+    "                            with no text on a terminal: fzf picker; piped: full dump\n"
+    "      --plain               human-readable block instead of TSV\n"
+    "      --limit N             cap the number of results\n"
+    "      --fuzzy               fuzzy match instead of exact substring\n"
+    "      --refresh             rebuild the on-disk cache from the library\n"
+    "      --clear-cache         delete the cache and exit\n"
+    "  semantic-search [--limit N] [--no-cache] <text>\n"
+    "                          CLAP text-to-library search (requires muzaiten-features-clap)\n"
+    "  genre-report [--plain]  dump folded genre vocabulary stats (works offline)\n"
+    "  features-status         show features.sqlite coverage (works offline)\n"
+    "  duplicate-groups [--min-size N]  inspect features.sqlite duplicate groups\n"
+    "  pin-copy <group-id> <path> | unpin-copy <group-id>\n"
+    "                          prefer one library copy for radio playback\n"
+    "  legacy-bridge inspect [--scratch DIRECTORY]  inspect a closed legacy profile\n"
+    "  legacy-bridge prepare WORKSPACE OPERATION DIGEST [--media-root DIRECTORY]\n"
+    "  legacy-bridge confirm|rollback|resume WORKSPACE OPERATION SOURCE_DIGEST PREPARATION_DIGEST --prior legacy [--media-root DIRECTORY]\n"
+    "  legacy-bridge relink-preview [--include-differing]  inspect migrated local playback bindings\n"
+    "  legacy-bridge relink-confirm REVIEW_DIGEST [--include-differing]\n"
+    "  legacy-bridge reconcile-identities  link verified migrated and scanned recordings\n"
+    "  legacy-bridge facts [AFTER_EVIDENCE_ID]  inspect recovered private facts\n"
+    "  checkpoint advance|compact <private-directory>\n"
+    "  checkpoint verify <private-directory> <installation> <core-origin> <history-origin>\n"
+    "  checkpoint discover <private-directory>\n"
+    "  checkpoint inspect <private-directory> <installation> <core-origin> <history-origin> <generation> <sha256>\n"
+    "  checkpoint restore <private-directory> <installation> <core-origin> <history-origin> <generation> <sha256>\n"
+    "      <new-private-root> <operation-id> --own-library [--accept-prefix] [--listener <id>]\n"
+    "  checkpoint survivor <private-directory> <installation> <core-origin> <history-origin> <generation> <sha256>\n"
+    "      <survivor-db-file> [--expect core|history] [--accept-prefix] [--max-changes N] [--max-pending N]\n"
+    "      [--scratch <private-dir>] [--lease <lock-file>]\n"
+    "  checkpoint preview <private-directory> <installation> <core-origin> <history-origin> <generation> <sha256>\n"
+    "      <existing-private-root | --ordinary> [--prior-generation <localgen>] [--accept-prefix] [--listener <id>]\n"
+    "  checkpoint activate <private-directory> <installation> <core-origin> <history-origin> <generation> <sha256>\n"
+    "      <existing-private-root | --ordinary> <prior-generation> <operation-id> --own-library\n"
+    "      [--link-listeners | --keep-separate] [--accept-prefix] [--listener <id>]\n"
+    "      [--bridge-successor <adoption-generation>]\n"
+    "  radio-genre ignore <genre> | unignore <genre> | list\n"
+    "                          curate radio-only ignored folded genres (works offline)\n"
+    "  radio-weights get | set <json> | save <name> | apply <name> | list | remove <name>\n"
+    "                          inspect and curate radio scoring weights (works offline)\n"
+    "  radio-weights export <file> [--profile <name>] [--allow-learned] [--replace]\n"
+    "                          export name, origin, weights and session decay to a local JSON file\n"
+    "  radio-weights import <file> [--dry-run] [--replace]\n"
+    "                          preview or import a local tuning profile without selecting it\n"
+    "  radio-taste export <file> --opt-in [--dry-run] [--decades] [--replace]\n"
+    "  radio-taste import <file> --name <seed> [--dry-run] [--replace]\n"
+    "  radio-taste list | remove <seed>\n"
+    "                          exchange aggregate taste files locally; no saved consent\n"
+    "  start-taste-radio <seed> start radio using an imported taste seed\n"
+    "  radio-learn [--dry-run] [--min-samples N]\n"
+    "                          suggest a learned radio-weight profile from local telemetry\n"
+    "  genre-alias set <alias> <canonical> | remove <alias> | list\n"
+    "                          curate folded genre aliases (works offline)\n"
+    "  play-file <path>        append a file to the queue and play it\n"
+    "  instance [--wait]        identify the profile owner and its readiness\n"
+    "  startup [--wait PHASE]   show the startup timeline\n"
+    "  navigate TARGET [--wait]  select a visible desktop tab\n"
+    "  ui state                inspect the visible desktop state\n"
+    "  quit [--wait] [--force]  close the desktop or force this profile to stop\n"
+    "  playback-timing [--wait STAGE] [--correlation ID|--last]\n"
+    "                          show recorded playback stages\n"
+    "  --timeout MS            deadline for desktop control commands (default 5000)\n"
+    "  play-extension ID ITEM  append and play an extension item\n"
+    "  enqueue [--play|--next] <path...>  add files to the queue\n"
+    "  raise                   show and focus the running instance's window\n"
+    "  scrobble-backfill <listenbrainz|lastfm>  import listening history / sync play counts\n"
+    "  scrobble-backfill status                 show progress of the current/last backfill\n"
+    "  scrobble-backfill cancel                 cancel a running backfill (stops auto-resume)\n"
+    "  scrobble-backfill reset <listenbrainz|lastfm>  clear the completed marker so the next run re-walks history\n"
+    "  start-radio <path>      start a radio session seeded from a library track\n"
+    "  start-artist-radio <artist>  start a radio session seeded from an artist\n"
+    "  start-mix <mode>        start rediscovery or deepcuts radio mix\n"
+    "  radio-reasons          show live radio pick explanations\n"
+    "  stop-radio              stop the current radio session\n"
+    "  extensions list | status [id]  inspect Extensions without starting them\n"
+    "  extensions-log ID       read bounded, redacted helper diagnostics\n"
+    "  extensions enable <id> [--grant <capability>]  approve unsandboxed user code\n"
+    "  extensions install <archive> [--signature <file>] [--confirm-key <fingerprint>] [--confirm-unsigned] [--adopt-local] [--allow-offline-activation]\n"
+    "  extensions check-updates [id] | install-update <id> [--confirm-key <fingerprint>] [--allow-offline-activation]\n"
+    "  extensions auto-update <id> on|off  update a signed managed extension when idle\n"
+    "  extensions online-checks on|off  choose whether to check GitHub Releases\n"
+    "  extensions update <id> [--grant <capability>]  update and keep the account\n"
+    "  extensions disable <id> [--acknowledge-backlog]  retain pending reports\n"
+    "  extensions connect <id>  start the approved helper to open a connection\n"
+    "  extensions remove-connection <id> <connection> <generation>  retire a connection\n"
+    "  extensions invoke <id> <action> [json-object]  submit an extension action\n"
+    "\n"
+    "Options:\n"
+    "  --json                  print the raw JSON reply\n"
+    "  --version               print the build version and exit\n";
+
 void printUsage()
 {
-    std::fputs(
-        "Usage: muzaiten [--json] <command> [args]\n"
-        "       muzaiten gui [--ui umber] [GUI flags]\n"
-        "       muzaiten features <command> [args]\n"
-        "\n"
-        "Commands:\n"
-        "  gui [--ui umber]        open the Umber desktop\n"
-        "  features                maintain and inspect audio features\n"
-        "  status                  show the current track and player state\n"
-        "  play | pause | stop     transport control\n"
-        "  play-pause | toggle     toggle playback\n"
-        "  next | prev             queue navigation\n"
-        "  seek <pos>              absolute seconds or mm:ss; +N / -N seeks relative\n"
-        "  volume <pct>            absolute 0-100; +N / -N adjusts relative\n"
-        "  repeat <off|one|all>    set playback repeat mode\n"
-        "  shuffle <off|queue|library|radio>  set playback shuffle mode\n"
-        "  rate <stars>            rate the current track: 0-5 (halves allowed)\n"
-        "  rate raw <0-100>        rate on the raw 0-100 scale\n"
-        "  rate clear              remove the user rating\n"
-        "  queue [--offset N] [--limit N] [--around-current]\n"
-        "                          list the queue or a viewport slice (current row marked with >)\n"
-        "  runtime start|status|stop  start, inspect, or cleanly stop the standalone runtime\n"
-        "  telemetry-query status|enable|disable|artwork [--missing] [--limit N] [--view queue|current] [--json]\n"
-        "                          inspect or toggle debug telemetry and explain artwork resolution\n"
-        "  import FILE [--base FILE ...]  import portable data into the selected library\n"
-        "  export playlist ID FILE | history LISTENER FILE | library FILE\n"
-        "  proposals PLAYLIST [DIGEST [FIRST]]  inspect imported order proposals\n"
-        "  matches RECORDING  inspect qualified recording matches\n"
-        "  match accept|withdraw RECORDING OTHER BASIS\n"
-        "  identity fingerprint [--all | --file ID | --path PATH] [--features-db PATH] [--force]\n"
-        "                          compute or import MDM chromaprint/1 audio evidence (works offline)\n"
-        "  identity match [--all | --file ID] [--no-auto-link]\n"
-        "                          match local Chromaprint evidence and link identical audio (works offline)\n"
-        "  identity matches [--state candidate|accepted|rejected|retracted|all]\n"
-        "  identity accept|reject|retract <REC_A> <REC_B>\n"
-        "  identity convert-extension-observations [--dry-run | --apply --confirm-digest <sha256>] [--extensions-path <dir>]\n"
-        "                          preview or apply offline additive conversion of stored extension observations\n"
-        "  authority status        show MusicBrainz authority and AcoustID resolution coverage (works offline)\n"
-        "  authority resolve [--mbid UUID | --pending] [--base-url URL] [--cache-dir DIR] [--limit N] [--no-apply-bindings]\n"
-        "                          resolve MusicBrainz recording MBIDs and unify authority recordings\n"
-        "  authority lookup-acoustid [--file ID | --pending] [--api-key KEY] [--base-url URL] [--limit N]\n"
-        "                          opt-in AcoustID lookup emitting candidate-only identifier links\n"
-        "  queue <index|occurrence> | jump <index|occurrence> [--revision N]\n"
-        "  prefer <like|dislike|clear> [--recording ID | --occurrence ID]\n"
-        "  rate also takes --recording ID, --file ID, or --occurrence ID, and --revision N\n"
-        "  play-file, enqueue and start-radio take --recording ID or --file ID\n"
-        "  search [opts] [text]    fold-aware library search (TSV; works offline)\n"
-        "  search --cache-info    resolve the search cache and report its decision as JSON\n"
-        "                            with no text on a terminal: fzf picker; piped: full dump\n"
-        "      --plain               human-readable block instead of TSV\n"
-        "      --limit N             cap the number of results\n"
-        "      --fuzzy               fuzzy match instead of exact substring\n"
-        "      --refresh             rebuild the on-disk cache from the library\n"
-        "      --clear-cache         delete the cache and exit\n"
-        "  semantic-search [--limit N] [--no-cache] <text>\n"
-        "                          CLAP text-to-library search (requires muzaiten-features-clap)\n"
-        "  genre-report [--plain]  dump folded genre vocabulary stats (works offline)\n"
-        "  features-status         show features.sqlite coverage (works offline)\n"
-        "  duplicate-groups [--min-size N]  inspect features.sqlite duplicate groups\n"
-        "  pin-copy <group-id> <path> | unpin-copy <group-id>\n"
-        "                          prefer one library copy for radio playback\n"
-        "  legacy-bridge inspect [--scratch DIRECTORY]  inspect a closed legacy profile\n"
-        "  legacy-bridge prepare WORKSPACE OPERATION DIGEST [--media-root DIRECTORY]\n"
-        "  legacy-bridge confirm|rollback|resume WORKSPACE OPERATION SOURCE_DIGEST PREPARATION_DIGEST --prior legacy [--media-root DIRECTORY]\n"
-        "  legacy-bridge relink-preview [--include-differing]  inspect migrated local playback bindings\n"
-        "  legacy-bridge relink-confirm REVIEW_DIGEST [--include-differing]\n"
-        "  legacy-bridge reconcile-identities  link verified migrated and scanned recordings\n"
-        "  legacy-bridge facts [AFTER_EVIDENCE_ID]  inspect recovered private facts\n"
-        "  checkpoint advance|compact <private-directory>\n"
-        "  checkpoint verify <private-directory> <installation> <core-origin> <history-origin>\n"
-        "  checkpoint discover <private-directory>\n"
-        "  checkpoint inspect <private-directory> <installation> <core-origin> <history-origin> <generation> <sha256>\n"
-        "  checkpoint restore <private-directory> <installation> <core-origin> <history-origin> <generation> <sha256>\n"
-        "      <new-private-root> <operation-id> --own-library [--accept-prefix] [--listener <id>]\n"
-        "  checkpoint survivor <private-directory> <installation> <core-origin> <history-origin> <generation> <sha256>\n"
-        "      <survivor-db-file> [--expect core|history] [--accept-prefix] [--max-changes N] [--max-pending N]\n"
-        "      [--scratch <private-dir>] [--lease <lock-file>]\n"
-        "  checkpoint preview <private-directory> <installation> <core-origin> <history-origin> <generation> <sha256>\n"
-        "      <existing-private-root | --ordinary> [--prior-generation <localgen>] [--accept-prefix] [--listener <id>]\n"
-        "  checkpoint activate <private-directory> <installation> <core-origin> <history-origin> <generation> <sha256>\n"
-        "      <existing-private-root | --ordinary> <prior-generation> <operation-id> --own-library\n"
-        "      [--link-listeners | --keep-separate] [--accept-prefix] [--listener <id>]\n"
-        "      [--bridge-successor <adoption-generation>]\n"
-        "  radio-genre ignore <genre> | unignore <genre> | list\n"
-        "                          curate radio-only ignored folded genres (works offline)\n"
-        "  radio-weights get | set <json> | save <name> | apply <name> | list | remove <name>\n"
-        "                          inspect and curate radio scoring weights (works offline)\n"
-        "  radio-weights export <file> [--profile <name>] [--allow-learned] [--replace]\n"
-        "                          export name, origin, weights and session decay to a local JSON file\n"
-        "  radio-weights import <file> [--dry-run] [--replace]\n"
-        "                          preview or import a local tuning profile without selecting it\n"
-        "  radio-taste export <file> --opt-in [--dry-run] [--decades] [--replace]\n"
-        "  radio-taste import <file> --name <seed> [--dry-run] [--replace]\n"
-        "  radio-taste list | remove <seed>\n"
-        "                          exchange aggregate taste files locally; no saved consent\n"
-        "  start-taste-radio <seed> start radio using an imported taste seed\n"
-        "  radio-learn [--dry-run] [--min-samples N]\n"
-        "                          suggest a learned radio-weight profile from local telemetry\n"
-        "  genre-alias set <alias> <canonical> | remove <alias> | list\n"
-        "                          curate folded genre aliases (works offline)\n"
-        "  play-file <path>        append a file to the queue and play it\n"
-        "  instance [--wait]        identify the profile owner and its readiness\n"
-        "  startup [--wait PHASE]   show the startup timeline\n"
-        "  navigate TARGET [--wait]  select a visible desktop tab\n"
-        "  ui state                inspect the visible desktop state\n"
-        "  quit [--wait] [--force]  close the desktop or force this profile to stop\n"
-        "  playback-timing [--wait STAGE] [--correlation ID|--last]\n"
-        "                          show recorded playback stages\n"
-        "  --timeout MS            deadline for desktop control commands (default 5000)\n"
-        "  play-extension ID ITEM  append and play an extension item\n"
-        "  enqueue [--play|--next] <path...>  add files to the queue\n"
-        "  raise                   show and focus the running instance's window\n"
-        "  scrobble-backfill <listenbrainz|lastfm>  import listening history / sync play counts\n"
-        "  scrobble-backfill status                 show progress of the current/last backfill\n"
-        "  scrobble-backfill cancel                 cancel a running backfill (stops auto-resume)\n"
-        "  scrobble-backfill reset <listenbrainz|lastfm>  clear the completed marker so the next run re-walks history\n"
-        "  start-radio <path>      start a radio session seeded from a library track\n"
-        "  start-artist-radio <artist>  start a radio session seeded from an artist\n"
-        "  start-mix <mode>        start rediscovery or deepcuts radio mix\n"
-        "  radio-reasons          show live radio pick explanations\n"
-        "  stop-radio              stop the current radio session\n"
-        "  extensions list | status [id]  inspect Extensions without starting them\n"
-        "  extensions-log ID       read bounded, redacted helper diagnostics\n"
-        "  extensions enable <id> [--grant <capability>]  approve unsandboxed user code\n"
-        "  extensions install <archive> [--signature <file>] [--confirm-key <fingerprint>] [--confirm-unsigned] [--adopt-local] [--allow-offline-activation]\n"
-        "  extensions check-updates [id] | install-update <id> [--confirm-key <fingerprint>] [--allow-offline-activation]\n"
-        "  extensions auto-update <id> on|off  update a signed managed extension when idle\n"
-        "  extensions online-checks on|off  choose whether to check GitHub Releases\n"
-        "  extensions update <id> [--grant <capability>]  update and keep the account\n"
-        "  extensions disable <id> [--acknowledge-backlog]  retain pending reports\n"
-        "  extensions connect <id>  start the approved helper to open a connection\n"
-        "  extensions remove-connection <id> <connection> <generation>  retire a connection\n"
-        "  extensions invoke <id> <action> [json-object]  submit an extension action\n"
-        "\n"
-        "Options:\n"
-        "  --json                  print the raw JSON reply\n"
-        "  --version               print the build version and exit\n",
-        stderr);
+    std::fwrite(usage.data(), 1, usage.size(), stderr);
+}
+
+// One line for each command: its name, then the words that can follow it. They
+// come from the help text, so shells complete exactly what the help names.
+void printCommandWords()
+{
+    const auto plain = [](std::string_view word) {
+        return word.size() > 1 && std::ranges::all_of(word, [](char ch) { return ch == '-' || (ch >= 'a' && ch <= 'z'); })
+            && word.front() != '-';
+    };
+    // Splits at "|", but not between brackets, where it separates values.
+    const auto choices = [](std::string_view text) {
+        std::vector<std::string_view> found;
+        int depth = 0;
+        std::size_t from = 0;
+        for (std::size_t at = 0; at <= text.size(); ++at) {
+            if (at < text.size()) {
+                depth += (text[at] == '<' || text[at] == '[') - (text[at] == '>' || text[at] == ']');
+                if (text[at] != '|' || depth > 0) continue;
+            }
+            found.push_back(muzaiten::native::trim(text.substr(from, at - from)));
+            from = at + 1;
+        }
+        return found;
+    };
+    std::map<std::string_view, std::set<std::string_view>> commands;
+    for (const std::string_view line : muzaiten::native::split(usage, '\n')) {
+        if (!line.starts_with("  ") || line.starts_with("   ")) continue;
+        const auto text = line.substr(2, line.find("  ", 2) - 2);
+        const auto first = text.substr(0, text.find(' '));
+        if (!plain(first)) continue;
+        const auto rest = first.size() < text.size() ? text.substr(first.size() + 1) : std::string_view{};
+        const bool grouped = plain(rest.substr(0, rest.find_first_of(" |")));
+        commands[first];
+        for (const auto choice : choices(grouped ? rest : text)) {
+            const auto word = choice.substr(0, choice.find(' '));
+            if (!plain(word) || word == "also") continue;
+            if (grouped) commands[first].insert(word);
+            else commands[word];
+        }
+    }
+    for (const auto &[name, words] : commands) {
+        std::printf("%.*s", static_cast<int>(name.size()), name.data());
+        for (const auto word : words) std::printf(" %.*s", static_cast<int>(word.size()), word.data());
+        std::putchar('\n');
+    }
 }
 
 std::string joinStd(const std::vector<std::string> &items, std::string_view sep)
@@ -3908,6 +3955,10 @@ std::optional<int> dispatchFront(int argc, char **argv, std::vector<char *> &cli
         return 1;
     }
     if (rejectRecoveryOption(selected)) return 2;
+    if (selected == "help" && std::string_view(clientArguments.back()) == "--words") {
+        printCommandWords();
+        return 0;
+    }
     if ((selected.empty() && !sawBareUi) || selected == "help") {
         printUsage();
         return selected.empty() && clientArguments.size() > 1 ? 1 : 0;

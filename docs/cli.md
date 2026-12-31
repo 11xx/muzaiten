@@ -24,6 +24,13 @@ Start and stop wait up to 15,000 ms by default. Choose `--wait` or
 time to wait. Use `muzaiten gui --attach-runtime` to require an existing
 player. Add `--no-tray` to disable the tray icon.
 
+## Complete commands with Tab
+
+An installed muzaiten completes its commands in bash, zsh and fish. The
+words come from `muzaiten help`, so they match the installed version. From
+a source folder, load the file for your shell, for example
+`source packaging/completions/muzaiten` in bash.
+
 ## Search with the player open or closed
 
 ```sh

@@ -1,0 +1,21 @@
+# bash completion for muzaiten
+_muzaiten()
+{
+    local word=${COMP_WORDS[COMP_CWORD]} command= at words
+    for ((at = 1; at < COMP_CWORD; at++)); do
+        case ${COMP_WORDS[at]} in
+            --state-root | --data-dir | --state-dir | --cache-dir | --config-dir) ((at++)) ;;
+            -*) ;;
+            *) command=${COMP_WORDS[at]}; break ;;
+        esac
+    done
+    COMPREPLY=()
+    if [[ -z $command ]]; then
+        words=$("${COMP_WORDS[0]}" help --words 2>/dev/null | cut -d ' ' -f 1)
+    elif ((at + 1 == COMP_CWORD)); then
+        words=$("${COMP_WORDS[0]}" help --words 2>/dev/null | sed -n "s/^$command //p")
+    fi
+    [[ -z ${words-} ]] || mapfile -t COMPREPLY < <(compgen -W "$words" -- "$word")
+}
+# With no words to offer, bash completes file names.
+complete -o default -F _muzaiten muzaiten
