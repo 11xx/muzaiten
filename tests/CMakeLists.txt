@@ -741,7 +741,7 @@ muzaiten_add_native_helper(
 muzaiten_add_native_test(
     TARGET test_features_refresh
     SOURCES test_features_refresh.cpp
-    LIBS testlib::sql
+    LIBS testlib::features testlib::sql
     DEPENDS muzaiten features_cancel_fixture
 )
 
