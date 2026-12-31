@@ -107,6 +107,7 @@ Playlists and Global show their shortcuts for reference.
 | Library / Search | `F5` | Scan enabled sources in Library or refresh the index in Search |
 | Files (Vim) | `j`, `k`, `h`, `l` | Down, up, parent, open folder |
 | Files (Vim) | `Space`, `q`, `p` | Play, queue, play next |
+| Files path | `Ctrl+L`, `Ctrl+A` | Edit the current path or start over, select all of it |
 | Queue | `Enter`, `m`, `a` | Play selection, put it after the playing song, add to playlist |
 | Queue or playlist tracks | `Shift+N`, `Shift+P`, `<`, `>` | Move selection down, up, to the top or to the bottom |
 | Queue or editable playlist | `Ctrl+Z`, `Ctrl+Shift+Z` | Undo or redo an edit |
