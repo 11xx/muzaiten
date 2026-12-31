@@ -473,6 +473,35 @@ void testLocalSourceRevalidation()
     std::cout << "PASS testLocalSourceRevalidation\n";
 }
 
+// A cover that cannot be stored right now is worth asking for again.
+void testFailedWriteIsNotAMissingCover()
+{
+    TempDir tmp;
+    StoreConfig cfg;
+    cfg.cacheDir = (tmp.path / "cache").string();
+    cfg.workerThreads = 1;
+    const auto cover = makeSolidPngBytes(300, 300, 200, 30, 30);
+    const fs::path album = tmp.path / "album";
+    writeFileBytes(album / "cover.png", cover);
+    ArtworkStore store(cfg);
+    store.waitForIdle();
+
+    // A file in place of the shard directory refuses the write, as a full disk does.
+    const fs::path shard = tmp.path / "cache/artwork-v2" / sha256Hex(cover).substr(0, 2);
+    writeFileBytes(shard, {1});
+    CHECK(resolveLocalSync(store, album.string(), "", 256).status == ResolveStatus::TransientMissing);
+    CHECK(!store.localMissCurrent(album.string(), ""));
+
+    CHECK(fs::remove(shard));
+    CHECK(resolveLocalSync(store, album.string(), "", 256).status == ResolveStatus::Ready);
+
+    // An image that cannot be decoded stays a definitive miss.
+    const fs::path broken = tmp.path / "broken";
+    writeFileBytes(broken / "cover.png", {1, 2, 3, 4});
+    CHECK(resolveLocalSync(store, broken.string(), "", 256).status == ResolveStatus::DefinitiveMissing);
+    std::cout << "PASS testFailedWriteIsNotAMissingCover\n";
+}
+
 void testLocalEmbeddedSelectionAcrossRestart()
 {
     TempDir tmp;
@@ -1877,6 +1906,7 @@ int main()
     testSourceByteSha256Dedup();
     testMultiTierAndCodecInvariants();
     testLocalSourceRevalidation();
+    testFailedWriteIsNotAMissingCover();
     testLocalEmbeddedSelectionAcrossRestart();
     testEmbeddedFrontCoverIsPreferred();
     testFolderProbeCacheAndInvalidation();
