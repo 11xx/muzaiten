@@ -1004,6 +1004,12 @@ add_test(NAME test_umber_link COMMAND ${umber_display} "${Python3_EXECUTABLE}" -
 set_tests_properties(test_umber_link PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 240)
 add_test(NAME test_umber_boot COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/check_umber_boot.py" "$<TARGET_FILE:muzaiten>")
+# A desktop built without the at-spi headers has nothing to check.
+if(USH_ATSPI_FOUND)
+    add_test(NAME test_umber_accessibility COMMAND "${Python3_EXECUTABLE}" -IB
+        "${CMAKE_CURRENT_SOURCE_DIR}/check_umber_access_host.py" "$<TARGET_FILE:muzaiten-umber>")
+    set_tests_properties(test_umber_accessibility PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+endif()
 add_test(NAME test_cli_version
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_cli_version.py
             ${CMAKE_COMMAND} ${CMAKE_BINARY_DIR} "${MUZAITEN_VERSION}"
