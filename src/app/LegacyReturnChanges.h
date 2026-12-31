@@ -19,6 +19,7 @@ struct OlderStores {
     std::string extensions; // Only read. Empty when the older player never connected a service.
     // Raising the schema of an old copy adds genre aliases nobody chose. These are the ones it had.
     std::set<std::string, std::less<>> genreAliases;
+    std::string radioProfiles; // See NewerStores.
 };
 
 // The adopted library a listener has used since the upgrade. The runtime
@@ -32,14 +33,17 @@ struct NewerStores {
     std::vector<muzaiten::domain::HistoryPath> others;
     const muzaiten::native::Json &adoption; // The adoption receipt.
     std::string runtimeLibrary, runtimeState, deliveries, extensions; // The last two can be empty.
-    // The upgrade copied every setting and the scan switches of an ordinary profile.
+    std::string features;      // The audio index both sides share. Can be missing.
+    std::string radioProfiles; // Only of an isolated profile, where each side has its own.
+    // The upgrade copied the player state settings and the scan switches of an
+    // ordinary profile. A library setting it left out starts from its default.
     bool settingsCopied = false;
 };
 
 // What goes back, and what only the newer form can hold.
 class Changes {
 public:
-    static constexpr std::size_t maxNames = 50;
+    static constexpr std::size_t maxNames = 50, maxNameBytes = 200;
 
     void carry(std::string_view kind, std::int64_t count = 1);
     void keep(std::string_view kind, std::string name = {}, std::int64_t count = 1);

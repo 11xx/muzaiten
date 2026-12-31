@@ -555,8 +555,23 @@ A change is recognized as follows:
 - listens and play counts by the origin of their record
 - play, queue removal and radio pick events by their position after the ones
   the adoption put first
-- genre rules, settings and music folders by their present value
+- genre rules, settings and music folders by their present value. In a setting
+  that joins several fields, a field at its default leaves the older one alone
+- the match of a playlist place by its status. A cleared match empties the older
+  path, and a file that cannot be resolved keeps it
+- temporary and generated queue places by the occurrence ids both sides record
+- a preferred copy by the audio group that owns the older pin
 - deliveries by the ledger, including acknowledgements it had not settled
+
+A listen is followed by its id. One the older `listens` table refuses, because
+the table holds one row for a second, artist and title, is listed with its open
+deliveries. Imported listens go in after the behavior a listener asked to forget
+is worked out: forgetting covers every listen up to its moment.
+
+An edit reaches a path only while the file there is the one Core read for the
+song, or the one the older library recorded, by size and modification time. A
+rating Core itself wrote into the file does not count as a change. Anything that
+cannot go back is counted under `stays`.
 
 `LegacyReturn::carryChanges` writes only those rows. It runs a second time over
 the result, and a change left to carry refuses the return. A new rating takes

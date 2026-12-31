@@ -6,15 +6,20 @@
 #include "db/LegacyRating.h"
 #include "domain/LegacyConstants.h"
 #include "domain/PairProtocol.h"
+#include "features/AnalysisSource.h"
+#include "features/FeatureStore.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TransformRecords.h"
 #include "native/Crypto.h"
+#include "native/Fs.h"
 #include "native/Log.h"
 #include "native/Utf8.h"
+#include "playback/PlaybackProfileJson.h"
 #include "runtime/QueueSession.h"
 #include "scrobble/ListenHistoryStore.h"
 #include "scrobble/ScrobbleDeliveryStore.h"
 #include "scrobble/ScrobbleDestination.h"
+#include "search/RankConfig.h"
 
 #include <algorithm>
 #include <charconv>
@@ -183,7 +188,12 @@ struct Transfer {
     void libraryChanges();
     void ratings(const Sql &library);
     void trackRating(const Sql &library, const std::string &path, std::optional<std::int64_t> score, std::int64_t at);
+    std::map<std::pair<std::string, std::string>, bool> replacedFiles;
+    bool replaced(const Sql &library, const std::string &song, const std::string &path);
+    std::set<std::string> namedReplaced;
+    void keepReplaced(const Sql &library, const std::map<std::string, std::string> &songs, const auto &placed);
     bool tagHolds(std::string_view path, std::optional<std::int64_t> score) const;
+    std::unordered_multimap<std::string, std::string> releaseFiles;
     void albumRating(const Sql &library, const std::string &release, std::optional<std::int64_t> score, std::int64_t at);
     void flags(const Sql &library);
     void loves(const Sql &library);
@@ -191,6 +201,7 @@ struct Transfer {
     void pins(const Sql &library);
     void genres(const Sql &library);
     void librarySettings(const Sql &library);
+    std::string combined(const std::string &key, std::string_view held, const std::string &value);
 
     struct Row {
         std::string path, title, artist, album, comment, query, status, candidates, externalId, sourceText;
@@ -209,6 +220,16 @@ struct Transfer {
         Json body = Json::object();
         std::vector<QueueTrack> tracks;
     };
+    // Places a session added for a while, which a playlist leaves out when it saves the queue.
+    struct Detours {
+        std::set<std::string> temporary, generated;
+        Json provenance = Json::object();
+        std::string run, via;
+    };
+    Detours olderDetours, detours;
+    void readDetours(const Json &body, const char *temporary, const std::function<std::string(const std::string &)> &named,
+        Detours &into) const;
+    void readOlderDetours();
     std::optional<QueueCopy> currentQueue;
     std::vector<QueueCopy> newQueues;
     std::set<std::string> activeQueues, writtenQueues;
@@ -221,11 +242,16 @@ struct Transfer {
     bool eventsWritten = false;
     std::int64_t olderPlays = 0, olderRemovals = 0, olderPicks = 0;
     void historyChanges();
-    void listens(ListenHistoryStore &store, std::unordered_map<std::string, std::int64_t> &rows);
+    std::unordered_map<std::string, std::int64_t> listenRows; // By newer id, adopted or written here.
+    std::set<std::string> unplacedListens;
+    void listens(ListenHistoryStore &store);
+    std::vector<std::pair<std::string, ListenHistoryStore::ImportedListen>> imported; // With their recording.
+    std::unordered_map<std::string, std::int64_t> forgotten; // The last moment, by path and by recording.
+    void importedListens(ListenHistoryStore &store);
     void countBaselines(ListenHistoryStore &store);
     void events(ListenHistoryStore &store);
     std::set<std::pair<RowId, std::string>> ownDeliveries;
-    void deliveries(const std::unordered_map<std::string, std::int64_t> &rows);
+    void deliveries();
 
     void read();
     Changes apply();
@@ -413,6 +439,36 @@ std::string Transfer::bestPath(const Sql &library, std::string_view recording) c
     return fallback.empty() ? *paths->second.begin() : fallback;
 }
 
+// Whether another file than the edited song's stands at the path. The older
+// player goes by the path alone and would show the edit on the wrong song.
+bool Transfer::replaced(const Sql &library, const std::string &song, const std::string &path)
+{
+    const auto [held, added] = replacedFiles.try_emplace({song, path}, false);
+    const auto live = added ? AnalysisSource::observe(path) : std::nullopt;
+    if (!live) return held->second;
+    const auto stamp = [](const ScanReadWitness &file) { return std::pair(file.signature.size, file.signature.mtimeSeconds); };
+    Query row(library, "SELECT file_size,file_mtime FROM tracks WHERE path=?1 AND file_size>0", spelling(path));
+    std::optional<std::pair<std::int64_t, std::int64_t>> recorded;
+    if (row.next()) recorded = {row.integer(0), row.integer(1)};
+    const auto current = core.ratingSelection(path);
+    if (current && *current && (*current)->selectedSource
+        && (canonical((*current)->recording) == song || recorded == stamp(*(*current)->selectedSource))) {
+        // Core reads a file again as it writes a rating into it, so its own change never counts.
+        held->second = stamp(*(*current)->selectedSource) != stamp(*live);
+    } else {
+        held->second = recorded && *recorded != stamp(*live);
+    }
+    return held->second;
+}
+
+// Lists the songs whose edit found another file, unless the path has an edit of its present song.
+void Transfer::keepReplaced(const Sql &library, const std::map<std::string, std::string> &songs, const auto &placed)
+{
+    for (const auto &[path, song] : songs)
+        if (!placed.contains(path) && namedReplaced.insert(path).second)
+            changes.keep("replaced_files", subjectName(library, song));
+}
+
 // Whether the file already carries the rating, so no write is left to do.
 bool Transfer::tagHolds(std::string_view path, std::optional<std::int64_t> score) const
 {
@@ -481,12 +537,15 @@ void Transfer::trackRating(const Sql &library, const std::string &path, std::opt
 void Transfer::albumRating(const Sql &library, const std::string &release, std::optional<std::int64_t> score,
     std::int64_t at)
 {
+    if (releaseFiles.empty()) {
+        Query files(coreSql, R"(SELECT r.public_id,f.public_id FROM ops_file_capture c JOIN identity t ON t.public_id=c.track
+            JOIN track k ON k.track_rid=t.rid JOIN identity r ON r.rid=k.release_rid JOIN identity f ON f.rid=c.file_rid)");
+        while (files.next()) releaseFiles.emplace(files.text(0), files.text(1));
+    }
     std::set<std::pair<std::string, std::string>> albums;
-    Query files(coreSql, R"(SELECT f.public_id FROM ops_file_capture c JOIN identity t ON t.public_id=c.track
-        JOIN track k ON k.track_rid=t.rid JOIN identity r ON r.rid=k.release_rid JOIN identity f ON f.rid=c.file_rid
-        WHERE r.public_id=?1)", release);
-    while (files.next()) {
-        const auto path = filePaths.find(std::string(files.text(0)));
+    const auto [first, last] = releaseFiles.equal_range(release);
+    for (const auto &[id, file] : std::ranges::subrange(first, last)) {
+        const auto path = filePaths.find(file);
         if (path == filePaths.end()) continue;
         Query row(library, "SELECT album_artist_name,album_title FROM tracks WHERE path=?1", spelling(path->second));
         if (row.next() && !row.text(0).empty() && !row.text(1).empty())
@@ -495,7 +554,7 @@ void Transfer::albumRating(const Sql &library, const std::string &release, std::
             albums.emplace(known->albumArtist, known->album);
     }
     if (albums.empty()) {
-        if (score) changes.keep("album_ratings", recordTitle(release));
+        changes.keep("album_ratings", recordTitle(release));
         return;
     }
     for (const auto &[artist, title] : albums) {
@@ -521,6 +580,7 @@ void Transfer::ratings(const Sql &library)
     const auto active = checkedResult(core.activeRatings(listener, subjects, {}, {{}, stopped}));
     // A scan can give a file a recording of its own beside the one it came in with. The latest rating of either counts.
     std::map<std::string, std::pair<std::int64_t, std::optional<std::int64_t>>> latest;
+    std::map<std::string, std::string> behind;
     for (std::size_t i = 0; i < subjects.size(); ++i) {
         check();
         const auto &subject = subjects[i];
@@ -541,10 +601,15 @@ void Transfer::ratings(const Sql &library)
             continue;
         }
         for (const auto &path : paths->second) {
+            if (replaced(library, subject, path)) {
+                behind.emplace(path, subject);
+                continue;
+            }
             const auto [held, added] = latest.try_emplace(path, at, score);
             if (!added && held->second.first < at) held->second = {at, score};
         }
     }
+    keepReplaced(library, behind, latest);
     for (const auto &[path, rating] : latest) trackRating(library, path, rating.second, rating.first);
 }
 
@@ -553,6 +618,7 @@ void Transfer::flags(const Sql &library)
     const auto active = checkedResult(core.allActiveRadioFlags(listener, {{}, stopped}));
     const auto apply = [&](std::string_view kind, const std::string &column, const auto &on) {
         std::map<std::string, bool> groups, choices;
+        std::map<std::string, std::string> behind;
         for (const auto &subject : touchedSubjects(kind)) {
             const auto group = canonical(subject);
             groups[group] |= on.contains(subject) || on.contains(group);
@@ -563,8 +629,12 @@ void Transfer::flags(const Sql &library)
                 if (set) changes.keep("radio_choices", subjectName(library, group));
                 continue;
             }
-            for (const auto &path : paths->second) choices[path] |= set;
+            for (const auto &path : paths->second) {
+                if (replaced(library, group, path)) behind.emplace(path, group);
+                else choices[path] |= set;
+            }
         }
+        keepReplaced(library, behind, choices);
         for (const auto &[path, set] : choices) {
             Query row(library, "SELECT " + column + " FROM user_track_flags WHERE track_path=?1", spelling(path));
             if ((row.next() && row.integer(0) != 0) == set) continue;
@@ -599,6 +669,20 @@ void Transfer::newerOnly(const Sql &library)
     while (matches.next())
         if (matches.text(1).starts_with("recording_")) changes.keep("song_matches", subjectName(library, matches.text(1)));
 
+    const auto profiles = [](const std::string &path) {
+        std::map<std::string, Json> found;
+        const auto raw = path.empty() ? std::string() : nj::readFileText(path, 16 * 1024 * 1024).value_or(std::string());
+        for (const auto &row : nj::getArrayOrEmpty(nj::parseJsonObject(raw).value_or(Json::object()), "profiles"))
+            found.emplace(nj::getString(row, "name"), row);
+        return found;
+    };
+    const auto held = profiles(older.radioProfiles);
+    for (const auto &[name, row] : profiles(newer.radioProfiles)) {
+        const auto same = held.find(name);
+        const bool edited = name != "Default" || nj::getString(row, "createdAtUtc") != nj::getString(row, "modifiedAtUtc");
+        if (same == held.end() ? edited : same->second != row) changes.keep("radio_profiles", name);
+    }
+
     const auto connected = [](const std::string &path) {
         std::set<std::string> services;
         if (path.empty()) return services;
@@ -625,28 +709,39 @@ void Transfer::pins(const Sql &library)
         if (active.contains(file) && !held) added.push_back(path->second);
         if (!active.contains(file) && held) removed.insert(path->second);
     }
-    const auto group = [&](const std::string &path) {
-        for (const auto &[recording, paths] : recordingPaths)
-            if (paths.contains(path)) return recording;
-        return std::string();
-    };
-    // A group number belongs to the audio index, so only a pin that moved
-    // within its group has a place in the older form.
+    std::unordered_map<std::string, std::int64_t> groups;
+    if (!added.empty()) {
+        std::vector<std::string> paths(added.begin(), added.end());
+        paths.insert(paths.end(), removed.begin(), removed.end());
+        groups = FeatureStore(newer.features).contentGroupsForPaths(paths);
+    }
+    // The older pin belongs to a group of the audio index, so only a pin that
+    // moved within its group has a place there.
+    bool certain = true;
     for (const auto &path : added) {
-        const auto owner = group(path);
+        const auto group = groups.find(path);
         const auto former = std::ranges::find_if(removed, [&](const auto &candidate) {
-            return !owner.empty() && group(candidate) == owner;
+            const auto other = groups.find(candidate);
+            return group != groups.end() && other != groups.end() && other->second == group->second
+                && Query(library, "SELECT 1 FROM content_group_pins WHERE content_group_id=?1 AND pinned_path=?2",
+                    RowId(group->second), spelling(candidate)).next();
         });
         if (former == removed.end()) {
+            certain = false;
             changes.keep("preferred_copies", path);
             continue;
         }
-        write(library, "UPDATE content_group_pins SET pinned_path=?2,updated_at=datetime('now') WHERE pinned_path=?1",
-            spelling(*former), olderTrack(library, path));
+        write(library, "UPDATE content_group_pins SET pinned_path=?2,updated_at=datetime('now') WHERE content_group_id=?1",
+            RowId(group->second), olderTrack(library, path));
         changes.carry("preferred_copies");
         removed.erase(former);
     }
     for (const auto &path : removed) {
+        // It can be the former choice of a copy that found no place.
+        if (!certain) {
+            changes.keep("preferred_copies", path);
+            continue;
+        }
         write(library, "DELETE FROM content_group_pins WHERE pinned_path=?1", spelling(path));
         changes.carry("preferred_copies");
     }
@@ -686,6 +781,43 @@ void Transfer::genres(const Sql &library)
     }
 }
 
+// Several choices share one stored text, and saving one of them stores the
+// defaults of all others. A field at its default says nothing about the older
+// value, and a missing exclusion does not either, so both stay and are listed.
+std::string Transfer::combined(const std::string &key, std::string_view held, const std::string &value)
+{
+    const auto was = nj::parseJson(held), is = nj::parseJson(value);
+    if (!was || !is) return value;
+    const auto together = [&](const Json &former, const Json &current, const std::string &name) {
+        Json all = former;
+        for (const auto &row : current)
+            if (!std::ranges::contains(former, row)) all.push_back(row);
+        if (all.size() > current.size()) changes.keep("settings_at_their_default", name);
+        return all;
+    };
+    if (key == "taste.exclusions" && was->is_array() && is->is_array()) {
+        const auto all = together(*was, *is, key);
+        return all == *was ? std::string(held) : nj::dumpJson(all);
+    }
+    if (!was->is_object() || !is->is_object()) return value;
+    const auto defaults = nj::parseJsonObject(key == "playback.profile" ? playbackProfileToJson({})
+        : key == "search.ranking" ? Search::RankConfig::defaultConfig().toJsonString()
+        : key == "playback.resumeSettings" ? R"({"savePosition":true,"restorePlaybackState":true})" : "{}").value_or(Json::object());
+    Json merged = *was;
+    for (auto field = is->begin(); field != is->end(); ++field) {
+        const auto *former = nj::findField(*was, field.key());
+        if (former && *former == field.value()) continue;
+        if (former && field.key() == "excludes" && former->is_array() && field.value().is_array()) {
+            merged[field.key()] = together(*former, field.value(), key + " " + field.key());
+        } else if (const auto *preset = nj::findField(defaults, field.key()); preset && *preset == field.value()) {
+            if (former) changes.keep("settings_at_their_default", key + " " + field.key());
+        } else {
+            merged[field.key()] = field.value();
+        }
+    }
+    return merged == *was ? std::string(held) : nj::dumpJson(merged);
+}
+
 void Transfer::librarySettings(const Sql &library)
 {
     const Sql runtime(newer.runtimeLibrary, false);
@@ -712,7 +844,9 @@ void Transfer::librarySettings(const Sql &library)
         Query held(library, "SELECT value FROM app_settings WHERE key=?1", key);
         const bool known = held.next();
         if (known ? held.text(0) == value : value.empty()) continue;
-        save(key, value);
+        const auto merged = known && key != ScrobbleDestinationConfig::documentSettingKey()
+            ? combined(key, held.text(0), value) : value;
+        if (!known || held.text(0) != merged) save(key, merged);
     }
     if (hasTable(runtime, "scrobbler_session_routes")) {
         library.exec("CREATE TABLE IF NOT EXISTS scrobbler_session_routes("
@@ -928,15 +1062,19 @@ void Transfer::playlists(const Sql &library)
                     coalesce(album_snapshot,''),duration_ms,status,coalesce(candidates,''),coalesce(query,'')
                     FROM playlist_items WHERE id=?1)", id);
                 held.next();
-                const bool same = (path.empty() || held.text(0) == path) && held.text(1) == row.title
+                // A place without a match has no file. A match whose file is unknown here keeps the older one.
+                const auto status = textMember(body, "status");
+                const bool cleared = rematched && path.empty() && status != "resolved" && status != "missing";
+                const bool same = (path.empty() ? !cleared || held.text(0).empty() : held.text(0) == path) && held.text(1) == row.title
                     && held.text(2) == row.artist && held.text(3) == row.album && held.integer(4) == row.durationMs
                     && held.text(5) == row.status && held.text(6) == row.candidates && held.text(7) == row.query;
                 if (!same) {
-                    write(store, R"(UPDATE playlist_items SET track_path=coalesce(?2,track_path),title_snapshot=?3,
+                    write(store, R"(UPDATE playlist_items SET track_path=CASE WHEN ?11 THEN NULL ELSE coalesce(?2,track_path) END,title_snapshot=?3,
                         artist_snapshot=?4,album_snapshot=?5,duration_ms=?6,status=?7,candidates=?8,query=?9,
                         modified_at=?10,scan_missing=0 WHERE id=?1)", id, nullable(path), nullable(row.title),
                         nullable(row.artist), nullable(row.album), RowId(row.durationMs), row.status,
-                        nullable(row.candidates), nullable(row.query), RowId(row.modifiedAt > 0 ? row.modifiedAt : updated));
+                        nullable(row.candidates), nullable(row.query), RowId(row.modifiedAt > 0 ? row.modifiedAt : updated),
+                        RowId(cleared));
                     changed = true;
                 }
             }
@@ -1020,8 +1158,47 @@ Transfer::QueueCopy Transfer::planQueue(const Sql &library, const CoreQueueDocum
     return copy;
 }
 
+void Transfer::readDetours(const Json &body, const char *temporary,
+    const std::function<std::string(const std::string &)> &named, Detours &into) const
+{
+    for (const auto &[key, ids] : {std::pair{temporary, &into.temporary}, {"generated", &into.generated}})
+        for (const auto &id : nj::getStringList(body, key))
+            if (auto name = named(id); !name.empty()) ids->insert(std::move(name));
+    const auto provenance = nj::getObjectOrEmpty(body, "generated_provenance");
+    for (auto entry = provenance.begin(); entry != provenance.end(); ++entry)
+        if (const auto name = named(entry.key()); !name.empty()) into.provenance[name] = entry.value();
+    if (const auto run = nj::getString(body, "autoplay_run"); !run.empty()) {
+        into.run = run;
+        into.via = nj::getString(body, "autoplay_via");
+    }
+}
+
+// The upgrade leaves the marks of the older queue out, so they are found again by place.
+void Transfer::readOlderDetours()
+{
+    const auto live = std::ranges::find_if(adoptedQueues, [](const auto &section) {
+        return textOf(member(member(section.header, "extensions"), recoveryQueueKey), "role") == "current";
+    });
+    if (live == adoptedQueues.end()) return;
+    const Sql state(older.state, false);
+    Query row(state, "SELECT value FROM settings WHERE key='queue.state'");
+    const auto body = nj::parseJsonObject(row.next() ? row.text(0) : std::string_view()).value_or(Json::object());
+    std::map<std::string, std::string> names;
+    auto place = live->occurrences.begin();
+    for (const auto &track : nj::getArrayOrEmpty(body, "tracks")) {
+        if (nj::getString(track, "path").empty()) continue;
+        if (place == live->occurrences.end()) return;
+        names.emplace(nj::getString(track, "occurrenceId"), textOf(*place++, "id"));
+    }
+    readDetours(body, "ephemeral", [&](const auto &id) {
+        const auto found = names.find(id);
+        return found == names.end() ? std::string() : found->second;
+    }, olderDetours);
+}
+
 void Transfer::planQueues(const Sql &library)
 {
+    detours = {};
     currentQueue.reset();
     newQueues.clear();
     activeQueues.clear();
@@ -1042,6 +1219,13 @@ void Transfer::planQueues(const Sql &library)
                 && integer(member(meta, "play_next_index"), -1) == live->metadata.playNextIndex
                 && textOf(meta, "source_kind") == live->metadata.sourceKind;
         }
+        detours = olderDetours;
+        const Sql runtime(newer.runtimeState, false);
+        Query row(runtime, "SELECT value FROM settings WHERE key='queue.ephemeral'");
+        const auto marks = nj::parseJsonObject(row.next() ? row.text(0) : std::string_view()).value_or(Json::object());
+        if (nj::getString(marks, "key") == live->metadata.key)
+            readDetours(marks, "ids", [](const auto &id) { return id; }, detours);
+        same = same && detours.temporary == olderDetours.temporary && detours.generated == olderDetours.generated;
         if (!same && (adoptedLive != adoptedQueues.end() || !live->occurrences.empty()))
             currentQueue = planQueue(library, *live);
     } else if (adoptedLive != adoptedQueues.end()) {
@@ -1088,13 +1272,25 @@ void Transfer::writeQueues(const Sql &state)
     if (currentQueue) {
         const auto &body = currentQueue->body;
         const auto id = nj::getString(body, "id");
-        const bool structure = save("queue.state", nj::dumpJsonSafe(Json{
+        Json document{
             {"tracks", queueTracks(*currentQueue, true)},
             {"queueId", id},
             {"queueSourceKind", nj::getString(body, "sourceKind")},
             {"queueSourcePlaylistId", nj::getString(body, "sourcePlaylistId")},
             {"queueSourceName", nj::getString(body, "sourceName")},
-        }));
+        };
+        for (const auto &row : currentQueue->tracks) {
+            if (detours.temporary.contains(row.occurrence)) document["ephemeral"].push_back(row.occurrence);
+            if (!detours.generated.contains(row.occurrence)) continue;
+            document["generated"].push_back(row.occurrence);
+            if (const auto *source = nj::findField(detours.provenance, row.occurrence))
+                document["generated_provenance"][row.occurrence] = *source;
+        }
+        if (nj::hasField(document, "generated") && !detours.run.empty()) {
+            document["autoplay_run"] = detours.run;
+            document["autoplay_via"] = detours.via;
+        }
+        const bool structure = save("queue.state", nj::dumpJsonSafe(document));
         const bool cursor = save("queue.cursor", nj::dumpJsonSafe(Json{
             {"queueId", id},
             {"index", nj::getInt64(body, "index", -1)},
@@ -1209,23 +1405,16 @@ void Transfer::libraryChanges()
     transaction.commit();
 }
 
-std::int64_t listenRow(const Sql &db, std::int64_t at, std::string_view title, std::string_view artist)
+void Transfer::listens(ListenHistoryStore &store)
 {
-    Query row(db, "SELECT id FROM listens WHERE listened_at=?1 AND title=?2 AND artist=?3", RowId(at), title, artist);
-    return row.next() ? row.integer(0) : 0;
-}
-
-void Transfer::listens(ListenHistoryStore &store, std::unordered_map<std::string, std::int64_t> &rows)
-{
-    const Sql held(older.history, false);
     Query adopted(historySql, R"(SELECT s.public_id,r.body FROM history_evidence e JOIN history_record r ON r.rid=e.rid
         JOIN history_identity s ON s.rid=e.subject_rid WHERE e.kind='org.muzaiten.native-row/1')");
     while (adopted.next()) {
         const auto body = decodeRecord(adopted.bytes(1));
-        rows.emplace(adopted.text(0), integer(member(member(body, "value"), "rowid")));
+        listenRows.emplace(adopted.text(0), integer(member(member(body, "value"), "rowid")));
     }
 
-    std::vector<ListenHistoryStore::ImportedListen> imported;
+    imported.clear();
     Query found(historySql, R"(SELECT l.public_id,l.witness,l.recording_id,l.file_id,r.body,s.body
         FROM history_listen l JOIN history_record r ON r.rid=l.rid
         LEFT JOIN history_runtime s ON s.event_id=l.public_id AND s.kind='native-snapshot'
@@ -1235,6 +1424,7 @@ void Transfer::listens(ListenHistoryStore &store, std::unordered_map<std::string
         const auto body = decodeRecord(found.bytes(4));
         if (textMember(body, "origin") == sourceOrigin) continue;
         const auto id = std::string(found.text(0));
+        if (listenRows.contains(id)) continue;
         const auto at = integer(member(member(body, "at"), "utc")) / 1000;
         const auto *display = member(body, "display");
         const auto title = textOf(display, "title"), artist = textOf(display, "artist");
@@ -1254,17 +1444,14 @@ void Transfer::listens(ListenHistoryStore &store, std::unordered_map<std::string
             if (track.durationMs <= 0) track.durationMs = integer(member(display, "duration_ms"));
             if (track.path.empty()) track.path = path;
             if (!isServiceMedia(track.path)) track.path = spelling(track.path);
-            auto row = store.recordListen(track, at, {});
-            if (row > 0) {
+            // The older player holds one listen for a second, an artist and a title.
+            if (const auto row = store.recordListen(track, at, {}); row > 0) {
+                listenRows.emplace(id, row);
                 changes.carry("listens");
             } else {
-                const auto shownTitle = nj::trimUnicode(track.title);
-                const auto shownArtist = nj::trimUnicode(track.artistName);
-                row = listenRow(held, at, shownTitle.empty() ? track.filename : shownTitle,
-                    shownArtist.empty() ? nj::trimUnicode(track.albumArtistName) : shownArtist);
+                unplacedListens.insert(id);
+                changes.keep("listens", songName(artist, title));
             }
-            if (row > 0) rows.insert_or_assign(id, row);
-            else changes.keep("listens", songName(artist, title));
             continue;
         }
         std::optional<Json> provider;
@@ -1280,11 +1467,24 @@ void Transfer::listens(ListenHistoryStore &store, std::unordered_map<std::string
             changes.keep("listens_from_elsewhere", songName(artist, title));
             continue;
         }
-        imported.push_back({nj::getString(*provider, "provider"), at, title, artist, textOf(display, "album"),
+        imported.push_back({canonical(found.text(2)), {nj::getString(*provider, "provider"), at, title, artist, textOf(display, "album"),
             nj::getString(*provider, "recording_mbid"), spelling(path), nj::getString(*provider, "row"),
-            nj::getString(*provider, "account"), nj::dumpJson(nj::getObjectOrEmpty(*provider, "source_row"))});
+            nj::getString(*provider, "account"), nj::dumpJson(nj::getObjectOrEmpty(*provider, "source_row"))}});
     }
-    if (const auto added = store.recordImportedListens(imported); added < 0)
+}
+
+// Forgetting a song with its imports covers every listen up to that moment, also one imported later.
+void Transfer::importedListens(ListenHistoryStore &store)
+{
+    std::vector<ListenHistoryStore::ImportedListen> remaining;
+    for (auto &[recording, row] : imported) {
+        const auto covered = [&](const std::string &song) {
+            const auto until = forgotten.find(song);
+            return until != forgotten.end() && row.listenedAtSecs <= until->second;
+        };
+        if (!covered(recording) && !covered(row.matchedTrackPath)) remaining.push_back(std::move(row));
+    }
+    if (const auto added = store.recordImportedListens(remaining); added < 0)
         StartupStorage::fail("history", older.history, store.lastError());
     else if (added > 0)
         changes.carry("imported_listens", added);
@@ -1386,7 +1586,17 @@ void Transfer::events(ListenHistoryStore &store)
         } else if (kind == "org.muzaiten.forget-behavior/1") {
             std::vector<std::string> paths;
             for (const auto &path : nj::getStringList(body, "paths")) paths.push_back(spelling(path));
-            if (store.forgetTrackBehavior(paths, nj::getBool(body, "include_imported", false)) > 0)
+            const bool imports = nj::getBool(body, "include_imported", false);
+            if (imports) {
+                auto songs = paths;
+                for (const auto *key : {"recording", "observed_recording"})
+                    if (const auto id = nj::getString(body, key); !id.empty()) songs.push_back(canonical(id));
+                for (const auto &song : songs) {
+                    auto &until = forgotten[song];
+                    until = std::max(until, nj::getInt64(body, "occurred_at", 0));
+                }
+            }
+            if (store.forgetTrackBehavior(paths, imports) > 0)
                 changes.carry("forgotten_songs");
         }
     }
@@ -1409,7 +1619,7 @@ void Transfer::events(ListenHistoryStore &store)
 
 // The delivery ledger decides. A listen it settled is never owed again, and one
 // it still holds is owed once.
-void Transfer::deliveries(const std::unordered_map<std::string, std::int64_t> &rows)
+void Transfer::deliveries()
 {
     if (newer.deliveries.empty()) return;
     const Sql store(older.history, true);
@@ -1450,10 +1660,13 @@ void Transfer::deliveries(const std::unordered_map<std::string, std::int64_t> &r
     Query own(ledger, "SELECT listen_id,destination_id,sent FROM scrobble_delivery WHERE generation_id=?1 ORDER BY listened_at,listen_id",
         generation);
     while (own.next()) {
-        const auto row = rows.find(std::string(own.text(0)));
-        if (row == rows.end()) continue; // Never reached the history, so it was never heard.
-        const auto destination = std::string(own.text(1));
-        const bool sent = own.integer(2) != 0 || accepted.contains({destination, std::string(own.text(0))});
+        const auto id = std::string(own.text(0)), destination = std::string(own.text(1));
+        const bool sent = own.integer(2) != 0 || accepted.contains({destination, id});
+        const auto row = listenRows.find(id);
+        if (row == listenRows.end()) { // It has no place, or never reached the history and was never heard.
+            if (!sent && unplacedListens.contains(id)) changes.keep("waiting_scrobbles");
+            continue;
+        }
         ownDeliveries.emplace(row->second, destination);
         Query held(store, "SELECT sent FROM listen_deliveries WHERE listen_id=?1 AND destination_id=?2",
             RowId(row->second), destination);
@@ -1463,25 +1676,31 @@ void Transfer::deliveries(const std::unordered_map<std::string, std::int64_t> &r
             ON CONFLICT(listen_id,destination_id) DO UPDATE SET sent=excluded.sent)", RowId(row->second), destination, RowId(sent));
         changes.carry("deliveries");
     }
+    // A library restored from a recovery point sends nothing for the one before it.
+    Query former(ledger, "SELECT listen_id,destination_id FROM scrobble_delivery WHERE generation_id NOT IN (?1,?2) AND ready=1 AND sent=0",
+        generation, ScrobbleDeliveryStore::legacyGeneration);
+    while (former.next())
+        if (!accepted.contains({std::string(former.text(1)), std::string(former.text(0))})) changes.keep("waiting_scrobbles");
     transaction.commit();
 }
 
 void Transfer::historyChanges()
 {
-    std::unordered_map<std::string, std::int64_t> rows;
     {
         ListenHistoryStore store(older.history);
         if (!store.isOpen()) StartupStorage::fail("history", older.history, store.lastError());
-        listens(store, rows);
+        listens(store);
         countBaselines(store);
         events(store);
+        importedListens(store);
     }
-    deliveries(rows);
+    deliveries();
 }
 
 void Transfer::read()
 {
     readAdoptedSections();
+    readOlderDetours();
     {
         const Sql library(older.library, false);
         indexSongs(library);
@@ -1509,6 +1728,7 @@ void Transfer::read()
 Changes Transfer::apply()
 {
     changes = {};
+    namedReplaced.clear();
     libraryChanges();
     stateChanges();
     historyChanges();
@@ -1526,6 +1746,12 @@ void Changes::keep(std::string_view kind, std::string name, std::int64_t count)
 {
     auto &kept = m_kept[std::string(kind)];
     kept.count += count;
+    if (name.size() > maxNameBytes) {
+        auto end = maxNameBytes;
+        while (end > 0 && (static_cast<unsigned char>(name[end]) & 0xC0) == 0x80) --end;
+        name.resize(end);
+        name += "...";
+    }
     if (!name.empty() && kept.names.size() < maxNames) kept.names.push_back(std::move(name));
 }
 
@@ -1558,6 +1784,7 @@ std::string Changes::text() const
     out += "Stays in the archived newer library:\n";
     for (const auto &[kind, kept] : m_kept) {
         out += std::format("  {}: {}\n", label(kind), kept.count);
+        if (kind == "replaced_files") out += "    Another file is in the place of these songs. If it holds the same song, let the newer library scan it first.\n";
         for (const auto &name : kept.names) out += std::format("    {}\n", name);
         if (!kept.names.empty() && std::cmp_less(kept.names.size(), kept.count))
             out += std::format("    and {} more\n", kept.count - static_cast<std::int64_t>(kept.names.size()));

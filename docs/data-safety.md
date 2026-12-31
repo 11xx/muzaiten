@@ -98,9 +98,22 @@ Ratings, playlists, queues, listens, waiting scrobbles, genre rules, music
 folders and player settings go back. Items you didn't change keep their old
 contents. Ratings show in half stars. A song added since the upgrade goes back
 when a rating, playlist or queue refers to it, and the next scan finds the
-rest. Likes and dislikes, song matches and preferred copies chosen since the
-upgrade have no place in the older databases. The preview lists them and they
-stay in the newer library.
+rest. Queue entries added for a while stay temporary.
+
+The preview also lists what stays in the newer library, by kind and count:
+
+- likes and dislikes, song matches, new preferred copies and service sign-ins,
+  which have no place in the older databases
+- album ratings whose files carry no disc and track numbers
+- edits of a song whose file was replaced by another one. If it is the same song
+  with new contents, let the newer library scan it first and its edits go back
+- a second listen with the same second, artist and title as another one
+- scrobbles that wait for such a listen, or that were waiting before the library
+  was restored from a recovery point
+- a player setting at its default while the older library holds another value.
+  The older value stays, and so does an excluded artist, album or path that is
+  missing in the newer library
+- radio profiles, when the library was upgraded in a directory of its own
 
 The command keeps two things in a dated `go-back-` folder in the data
 directory, with a matching one in the state directory:

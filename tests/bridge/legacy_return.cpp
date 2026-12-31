@@ -1,6 +1,8 @@
 #include "app/AppPaths.h"
 #include "app/LegacyReturn.h"
 #include "app/StoreGeneration.h"
+#include "domain/DomainCommands.h"
+#include "native/Crypto.h"
 #include "native/Json.h"
 #include "scrobble/ListenHistoryStore.h"
 #include "scrobble/ListenTracker.h"
@@ -106,11 +108,22 @@ public:
             for (const auto &row : nj::getArrayOrEmpty(*plan, "counts"))
                 counts.push_back({"lastfm", nj::getString(row, "artist"), nj::getString(row, "title"), {},
                     nj::getString(row, "path"), nj::getInt64(row, "count", 0), nj::getInt64(row, "at", 0)});
+            muzaiten::domain::EditRadioAnnotations pins{muzaiten::domain::RadioAnnotation::ContentPin, 1'700'000'000'000, {}};
+            for (const auto &row : nj::getArrayOrEmpty(*plan, "pins"))
+                pins.values.emplace_back(nj::getString(row, "file"), nj::getBool(row, "on", false));
             const auto reply = [&published](int, std::string error) {
                 ++published;
                 NT_VERIFY2(error.empty(), error);
             };
             if (!imported.empty()) ++expected, core.publishBackfillPage("account", std::move(imported), reply);
+            if (!pins.values.empty()) {
+                ++expected;
+                (void)core.m_catalogueOwner->submit(core.m_alive.token(),
+                    muzaiten::domain::CoreCommand{nj::randomUuidV4(), std::move(pins), {}},
+                    [reply](muzaiten::domain::CoreResult<muzaiten::domain::CoreCommandOutcome> saved) {
+                        reply(0, saved ? std::string() : saved.error().detail);
+                    });
+            }
             if (!counts.empty()) ++expected, core.publishBackfillPage("account", std::move(counts), reply);
         });
         NT_VERIFY(runtime.drain());

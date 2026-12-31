@@ -115,6 +115,18 @@ class Case:
     def record(self, env=None, **plan):
         self.caller("record", env=env or self.newer, plan=json.dumps(plan))
 
+    def restore(self):
+        """Opens a new generation from a recovery point of the present one."""
+        folder = self.root.parent / "recovery"
+        folder.mkdir(mode=0o700)
+
+        def run(*command):
+            return json.loads(self.fixture.run_cli(prep.CTL, "checkpoint", *command, env=self.newer).stdout)
+        made = run("advance", folder)
+        tip = made["segments"][-1]
+        run("activate", folder, *(made[key] for key in ("installation", "core_origin", "history_origin")), tip["generation"],
+            tip["sha256"], self.root, self.generation, "restored", "--own-library", "--bridge-successor", self.generation)
+
     def go_back(self, *options, expected=0):
         reply = self.fixture.run_cli(prep.CTL, "--json", "legacy-bridge", "go-back", *options, env=self.unset,
                                      expected=expected)
@@ -390,6 +402,285 @@ class LegacyReturnEdits(unittest.TestCase):
             self.assertEqual(stays["song_matches"]["count"], 1)
             self.assertTrue(stays["song_matches"]["names"][0].startswith("Fixture Artist - "))
 
+    def test_replaced_file(self):
+        with installation() as case:
+            a, b, c, *_ = case.songs
+            case.upgrade()
+            with case.client() as request:
+                scan(request, case.music)
+                for path in (a, b, c):
+                    ok(request("rate", path=path, rating=80))
+                ok(request("track-flags-set", flag="never_radio", on=True, paths=[a, b]))
+            Path(a).write_bytes(Path(case.songs[5]).read_bytes() + b"\0\0")
+            Path(c).unlink()
+            report = case.go_back()
+            self.assertEqual(report["stays"], {"replaced_files": {"count": 1, "names": ["Fixture Artist - Título 0"]}})
+            library = case.live("library")
+            self.assertEqual(rows(library, "SELECT track_path FROM user_track_ratings WHERE rating_0_100=80 ORDER BY 1"), [(b,), (c,)])
+            self.assertEqual(rows(library, "SELECT count(*) FROM pending_track_rating_writes WHERE track_path=?", a), [(0,)])
+            self.assertEqual(rows(library, "SELECT track_path FROM user_track_flags WHERE never_radio=1 AND track_path IN (?,?)", a, b),
+                             [(b,)])
+
+    def test_replaced_file_after_a_scan(self):
+        with installation() as case:
+            other, same, *_ = (case.songs[n] for n in (0, 2))
+            case.upgrade()
+            with case.client() as request:
+                scan(request, case.music)
+                ok(request("rate", path=other, rating=80))
+                ok(request("rate", path=same, rating=80))
+            Path(other).write_bytes(Path(case.songs[4]).read_bytes() + b"\0\0")
+            Path(same).write_bytes(Path(same).read_bytes() + b"\0\0")
+            reply = case.fixture.run_cli(prep.CTL, "legacy-bridge", "go-back", "--preview", env=case.unset)
+            self.assertIn("replaced files: 2\n    Another file is in the place", reply.stdout)
+            with case.client() as request:
+                ok(request("library-scan-start"))
+                delivery.wait_for(lambda: request("library-scan-status")["idle"])
+                shown = {row["path"]: row.get("effective_rating") for row in ok(request("library-tracks"))["tracks"]}
+            self.assertEqual(shown[same], 80)
+            self.assertNotIn("replaced_files", case.go_back()["stays"])
+            found = older_ratings(case)
+            self.assertEqual([found[path] for path in (other, same)], [stars(shown[path]) for path in (other, same)])
+
+    def test_rating_tag_written_by_the_newer_library(self):
+        with installation() as case:
+            path = str(case.music / "tagged.flac")
+            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=duration=1", "-metadata", "TITLE=Tagged",
+                            "-metadata", "ARTIST=Fixture Artist", "-metadata", "RATING=20", path], check=True)
+            os.utime(path, (1600000000, 1600000000))
+            case.upgrade()
+            before = Path(path).stat()
+            with case.client() as request:
+                scan(request, case.music)
+                ok(request("rate", path=path, rating=80))
+                delivery.wait_for(lambda: Path(path).stat().st_mtime_ns != before.st_mtime_ns)
+                time.sleep(0.5)
+            report = case.go_back()
+            self.assertEqual((report["stays"], older_ratings(case)[path]), ({}, 80))
+
+    def test_cleared_match(self):
+        with installation() as case:
+            with prep.connect(case.live("playlists")) as db, db:
+                db.execute("INSERT INTO playlists VALUES(20,'Matches',NULL,1500000000,1500000001)")
+                db.executemany("""INSERT INTO playlist_items(playlist_id,ordinal,track_path,title_snapshot,added_at,
+                    modified_at,status) VALUES(20,?,?,?,1500000002,1500000003,'matched')""",
+                    [(n, case.songs[n], f"Título {n}") for n in range(3)])
+            case.upgrade()
+            with case.client() as request:
+                scan(request, case.music)
+                held = playlists(request)["Matches"]
+                edit(request, "playlist-edit-match", held, occurrence_id=places(request, held)[1]["occurrence_id"], clear=True)
+            case.go_back()
+            self.assertEqual(rows(case.live("playlists"), "SELECT track_path,status FROM playlist_items WHERE playlist_id=20"
+                                                          " ORDER BY ordinal"),
+                             [(case.songs[0], "matched"), (None, "pending"), (case.songs[2], "matched")])
+
+    def test_temporary_queue_entries(self):
+        with installation() as case:
+            songs = case.songs
+            case.upgrade()
+            with case.client() as request:
+                scan(request, case.music)
+                ok(request("queue-clear"))
+                ok(request("enqueue", paths=songs[:2]))
+                ok(request("queue-append", paths=[songs[2], songs[3]], ephemeral=True))
+                ok(request("queue-remove", rows=[2]))
+                ok(request("enqueue", paths=[songs[4]]))
+            runtime = case.folder / "bridge-runtime/state/state.sqlite"
+            marks = json.loads(rows(runtime, "SELECT value FROM settings WHERE key='queue.ephemeral'")[0][0])
+            run = "0c0f7d0a-33cd-4f1f-8f14-5e1a3c3c9a01"
+            marks.update(generated=marks["ids"], generated_provenance={marks["ids"][0]: {"via": "autoplay", "run": run}},
+                         autoplay_run=run, autoplay_via="autoplay")
+            with prep.connect(runtime) as db, db:
+                db.execute("UPDATE settings SET value=? WHERE key='queue.ephemeral'", (json.dumps(marks),))
+            case.go_back()
+            queue = json.loads(rows(case.live("state"), "SELECT value FROM settings WHERE key='queue.state'")[0][0])
+            place = {row["occurrenceId"]: row["path"] for row in queue["tracks"]}
+            self.assertEqual(list(place.values()), [songs[0], songs[1], songs[3], songs[4]])
+            for marked in (queue["ephemeral"], queue["generated"], queue["generated_provenance"]):
+                self.assertEqual([place[key] for key in marked], [songs[3]])
+            self.assertEqual(queue["autoplay_run"], run)
+
+    def test_temporary_entries_of_the_older_queue(self):
+        with installation() as case:
+            songs = case.songs
+            older = {"queueId": "mine", "queueSourceKind": "queue", "ephemeral": ["old-1", "old-2"], "generated": ["old-2"],
+                     "generated_provenance": {"old-2": {"via": "autoplay"}},
+                     "tracks": [{"path": path, "title": f"Título {n}", "occurrenceId": f"old-{n}"} for n, path in enumerate(songs[:3])]}
+            queue = "SELECT value FROM settings WHERE key='queue.state'"
+            with prep.connect(case.live("state")) as db, db:
+                db.execute("UPDATE settings SET value=? WHERE key='queue.state'", (json.dumps(older),))
+                db.execute("UPDATE settings SET value=? WHERE key='queue.cursor'",
+                           (json.dumps({"queueId": "mine", "index": 0, "playNextInsertIndex": 1}),))
+            case.upgrade()
+            with case.client() as request:
+                scan(request, case.music)
+            self.assertNotIn("current_queue", case.go_back("--preview")["carried"])
+            with case.client() as request:
+                ok(request("queue-remove", rows=[1]))
+                ok(request("enqueue", paths=[songs[4]]))
+            case.go_back()
+            found = json.loads(rows(case.live("state"), queue)[0][0])
+            marked = {row["occurrenceId"]: row["path"] for row in found["tracks"]}
+            self.assertEqual(list(marked.values()), [songs[0], songs[2], songs[4]])
+            self.assertEqual([[marked[key] for key in found[kind]] for kind in ("ephemeral", "generated", "generated_provenance")],
+                             [[songs[2]]] * 3)
+
+    def test_combined_settings(self):
+        with installation() as case:
+            held = {"id": "mine", "name": "Mine", "backend": "gstreamer", "mode": "bit-perfect", "sink": "alsasink",
+                    "device": "hw:7", "softwareVolume": False, "readAheadMb": 64, "openingCacheMb": 9}
+            ranking = {"rules": [], "excludes": [{"glob": "*/Old/*", "scope": "path"}]}
+            exclusions = [{"kind": "artist", "value": "Older"}]
+            older = {"playback.profile": held, "search.ranking": ranking, "taste.exclusions": exclusions}
+            with prep.connect(case.live("library")) as db, db:
+                db.executemany("INSERT INTO app_settings VALUES(?,?,?)", [(key, json.dumps(value), OLD) for key, value in older.items()])
+            case.upgrade()
+            with case.client() as request:
+                scan(request, case.music)
+                ok(request("audio-profile-set", read_ahead_mb=128))
+                ok(request("taste-profile-exclude", kind="artist", value="Newer"))
+            report = case.go_back()
+            found = {key: json.loads(value) for key, value in rows(case.live("library"), "SELECT key,value FROM app_settings"
+                     " WHERE key IN ('playback.profile','search.ranking','taste.exclusions')")}
+            self.assertEqual(found["playback.profile"], {**found["playback.profile"], **held, "readAheadMb": 128})
+            self.assertEqual(found["search.ranking"], ranking)
+            self.assertCountEqual(found["taste.exclusions"], [*exclusions, {"kind": "artist", "value": "Newer"}])
+            self.assertIn("playback.profile sink", report["stays"]["settings_at_their_default"]["names"])
+
+    def test_forgotten_imports(self):
+        with installation() as case:
+            a, b, c, *_ = case.songs
+            case.upgrade()
+            with case.client() as request:
+                scan(request, case.music)
+            row = dict(artist="Fixture Artist", duration_ms=120000)
+            later = int(time.time()) + 86400
+            case.record(imported=[dict(row, path=a, title="Título 0", at=1400000000, row="1"),
+                                  dict(row, path=b, title="Título 1", at=1400000100, row="2"),
+                                  dict(row, path=a, title="Título 0", at=later, row="3")])
+            with case.client() as request:
+                ok(request("history-forget-behavior", path=a, include_imported=True))
+                ok(request("history-forget-behavior", path=c, include_imported=True))
+            case.record(plays=[dict(row, path=a, title="Título 0", at=later + 10)])
+            self.assertEqual(case.go_back()["carried"]["imported_listens"], 2)
+            self.assertEqual(rows(case.live("history"), "SELECT listened_at,matched_track_path FROM imported_listens ORDER BY 1"),
+                             [(1400000100, b), (later, a)])
+
+    def test_two_listens_in_one_second(self):
+        first, second = delivery.IDS[:2]
+        with installation() as case, delivery.loopback() as (port, _):
+            delivery.source_routes(case.fixture, port)
+            with prep.connect(case.live("library")) as db, db:
+                db.execute("INSERT INTO app_settings VALUES('scrobble.offline','true','2026-01-01')")
+            case.upgrade()
+            with case.client() as request:
+                scan(request, case.music)
+            row = dict(title="Same", artist="Fixture", duration_ms=120000, at=STAMP + 100)
+            case.record(listens=[dict(row, path=case.songs[0]), dict(row, path=case.songs[1])])
+            ledger = case.folder / "bridge-runtime/state/scrobble-delivery.sqlite"
+            held = {json.loads(body)["path"]: listen for listen, body in rows(case.folder / "history.sqlite",
+                    "SELECT event_id,body FROM history_runtime WHERE kind='native-snapshot'") if b"Same" in body}
+            self.assertEqual(set(held), set(case.songs[:2]))
+            with prep.connect(ledger) as db, db:
+                db.execute("UPDATE scrobble_delivery SET sent=1 WHERE listen_id=? AND destination_id=?", (held[case.songs[0]], first))
+                db.execute("UPDATE scrobble_delivery SET sent=1 WHERE listen_id=? AND destination_id=?", (held[case.songs[1]], second))
+            report = case.go_back()
+            kept, = rows(case.live("history"), "SELECT id,path FROM listens WHERE listened_at=?", STAMP + 100)
+            sent = {target for (target,) in rows(case.live("history"), "SELECT destination_id FROM listen_deliveries"
+                    " WHERE listen_id=? AND sent=1", kept[0])}
+            self.assertEqual(sent & {first, second}, {first} if kept[1] == case.songs[0] else {second})
+            self.assertEqual(report["stays"]["listens"], {"count": 1, "names": ["Fixture - Same"]})
+            left, = {*held.values()} - {held[kept[1]]}
+            (owed,), = rows(case.archive()[0] / "generations" / case.generation / "bridge-runtime/state/scrobble-delivery.sqlite",
+                            "SELECT count(*) FROM scrobble_delivery WHERE sent=0 AND listen_id=?", left)
+            self.assertGreater(owed, 0)
+            self.assertEqual(report["stays"]["waiting_scrobbles"]["count"], owed)
+
+    def test_scrobbles_from_before_a_restore(self):
+        with installation(ordinary=False) as case, delivery.loopback() as (port, events):
+            delivery.source_routes(case.fixture, port)
+            with prep.connect(case.live("library")) as db, db:
+                db.execute("INSERT INTO app_settings VALUES('scrobble.offline','true','2026-01-01')")
+            case.upgrade()
+            with case.client() as request:
+                scan(request, case.music)
+            case.record(listens=[dict(path=case.songs[0], title="Before", artist="Fixture", duration_ms=120000, at=STAMP + 100)])
+            ledger = case.folder / "bridge-runtime/state/scrobble-delivery.sqlite"
+            (waiting,), = rows(ledger, "SELECT count(*) FROM scrobble_delivery WHERE ready=1 AND sent=0 AND listened_at=?", STAMP + 100)
+            self.assertGreater(waiting, 0)
+            case.restore()
+            report = case.go_back()
+            self.assertEqual(report["stays"]["waiting_scrobbles"]["count"], waiting)
+            self.assertEqual(rows(case.live("history"), "SELECT count(*) FROM listen_deliveries d JOIN listens l ON l.id=d.listen_id"
+                                                        " WHERE l.listened_at=?", STAMP + 100), [(0,)])
+            self.assertEqual(events, [])
+
+    def test_album_ratings(self):
+        with installation() as case:
+            case.upgrade()
+            # One album with a disc and a track number.
+            path = Path(case.song(60))
+            body = path.read_bytes()
+            tag = body.index(b"ID3 ")
+            numbers = b"".join(key + len(value).to_bytes(4, "big") + b"\0\0\0" + value[1:]
+                               for key, value in ((b"TRCK", b"\x001/1"), (b"TPOS", b"\x001/1")))
+            frames = body[tag + 18:].rstrip(b"\0").replace(b"Fixture Album", b"Another Album") + numbers
+            held = b"ID3\x03\0\0" + bytes(len(frames) >> shift & 0x7f for shift in (21, 14, 7, 0)) + frames
+            body = body[8:tag] + b"ID3 " + len(held).to_bytes(4, "little") + held + b"\0" * (len(held) % 2)
+            path.write_bytes(b"RIFF" + len(body).to_bytes(4, "little") + body)
+            with case.client() as request:
+                scan(request, case.music)
+                core = case.folder / "core.sqlite"
+                (numbered,), = rows(core, """SELECT DISTINCT r.public_id FROM ops_file_capture c JOIN identity t ON t.public_id=c.track
+                    JOIN track k ON k.track_rid=t.rid JOIN identity r ON r.rid=k.release_rid""")
+                loose = [name for (name,) in rows(core, "SELECT public_id FROM identity WHERE public_id LIKE 'release!_0%' ESCAPE '!'")
+                         if name != numbered]
+                for release in (numbered, *loose[:2]):
+                    ok(request("rate-album", release=release, rating=40))
+                ok(request("rate-album", release=loose[0], clear=True))
+            report = case.go_back()
+            self.assertEqual((report["carried"]["album_ratings"], report["stays"]["album_ratings"]["count"]), (1, 2))
+            self.assertEqual(rows(case.live("library"), "SELECT album_artist_name,album_title,rating_0_100 FROM user_album_ratings"),
+                             [("Fixture Artist", "Another Album", 40)])
+
+    def test_radio_profiles_of_an_isolated_library(self):
+        with installation(ordinary=False) as case:
+            case.upgrade()
+            with case.client() as request:
+                scan(request, case.music)
+                ok(request("radio-profile-edit", action="create", name="Noite ☂"))
+            self.assertEqual(case.go_back()["stays"]["radio_profiles"], {"count": 1, "names": ["Noite ☂"]})
+
+    def test_preferred_copies(self):
+        with installation() as case:
+            a, b, c, d, e, *_ = case.songs
+            with prep.connect(case.live("library")) as db, db:
+                db.executemany("INSERT INTO content_group_pins VALUES(?,?,?)", [(3, a, OLD), (4, c, OLD)])
+            case.upgrade()
+            with case.client() as request:
+                scan(request, case.music)
+            with closing(sqlite3.connect(case.data / "features.sqlite")) as db, db:
+                db.execute("CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT)")
+                db.execute("INSERT INTO meta VALUES('schema_version','4')")
+                db.execute("""CREATE TABLE files(path TEXT PRIMARY KEY,mtime INTEGER NOT NULL,size INTEGER NOT NULL,
+                    duration_ms INTEGER,decode_hash TEXT,chromaprint_fp BLOB,content_group_id INTEGER,
+                    analyzed_at INTEGER NOT NULL,status TEXT NOT NULL DEFAULT 'ok')""")
+                for path, group in ((a, 3), (b, 3), (c, 4), (d, 9), (e, 5), (case.songs[5], 5)):
+                    info = Path(path).stat()
+                    db.execute("INSERT INTO files VALUES(?,?,?,2000,?,NULL,?,1,'ok')",
+                               (path, int(info.st_mtime), info.st_size, f"{group:064x}", group))
+            (case.data / "features.sqlite").chmod(0o600)
+            files = {str(case.music / name): file for name, file in rows(case.folder / "core.sqlite",
+                     "SELECT p.relative_path,i.public_id FROM ops_file_placement p JOIN identity i ON i.rid=p.file_rid")}
+            case.record(pins=[dict(file=files[path], on=on) for path, on in
+                              ((a, False), (b, True), (c, False), (d, True), (e, True))])
+            report = case.go_back()
+            self.assertEqual(rows(case.live("library"), "SELECT content_group_id,pinned_path FROM content_group_pins ORDER BY 1"),
+                             [(3, b), (4, c)])
+            self.assertEqual(report["carried"]["preferred_copies"], 1)
+            self.assertCountEqual(report["stays"]["preferred_copies"]["names"], [c, d, e])
+
     def test_removed_saved_queue(self):
         with installation() as case:
             case.upgrade()
@@ -550,14 +841,7 @@ class LegacyReturnExchange(unittest.TestCase):
     def test_library_restored_from_a_checkpoint(self):
         with installation(ordinary=False) as case:
             self.edited(case)
-            folder = case.root.parent / "recovery"
-            folder.mkdir(mode=0o700)
-            run = lambda *command: json.loads(case.fixture.run_cli(prep.CTL, "checkpoint", *command, env=case.newer).stdout)
-            made = run("advance", folder)
-            tip = made["segments"][-1]
-            point = [folder, *(made[key] for key in ("installation", "core_origin", "history_origin")),
-                     tip["generation"], tip["sha256"], case.root]
-            run("activate", *point, case.generation, "restored", "--own-library", "--bridge-successor", case.generation)
+            case.restore()
             with case.client() as request:
                 self.assertNotEqual(ok(request("queue"))["generation"], case.generation)
                 edit(request, "playlist-rename", playlists(request)["Synthetic repeats"], name="Restored")
@@ -715,6 +999,9 @@ class Round:
     def __init__(self, case, rng):
         self.case, self.rng = case, rng
         self.ratings, self.flags, self.lists, self.serial = {}, {}, set(), 0
+        self.collisions, self.imports, self.forgotten, self.read_ahead, self.replaced = 0, set(), {}, None, None
+
+    PROFILE = {"name": "Mine", "sink": "alsasink", "device": "hw:7", "readAheadMb": 64, "openingCacheMb": 9}
 
     def title(self):
         self.serial += 1
@@ -727,6 +1014,7 @@ class Round:
             for row, title in enumerate(("Track 2", "Track 1", "Track 2")):
                 db.execute("UPDATE settings SET value=replace(value,?,?) WHERE key LIKE 'queue.%'", (f"Queue item {row}", title))
         with prep.connect(case.live("library")) as db, db:
+            db.execute("INSERT INTO app_settings VALUES('playback.profile',?,?)", (json.dumps(self.PROFILE), OLD))
             for path in case.songs:
                 if rng.random() < .5:
                     db.execute("INSERT INTO user_track_ratings VALUES(?,?,?)", (path, rng.choice((0, 10, 33, 45, 50, 75, 100)), OLD))
@@ -769,7 +1057,7 @@ class Round:
     def playlist(self, request):
         rng, songs = self.rng, self.case.songs
         held = playlists(request)
-        verb = rng.choice(("create", "rename", "delete", "add", "add", "remove", "remove", "reorder", "reorder", "comment"))
+        verb = rng.choice(("create", "rename", "delete", "add", "add", "remove", "remove", "reorder", "reorder", "comment", "unmatch"))
         if verb == "create" or not held:
             ok(request("playlist-create", name=self.title(), comment=rng.choice(("", "Nota")),
                        items=[{"path": path} for path in rng.choices(songs, k=rng.randint(1, 5))]))
@@ -787,19 +1075,23 @@ class Round:
             edit(request, "playlist-remove-items", row, occurrence_ids=rng.sample(items, rng.randint(1, len(items))))
         elif items and verb == "reorder":
             edit(request, "playlist-reorder-items", row, occurrence_ids=rng.sample(items, len(items)))
+        elif items and verb == "unmatch":
+            edit(request, "playlist-edit-match", row, occurrence_id=rng.choice(items), clear=True)
         elif items:
             edit(request, "playlist-edit-comment", row, occurrence_id=rng.choice(items), comment=rng.choice(("", "Outra")))
 
     def queue(self, request):
         rng = self.rng
         count = len(ok(request("queue"))["tracks"])
-        verb = rng.choice(("clear", "enqueue", "enqueue", "enqueue", "remove", "save", "drop"))
+        verb = rng.choice(("clear", "enqueue", "enqueue", "temporary", "temporary", "remove", "save", "drop"))
         if verb == "clear":
             ok(request("queue-clear"))
         elif verb == "remove" and count:
             ok(request("queue-remove", rows=rng.sample(range(count), rng.randint(1, min(count, 3)))))
         elif verb == "save" and count:
             ok(request("queue-snapshot-save-as", name=self.title()))
+        elif verb == "temporary":
+            ok(request("queue-append", paths=rng.choices(self.case.songs, k=rng.randint(1, 3)), ephemeral=True))
         elif verb == "drop":
             saved = ok(request("queue-snapshots-list"))["snapshots"]
             if saved:
@@ -811,7 +1103,39 @@ class Round:
         self.serial += 10
         plan = [dict(path=self.case.songs[n % 12], title=f"Título {n % 12}", artist="Fixture Artist", duration_ms=120000,
                      at=STAMP + 5000 + self.serial + n) for n in range(self.rng.randint(0, 6))]
-        self.case.record(listens=plan, plays=plan[:2], removals=plan[2:4])
+        if plan and self.rng.random() < .6:
+            # Another recording of the same name, in the same second.
+            twin = dict(plan[-1], path=self.case.songs[(self.serial + 7) % 12])
+            if twin["path"] != plan[-1]["path"]:
+                plan.append(twin)
+                self.collisions += 1
+        imported = []
+        for n in self.rng.sample(range(12), 4):
+            self.serial += 1
+            at = self.rng.choice((1400000000, int(time.time()) + 86400)) + self.serial
+            imported.append(dict(path=self.case.songs[n], title=f"Título {n}", artist="Fixture Artist", at=at, row=str(self.serial)))
+            self.imports.add((at, self.case.songs[n]))
+        self.case.record(listens=plan, plays=plan[:2], removals=plan[2:4], imported=imported)
+
+    def forget(self, request):
+        path, with_imports = self.rng.choice(self.case.songs), self.rng.random() < .7
+        ok(request("history-forget-behavior", path=path, include_imported=with_imports))
+        if with_imports:
+            self.forgotten[path] = int(time.time())
+
+    def setting(self, request):
+        self.read_ahead = self.rng.choice((8, 16, 128))
+        ok(request("audio-profile-set", read_ahead_mb=self.read_ahead))
+
+    def replace(self):
+        """Puts another file in the place of an edited song."""
+        edited = sorted({*self.ratings, *(path for path, _ in self.flags)})
+        if edited and self.rng.random() < .7:
+            self.replaced = self.rng.choice(edited)
+            Path(self.replaced).write_bytes(prep.legacy_fixture.wav(b"Another file", b"", (0, 9, 0, -9)))
+            self.ratings.pop(self.replaced, None)
+            for key in [key for key in self.flags if key[0] == self.replaced]:
+                del self.flags[key]
 
 
 class LegacyReturnRoundTrip(unittest.TestCase):
@@ -835,18 +1159,42 @@ class LegacyReturnRoundTrip(unittest.TestCase):
                     if session == 0:
                         scan(request, case.music)
                     for _ in range(25):
-                        rng.choice((work.rate, work.rate, work.flag, work.playlist, work.playlist, work.queue))(steady(request))
+                        rng.choice((work.rate, work.rate, work.flag, work.playlist, work.playlist, work.queue, work.queue, work.forget,
+                                    work.setting))(steady(request))
                 work.listens()
             with case.client() as request:
                 expected = newer_view(request)
+                # A link or a missing file from the older library is pending without anyone's doing.
+                pending = {(name, n) for name, row in playlists(request).items() for n, place in enumerate(places(request, row))
+                           if place["status"] == "pending" and place["track"]["title"].startswith("Título ")}
+                queued = [row["occurrence_id"] for row in ok(request("queue"))["tracks"]]
+            marks = rows(case.folder / "bridge-runtime/state/state.sqlite", "SELECT value FROM settings WHERE key='queue.ephemeral'")
+            marks = json.loads(marks[0][0])["ids"] if marks else []
+            work.replace()
             preview = case.go_back("--preview")
             report = case.go_back()
             self.assertEqual((preview["carried"], preview["stays"]), (report["carried"], report["stays"]))
             case.check_originals(self)
 
             found = older_view(case)
+            fresh = set(rows(case.live("history"), "SELECT listened_at,matched_track_path FROM imported_listens WHERE provider_row IS NOT NULL"))
+            self.assertEqual(fresh, {(at, path) for at, path in work.imports if at > work.forgotten.get(path, 0)})
+            times = {at for at, _ in work.imports}
+            for view in (found, expected):
+                view["history"] = [row for row in view["history"] if row[0] not in times]
+            self.assertEqual(report["stays"].get("listens", {}).get("count", 0), work.collisions)
+            expected["history"] = sorted(set(expected["history"]))
             for part in ("playlists", "queue", "history"):
                 self.assertEqual(found[part], expected[part], part)
+            self.assertEqual({(name, place) for name, place, path in rows(case.live("playlists"), """SELECT p.name,i.ordinal,
+                i.track_path FROM playlist_items i JOIN playlists p ON p.id=i.playlist_id WHERE i.title_snapshot LIKE 'Título %'""")
+                if path is None}, pending)
+            document = json.loads(rows(case.live("state"), "SELECT value FROM settings WHERE key='queue.state'")[0][0])
+            self.assertEqual([n for n, row in enumerate(document["tracks"]) if row.get("occurrenceId") in document.get("ephemeral", [])],
+                             [n for n, occurrence in enumerate(queued) if occurrence in marks])
+            profile = json.loads(rows(case.live("library"), "SELECT value FROM app_settings WHERE key='playback.profile'")[0][0])
+            self.assertEqual({key: profile[key] for key in work.PROFILE}, {**work.PROFILE, "readAheadMb": work.read_ahead or 64})
+            self.assertEqual("replaced_files" in report["stays"], work.replaced is not None)
             for group, entries in expected["saved"].items():
                 self.assertCountEqual(found["saved"][group], entries, group)
             self.assertEqual(older_ratings(case), {**ratings, **work.ratings})
@@ -861,7 +1209,7 @@ class LegacyReturnRoundTrip(unittest.TestCase):
                      " WHERE key IN ('queue.state','queue.snapshots')")}
             queued = [state["queue.state"], *(entry for group in state["queue.snapshots"].values() if isinstance(group, list)
                                               for entry in group)]
-            placed = rows(case.live("playlists"), "SELECT title_snapshot,track_path FROM playlist_items")
+            placed = rows(case.live("playlists"), "SELECT title_snapshot,track_path FROM playlist_items WHERE track_path IS NOT NULL")
             placed += [(row["title"], row["path"]) for entry in queued for row in entry["tracks"]]
             self.assertEqual([(title, path) for title, path in placed if title.startswith("Título ")
                               and path != case.songs[int(title.split()[1])]], [])

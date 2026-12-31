@@ -339,18 +339,23 @@ Opened prepare(const StoreGeneration &generation, const Layout &layout, const st
     }
     NewerStores newer{selectedPath, adoptedPath, std::move(others), *receipt,
         copyInto(fs::path(runtime.data) / "library.sqlite", scratch->path()),
-        copyInto(fs::path(runtime.state) / "state.sqlite", scratch->path()), {}, {}, profile.root.empty()};
+        copyInto(fs::path(runtime.state) / "state.sqlite", scratch->path()), {}, {}, {}, {}, profile.root.empty()};
     if (nj::getBool(*receipt, "delivery_continuity", false))
         newer.deliveries = copyInto(fs::path(runtime.state) / "scrobble-delivery.sqlite", scratch->path());
+    newer.features = generation.features(false);
 
     OlderStores older{opened.path(Store::Library), opened.path(Store::Playlists), opened.path(Store::History),
-        opened.path(Store::State), {}, {}};
+        opened.path(Store::State), {}, {}, {}};
     if (const auto held = fs::path(runtime.state) / "extensions.sqlite"; present(held))
         newer.extensions = copyInto(held, scratch->path());
     if (const auto held = fs::path(profile.state) / "extensions.sqlite"; present(held)) {
         const auto directory = fs::path(scratch->path()) / "older";
         createDirectory(directory);
         older.extensions = copyInto(held, directory);
+    }
+    if (!newer.settingsCopied) {
+        newer.radioProfiles = (fs::path(runtime.config) / "radio-profiles.json").string();
+        older.radioProfiles = (fs::path(profile.config) / "radio-profiles.json").string();
     }
     openWithOlderPlayer(older);
     opened.changes = carryChanges(older, newer, stopped);
