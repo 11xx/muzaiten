@@ -70,6 +70,10 @@ can require signing in again.
 
 ## Recovery points
 
+Muzaiten can copy library records and history to a recovery folder by itself. A
+copy starts shortly after a change. With a large library, each copy is followed
+by a pause of up to 10 minutes, so new changes can take that long to be covered.
+
 For automatic copies of library records and history, open **Settings >
 Recovery & checkpoints...**. Enter an existing folder you own outside the
 profile, preferably on another drive. **Save folder** creates a private
