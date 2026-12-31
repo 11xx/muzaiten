@@ -1003,6 +1003,7 @@ private:
         // upstream stall.
         const std::int64_t pending = ctx->pendingBytesRemaining();
         bool stalledNow = false;
+        bool emitStall = false;
         bool tryRangeRetry = false;
         std::int64_t retryOffset = 0;
         std::optional<StreamContinuationState> stalledNotify;
@@ -1011,8 +1012,16 @@ private:
             std::lock_guard lock(session->m_mutex);
             if (session->m_fatalError || session->m_rejected || session->m_buffer.eof()
                 || session->m_waitingForInitialBytes
-                || session->m_reopeningForSeek || !session->m_firstByteReceived
-                || session->m_continuationStallMarkedForCurrentHold) {
+                || session->m_reopeningForSeek || !session->m_firstByteReceived) {
+                return;
+            }
+            const bool isRanged = session->m_request.representation.mode == StreamRepresentation::Mode::Ranged;
+            const bool retriedHere = isRanged && session->m_rangeRetriesAtOffset > 0
+                && session->m_lastRetryOffset == session->m_buffer.windowEnd();
+            // A stall is reported once per hold. The retry it started can hang as
+            // well, so keep timing that one while another retry is allowed.
+            const bool reported = session->m_continuationStallMarkedForCurrentHold;
+            if (reported && (!retriedHere || session->m_rangeRetriesAtOffset >= kMaxRangeRetriesPerOffset)) {
                 return;
             }
             const bool bufferFullWithSpill =
@@ -1023,8 +1032,8 @@ private:
             if (session->m_pausedAtHighWatermark && backpressured) {
                 return;
             }
-            const bool isRanged = session->m_request.representation.mode == StreamRepresentation::Mode::Ranged;
-            const int stallThresholdMs = (isRanged && session->m_seekInFlight
+            // A repeated request needs time to connect, so only the first is hurried.
+            const int stallThresholdMs = (isRanged && !retriedHere && session->m_seekInFlight
                                           && session->m_buffer.bufferedAheadBytes() == 0)
                 ? std::min(session->m_request.continuationStallTimeoutMs, kSeekStarvationRetryMs)
                 : session->m_request.continuationStallTimeoutMs;
@@ -1037,6 +1046,7 @@ private:
                 stalledNotify = StreamContinuationState::Stalled;
             }
             stalledNow = true;
+            emitStall = !reported;
 
             if (isRanged && !session->m_pausedAtHighWatermark
                 && session->m_buffer.windowEnd() < session->m_request.representation.contentLength) {
@@ -1055,8 +1065,10 @@ private:
 
         if (!stalledNow) return;
         if (stalledNotify) session->notifyContinuationState(*stalledNotify);
-        session->emitTimingStage("fetcher-continuation-stalled", false);
-        session->notifyContinuationStalled(/*terminal=*/false);
+        if (emitStall) {
+            session->emitTimingStage("fetcher-continuation-stalled", false);
+            session->notifyContinuationStalled(/*terminal=*/false);
+        }
 
         if (tryRangeRetry) {
             if (session->isExpired() || !session->mayContinueNow()) {
