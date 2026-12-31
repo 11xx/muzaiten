@@ -1150,6 +1150,10 @@ set_tests_properties(test_headless_runtime_sliced_ipc PROPERTIES
     ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1"
 )
 
+add_test(NAME test_export_playlists COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_export_playlists.py" "${MUZAITEN_RUNTIME_SYMLINK}" "$<TARGET_FILE:muzaiten>")
+set_tests_properties(test_export_playlists PROPERTIES TIMEOUT 60)
+
 muzaiten_add_native_test(
     TARGET test_runtime_ipc_client
     SOURCES test_runtime_ipc_client.cpp
