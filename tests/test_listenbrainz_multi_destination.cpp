@@ -218,6 +218,7 @@ public:
         NT_CASE(validationReportsPerDestination)
         NT_CASE(anUnansweredTestIsNotARejection)
         NT_DATA_CASE(transientFailuresDoNotDisableADestination)
+        NT_CASE(anUntitledSongIsSentUnderItsFileName)
         NT_CASE(enablingMidTrackAnnouncesWhatIsPlaying)
         NT_CASE(adoptingTheSameTrackTwiceAnnouncesItOnce)
         NT_CASE(inFlightListenBrainzDeduplicatesAcrossDisconnectAndOfflineToggle)
@@ -249,6 +250,7 @@ public:
     void anUnansweredTestIsNotARejection();
     void transientFailuresDoNotDisableADestination_data();
     void transientFailuresDoNotDisableADestination();
+    void anUntitledSongIsSentUnderItsFileName();
     void enablingMidTrackAnnouncesWhatIsPlaying();
     void adoptingTheSameTrackTwiceAnnouncesItOnce();
     void inFlightListenBrainzDeduplicatesAcrossDisconnectAndOfflineToggle();
@@ -448,6 +450,44 @@ void ListenBrainzMultiDestinationTest::anUnansweredTestIsNotARejection()
     const ScrobbleTestResult result = std::get<2>(validated.first());
     NT_COMPARE(result.outcome, ScrobbleTestResult::Outcome::Unanswered);
     NT_VERIFY(!result.error.empty());
+}
+
+void ListenBrainzMultiDestinationTest::anUntitledSongIsSentUnderItsFileName()
+{
+    nt::TempDir dir;
+    const StoreFile historyFile = StoreFixtureFile::at(dir.filePathString("history.sqlite"));
+    const StoreFile ledgerFile = StoreFixtureFile::at(dir.filePathString("delivery.sqlite"));
+    const std::string destination = ListenHistoryStore::ListenBrainz;
+    Track track = makeTrack("One");
+    track.title.clear();
+    track.filename = "One.flac";
+
+    ListenHistoryStore writer(historyFile.path());
+    NT_VERIFY(writer.isOpen());
+    const std::int64_t id = writer.recordListen(track, 1700000188, {destination});
+    NT_VERIFY(id > 0);
+    {
+        ScrobbleDeliveryStore ledger({ledgerFile, ScrobbleDeliveryStore::legacyGeneration});
+        NT_VERIFY(ledger.isOpen());
+        NT_VERIFY(ledger.seedLegacy(id, 1700000188, track, destination, false));
+    }
+
+    FakeServer server(200);
+    NT_VERIFY(server.listen());
+    ListenBrainzScrobbler scrobbler;
+    nt::SignalSpy processed(scrobbler.backlogProcessed);
+    scrobbler.configure(destination, "Server", server.apiRoot(), true, true, "token", historyFile,
+                        {ledgerFile, {}, true});
+
+    NT_TRY_VERIFY_WITH_TIMEOUT(processed.count() >= 1, 10000);
+    NT_COMPARE(server.submitCount(), 1);
+    const auto body = muzaiten::native::parseJsonObject(server.submittedBodies().front());
+    NT_VERIFY(body.has_value());
+    const auto *payload = muzaiten::native::getArray(*body, "payload");
+    NT_VERIFY(payload != nullptr && payload->size() == 1);
+    const auto *metadata = muzaiten::native::getObject((*payload)[0], "track_metadata");
+    NT_VERIFY(metadata != nullptr);
+    NT_COMPARE(muzaiten::native::getString(*metadata, "track_name"), std::string("One.flac"));
 }
 
 void ListenBrainzMultiDestinationTest::enablingMidTrackAnnouncesWhatIsPlaying()
