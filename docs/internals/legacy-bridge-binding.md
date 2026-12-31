@@ -397,6 +397,14 @@ is tried again by another version or on request. Three unfinished attempts
 count as a failure. A refusal, such as a busy profile or missing space, is
 looked at again each time and is not recorded.
 
+A profile that [went back](#go-back-with-the-changes) stays on the old storage
+until an upgrade is requested. `LegacyReturn::keepsOlderLibrary` answers that
+beside the choice in `state.json`. A return that stopped before its switch
+refuses every upgrade with the reason `interrupted-return`. One that stopped
+after its switch is marked complete before a new upgrade writes anything. When
+its record cannot prove the switch, the upgrade is refused with the same reason
+and the record stays as it is.
+
 After success the workspace keeps `.legacy-lineage.sqlite` and
 `prepared-OPERATION/legacy-preparation.json`.
 

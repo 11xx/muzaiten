@@ -94,7 +94,7 @@ add_test(NAME test_legacy_upgrade
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_upgrade.py"
         "$<TARGET_FILE:muzaiten>" "${MUZAITEN_RUNTIME_SYMLINK}" "${MUZAITEN_MUSICDATA_CONTRACT}"
         "$<TARGET_FILE:test_legacy_upgrade_caller>"
-        "$<TARGET_FILE:test_legacy_upgrade_faults>")
+        "$<TARGET_FILE:test_legacy_upgrade_faults>" "$<TARGET_FILE:test_legacy_return_caller>")
 # The fault library must be preloaded, which a sanitizer runtime refuses.
 set_tests_properties(test_legacy_upgrade PROPERTIES TIMEOUT 240 LABELS "publication;no-sanitizer")
 

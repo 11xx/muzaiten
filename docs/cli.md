@@ -139,6 +139,10 @@ then. It says which directories or folders it needs when they differ. When it
 says that the upgraded library still needs the older databases, start the player
 once with that library and quit it first.
 
+To use the new storage again, run `muzaiten legacy-bridge upgrade`. It converts
+the older library as it is then, with what went back and what you changed since.
+A return that stopped halfway has to be finished with `go-back` first.
+
 ## Portable files
 
 Import and export work with the player open or closed. Use a new output

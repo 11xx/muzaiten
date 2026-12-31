@@ -1,5 +1,6 @@
 """One call takes an old profile to a selected Core and History pair."""
 
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
@@ -18,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 CTL = Path(sys.argv.pop(1)).resolve()
 APP = Path(os.path.abspath(sys.argv.pop(1)))
-CONTRACT, CALLER, FAULTS = (Path(sys.argv.pop(1)).resolve() for _ in range(3))
+CONTRACT, CALLER, FAULTS, RETURN = (Path(sys.argv.pop(1)).resolve() for _ in range(4))
 import legacy_fixture
 import upgrade_profile as profile
 from audio_fixture import rated_flac
@@ -53,6 +54,30 @@ class Upgrade(unittest.TestCase):
                                 capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, expected, (arguments, result.stdout, result.stderr))
         return result
+
+    @contextmanager
+    def player(self, generation):
+        """A running player and how to ask it."""
+        env = profile.environment(self.root, MUZAITEN_STORE_GENERATION=generation)
+        suffix = hashlib.sha1(str(self.root / "state").encode()).hexdigest()[:8]
+        socket = Path(env["XDG_RUNTIME_DIR"]) / f"muzaiten-{suffix}.sock"
+        with subprocess.Popen([APP], env=env) as player:
+            try:
+                wait_for_runtime_ready(socket, player)
+                with UnixJsonClient(str(socket)) as client:
+                    def request(command, **args):
+                        for _ in range(100):
+                            reply = client.request({"command": command, "args": args})
+                            # The player's own background writes came first, so a client asks again.
+                            if "frontier does not match" not in reply.get("error", ""):
+                                break
+                            time.sleep(0.05)
+                        self.assertTrue(reply["ok"], reply)
+                        return reply
+                    request("hello", client_id="upgrade-test", actor_id="upgrade-test", access_tier="admin")
+                    yield request
+            finally:
+                player.terminate()
 
     def equal_counts(self, outcome, expected):
         counts = {name: (count["original"], count["converted"]) for name, count in outcome["counts"].items()}
@@ -121,20 +146,9 @@ class Upgrade(unittest.TestCase):
         outcome = self.run_upgrade("--requested", status="upgraded")
         self.equal_counts(outcome, {"library_settings": len(carried), "radio_weight_profiles": 1, "settings": 1})
 
-        env = profile.environment(self.root, MUZAITEN_STORE_GENERATION=outcome["generation"])
-        suffix = hashlib.sha1(str(self.root / "state").encode()).hexdigest()[:8]
-        socket = Path(env["XDG_RUNTIME_DIR"]) / f"muzaiten-{suffix}.sock"
-        with subprocess.Popen([APP], env=env) as player:
-            try:
-                wait_for_runtime_ready(socket, player)
-                with UnixJsonClient(str(socket)) as client:
-                    def request(command, **args):
-                        return client.request({"command": command, "args": args})
-                    request("hello", client_id="upgrade-test", actor_id="upgrade-test", access_tier="admin")
-                    audio, radio = request("audio-profile-status"), request("radio-status")
-                    ranking = request("ranking-config-get")
-            finally:
-                player.terminate()
+        with self.player(outcome["generation"]) as request:
+            audio, radio = request("audio-profile-status"), request("radio-status")
+            ranking = request("ranking-config-get")
         self.assertEqual([audio[key] for key in ("replaygain_mode", "replaygain_preamp_db", "crossfade_ms", "gapless",
                                                  "buffer_ms", "resample_rate", "dsd_mode", "read_ahead_mb")],
                          ["album", -3.5, 1500, False, 450, 96000, "dop", 7])
@@ -403,6 +417,88 @@ class Upgrade(unittest.TestCase):
         self.run_upgrade(status="stays-on-old-storage")
         self.run_upgrade("--check", status="stays-on-old-storage")
         self.run_upgrade("--requested", status="upgraded")
+
+    def edit_in_player(self, generation, song, rating, playlist):
+        with self.player(generation) as request:
+            request("rate", path=self.songs[song], rating=rating)
+            request("playlist-create", name=playlist, paths=[self.songs[song]])
+
+    def edits(self):
+        """The ratings and playlists that the older library holds."""
+        with connect(store(self.root, "library")) as library, connect(store(self.root, "playlists")) as playlists:
+            ratings = dict(library.execute("SELECT track_path,rating_0_100 FROM user_track_ratings"))
+            return ([ratings.get(song) for song in self.songs[:3]],
+                    {name for (name,) in playlists.execute("SELECT name FROM playlists")} & {"First", "Second", "Third"})
+
+    def seed_for_return(self):
+        self.seed()
+        self.media.mkdir()
+        self.songs = [str(self.media / f"{n}.flac") for n in range(1, 4)]
+        with connect(store(self.root, "library")) as db, db:
+            for song in map(Path, self.songs):
+                rated_flac(song, "0")
+                db.execute("UPDATE tracks SET file_size=?,file_mtime=? WHERE path=?",
+                           (song.stat().st_size, int(song.stat().st_mtime), str(song)))
+        self.before = originals(self.root)
+        self.run_upgrade(status="upgraded")
+        self.edit_in_player("selected", 0, 20, "First")
+
+    def test_every_edit_survives_the_way_back_and_another_upgrade(self):
+        self.seed_for_return()
+        self.cli("legacy-bridge", "go-back")
+        self.assertEqual(self.edits()[0][0], 20)
+        self.edit_in_player("legacy", 1, 60, "Second")
+        self.before = originals(self.root)
+        files = tree(self.root)
+        self.run_upgrade(status="stays-on-old-storage")
+        self.run_upgrade("--check", status="stays-on-old-storage")
+        self.assertEqual(tree(self.root), files)
+        self.run_upgrade("--requested", "--check", status="ready")
+        self.run_upgrade("--requested", status="upgraded")
+        self.edit_in_player("selected", 2, 40, "Third")
+        self.cli("legacy-bridge", "go-back")
+        self.assertEqual(self.edits(), ([20, 60, 40], {"First", "Second", "Third"}))
+        self.before = originals(self.root)
+        self.run_upgrade(status="stays-on-old-storage")
+        self.assertEqual(len(list((self.root / "data").glob("go-back-*/generations"))), 2)
+
+    def test_interrupted_return_is_finished_first(self):
+        note = self.root / "data/legacy-return.json"
+
+        def stop_return(step):
+            stopped = subprocess.run([RETURN, "stopAt"], capture_output=True, text=True, timeout=60, env=profile.environment(
+                self.root, MUZAITEN_RETURN_STEP=step, MUZAITEN_RETURN_ACTION="kill"))
+            self.assertEqual(stopped.returncode, -9, stopped)
+            self.assertFalse(json.loads(note.read_text()).get("complete"))
+
+        def refused(*options):
+            before = profile.fingerprint(self.root / "data")
+            outcome = call(CALLER, self.root, *options)
+            self.assertEqual((outcome["status"], outcome["reason"]), ("refused", "interrupted-return"), outcome)
+            self.assertIn("go-back again", outcome["detail"])
+            self.assertEqual(profile.fingerprint(self.root / "data"), before)
+
+        self.seed_for_return()
+        # Before its switch the newer library is still selected.
+        stop_return("library-set-aside")
+        for options in ((), ("--check",), ("--requested",)):
+            refused(*options)
+        # After it the older library is in use, with the changes.
+        stop_return("switched")
+        self.assertEqual(self.edits(), ([20, 55, None], {"First"}))
+        self.before = originals(self.root)
+        self.run_upgrade(status="stays-on-old-storage")
+        # Without its folder the record proves nothing.
+        (archive,) = (self.root / "data").glob("go-back-*/generations")
+        archive.parent.rename(self.trial / "away")
+        self.run_upgrade(status="stays-on-old-storage")
+        refused("--requested")
+        (self.trial / "away").rename(archive.parent)
+        self.run_upgrade("--requested", status="upgraded")
+        self.assertTrue(json.loads(note.read_text())["complete"])
+        self.edit_in_player("selected", 1, 60, "Second")
+        self.cli("legacy-bridge", "go-back")
+        self.assertEqual(self.edits(), ([20, 60, None], {"First", "Second"}))
 
     def edit_everything(self):
         """What a listener does with the new library, and the older player with the old one."""

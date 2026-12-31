@@ -9,6 +9,8 @@
   settings and songs they refer to. `--preview` lists by kind what goes back and
   what stays, such as likes and dislikes, without writing anything. The older
   databases as they were at the upgrade and the newer library are both kept.
+  `muzaiten legacy-bridge upgrade` moves the older library to the new storage
+  again when you ask for it.
 - `muzaiten legacy-bridge upgrade` moves an old library to the new storage in
   one step and reads the databases of every earlier release. `--check` reports
   what would happen, the free space needed and the reason for a refusal

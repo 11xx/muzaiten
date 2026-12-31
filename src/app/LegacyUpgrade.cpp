@@ -1,6 +1,7 @@
 #include "app/LegacyUpgrade.h"
 
 #include "app/LegacyConversion.h"
+#include "app/LegacyReturn.h"
 #include "app/StartupStorage.h"
 #include "app/StoreGeneration.h"
 #include "core/Version.h"
@@ -443,8 +444,7 @@ public:
     Outcome execute()
     {
         try {
-            if (options.checkOnly) check();
-            else upgrade();
+            guarded([&] { options.checkOnly ? check() : upgrade(); });
         } catch (const Ended &end) {
             end_(end);
         }
@@ -486,6 +486,7 @@ private:
             if (issue.store == "profile" || issue.error == LegacySource::storeInUse)
                 refuse("busy", detail);
             if (issue.error == LegacySource::spaceMissing) refuse("space", detail);
+            if (issue.store == "go-back") refuse("interrupted-return", detail);
             storageFailure(issue.store + "-database", detail);
         } catch (const StorePaths::Refusal &refusal) {
             refuse("unsafe-profile", std::string(refusal.what()) + " (" + refusal.path + ")");
@@ -569,6 +570,10 @@ private:
     // Returns true when this run has a begun switch to finish.
     bool admitStanding()
     {
+        bool returning = false;
+        guarded([&] { returning = LegacyReturn::interrupted(options.profile); });
+        if (returning)
+            refuse("interrupted-return", "A return to the older library was interrupted. Run legacy-bridge go-back again first.");
         switch (standing()) {
         case Standing::Selected:
             if (!selectedOpens())
@@ -606,7 +611,7 @@ private:
 
     // Whether the listener wants the old storage. Every record of such a choice
     // is asked here. A rollback of a retained pair has its own standing.
-    bool keepsOldStorage() const { return memory.keptByChoice; }
+    bool keepsOldStorage() const { return memory.keptByChoice || LegacyReturn::keepsOlderLibrary(options.profile); }
 
     [[noreturn]] static void staysOld()
     {
@@ -705,7 +710,11 @@ private:
         // Another run may have ended between the first look and the lock.
         memory = Memory::read(places.state);
         unfinished = admitStanding();
-        if (!unfinished) admitEarlierFailure();
+        if (!unfinished) {
+            admitEarlierFailure();
+            // A new selection would hide how far an earlier return came.
+            guarded([&] { LegacyReturn::completeRecord(options.profile); });
+        }
 
         const bool sameVersion = memory.attemptVersion == muzaiten::buildVersion;
         const bool tooMany = !options.requested && sameVersion && memory.attempts >= maxUnfinishedAttempts;
