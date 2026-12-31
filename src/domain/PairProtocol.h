@@ -65,6 +65,9 @@ struct PairProtocol {
     static void restoreUsed(const HistoryPath &path, const PortableStage &stage, const OwnCheckpoint &choice,
         const PortableStop &stop, const std::function<void()> &onStageCreated = {},
         std::shared_ptr<GenerationLease> *heldLease = nullptr);
+    // Creates an empty settled pair with the genre rules that the player ships.
+    static void createEmpty(const HistoryPath &path, const std::function<void()> &onStageCreated,
+        std::shared_ptr<GenerationLease> *heldLease);
     static PairedCut cut(const CoreStore &core, const HistoryStore &history);
     static CoreResult<std::vector<std::string>> effects(const HistoryStore &history,
         std::uint64_t sequence, std::string_view after, unsigned limit);
@@ -72,6 +75,9 @@ struct PairProtocol {
         const HistoryStore &history, std::uint64_t sequence);
 
 private:
+    static void initialize(const HistoryPath &path, const PortableStop &stop,
+        const std::function<void()> &onStageCreated, std::shared_ptr<GenerationLease> *heldLease,
+        const std::function<void(CoreStore &, const HistoryCall &)> &fill);
     static void flushWitnesses(CoreStore &core, const HistoryCall &history);
     static bool coreWitnessAdvanced(const CoreStore &core);
     static void clearCoreWitnessAdvanced(CoreStore &core);

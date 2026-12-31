@@ -560,6 +560,32 @@ void stripListener(const std::filesystem::path &srcNamespace, const std::filesys
     std::cout << toHex(visitor.digest) << '\n';
 }
 
+ActivationPhase activationPhase(std::string_view phaseName)
+{
+    if (phaseName == "before-reclaim-delete") return ActivationPhase::BeforeReclaimDelete;
+    if (phaseName == "after-reclaim-quarantine") return ActivationPhase::AfterReclaimQuarantine;
+    if (phaseName == "after-reclaim-owner-marked") return ActivationPhase::AfterReclaimOwnerMarked;
+    if (phaseName == "before-verify-new-stage") return ActivationPhase::BeforeVerifyNewStage;
+    if (phaseName == "before-staged-cut-record") return ActivationPhase::BeforeStagedCutRecord;
+    if (phaseName == "before-receipt-publish") return ActivationPhase::BeforeReceiptPublish;
+    if (phaseName == "after-receipt-publish") return ActivationPhase::AfterReceiptPublish;
+    if (phaseName == "after-stage-promote") return ActivationPhase::AfterStagePromote;
+    if (phaseName == "before-stage-cleanup") return ActivationPhase::BeforeStageCleanup;
+    throw std::runtime_error("Unknown activation phase");
+}
+
+// Creates the profile's library and dies at the named step.
+int createPhase(const char *root, std::string_view phase)
+{
+    ::setenv("MUZAITEN_STATE_ROOT", root, 1);
+    const auto target = activationPhase(phase);
+    const auto created = createNewInstallation(AppPaths::resolveProfile(), [&](ActivationPhase at) {
+        if (at == target) ::kill(::getpid(), SIGKILL);
+    });
+    std::cout << take(created).text() << '\n';
+    return 0;
+}
+
 int activatePhase(int argc, char **argv)
 {
     require(argc == 14 || argc == 15,
@@ -567,17 +593,7 @@ int activatePhase(int argc, char **argv)
     const std::string_view mode(argv[2]);
     require(mode == "pause" || mode == "interrupt" || mode == "cancel-pause-cleanup", "Unknown activation phase mode");
     const std::string_view phaseName(argv[3]);
-    ActivationPhase targetPhase{};
-    if (phaseName == "before-reclaim-delete") targetPhase = ActivationPhase::BeforeReclaimDelete;
-    else if (phaseName == "after-reclaim-quarantine") targetPhase = ActivationPhase::AfterReclaimQuarantine;
-    else if (phaseName == "after-reclaim-owner-marked") targetPhase = ActivationPhase::AfterReclaimOwnerMarked;
-    else if (phaseName == "before-verify-new-stage") targetPhase = ActivationPhase::BeforeVerifyNewStage;
-    else if (phaseName == "before-staged-cut-record") targetPhase = ActivationPhase::BeforeStagedCutRecord;
-    else if (phaseName == "before-receipt-publish") targetPhase = ActivationPhase::BeforeReceiptPublish;
-    else if (phaseName == "after-receipt-publish") targetPhase = ActivationPhase::AfterReceiptPublish;
-    else if (phaseName == "after-stage-promote") targetPhase = ActivationPhase::AfterStagePromote;
-    else if (phaseName == "before-stage-cleanup") targetPhase = ActivationPhase::BeforeStageCleanup;
-    else throw std::runtime_error("Unknown activation phase");
+    const auto targetPhase = activationPhase(phaseName);
 
     ListenerReconciliation reconciliation = ListenerReconciliation::None;
     const std::string_view recName(argv[13]);
@@ -710,6 +726,7 @@ int run(int argc, char **argv)
         stripListener(argv[2], argv[3]);
         return 0;
     }
+    if (argc == 4 && std::string_view(argv[1]) == "create-phase") return createPhase(argv[2], argv[3]);
     if (argc >= 14 && std::string_view(argv[1]) == "activate-phase") {
         return activatePhase(argc, argv);
     }

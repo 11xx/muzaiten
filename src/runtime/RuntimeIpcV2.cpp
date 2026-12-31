@@ -5399,9 +5399,10 @@ Json RuntimeIpcV2::handleLegacyAdoptionStatus()
 
     const AppPaths::Profile profile = m_core.m_stores.profile();
     const std::string legacyLibPath = joinPath(profile.data, "library.sqlite");
-    const bool legacyDetected = pathExists(legacyLibPath);
     const bool adopted = bool(m_core.m_selectedHistory);
     const bool legacyBridge = m_core.m_stores.legacyBridge();
+    // Without an adoption, Core keeps its own settings under that name.
+    const bool legacyDetected = (!adopted || legacyBridge) && pathExists(legacyLibPath);
     const bool interrupted = StoreGeneration::interruptedLegacyAdoption(profile);
     const bool reconcileIdle = m_core.legacyIdentityReconciliationIdle();
 

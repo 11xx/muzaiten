@@ -43,6 +43,15 @@ public:
     static StoreGeneration process(const std::vector<std::string> &explicitStorePaths = {},
                                    DomainSelection domain = DomainSelection::Enabled);
 
+    // MUZAITEN_STORE_GENERATION=core asks for a Core library. When the profile
+    // holds no library at all, this creates an empty one for the next select().
+    // Only a start of the player calls it. Starts at the same time wait for the
+    // one that creates. Throws, with the found path, when anything in the
+    // profile could be a library or cannot be read. Under every request it lets
+    // SQLite finish the settings, state and delivery files of a new library
+    // whose first player start was stopped.
+    static void createIfRequested();
+
     // In-process fixtures with independently managed profiles.
     static StoreGeneration select();
     // The four original databases of a profile, whatever it has selected. Takes no lease.

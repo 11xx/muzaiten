@@ -1117,6 +1117,89 @@ CoreResult<FreshRestoreSelectionReceipt> HistoryPath::readFreshRestoreReceipt(
     }
 }
 
+musicdata::Bytes encodeNewInstallation(const FreshRestoreSelectionReceipt &receipt)
+{
+    using namespace musicdata;
+    Value::Map body;
+    body.emplace_back(Value{std::string("version")}, Value{std::uint64_t(1)});
+    const auto text = [&](const char *key, std::string value) {
+        body.emplace_back(Value{std::string(key)}, Value{std::move(value)});
+    };
+    text("kind", "new-installation");
+    text("operation", receipt.operation);
+    text("listener", receipt.localListener);
+    text("generation", receipt.installedGeneration.text());
+    text("core_origin", receipt.coreOrigin);
+    text("history_origin", receipt.historyOrigin);
+    return encodeRecord(Value{std::move(body)});
+}
+
+CoreResult<FreshRestoreSelectionReceipt> decodeNewInstallation(musicdata::ByteView raw)
+{
+    using namespace musicdata;
+    try {
+        const auto saved = decodeRecord(raw, 4096);
+        if (!std::holds_alternative<Value::Map>(saved.data)) throw CodecError("Malformed receipt");
+        const auto text = [&](std::string_view key) {
+            for (const auto &[name, value] : std::get<Value::Map>(saved.data))
+                if (const auto *found = std::get_if<std::string>(&name.data); found && *found == key)
+                    if (const auto *content = std::get_if<std::string>(&value.data)) return *content;
+            return std::string();
+        };
+        auto generation = GenerationId::parse(text("generation"));
+        if (generation) {
+            FreshRestoreSelectionReceipt receipt{std::move(*generation), text("operation"), text("listener"),
+                text("core_origin"), text("history_origin")};
+            if (!receipt.operation.empty() && isCanonicalTypeId(receipt.localListener, "listener")
+                && isCanonicalTypeId(receipt.coreOrigin, "origin") && isCanonicalTypeId(receipt.historyOrigin, "origin")
+                && receipt.coreOrigin != receipt.historyOrigin
+                && std::ranges::equal(encodeNewInstallation(receipt), raw))
+                return receipt;
+        }
+    } catch (const CodecError &) {
+    }
+    return std::unexpected(CoreError{CoreErrorCode::Rejected, "Malformed new installation receipt"});
+}
+
+CoreResult<FreshRestoreSelectionReceipt> HistoryPath::readRootReceipt(
+    const AppPaths::Profile &profile, const GenerationId &root)
+{
+    if (auto restored = readFreshRestoreReceipt(profile);
+        restored || restored.error().code != CoreErrorCode::Unopened)
+        return restored;
+    const auto pair = checked(profile, root);
+    if (!pair) return std::unexpected(pair.error());
+    const auto file = pair->core.file.parent_path() / newInstallationName;
+    try {
+        const auto info = StorePaths::privateFile(file);
+        if (!info) return std::unexpected(CoreError{CoreErrorCode::Unopened, "Missing new installation receipt"});
+        const auto raw = native::readFileText(file, 4096);
+        if (!raw || (info->st_mode & 077))
+            return std::unexpected(CoreError{CoreErrorCode::UnsafePath, "Invalid new installation receipt"});
+        auto receipt = decodeNewInstallation({reinterpret_cast<const std::uint8_t *>(raw->data()), raw->size()});
+        if (receipt && receipt->installedGeneration.text() != root.text())
+            return std::unexpected(CoreError{CoreErrorCode::Rejected,
+                "The new installation receipt names another generation"});
+        return receipt;
+    } catch (const StorePaths::Refusal &error) {
+        return std::unexpected(CoreError{CoreErrorCode::UnsafePath, error.what()});
+    }
+}
+
+bool HistoryPath::createdNew(const AppPaths::Profile &profile)
+{
+    const auto selected = readSelectedGeneration(profile);
+    if (!selected) return false;
+    auto root = selected->generation;
+    for (int hop = 0; hop <= kMaxActivationLineageDepth; ++hop) {
+        const auto activation = readActivationSelectionReceipt(profile, root);
+        if (!activation) break;
+        root = activation->priorGeneration;
+    }
+    const auto receipt = readRootReceipt(profile, root);
+    return receipt && !readFreshRestoreReceipt(profile);
+}
+
 CoreResult<void> HistoryPath::verifyActivationSelectionStores(
     const AppPaths::Profile &profile, const ActivationSelectionReceipt &activation)
 {
@@ -1210,7 +1293,7 @@ CoreResult<void> HistoryPath::validateNonLegacySelection(
     if (!activation) {
         if (activation.error().code == CoreErrorCode::RecoveryRequired)
             return std::unexpected(activation.error());
-        // Fresh restores carry no predecessor and write no activation receipt.
+        // Fresh restores and new installations have no predecessor and no activation receipt.
         if (activation.error().code == CoreErrorCode::Unopened && selected.priorGeneration.empty()) {
             const auto selectedPath = HistoryPath::checked(profile, selected.generation);
             if (!selectedPath)
@@ -1218,7 +1301,7 @@ CoreResult<void> HistoryPath::validateNonLegacySelection(
             if (!selectedPath->storesExist())
                 return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
                     "Selected store generation stores do not exist"});
-            const auto restored = readFreshRestoreReceipt(profile);
+            const auto restored = readRootReceipt(profile, selected.generation);
             if (restored) {
                 if (restored->installedGeneration.text() != selected.generation.text()
                     || restored->operation != selected.operation
@@ -1283,7 +1366,7 @@ CoreResult<void> HistoryPath::validateNonLegacySelection(
         return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
             "Selected store generation lineage is inconsistent"});
 
-    const auto restored = readFreshRestoreReceipt(profile);
+    const auto restored = readRootReceipt(profile, cursor);
     if (restored) {
         if (restored->installedGeneration.text() != cursor.text()
             || operations.contains(restored->operation)
@@ -1963,10 +2046,12 @@ CoreResult<void> HistoryPath::checkNotUnpublishedRestoreStage(
         const auto *operation = requiredText("operation");
         const auto *dev = requiredUnsigned("dev");
         const auto *ino = requiredUnsigned("ino");
-        if (!version || *version != 1 || !kind || *kind != "used-generation"
-            || !stage || !priorGeneration || !operation || !dev || !ino
-            || !GenerationId::parse(*stage) || !GenerationId::parse(*priorGeneration)
-            || *stage == *priorGeneration || operation->empty() || operation->size() > 128
+        // Only a new installation has no prior generation.
+        const bool created = kind && *kind == "new-installation";
+        if (!version || *version != 1 || !kind || (!created && *kind != "used-generation")
+            || !stage || created == bool(priorGeneration) || !operation || !dev || !ino
+            || !GenerationId::parse(*stage) || (!created && !GenerationId::parse(*priorGeneration))
+            || (!created && *stage == *priorGeneration) || operation->empty() || operation->size() > 128
             || operation->find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_") != std::string::npos
             || (*dev == 0) != (*ino == 0))
             return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
@@ -2015,13 +2100,14 @@ CoreResult<void> HistoryPath::checkNotUnpublishedRestoreStage(
 
         Value::Map expected;
         expected.emplace_back(Value{std::string("version")}, Value{std::uint64_t(1)});
-        expected.emplace_back(Value{std::string("kind")}, Value{std::string("used-generation")});
+        expected.emplace_back(Value{std::string("kind")}, Value{*kind});
         expected.emplace_back(Value{std::string("stage")}, Value{*stage});
         expected.emplace_back(Value{std::string("dev")}, Value{*dev});
         expected.emplace_back(Value{std::string("ino")}, Value{*ino});
         if (fsid)
             expected.emplace_back(Value{std::string("fsid")}, Value{*fsid});
-        expected.emplace_back(Value{std::string("prior_generation")}, Value{*priorGeneration});
+        if (!created)
+            expected.emplace_back(Value{std::string("prior_generation")}, Value{*priorGeneration});
         expected.emplace_back(Value{std::string("operation")}, Value{*operation});
         if (hasCut) {
             expected.emplace_back(Value{std::string("core_frontier")}, Value{*coreFrontier});
@@ -2045,7 +2131,7 @@ CoreResult<void> HistoryPath::checkNotUnpublishedRestoreStage(
         const auto selected = readSelectedGeneration(profile);
         if (selected && selected->generation.text() == validGen->text()
             && selected->operation == *operation
-            && selected->priorGeneration == *priorGeneration)
+            && selected->priorGeneration == (created ? std::string() : *priorGeneration))
             return {};
         return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
             "Store generation is an unfinished restore stage"});

@@ -4028,7 +4028,18 @@ int main(int argc, char **argv) try
         "genre-alias"};
     std::optional<LegacySource::ProfileLease> legacyLease;
     if ((std::ranges::find(legacyOwners, command) != legacyOwners.end())) legacyLease.emplace(StoreGeneration::process(), false);
-    if (command == "legacy-bridge") return runLegacyBridge(arguments, json);
+    if (command == "legacy-bridge") {
+        const auto profile = AppPaths::resolveProfile();
+        // The upgrade itself reports that a library is already on the new storage.
+        if (arguments.empty() || arguments.front() == "upgrade" || !muzaiten::domain::HistoryPath::createdNew(profile))
+            return runLegacyBridge(arguments, json);
+        const StartupStorage::Report report{{{arguments.front(), profile.installationPath(),
+            "This library was created new and never upgraded, so there is no older library to work with or go back to.", true}},
+            "legacy-source"};
+        if (json) muzaiten::core::ConsoleWriter(stdout) << muzaiten::native::dumpJson(report.json()) << '\n';
+        else (void)fail(report.summary());
+        return 2;
+    }
     if (command == "checkpoint") {
         return runCheckpoint(arguments);
     }
@@ -4191,6 +4202,7 @@ int main(int argc, char **argv) try
                 }
                 return fail(message);
             };
+            StoreGeneration::createIfRequested();
             const auto generation = StoreGeneration::process();
             const std::string expectedGen = generation.selectedCore()
                 ? generation.selectedCore()->generationId().text()

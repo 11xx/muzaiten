@@ -14,6 +14,31 @@ With a combined root, the implicit choice is legacy even with a selector.
 Set `MUZAITEN_STORE_GENERATION` to `selected` or a valid generation ID to
 open a pair there. An explicit `legacy` request also checks for interruption.
 
+`core` opens the selected pair as `selected` does. A player start with this
+value also creates the pair in a profile that holds no library. Every other
+command asks for a player start first. Creation holds the profile's state
+directory lock alone, so a second start waits up to ten seconds, then opens
+the result or refuses. It refuses, naming what it found, beside an older
+database or its journal, an entry under `generations`, a record that an
+adoption, rollback or return left, an unfinished restore, or a directory it
+cannot read.
+
+The pair is built and published through the steps that restore a recovery
+point into a used library, with no earlier generation. Its generation holds
+`new-installation.cbor` in place of a restore receipt. A stopped creation
+leaves either a private stage, which the next start removes, or a complete
+library. When that receipt exists and the selector does not, startup without
+an explicit request refuses instead of opening older storage.
+
+A pair without an adoption keeps Core's operational settings, state and
+delivery databases at the profile's ordinary `library.sqlite`, `state.sqlite`
+and `scrobble-delivery.sqlite` paths. Those names alone do not identify an
+older library. `HistoryPath::createdNew` reports whether the selected
+library began as a new installation. `legacy-bridge` commands refuse such a
+library with that reason, except `upgrade`, which reports that it already is
+on the new storage. When a stopped first start leaves a rollback journal beside
+one of these three files, the next player start lets SQLite finish it.
+
 Legacy startup uses library, playlists and history databases under data,
 and state and extension databases under state. A selected pair stores its
 queue and playlists in Core. After adoption, runtime data and state live

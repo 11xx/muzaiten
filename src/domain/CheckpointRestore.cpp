@@ -46,6 +46,7 @@ constexpr auto legacyReceiptName = "legacy-preparation.json";
 constexpr auto legacyReceiptTempName = ".legacy-preparation.json.tmp";
 constexpr auto activationReceiptName = "activation-receipt.cbor";
 constexpr auto activationReceiptTempName = ".activation-receipt.cbor.tmp";
+constexpr auto newInstallationTempName = ".new-installation.cbor.tmp";
 constexpr auto selectedName = "selected.cbor";
 constexpr auto selectedTempName = ".selected.cbor.tmp";
 constexpr auto freshSelectedTempName = ".staged-selected.cbor.tmp";
@@ -442,7 +443,8 @@ bool allowedGenerationFile(std::string_view name, bool allowActivationFiles = tr
         }
     }
     if (!allowActivationFiles) return false;
-    return name == activationReceiptName || name == activationReceiptTempName || name == legacySuccessorName;
+    return name == activationReceiptName || name == activationReceiptTempName || name == legacySuccessorName
+        || name == newInstallationName || name == newInstallationTempName;
 }
 
 bool isSqliteSuperJournalName(std::string_view name)
@@ -1552,6 +1554,7 @@ ListenerReconciliation parseReconciliation(std::string_view name)
     fail(CoreErrorCode::Rejected, "Invalid listener reconciliation record");
 }
 
+// A new installation is the one stage without a prior generation.
 struct UsedStageOwner {
     std::string stage, priorGeneration, operation;
     std::uint64_t dev = 0, ino = 0, fsid = 0;
@@ -1573,13 +1576,14 @@ Value usedStageOwnerValue(const UsedStageOwner &owner)
 {
     auto body = object();
     setMember(body, "version", Value{std::uint64_t(1)});
-    setMember(body, "kind", stringValue("used-generation"));
+    setMember(body, "kind", stringValue(owner.priorGeneration.empty() ? "new-installation" : "used-generation"));
     setMember(body, "stage", stringValue(owner.stage));
     setMember(body, "dev", Value{owner.dev});
     setMember(body, "ino", Value{owner.ino});
     if (owner.fsid != 0)
         setMember(body, "fsid", Value{owner.fsid});
-    setMember(body, "prior_generation", stringValue(owner.priorGeneration));
+    if (!owner.priorGeneration.empty())
+        setMember(body, "prior_generation", stringValue(owner.priorGeneration));
     setMember(body, "operation", stringValue(owner.operation));
     if (owner.stagedCut) {
         setMember(body, "core_frontier", Value{owner.stagedCut->coreFrontier});
@@ -1641,8 +1645,8 @@ UsedStageOwner decodeUsedStageOwner(ByteView raw)
             fail(CoreErrorCode::UnsafePath, "Invalid activation staging ownership record");
         owner.reclaiming = true;
     }
-    if (textMember(saved, "kind") != "used-generation" || !validLeafName(owner.stage)
-        || !GenerationId::parse(owner.stage) || !GenerationId::parse(owner.priorGeneration)
+    if (!validLeafName(owner.stage) || !GenerationId::parse(owner.stage)
+        || (!owner.priorGeneration.empty() && !GenerationId::parse(owner.priorGeneration))
         || owner.stage == owner.priorGeneration || owner.operation.empty() || owner.operation.size() > 128
         || owner.operation.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_") != std::string::npos
         || (owner.dev == 0) != (owner.ino == 0)
@@ -2004,7 +2008,15 @@ bool isUnpublishedInFlightStage(const AppPaths::Profile &profile, int generation
         if (!std::ranges::equal(*stagedPointer, expectedPointer)) return false;
 
         struct stat receiptStat{};
-        if (::fstatat(stageFd.fd, activationReceiptName, &receiptStat, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (owner.priorGeneration.empty()) {
+            const auto raw = readPrivateFileAt(stageFd.fd, newInstallationName, 4096,
+                CoreErrorCode::RecoveryRequired, "Invalid new installation receipt");
+            const auto receipt = raw ? decodeNewInstallation(*raw) : CoreResult<FreshRestoreSelectionReceipt>(
+                std::unexpected(CoreError{CoreErrorCode::Unopened, {}}));
+            if (raw ? !receipt || receipt->installedGeneration.text() != owner.stage || receipt->operation != owner.operation
+                    : !inPrivateStage)
+                return false;
+        } else if (::fstatat(stageFd.fd, activationReceiptName, &receiptStat, AT_SYMLINK_NOFOLLOW) == 0) {
             const auto receipt = readActivationReceipt(generationsDir / dirName, owner.stage);
             if (!receipt || receipt->outcome.installed.installation != owner.stage
                 || receipt->outcome.operation != owner.operation
@@ -2481,7 +2493,8 @@ void checkNoReceiptsWithoutSelected(const AppPaths::Profile &profile, const fs::
                 "Cannot inspect generation directory while selected store generation pointer is missing");
         }
         struct stat receiptInfo{};
-        if (::fstatat(childFd.fd, activationReceiptName, &receiptInfo, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (::fstatat(childFd.fd, activationReceiptName, &receiptInfo, AT_SYMLINK_NOFOLLOW) == 0
+            || (errno == ENOENT && ::fstatat(childFd.fd, newInstallationName, &receiptInfo, AT_SYMLINK_NOFOLLOW) == 0)) {
             if (!exemptDirName.empty()
                 && name == exemptDirName
                 && static_cast<std::uint64_t>(entryInfo.st_dev) == exemptDev
@@ -2562,7 +2575,7 @@ void checkOperationNotReusedInChain(const AppPaths::Profile &profile, const fs::
         return;
     }
 
-    const auto freshRestore = HistoryPath::readFreshRestoreReceipt(profile);
+    const auto freshRestore = HistoryPath::readRootReceipt(profile, checkedResult(GenerationId::parse(rootGen)));
     if (freshRestore) {
         if (freshRestore->installedGeneration.text() != rootGen)
             fail(CoreErrorCode::RecoveryRequired,
@@ -2707,6 +2720,25 @@ CheckpointRestorePreview preview(const PreviewCheckpointRestore &command, Checkp
         priorMeta, stage, selection, command.listener, stop);
     result.legacyAdoption = adoption;
     return result;
+}
+
+// Publishing the pointer is the switch. Until then the next caller removes the stage.
+void publishUsedStage(int generationsFd, const fs::path &stageDir, const GenerationId &generation,
+    OwnedUsedStage &staging, const PortableStop &stop, const ActivationProgress &progress)
+{
+    syncTree(stageDir, stop);
+    checkCancelled(stop);
+    if (::renameat2(generationsFd, stageDir.filename().c_str(), generationsFd, generation.text().c_str(), RENAME_NOREPLACE) != 0)
+        ioFailure("Cannot publish activated store generation directory");
+    staging.markPromoted();
+    sync(generationsFd);
+    if (progress) progress(ActivationPhase::AfterStagePromote);
+    checkCancelled(stop);
+    if (::renameat(generationsFd, selectedTempName, generationsFd, selectedName) != 0)
+        ioFailure("Cannot publish selected store generation pointer");
+    staging.markPublished();
+    sync(generationsFd);
+    clearFreshStageOwner(generationsFd, true);
 }
 
 CheckpointActivationOutcome activate(const ActivateCheckpointRestore &command, CheckpointLimits limits,
@@ -3024,20 +3056,65 @@ CheckpointActivationOutcome activate(const ActivateCheckpointRestore &command, C
             {reinterpret_cast<const std::uint8_t *>(raw.data()), raw.size()},
             "Cannot record the local checkpoint successor");
     }
-    syncTree(stageDir, stop);
-    checkCancelled(stop);
-    if (::renameat2(generationsFd.fd, stageDirName.c_str(), generationsFd.fd, newGen.text().c_str(), RENAME_NOREPLACE) != 0)
-        ioFailure("Cannot publish activated store generation directory");
-    staging.markPromoted();
-    sync(generationsFd.fd);
-    if (progress) progress(ActivationPhase::AfterStagePromote);
-    checkCancelled(stop);
-    if (::renameat(generationsFd.fd, selectedTempName, generationsFd.fd, selectedName) != 0)
-        ioFailure("Cannot publish selected store generation pointer");
-    staging.markPublished();
-    sync(generationsFd.fd);
-    clearFreshStageOwner(generationsFd.fd, true);
+    publishUsedStage(generationsFd.fd, stageDir, newGen, staging, stop, progress);
     return outcome;
+}
+
+GenerationId createInstallation(const AppPaths::Profile &profile, const ActivationProgress &progress)
+{
+    const auto dataDir = StorePaths::absolute(profile.data);
+    const auto generationsDir = dataDir / "generations";
+    createPrivateDirectories(generationsDir);
+    {
+        const Descriptor dataFd(::open(dataDir.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+        if (dataFd.fd < 0) ioFailure("Cannot open the data directory");
+        ownedDirectory(dataFd.fd);
+        sync(dataFd.fd);
+    }
+    const Descriptor generationsFd(::open(generationsDir.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+    if (generationsFd.fd < 0) ioFailure("Cannot open the generations directory");
+    privateDirectory(generationsFd.fd);
+    if (::flock(generationsFd.fd, LOCK_EX | LOCK_NB) != 0)
+        fail(CoreErrorCode::Busy, "The generations directory is busy");
+    if (auto selected = readOptionalSelected(profile)) return std::move(selected->generation);
+
+    if (const auto raw = readPrivateFileAt(generationsFd.fd, stageOwnerName, 4096, CoreErrorCode::UnsafePath,
+            "Invalid activation staging ownership file"); raw && !decodeUsedStageOwner(*raw).priorGeneration.empty())
+        fail(CoreErrorCode::RecoveryRequired, "An unfinished restore left " + (generationsDir / stageOwnerName).native());
+    (void)reclaimUsedStage(profile, generationsDir, generationsFd.fd, std::nullopt, {}, progress);
+    if (const auto left = fs::directory_iterator(generationsDir); left != fs::directory_iterator())
+        fail(CoreErrorCode::WrongOwner, "This profile already holds " + left->path().native());
+
+    const auto generation = GenerationId::mint();
+    const auto operation = "new-" + native::randomUuidV4();
+    OwnedUsedStage staging(generationsFd.fd, generationsDir, generation, {}, operation, progress);
+    const auto stageDirName = usedStageName(generation.text());
+    const auto stageDir = generationsDir / stageDirName;
+    const auto stagePath = checkedResult(HistoryPath::forStagingDirectory(profile, generation, stageDirName));
+    PairProtocol::createEmpty(stagePath, [&] { staging.recordCreatedInode(); }, staging.leaseSlot());
+    if (progress) progress(ActivationPhase::BeforeVerifyNewStage);
+
+    const auto [core, history] = reopen(stagePath, true);
+    const auto stagedCut = readStagedStoreCut(checkedResult(CoreStore::open(stagePath.corePath())),
+        checkedResult(HistoryStore::open(stagePath)));
+    writeSelectedGenerationAt(generationsFd.fd, generation.text(), operation, {}, true);
+    sync(generationsFd.fd);
+    if (progress) progress(ActivationPhase::BeforeStagedCutRecord);
+    staging.recordStagedCut(stagedCut);
+    if (progress) progress(ActivationPhase::BeforeReceiptPublish);
+    {
+        const Descriptor stageFd(::open(stageDir.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+        if (stageFd.fd < 0) ioFailure("Cannot open the new installation");
+        writePrivateFileAt(stageFd.fd, newInstallationTempName,
+            encodeNewInstallation({generation, operation, core.listener, core.writerOrigin, history.writerOrigin}),
+            "Cannot record the new installation");
+        if (::renameat(stageFd.fd, newInstallationTempName, stageFd.fd, newInstallationName) != 0)
+            ioFailure("Cannot record the new installation");
+        sync(stageFd.fd);
+    }
+    if (progress) progress(ActivationPhase::AfterReceiptPublish);
+    publishUsedStage(generationsFd.fd, stageDir, generation, staging, {}, progress);
+    return generation;
 }
 
 native::Json legacyInput(const LegacyPreparation &command, int workspaceFd, const struct stat &workspace)
@@ -4578,6 +4655,19 @@ CoreResult<CheckpointRestoreOutcome> restoreCheckpoint(const RestoreCheckpoint &
             fail(CoreErrorCode::Storage, "Cannot access the checkpoint restore profile");
         } catch (const std::bad_alloc &) {
             fail(CoreErrorCode::ResourceRefused, "Checkpoint restore exceeds its memory limit");
+        }
+    });
+}
+
+CoreResult<GenerationId> createNewInstallation(const AppPaths::Profile &profile, ActivationProgress progress)
+{
+    return storeResult([&] {
+        try {
+            return createInstallation(profile, progress);
+        } catch (const StorePaths::Refusal &error) {
+            fail(CoreErrorCode::UnsafePath, std::string(error.what()) + " (" + error.path + ")");
+        } catch (const fs::filesystem_error &) {
+            fail(CoreErrorCode::Storage, "Cannot access the new library");
         }
     });
 }

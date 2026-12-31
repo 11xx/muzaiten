@@ -158,6 +158,14 @@ CoreResult<CheckpointRestoreOutcome> restoreCheckpoint(const RestoreCheckpoint &
     CheckpointLimits limits = {}, const std::function<bool()> &cancelled = {},
     FreshRestoreProgress progress = {});
 
+// Creates an empty Core and History pair in a profile that has no library, and
+// selects it. The steps and their recovery are those of an activated restore.
+// Returns the generation, or the selected one when there already is one. The
+// caller owns the profile exclusively and has checked everything outside the
+// generations directory. Refuses when that directory holds anything other than
+// what an earlier interrupted call left, which is removed first.
+CoreResult<GenerationId> createNewInstallation(const AppPaths::Profile &profile, ActivationProgress progress = {});
+
 CoreResult<CheckpointRestorePreview> previewCheckpointRestore(const PreviewCheckpointRestore &command,
     CheckpointLimits limits = {}, const std::function<bool()> &cancelled = {});
 

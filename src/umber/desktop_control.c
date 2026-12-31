@@ -158,7 +158,7 @@ static bool expected_generation(const mzt_paths *paths, const char *profile, cha
         id = "selected";
     }
     if (!strcmp(id, "legacy")) return true;
-    if (!strcmp(id, "selected")) return selected_generation(paths, profile, generation);
+    if (!strcmp(id, "selected") || !strcmp(id, "core")) return selected_generation(paths, profile, generation);
     if (strncmp(id, "localgen_", 9) || strlen(id) >= 96) return false;
     strcpy(generation, id);
     return true;

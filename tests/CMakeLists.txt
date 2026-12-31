@@ -1089,6 +1089,17 @@ add_test(NAME test_ordinary_checkpoint_successor
         "$<TARGET_FILE:test_domain_checkpoint_caller>")
 set_tests_properties(test_ordinary_checkpoint_successor PROPERTIES TIMEOUT 120 LABELS publication)
 
+foreach(part NewLibrary NewOrdinaryLibrary Refusals OrdinaryRefusals Interrupted)
+    add_test(NAME test_new_installation_${part}
+        COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/test_new_installation.py"
+            "$<TARGET_FILE:muzaiten>" "${MUZAITEN_RUNTIME_SYMLINK}" "$<TARGET_FILE:test_domain_checkpoint_caller>"
+            "$<TARGET_FILE:test_legacy_upgrade_faults>" ${part})
+    set_tests_properties(test_new_installation_${part} PROPERTIES TIMEOUT 180 LABELS publication
+        ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1")
+endforeach()
+# It preloads a library that spoils calls.
+set_property(TEST test_new_installation_Interrupted APPEND PROPERTY LABELS no-sanitizer)
+
 muzaiten_add_native_test(
     TARGET test_shared_output_routing
     TIMEOUT 300

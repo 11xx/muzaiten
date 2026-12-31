@@ -234,6 +234,7 @@ int runMuzaitenRuntime(int argc, char *argv[])
 
     int exitCode = 0;
     try {
+        if (!checkStorage) StoreGeneration::createIfRequested();
         const auto generation = StoreGeneration::process();
         StartupTiming::mark("generation_selected");
 

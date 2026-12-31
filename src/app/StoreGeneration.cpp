@@ -1,4 +1,5 @@
 #include "app/StoreGeneration.h"
+#include "domain/CheckpointRestore.h"
 #include "domain/HistoryStore.h"
 #include "domain/LegacyPreparation.h"
 #include "native/Crypto.h"
@@ -11,19 +12,23 @@
 #include <atomic>
 #include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <dirent.h>
 #include <expected>
 #include <fcntl.h>
 #include <filesystem>
 #include <set>
+#include <sqlite3.h>
 #include <string>
 #include <string_view>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/sysmacros.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -120,6 +125,63 @@ bool entryPresent(const std::string &path)
     if (::lstat(path.c_str(), &info) == 0) return true;
     if (errno == ENOENT) return false;
     throw StoreGeneration::Refusal(path, "Cannot inspect the installation's library selection");
+}
+
+std::string storeRequest()
+{
+    const char *raw = std::getenv("MUZAITEN_STORE_GENERATION");
+    return raw ? std::string(muzaiten::native::trim(raw)) : std::string();
+}
+
+void refuseEntries(const std::string &directory, const std::vector<std::string_view> &stores,
+    const std::vector<std::string_view> &records)
+{
+    DIR *stream = ::opendir(directory.c_str());
+    if (!stream && errno == ENOENT) return;
+    const auto unreadable = [&] {
+        return StoreGeneration::Refusal(directory, "Cannot tell whether this directory holds a library");
+    };
+    if (!stream) throw unreadable();
+    const std::unique_ptr<DIR, int (*)(DIR *)> guard(stream, ::closedir);
+    errno = 0;
+    while (const auto *entry = ::readdir(stream)) {
+        const std::string_view name(entry->d_name);
+        const bool store = std::ranges::any_of(stores, [&](std::string_view main) {
+            if (!name.starts_with(main)) return false;
+            const auto suffix = name.substr(main.size());
+            return suffix.empty() || suffix == "-wal" || suffix == "-shm" || suffix.starts_with("-journal")
+                || suffix.starts_with("-mj");
+        });
+        if (store || std::ranges::any_of(records, [&](std::string_view record) { return name.starts_with(record); }))
+            throw StoreGeneration::Refusal(child(directory, name),
+                "This profile already holds a library or a part of one, so no new library was created");
+        errno = 0;
+    }
+    if (errno != 0) throw unreadable();
+}
+
+// Everything outside the generations directory that a library leaves behind.
+void refuseExistingLibrary(const AppPaths::Profile &profile)
+{
+    refuseEntries(profile.data, {libraryName, playlistsName, historyName}, {"legacy-return.json", "go-back-", "legacy-upgrade"});
+    refuseEntries(profile.state, {settingsName, "scrobble-delivery.sqlite"}, {"go-back-"});
+    if (!profile.root.empty()) refuseEntries(profile.root, {}, {"checkpoint-restore.cbor", "legacy-preparation.json"});
+}
+
+// A new installation leaves its receipt only inside its generation, so without
+// this a lost pointer would open the older storage, empty.
+void refuseLostSelection(const std::string &generations)
+{
+    if (entryPresent(child(generations, ".muzaiten-restore.owner"))) return; // Never published.
+    std::error_code ec;
+    std::filesystem::directory_iterator entries(generations, ec);
+    if (ec && ec != std::errc::no_such_file_or_directory)
+        throw StoreGeneration::Refusal(generations, "Cannot tell whether this directory holds a library");
+    for (const auto &entry : entries)
+        if (entry.symlink_status(ec).type() == std::filesystem::file_type::directory
+            && entryPresent(child(entry.path().native(), muzaiten::domain::newInstallationName)))
+            throw StoreGeneration::Refusal(child(generations, selectedGenerationName),
+                "The selection of this profile's library is missing");
 }
 
 std::uint64_t filesystemIdForPath(const std::string &native)
@@ -727,6 +789,76 @@ bool StoreGeneration::matchesLegacySourceIdentity(std::string_view expected) con
     return false;
 }
 
+namespace {
+
+struct DirectoryLease {
+    explicit DirectoryLease(const std::string &directory)
+        : fd(::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)) {}
+    ~DirectoryLease() { if (fd >= 0) ::close(fd); }
+    DirectoryLease(const DirectoryLease &) = delete;
+    DirectoryLease &operator=(const DirectoryLease &) = delete;
+    bool lock(int mode) const { return ::flock(fd, mode | LOCK_NB) == 0; }
+    const int fd;
+};
+
+// SQLite makes a new file with a rollback journal before it switches to its
+// write-ahead log. A player stopped then leaves a journal beside the settings,
+// state or delivery file of a new library, which the storage check refuses.
+void finishFirstStores(const AppPaths::Profile &profile)
+{
+    std::vector<std::string> unfinished{child(profile.data, libraryName), child(profile.state, settingsName),
+        child(profile.state, "scrobble-delivery.sqlite")};
+    std::erase_if(unfinished, [](const std::string &path) { return !entryPresent(path + "-journal"); });
+    if (unfinished.empty() || !muzaiten::domain::HistoryPath::createdNew(profile)) return;
+    const DirectoryLease lease(profile.state);
+    if (!lease.lock(LOCK_EX)) return; // Its owner is still writing.
+    for (const auto &path : unfinished) {
+        sqlite3 *store = nullptr;
+        // This rolls an unfinished transaction back, then removes the journal.
+        if (sqlite3_open_v2(path.c_str(), &store, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, nullptr) == SQLITE_OK)
+            (void)sqlite3_exec(store, "SELECT count(*) FROM sqlite_schema; PRAGMA journal_mode = WAL", nullptr, nullptr, nullptr);
+        sqlite3_close(store);
+    }
+}
+
+} // namespace
+
+void StoreGeneration::createIfRequested()
+{
+    using namespace std::chrono_literals;
+    const auto profile = AppPaths::resolveProfile();
+    finishFirstStores(profile);
+    if (storeRequest() != "core") return;
+    const auto selected = child(child(profile.data, "generations"), selectedGenerationName);
+    if (!entryPresent(selected)) {
+        if (const auto stage = muzaiten::domain::HistoryPath::checkNotUnpublishedFreshRestoreStage(profile); !stage)
+            throw Refusal(profile.installationPath(), stage.error().detail);
+        if (profile.root.empty()) StorePaths::ordinaryDataRoot(profile);
+        else validateDarkProfile(profile, {});
+        refuseExistingLibrary(profile);
+    }
+    const auto state = AppPaths::stateDir(profile, true);
+    const DirectoryLease lease(state);
+    if (lease.fd < 0) throw Refusal(state, "Cannot open the state directory");
+    // Another start may be creating the library, or may just have published it.
+    for (const auto deadline = std::chrono::steady_clock::now() + 10s;;) {
+        const bool present = entryPresent(selected);
+        if (!present) refuseExistingLibrary(profile);
+        if (lease.lock(present ? LOCK_SH : LOCK_EX)) {
+            if (present) return;
+            break;
+        }
+        if (std::chrono::steady_clock::now() >= deadline)
+            throw Refusal(state, "Another Muzaiten process is using this profile");
+        std::this_thread::sleep_for(50ms);
+    }
+    if (entryPresent(selected)) return;
+    refuseExistingLibrary(profile);
+    (void)AppPaths::dataDir(profile, true);
+    if (const auto created = muzaiten::domain::createNewInstallation(profile); !created)
+        throw Refusal(profile.installationPath(), created.error().detail);
+}
+
 StoreGeneration StoreGeneration::select()
 {
     return select({}, DomainSelection::Enabled);
@@ -745,12 +877,15 @@ StoreGeneration StoreGeneration::select(const std::vector<std::string> &explicit
         if (const auto stageCheck = HistoryPath::checkNotUnpublishedFreshRestoreStage(explicitProfile); !stageCheck)
             throw Refusal(explicitPath, stageCheck.error().detail);
     }
-    std::string request;
-    if (const char *rawReq = std::getenv("MUZAITEN_STORE_GENERATION"); rawReq != nullptr) {
-        request = std::string(muzaiten::native::trim(rawReq));
-    }
+    auto request = storeRequest();
     const bool ordinary = profile.root.empty();
     const auto parent = child(profile.data, "generations");
+    if (request == "core") {
+        if (!entryPresent(child(parent, selectedGenerationName)) && !entryPresent(child(parent, legacyAdoptionName)))
+            throw Refusal(profile.installationPath(),
+                "This profile has no Core library yet. Start Muzaiten once to create it.");
+        request = "selected";
+    }
     // The profile lease keeps the receipts steady from here to the return.
     std::optional<InspectedLegacyAdoption> inspected;
     const auto checkInterrupted = [&](bool opensLegacyStores) {
@@ -767,6 +902,7 @@ StoreGeneration StoreGeneration::select(const std::vector<std::string> &explicit
                 request = "selected";
             } else {
                 checkInterrupted(true);
+                refuseLostSelection(parent);
             }
         } else if (request.empty() || request == "legacy") {
             selectorLease = std::make_shared<LegacySource::ProfileLease>(StoreGeneration(profile), false);

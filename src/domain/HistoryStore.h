@@ -41,6 +41,11 @@ struct FreshRestoreSelectionReceipt {
     std::string historyOrigin;
 };
 
+// Kept inside a generation that was created empty and not restored or adopted.
+inline constexpr auto newInstallationName = "new-installation.cbor";
+musicdata::Bytes encodeNewInstallation(const FreshRestoreSelectionReceipt &receipt);
+CoreResult<FreshRestoreSelectionReceipt> decodeNewInstallation(musicdata::ByteView raw);
+
 class HistoryPath {
 public:
     static CoreResult<HistoryPath> checked(const AppPaths::Profile &profile, const GenerationId &generation,
@@ -60,6 +65,12 @@ public:
         const AppPaths::Profile &profile, const GenerationId &generation);
     static CoreResult<FreshRestoreSelectionReceipt> readFreshRestoreReceipt(
         const AppPaths::Profile &profile);
+    // The receipt a lineage without an adoption starts from: the fresh restore
+    // of the profile, or the new installation kept in the root generation.
+    static CoreResult<FreshRestoreSelectionReceipt> readRootReceipt(
+        const AppPaths::Profile &profile, const GenerationId &root);
+    // Whether the selected library goes back to a new installation.
+    static bool createdNew(const AppPaths::Profile &profile);
     // Verifies that a generation's Core and History stores match the installed
     // generation, listener, and writer origins recorded in its activation receipt.
     static CoreResult<void> verifyActivationSelectionStores(
@@ -70,7 +81,7 @@ public:
     static CoreResult<void> verifyOptionalAncestorStores(
         const AppPaths::Profile &profile, const ActivationSelectionReceipt &activation);
     // Validates a non-legacy selection pointer against its generation stores and any
-    // activation or fresh-restore receipt.
+    // activation, fresh-restore or new-installation receipt.
     static CoreResult<void> validateNonLegacySelection(
         const AppPaths::Profile &profile, const SelectedGenerationRecord &selected);
     // Refuses opening a profile whose root or category directory points into an

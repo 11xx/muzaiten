@@ -1035,6 +1035,26 @@ void PairProtocol::restoreUsed(const HistoryPath &path, const PortableStage &sta
     const PortableStop &stop, const std::function<void()> &onStageCreated,
     std::shared_ptr<GenerationLease> *heldLease)
 {
+    initialize(path, stop, onStageCreated, heldLease, [&](CoreStore &core, const HistoryCall &history) {
+        (void)importPortable(core, history, stage, stop, &choice);
+    });
+}
+
+void PairProtocol::createEmpty(const HistoryPath &path, const std::function<void()> &onStageCreated,
+    std::shared_ptr<GenerationLease> *heldLease)
+{
+    initialize(path, {}, onStageCreated, heldLease, [](CoreStore &core, const HistoryCall &history) {
+        // Database gives a new library database the same two.
+        for (const auto *alias : {"clássica", "classique"})
+            (void)checkedResult(core.editGenreSettings(EditGenreAlias{alias, "classical"}, {}));
+        flushWitnesses(core, history);
+    });
+}
+
+void PairProtocol::initialize(const HistoryPath &path, const PortableStop &stop,
+    const std::function<void()> &onStageCreated, std::shared_ptr<GenerationLease> *heldLease,
+    const std::function<void(CoreStore &, const HistoryCall &)> &fill)
+{
     auto owner = GenerationLease::acquire(path.corePath(), true);
     if (heldLease) *heldLease = owner;
     auto core = checkedResult(CoreStore::open(path.corePath(), CoreOpen::Initialize, owner, true, stop));
@@ -1044,7 +1064,7 @@ void PairProtocol::restoreUsed(const HistoryPath &path, const PortableStage &sta
     const HistoryCall useHistory = [&](auto use) { use(history); };
     start(core, useHistory);
     owner->publishReaders();
-    (void)importPortable(core, useHistory, stage, stop, &choice);
+    fill(core, useHistory);
 }
 
 PairProtocol::CoreProgress PairProtocol::coreProgress(const CoreStore &core)
