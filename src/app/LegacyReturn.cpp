@@ -492,11 +492,13 @@ Json goBackChecked(const StoreGeneration &generation, bool preview, const std::f
     const auto &profile = generation.profile();
     generation.checkAdoptionProfile();
     const Layout root(profile, "go-back");
+    bool resumed = false;
     if (present(root.note)) {
         step("resuming");
         const DirectoryLock owner(profile.state);
         if (const auto note = readNote(root.note); pending(note)) {
             const Layout layout(profile, nj::getString(*note, "archive"));
+            resumed = true;
             const bool done = switched(layout, *note), upgraded = present(root.generations / selectorName);
             if (preview && !(done && upgraded))
                 refuse(layout.note, done ? "The older library is back. Run go-back without --preview to finish."
@@ -515,6 +517,10 @@ Json goBackChecked(const StoreGeneration &generation, bool preview, const std::f
     if (StoreGeneration::legacyAdoption(profile) == StoreGeneration::LegacyAdoption::Active)
         refuse(root.data, "The upgraded library still needs the older databases. Start Muzaiten once with the upgraded "
             "library, quit it and run go-back again.");
+
+    if (const auto folder = AppPaths::unpairedDir(profile); !resumed && !folder.empty())
+        refuse(folder, "Another library may use the settings or databases in this folder too, so this command does not "
+            "change them. The current library keeps working.");
 
     const Layout layout(profile, archiveName(profile));
     auto opened = prepare(generation, layout, stopped);

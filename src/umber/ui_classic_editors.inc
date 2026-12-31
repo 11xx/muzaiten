@@ -850,17 +850,16 @@ static uint32_t dlg_emit_older_library_card(mzt_ui *ui, const mzt_older_library 
     const mzt_theme *th = ui->theme;
     const float x = bx + 12.0f, w = bw - 24.0f, remove_w = 88.0f, copy_w = 118.0f;
     char size[24];
-    mzt_format_bytes((uint64_t)older->bytes, size);
+    older_library_size(older, size);
     *io_y += 4.0f;
     dlg_ed_section_hdr(ui, elem++, bx, *io_y, bw, "Older library", size, bclip);
     *io_y += 22.0f;
 
-    const char *what = mzt_arena_printf(ui, older->removable
-        ? "The databases from before the upgrade are still in %s. The library you use now works without them."
-        : "The databases from before the upgrade are in %s. Muzaiten has to start once more before you can remove them.",
-        older->folders);
+    const char *what = mzt_arena_printf(ui, "The databases from before the upgrade are still %s%s.%s",
+        older->folders[0] ? "in " : "on this computer", older->folders,
+        older->removable ? " The library you use now works without them." : "");
     const char *state = older->removing ? "Checking and removing the older library..."
-        : older->message[0] ? older->message : NULL;
+        : older->message[0] ? older->message : older->reason[0] ? older->reason : NULL;
     const char *back = "To go back to them with your changes, quit Muzaiten and run this command. "
                        "With --preview at the end it only shows what goes back.";
     const float text_w = w - remove_w - 12.0f, back_w = w - copy_w - 12.0f;

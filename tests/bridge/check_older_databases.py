@@ -1,6 +1,7 @@
 """Removing the databases that an upgrade left behind takes exactly those, and only when nothing is uncertain."""
 
 from contextlib import contextmanager
+import json
 import os
 from pathlib import Path
 import shutil
@@ -245,6 +246,17 @@ class Refusals(Upgraded):
             self.assertIn(b"synthetic", kept.read_bytes())
             self.assertTrue(self.remove(player)["ok"])
 
+    def test_an_upgrade_that_kept_no_sign_ins_keeps_them(self):
+        self.upgrade()
+        generations = self.root / "data/generations"
+        receipt = generations / ".legacy-adoption.json"
+        body = json.loads(receipt.read_text())
+        self.assertTrue(body.pop("delivery_continuity"))
+        receipt.write_text(json.dumps(body))
+        with self.running() as player:
+            self.assertIn("sign-ins and waiting listens", self.status(player)["reason"])
+            self.refuses(player, "sign-ins and waiting listens")
+
     def test_a_folder_that_another_library_may_use_keeps_them(self):
         home, own = self.trial / "account", self.trial / "own"
         usual = {"data": home / ".local/share/muzaiten", "state": home / ".local/state/muzaiten"}
@@ -261,8 +273,8 @@ class Refusals(Upgraded):
         cases = (("the variable of the data folder", ("data",), variables["data"], (), True),
                  ("the variable of the state folder", ("state",), variables["state"], (), True),
                  ("the configured data folder", ("data",), {}, (), True),
-                 ("both variables", ("data", "state"), variables["data"] | variables["state"], (), False),
-                 ("both configured", ("data", "state"), {}, (), False),
+                 ("both variables", ("data", "state"), variables["data"] | variables["state"], (), True),
+                 ("both configured", ("data", "state"), {}, (), True),
                  ("the usual folders", (), {}, (), False),
                  # A start with these does not open an upgraded library at all.
                  ("the data option", ("data",), {}, ("--data-dir", moved["data"]), None),
@@ -290,11 +302,18 @@ class Refusals(Upgraded):
                         self.assertIn("configured installation paths", self.said())
                     else:
                         self.assertTrue(player.ready()["generation"])
+                        status = self.status(player)
+                        self.assertEqual((status["removable"], "go_back" in status), (not refused, not refused), status)
                         reply = self.remove(player)
                         self.assertEqual(reply["ok"], not refused, reply)
                     if refused:
-                        self.assertIn("Another library may use the settings", reply["error"])
-                        self.assertIn(str(places["state" if away == ("data",) else "data"]), reply["error"])
+                        for said in (reply["error"], status["reason"]):
+                            self.assertIn("Another library may use the settings", said)
+                            self.assertIn(str(places["data" if away == ("state",) else "state"]), said)
+                if refused:
+                    for preview in ((), ("--preview",)):
+                        said = self.cli("legacy-bridge", "go-back", *preview, expected=2, generation="legacy")
+                        self.assertIn("Another library may use the settings", said)
                 if refused is False:
                     self.assertFalse(any(path.exists() for path in files))
                 else:
@@ -320,9 +339,10 @@ sys.stdin.read()
             settled.unlink()
             self.assertFalse(self.status(player)["removable"])
             self.assertNotIn("go_back", self.status(player))
-            self.refuses(player, "still needs the older databases")
+            self.assertIn("has to start once more", self.status(player)["reason"])
+            self.refuses(player, "has to start once more")
             settled.write_bytes(b"{}")
-            self.refuses(player, "still needs the older databases")
+            self.refuses(player, "has to start once more")
             settled.write_bytes(text)
             settled.chmod(0o600)
             self.assertTrue(self.remove(player)["ok"])
@@ -377,6 +397,71 @@ class Settings(Upgraded, start.Desktop):
         self.click(1106, 552)
         time.sleep(0.4)
 
+    def copies(self, x=1040):
+        """Whether a button that copies the command is on the card, left of the other buttons."""
+        clipboard = self.display.intern_atom("CLIPBOARD")
+        owner = self.display.screen().root.create_window(0, 0, 1, 1, 0, start.X.CopyFromParent)
+        owner.set_selection_owner(clipboard, start.X.CurrentTime)
+        self.display.sync()
+        for y in range(540, 716, 12):
+            self.click(x, y)
+        time.sleep(0.4)
+        return self.display.get_selection_owner(clipboard) != owner
+
+    @contextmanager
+    def changed(self):
+        """A window beside a player whose words about the older library a test can change."""
+        self.upgrade()
+        self.words = {}
+        with self.running() as player:
+            between = start.Between(self.socket, lambda command, reply: {**reply, **self.words}
+                                    if command == "older-library-status" else reply)
+            with self.desktop("--size", "1440x900") as desktop:
+                yield between
+                self.close(desktop)
+
+    def confirms(self):
+        self.key("Tab")
+        self.key("Return")
+        time.sleep(0.5)
+
+    def test_names_that_do_not_fit_are_not_shown_in_part(self):
+        with self.changed() as between:
+            self.words = {"go_back": "muzaiten " + "x" * 1100}
+            self.recovery(self.copies)
+            self.assertFalse(self.copied)
+            self.key("Escape")
+            until(lambda: not self.card(), "the end of the question")
+            self.words = {"folders": ["/" + "a" * 510, "/" + "b" * 510]}
+            self.recovery()
+            self.confirms()
+            self.assertNotIn("older-library-remove", between.seen)
+            self.key("Escape")
+
+    def test_a_removal_elsewhere_and_an_unknown_state(self):
+        with self.changed() as between:
+            asked = lambda: between.seen.count("older-library-status")
+            self.recovery(lambda: self.assertEqual(asked(), 1))
+            self.key("Escape")
+            until(lambda: not self.card(), "the end of the question")
+            # The state is unknown now, whatever it was before.
+            self.words = {"ok": False, "error": "Cannot look at this file"}
+            self.recovery()
+            self.confirms()
+            self.assertNotIn("older-library-remove", between.seen)
+            self.key("Escape")
+            until(lambda: not self.card(), "the end of the settings")
+            self.words = {"removing": True}
+            self.recovery()
+            before = asked()
+            until(lambda: asked() >= before + 2, "another question", 6)
+            self.words = {"present": False, "removing": False}
+            time.sleep(1.5)
+            before = asked()
+            time.sleep(1.5)
+            self.assertEqual(asked(), before)
+            self.key("Escape")
+
     def test_the_button_asks_first_and_then_removes(self):
         self.upgrade()
         with self.desktop("--size", "1440x900") as desktop:
@@ -420,21 +505,10 @@ class Settings(Upgraded, start.Desktop):
 
     def test_a_failed_removal_shows_what_is_left(self):
         self.upgrade()
-        clipboard = self.display.intern_atom("CLIPBOARD")
         with self.desktop("--size", "1440x900", UPGRADE_FAULT_UNLINK="/" + MAIN[1], UPGRADE_FAULT_KIND="error") as desktop:
             desktop.ready()
 
-            def copies(x=1040):
-                """Whether a button that copies the command is on the card, left of the other buttons."""
-                owner = self.display.screen().root.create_window(0, 0, 1, 1, 0, start.X.CopyFromParent)
-                owner.set_selection_owner(clipboard, start.X.CurrentTime)
-                self.display.sync()
-                for y in range(540, 716, 12):
-                    self.click(x, y)
-                time.sleep(0.4)
-                return self.display.get_selection_owner(clipboard) != owner
-
-            self.recovery(copies)
+            self.recovery(self.copies)
             self.assertTrue(self.copied)
             self.key("Tab")
             self.key("Return")
@@ -445,7 +519,7 @@ class Settings(Upgraded, start.Desktop):
             for _ in range(12):
                 self.click(720, 450, button=5)
             time.sleep(0.4)
-            self.assertFalse(copies(970))
+            self.assertFalse(self.copies(970))
             self.close(desktop)
 
 

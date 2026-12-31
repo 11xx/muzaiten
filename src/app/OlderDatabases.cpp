@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -19,6 +20,7 @@
 #include <format>
 #include <span>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -55,7 +57,7 @@ std::optional<struct stat> entry(const std::string &path)
     struct stat info{};
     if (::lstat(path.c_str(), &info) == 0) return info;
     if (errno == ENOENT) return {};
-    throw Refusal(path, "Cannot look at this file");
+    throw Refusal(path, "Cannot look at this file, so nothing was removed");
 }
 
 void checkStopped(const Stopped &stopped)
@@ -79,7 +81,12 @@ public:
         range.l_whence = SEEK_SET;
         range.l_start = 0x40000000; // Where every open SQLite connection holds a lock.
         range.l_len = 512;
-        if (lockable && ::fcntl(m_fd, F_OFD_SETLK, &range) != 0) {
+        // A helper of the player inherits an earlier lock of this process until it runs its own program.
+        for (int wait = 0; lockable && ::fcntl(m_fd, F_OFD_SETLK, &range) != 0; ++wait) {
+            if (wait < 40) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                continue;
+            }
             ::close(m_fd);
             throw Refusal(path, "Another program uses the older library, so nothing was removed");
         }
@@ -209,6 +216,26 @@ std::string returnCommand(const AppPaths::Profile &profile)
     return command + " legacy-bridge go-back";
 }
 
+// Why this profile may not remove the older databases, whatever they hold.
+std::optional<Refusal> obstacle(const StoreGeneration &generation)
+{
+    const auto &profile = generation.profile();
+    if (LegacyReturn::interrupted(profile))
+        return Refusal(profile.data, "A return to the older library was interrupted. Finish it first.");
+    if (StoreGeneration::legacyAdoption(profile) != Adoption::Settled)
+        return Refusal({}, "Muzaiten has to start once more before you can remove them.");
+    if (const auto folder = AppPaths::unpairedDir(profile); !folder.empty())
+        return Refusal(folder, "Another library may use the settings or databases in this folder too, so the older library stays");
+    try {
+        if (!generation.legacyContinuityProfile())
+            return Refusal(profile.data, "The record of the upgrade does not say that your scrobbler sign-ins and waiting "
+                "listens were kept, so the older library stays");
+    } catch (const Refusal &missing) {
+        return missing;
+    }
+    return {};
+}
+
 } // namespace
 
 Json status(const StoreGeneration &generation)
@@ -232,9 +259,12 @@ Json status(const StoreGeneration &generation)
         }
     }
     if (files == 0) return result;
+    const auto kept = obstacle(generation);
     result = Json{{"present", true}, {"files", files}, {"bytes", bytes}, {"folders", folders},
-        {"removable", adoption == Adoption::Settled}, {"complete", whole == 4}};
-    if (whole == 4 && adoption == Adoption::Settled) result["go_back"] = returnCommand(generation.profile());
+        {"removable", !kept}, {"complete", whole == 4}};
+    if (kept) result["reason"] = kept->path.empty() ? std::string(kept->what()) : std::string(kept->what()) + " (" + kept->path + ")";
+    if (whole == 4 && adoption == Adoption::Settled && AppPaths::unpairedDir(generation.profile()).empty())
+        result["go_back"] = returnCommand(generation.profile());
     return result;
 }
 
@@ -243,13 +273,7 @@ Json remove(const StoreGeneration &generation, const Stopped &stopped)
     const auto &profile = generation.profile();
     if (!upgraded(generation)) throw Refusal(profile.data, "This library has no older one beside it");
     generation.checkAdoptionProfile();
-    if (LegacyReturn::interrupted(profile))
-        throw Refusal(profile.data, "A return to the older library was interrupted. Finish it first.");
-    if (StoreGeneration::legacyAdoption(profile) != Adoption::Settled)
-        throw Refusal(profile.data, "The current library still needs the older databases. Quit Muzaiten and start it again.");
-
-    if (const auto shared = AppPaths::sharedUsualDir(profile); !shared.empty())
-        throw Refusal(shared, "Another library may use the settings or databases in this folder too, so nothing was removed");
+    if (const auto kept = obstacle(generation)) throw *kept;
 
     const auto receiptPath = fs::path(profile.data) / "generations" / muzaiten::domain::legacyAdoptionName;
     const auto receipt = nj::parseJsonObject(nj::readFileText(receiptPath, 1024 * 1024).value_or(std::string()));
@@ -261,7 +285,8 @@ Json remove(const StoreGeneration &generation, const Stopped &stopped)
     std::vector<Held> files;
     for (const auto &database : databases(generation)) identify(database, copies, files, stopped);
     if (files.empty()) throw Refusal(profile.data, "The older databases are gone already");
-    if (!signInsKept)
+    // Without its library database an earlier removal has already passed this.
+    if (!signInsKept && files.front().path == databases(generation).front().path)
         throw Refusal(profile.data, "The current library does not hold your scrobbler sign-ins yet, so nothing was removed. "
             "Quit Muzaiten and start it again first.");
     checkUpgraded(generation, files, stopped);

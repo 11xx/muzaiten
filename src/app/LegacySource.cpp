@@ -1578,8 +1578,7 @@ bool keepsScrobbleSettings(const StoreGeneration &generation)
 {
     const auto runtime = generation.legacyContinuityProfile();
     const auto library = pathIn(generation.profile().data, mainName(Store::Library));
-    std::error_code ec;
-    if (!runtime || !std::filesystem::exists(library, ec)) return true;
+    if (!runtime) return false;
     const auto kept = readScrobbleSettingsCache(pathIn(runtime->state, muzaiten::domain::legacyScrobbleSettingsName), nullptr);
     try {
         return kept && *kept == readOriginalScrobbleSettings(library, runtime->cache);

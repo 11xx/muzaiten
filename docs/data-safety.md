@@ -169,7 +169,8 @@ deletes `library.sqlite`, `playlists.sqlite` and `history.sqlite` from the data
 directory and `state.sqlite` from the state directory, with their `-wal`,
 `-shm` and `-journal` files. The library you use and your music files stay as
 they are. Before that, Muzaiten checks the current library and compares each
-older file with the record of the upgrade. It removes nothing when:
+older database and its `-wal` file with the record of the upgrade. It removes
+nothing when:
 
 - the current library does not pass its check, or was not started once since it
   was upgraded
@@ -177,8 +178,12 @@ older file with the record of the upgrade. It removes nothing when:
   the current library does not have. Both libraries then stay
 - the scrobbler sign-ins from the older library are not kept in the current one.
   Start Muzaiten once more, which copies them again
-- only one of the data and state directories is the usual one in your home
-  directory, because another library may use it too
+- the record of the upgrade does not say that sign-ins and waiting listens were
+  kept
+- the data and state directories do not belong to each other, because another
+  library may use one of them too. They do when both are the usual ones in your
+  home directory, or both are directly in the directory given with
+  `--state-root`. Going back is refused for the same reason
 - another program uses the older library
 - a link, a directory or another file has the name of a database
 

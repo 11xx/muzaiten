@@ -144,19 +144,19 @@ upgraded library is open. It is the only code that deletes them.
   anything is removed.
 - `PRAGMA quick_check` reads every store of the upgraded library first. The kept
   copy of the scrobbler sign-ins has to equal those in the old library.
-- When one of the data and state directories is the usual one in the account's
-  home and the other is not, a second library may use the usual one with the
-  same bytes. That refuses all of it. `--data-dir` or `--state-dir` alone never
-  gets this far, because an ordinary profile opens an adoption only at its
-  configured paths.
+- An adoption without `delivery_continuity` kept no sign-ins and is refused.
+- The data and state directories have to be both the usual ones in the account's
+  home, or `data` and `state` of one combined root. Otherwise a second library
+  may use one of them with the same bytes. `legacy-bridge go-back` starts no new
+  return there either, but finishes an interrupted one.
 - The library database goes first, each main file before its companions, and
   the directory is synced after each file. With the first one gone, `legacy`,
   `rollback` and `go-back` refuse, so no request opens a part of the older
   library. The remaining files still identify themselves, so a run that was cut
   off is repeated without a record of its own.
 
-`older-library-status` reports size and state from names alone and only when an
-adoption exists.
+`older-library-status` reports size, state and the `reason` against a removal
+from names and the receipts alone and only when an adoption exists.
 [`check_older_databases.py`](../../tests/bridge/check_older_databases.py) kills
 the player before each file and puts something else in the place of each.
 

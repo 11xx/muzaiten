@@ -676,7 +676,8 @@ typedef struct mzt_library_upgrade {
 typedef struct mzt_older_library {
     bool present, removable, removing;
     int64_t bytes;
-    char folders[1024], go_back[1024], message[768];
+    /* Folders and command are whole or empty. The reason says why nothing can be removed. */
+    char folders[1024], go_back[1024], reason[1024], message[768];
 } mzt_older_library;
 
 typedef struct mzt_legacy_adoption {

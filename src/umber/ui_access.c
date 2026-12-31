@@ -1111,6 +1111,8 @@ static void dialog(mzt_access *a, const char *root) {
         dlg_title = "Delete playlist?";
     } else if (d->active == MZT_DLG_CONFIRM_ACTION && d->confirm_action == MZT_CONFIRM_DELETE_SELECTION) {
         dlg_title = "Delete selected playlists?";
+    } else if (d->active == MZT_DLG_CONFIRM_ACTION && d->confirm_action == MZT_CONFIRM_REMOVE_OLDER) {
+        dlg_title = "Remove the older library?";
     } else if (d->active == MZT_DLG_LIBRARY_UPGRADE) {
         dlg_title = mzt_library_upgrade_title(&a->st->upgrade);
     }

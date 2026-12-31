@@ -10,6 +10,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -498,6 +499,44 @@ child.wait()
             player.process.terminate()
             self.assertGreater(player.quits(1), 7)
         self.assertTrue(self.opens())
+
+
+class Between:
+    """Stands on the socket of a player and may change what a window hears from it."""
+
+    def __init__(self, path, change):
+        self.change, self.seen = change, []
+        self.behind = path.with_suffix(".behind")
+        path.rename(self.behind)
+        self.listener = socket.socket(socket.AF_UNIX)
+        self.listener.bind(str(path))
+        self.listener.listen()
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self):
+        while True:
+            window, player = self.listener.accept()[0], socket.socket(socket.AF_UNIX)
+            player.connect(str(self.behind))
+            asked = {}
+            for source, target, look in ((window, player, self.request), (player, window, self.reply)):
+                threading.Thread(target=self.carry, args=(source, target, look, asked), daemon=True).start()
+
+    def carry(self, source, target, look, asked):
+        try:
+            for line in source.makefile("rb"):
+                target.sendall(json.dumps(look(json.loads(line), asked)).encode() + b"\n")
+            target.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def request(self, message, asked):
+        self.seen.append(message.get("command"))
+        asked[message.get("request_id")] = message.get("command")
+        return message
+
+    def reply(self, message, asked):
+        command = asked.pop(message.get("request_id"), None)
+        return {**self.change(command, dict(message)), **({"request_id": message["request_id"]} if "request_id" in message else {})}
 
 
 class Desktop(Profile):

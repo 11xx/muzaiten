@@ -430,6 +430,8 @@ struct mzt_ipc {
     atomic_bool cancel_start, start_done, upgrade_changed;
     pthread_mutex_t upgrade_mutex; /* The starter thread writes, the UI thread takes. */
     mzt_library_upgrade upgrade_seen;
+    mzt_library_upgrade upgrade_dismissed; /* Read by the listener, perhaps before the player could hear it. */
+    double older_asked_ms;
     bool no_upgrade;
     const mzt_paths *paths;
     const mzt_paths_cli *paths_cli;
@@ -10997,6 +10999,11 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
             s->semantic.searching = false;
             copy_str(s->semantic.message, sizeof(s->semantic.message), err);
         }
+        if (pr.kind == REQ_OLDER_STATUS) {
+            s->older.removing = s->older.removable = false;
+            s->older.go_back[0] = s->older.reason[0] = '\0';
+            copy_str(s->older.message, sizeof(s->older.message), err);
+        }
         if (pr.kind == REQ_OLDER_REMOVE) {
             s->older.removing = false;
             copy_str(s->older.message, sizeof(s->older.message), err);
@@ -11923,9 +11930,16 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         older->bytes = mzt_json_i64(mzt_json_get(msg, "bytes"), 0);
         const mzt_json *folders = mzt_json_get(msg, "folders");
         const char *second = mzt_json_str(mzt_json_at(folders, 1U), NULL);
-        snprintf(older->folders, sizeof(older->folders), "%s%s%s", mzt_json_str(mzt_json_at(folders, 0U), ""),
+        const char *go_back = mzt_json_str(mzt_json_get(msg, "go_back"), "");
+        copy_str(older->reason, sizeof(older->reason), mzt_json_str(mzt_json_get(msg, "reason"), ""));
+        int length = snprintf(older->folders, sizeof(older->folders), "%s%s%s", mzt_json_str(mzt_json_at(folders, 0U), ""),
                  second != NULL ? " and " : "", second != NULL ? second : "");
-        copy_str(older->go_back, sizeof(older->go_back), mzt_json_str(mzt_json_get(msg, "go_back"), ""));
+        if (length < 0 || (size_t)length >= sizeof(older->folders)) {
+            older->folders[0] = '\0';
+            older->removable = false;
+            copy_str(older->reason, sizeof(older->reason), "The names of its folders are too long to show, so it cannot be removed here.");
+        }
+        copy_str(older->go_back, sizeof(older->go_back), strlen(go_back) < sizeof(older->go_back) ? go_back : "");
         break;
     }
     case REQ_OLDER_REMOVE:
@@ -13031,6 +13045,11 @@ bool mzt_ipc_poll(mzt_ipc *c, int timeout_ms) {
     bool changed = finish_portable_stage(c);
     if (c->fd < 0) return changed;
 
+    /* Another window may have asked for the removal, and only that one hears its end. */
+    if (c->st.older.removing && ipc_now_ms() - c->older_asked_ms > 1000.0) {
+        c->older_asked_ms = ipc_now_ms();
+        (void)send_json_line(c, "{\"command\":\"older-library-status\",\"args\":{}}", REQ_OLDER_STATUS, 0, 0);
+    }
     flush_tx(c);
     if (c->fd < 0) return true;
 

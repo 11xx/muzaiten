@@ -1021,7 +1021,12 @@ static void radio_reset_live_state(mzt_dialog_state *d) {
     d->shuffle_notice_seq = 0U;
 }
 
-/* The card stays while the player works on the library or opens none. */
+static void older_library_size(const mzt_older_library *older, char out[24]) {
+    mzt_format_bytes((uint64_t)older->bytes, out);
+    if (!out[0]) snprintf(out, 24U, "0 B");
+}
+
+/* The page stays while the player works on the library or opens none. */
 static bool upgrade_can_close(const mzt_ipc_state *st) {
     return strcmp(st->upgrade.state, "running") && strcmp(st->upgrade.state, "closed");
 }
@@ -2474,7 +2479,7 @@ void mzt_dialogs_confirm(mzt_ui *ui, mzt_confirm_action action, const mzt_playli
     }
     if (action == MZT_CONFIRM_REMOVE_OLDER) {
         char size[24];
-        mzt_format_bytes(st != NULL ? (uint64_t)st->older.bytes : 0U, size);
+        older_library_size(st != NULL ? &st->older : &(mzt_older_library){0}, size);
         snprintf(d->confirm_text, sizeof(d->confirm_text), "This deletes the databases from before the upgrade (%s) in %s. "
                  "Going back to the older library is not possible afterwards.", size, st != NULL ? st->older.folders : "");
         return;
