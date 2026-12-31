@@ -814,6 +814,8 @@ private:
     void updateExtensionArtwork(const std::string &subjectUri, const std::string &extensionId,
                                 const std::string &connectionId, ExtensionArtworkUpdate update);
     void loadExtensionMetadataCache();
+    // Saves on a worker, at most every few seconds. `force` writes before it
+    // returns.
     void saveExtensionMetadataCache(bool force = false);
     void pumpExtensionQueueBackfill();
 
@@ -963,6 +965,11 @@ private:
     std::unordered_map<std::string, CachedExtensionAlbumMeta> m_extensionAlbumMetaCache;
     bool m_extensionMetaCacheDirty = false;
     std::int64_t m_extensionMetaLastSavedMs = 0;
+    std::atomic<bool> m_extensionMetaSaving{false};
+    std::jthread m_extensionMetaSaver;
+    static void writeExtensionMetadataCache(const std::string &target,
+        const std::unordered_map<std::string, CachedExtensionTrackMeta> &tracks,
+        const std::unordered_map<std::string, CachedExtensionAlbumMeta> &albums);
     std::unordered_set<std::string> m_extensionBackfillAttempted;
     std::unordered_set<std::string> m_extensionBackfillInFlightKeys;
     std::unordered_map<std::string, int> m_extensionBackfillFailCounts;

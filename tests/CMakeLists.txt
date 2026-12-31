@@ -1475,6 +1475,13 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_metadata_cache_save
+    SOURCES test_metadata_cache_save.cpp
+    LIBS testlib::runtime
+    TIMEOUT 60
+)
+
+muzaiten_add_native_test(
     TARGET test_radio_start_preparation
     SOURCES test_radio_start_preparation.cpp
     LIBS testlib::runtime
