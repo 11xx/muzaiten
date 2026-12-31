@@ -1300,6 +1300,9 @@ add_test(NAME test_vendored_stack_integrity
 add_test(NAME test_front_command
     COMMAND ${umber_display} ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_front_command.py $<TARGET_FILE:muzaiten>
 )
+add_test(NAME test_make_goals
+    COMMAND ${Python3_EXECUTABLE} -IB ${CMAKE_CURRENT_SOURCE_DIR}/test_make_goals.py
+)
 add_test(NAME test_startup_storage
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_startup_storage.py "${MUZAITEN_RUNTIME_SYMLINK}"
 )
