@@ -3593,11 +3593,11 @@ bool QueueSession::applyTracksToBackingPlaylist(const std::vector<Track> &target
             [this](const std::string &entry) { return m_playlistLeftOut.contains(entry); });
         if (newTracks.empty() && toUpdate.empty() && fullOrder == allExistingIds) {
             saved(resolvedOrder);
-            if (done) done({}, false);
+            if (done) done({}, false, fullOrder);
             return true;
         }
 
-        SavePlaylistOccurrences edit{playlistCore, std::move(*storedRevision), std::move(fullOrder)};
+        SavePlaylistOccurrences edit{playlistCore, std::move(*storedRevision), fullOrder};
         // Missing titles are filled in a few thousand at a time. The next save goes on.
         constexpr std::size_t maxUpdates = 4096;
         if (toUpdate.size() > maxUpdates) toUpdate.resize(maxUpdates);
@@ -3611,18 +3611,22 @@ bool QueueSession::applyTracksToBackingPlaylist(const std::vector<Track> &target
         const auto refused = [this, done](const CoreError &error) {
             m_playlistSaving = false;
             if (done) done(error.detail.empty() ? "The playlist could not be saved" : error.detail,
-                           error.code == CoreErrorCode::StaleRevision);
+                           error.code == CoreErrorCode::StaleRevision, {});
             else failed(error.detail);
         };
         m_playlistSaving = true;
         const auto sent = m_core->submit(m_alive.token(), {newQueueIdentity(), PlaylistCommand{std::move(edit)}, {}},
-            [saved, refused, done, order = std::move(resolvedOrder), slots = std::move(newTrackIndices)]
+            [saved, refused, done, order = std::move(resolvedOrder), slots = std::move(newTrackIndices),
+             entries = std::move(fullOrder)]
             (const CoreResult<CoreCommandOutcome> &result) mutable {
                 if (!result) return refused(result.error());
                 for (std::size_t i = 0; i < slots.size() && i < result->occurrenceIds.size(); ++i)
                     order[static_cast<std::size_t>(slots[i])] = result->occurrenceIds[i];
                 saved(order);
-                if (done) done({}, false);
+                auto added = result->occurrenceIds.begin();
+                for (auto &entry : entries)
+                    if (entry.empty() && added != result->occurrenceIds.end()) entry = *added++;
+                if (done) done({}, false, entries);
             });
         if (!sent) refused(sent.error());
         return true;

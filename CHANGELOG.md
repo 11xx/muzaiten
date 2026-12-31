@@ -287,6 +287,9 @@
   remove it in the playlist.
 - On the older storage too, a review that is out of date is refused. It could
   remove a song after another window had given it a note.
+- **Ctrl+Z** in a playlist takes back a saved queue in one step, with the former
+  songs and their notes, and **Ctrl+Shift+Z** repeats it. It said "Nothing to
+  undo".
 - A stop after the album or at the end of the queue, asked for by a script or an
   extension, stays correct after a skip or a change of the queue. With shuffle
   it waits until every song was heard, and Repeat One waits until it is over.

@@ -145,7 +145,7 @@ public:
             std::optional<std::pair<std::string, bool>> answer;
             const auto status = session.applyTracksToBackingPlaylistFenced({queue[1]},
                 {library.player().queueRevision(), session.playlistRevision(), seen}, {},
-                [&](const std::string &error, bool outdated) { answer.emplace(error, outdated); });
+                [&](const std::string &error, bool outdated, const auto &) { answer.emplace(error, outdated); });
             NT_VERIFY(status == QueueSession::PreconditionStatus::Ok);
             NT_VERIFY(nt::waitFor([&] { return answer.has_value(); }, 10000));
             return *answer;

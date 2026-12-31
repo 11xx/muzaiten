@@ -14,6 +14,7 @@ public:
         NT_CASE(aSongTakenOutOfTheQueueGoes)
         NT_CASE(aMissingSongRemovedInThePlaylistGoes)
         NT_CASE(anOutdatedReviewIsRefused)
+        NT_CASE(aSaveIsOneUndoStep)
     NT_END_SUITE()
 
 private:
@@ -56,7 +57,15 @@ private:
         Json edit(const std::string &command, Json args = Json::object())
         {
             args[editKey] = playlist;
-            return ask(command, std::move(args));
+            // The queue is stored a moment after it changed. Core refuses an edit that meets
+            // this, without a change, so the edit is asked for again.
+            Json reply;
+            NT_VERIFY2(nt::waitFor([&] {
+                reply = client.request(command, args);
+                return jStr(reply, "error").find("frontier") == std::string::npos;
+            }, 5000), jDump(reply).c_str());
+            NT_VERIFY2(jBool(reply, "ok"), (command + ": " + jDump(reply)).c_str());
+            return reply;
         }
         Json items() { return jArr(edit("playlist-tracks"), "items"); }
         std::string songs()
@@ -244,6 +253,41 @@ private:
             // A new review shows the present playlist, and its removal is accepted.
             NT_VERIFY(jBool(apply(jVal(session.ask("queue-playlist-diff"), "diff_token")), "ok"));
             NT_COMPARE(session.songs(), "Prelude, Nocturne (from the radio), Solstice");
+        }
+    }
+
+    void aSaveIsOneUndoStep()
+    {
+        for (const bool core : {false, true}) {
+            for (const bool direct : {false, true}) {
+                Session session(core);
+                session.edit("playlist-edit-comment", {{"index", 2}, {"comment", "play this last"}});
+                const std::string before = session.songs();
+                if (!direct) session.play();
+                // The queue drops Finale, which has a note, and gains a second Prelude.
+                session.ask(direct ? "queue-append" : "queue-remove", direct
+                    ? Json{{"paths", Json::array({session.fx.track4Path, session.fx.track1Path})}}
+                    : Json{{"rows", Json::array({1})}});
+                session.ask("queue-append", {{"paths", Json::array({session.fx.track1Path})}});
+                const Json saved = direct ? session.save() : session.update();
+                NT_VERIFY2(jBool(saved, "ok"), jDump(saved).c_str());
+                const std::string after = session.songs();
+                NT_COMPARE(after, direct ? "Solstice, Prelude, Nocturne (from the radio), Prelude"
+                                         : "Prelude, Nocturne (from the radio), Solstice, Prelude");
+                for (int again = 0; again < 2; ++again) {
+                    session.edit("playlist-undo");
+                    NT_COMPARE(session.songs(), before);
+                    session.edit("playlist-redo");
+                    NT_COMPARE(session.songs(), after);
+                }
+                // A save without changes leaves the last step as it is.
+                NT_VERIFY(jBool(session.save(), "ok"));
+                session.edit("playlist-undo");
+                NT_COMPARE(session.songs(), before);
+                // The step before the save is the note.
+                session.edit("playlist-undo");
+                NT_COMPARE(session.songs(), "Prelude, Nocturne (from the radio), Finale, Solstice");
+            }
         }
     }
 };

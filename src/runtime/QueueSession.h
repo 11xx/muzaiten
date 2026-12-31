@@ -152,8 +152,10 @@ public:
     // Core storage saves after the call returns, all changes or none. `done` then
     // gets an empty text, or the reason of a refusal, which otherwise goes to
     // `failed`. A refusal is outdated when the playlist had changed meanwhile.
+    // `entries` is the saved order of the playlist.
     // The older storage has finished on return and does not call it.
-    using PlaylistSaveDone = std::function<void(const std::string &error, bool outdated)>;
+    using PlaylistSaveDone = std::function<void(const std::string &error, bool outdated,
+                                                const std::vector<std::string> &entries)>;
     bool applyTracksToBackingPlaylist(const std::vector<Track> &targetTracks, const std::string &revisionLabel = {},
                                       PlaylistSaveDone done = {}, std::optional<std::string> storedRevision = {});
     PreconditionStatus applyTracksToBackingPlaylistFenced(const std::vector<Track> &targetTracks,

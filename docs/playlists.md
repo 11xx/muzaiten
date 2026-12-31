@@ -28,6 +28,8 @@ Restore saved queue...**.
 - A save happens completely or not at all. If the playlist changed in the
   meantime, for example in another window, nothing is saved. Open **Review
   Diff...** again to see the current changes.
+- A save is one step. To bring back the former songs with their notes, open
+  the playlist and press **Ctrl+Z**. **Ctrl+Shift+Z** repeats the save.
 - **Fork as New Playlist...** saves the queue as a new playlist and leaves
   the linked one alone.
 - Temporary additions and recommendations stay out of the comparison by
