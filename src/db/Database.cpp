@@ -159,6 +159,13 @@ std::string cleanRootPath(const std::string &path)
     return normalizeCleanPath(ec ? fsPath : abs);
 }
 
+// True when path lies below directory, at any depth. "/" holds every absolute path.
+bool isBelowDirectory(std::string_view path, std::string_view directory)
+{
+    if (directory == "/") return path.size() > 1 && path.front() == '/';
+    return path.size() > directory.size() && path.starts_with(directory) && path[directory.size()] == '/';
+}
+
 bool hasScanRoots(const SqliteDb &database)
 {
     auto stmt = SqlUtil::prepare(database, "SELECT 1 FROM scan_roots LIMIT 1;");
@@ -196,18 +203,26 @@ std::string playablePredicate(std::string_view alias)
 // correlated EXISTS subquery that re-scanned scan_roots for every track row.
 // Empty roots -> "0" (no track matches), matching the EXISTS semantics when
 // scan_roots exist but none are library-enabled.
+//
+// Binary path order puts every descendant of a root between its slash prefix
+// and the same prefix ending in the next ASCII character, so letter case is
+// kept apart and % and _ are plain characters. The unary plus leaves the choice
+// of index to the query's own conditions: a root usually holds most tracks.
 std::string enabledLibraryRootPredicate(std::string_view trackAlias, const std::vector<ScanRoot> &roots)
 {
     if (roots.empty()) {
         return "0";
     }
+    const std::string column = "+" + std::string(trackAlias) + ".path";
     std::string out = "(";
     for (std::size_t i = 0; i < roots.size(); ++i) {
         if (i > 0) out += " OR ";
-        std::string likePrefix = SqlUtil::likeEscaped(roots[i].path);
-        likePrefix += "/%";
-        out += std::string(trackAlias) + ".path = " + sqlQuote(roots[i].path)
-            + " OR " + std::string(trackAlias) + ".path LIKE " + sqlQuote(likePrefix) + " ESCAPE '\\'";
+        std::string first = roots[i].path;
+        if (!first.ends_with('/')) first.push_back('/');
+        std::string end = first;
+        end.back() = '0';
+        out += column + " = " + sqlQuote(roots[i].path)
+            + " OR (" + column + " >= " + sqlQuote(first) + " AND " + column + " < " + sqlQuote(end) + ")";
     }
     out += ")";
     return out;
@@ -3569,7 +3584,7 @@ std::vector<std::string> Database::localLibraryDirectories(const std::string &pa
                 continue;
             }
             for (const ScanRoot &root : libraryRoots) {
-                if (dir == root.path || (dir.size() > root.path.size() && dir.starts_with(root.path) && dir[root.path.size()] == '/')) {
+                if (dir == root.path || isBelowDirectory(dir, root.path)) {
                     pushUnique(root.path);
                     break;
                 }
@@ -3577,14 +3592,15 @@ std::vector<std::string> Database::localLibraryDirectories(const std::string &pa
             continue;
         }
 
-        if (!(dir.size() > parent.size() && dir.starts_with(parent) && dir[parent.size()] == '/')) {
+        if (!isBelowDirectory(dir, parent)) {
             continue;
         }
-        const std::string_view remainder(dir.data() + parent.size() + 1, dir.size() - parent.size() - 1);
+        const std::string prefix = parent == "/" ? parent : parent + '/';
+        const std::string_view remainder = std::string_view(dir).substr(prefix.size());
         const std::size_t slash = remainder.find('/');
         pushUnique(slash == std::string_view::npos
             ? dir
-            : parent + '/' + std::string(remainder.substr(0, slash)));
+            : prefix + std::string(remainder.substr(0, slash)));
     }
 
     std::sort(directories.begin(), directories.end(), [](const std::string &left, const std::string &right) {
