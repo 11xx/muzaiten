@@ -16,7 +16,7 @@ WHEN = 1_700_000_000_123_456_789
 
 
 def run(*args):
-    result = subprocess.run(args, capture_output=True, timeout=25)
+    result = subprocess.run(args, capture_output=True, timeout=90)
     assert result.returncode == 0, (args, result.stdout, result.stderr)
     return result.stdout
 

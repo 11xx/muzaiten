@@ -10,6 +10,8 @@ is not listed, [open an issue](https://github.com/11xx/muzaiten/issues).
   the same path can lose its rating. Its old rating stays in the library.
   ([#621](https://github.com/11xx/muzaiten/issues/621),
   [#622](https://github.com/11xx/muzaiten/issues/622))
+- On the new storage, a renamed song that an earlier release listed twice can
+  keep a second row under "Unknown release", if that row was played or rated.
 - When one of two identical copies of a song is renamed, the renamed copy starts
   without the plays and playlist places of its old name.
 - A file replaced by another song shows the play count of the song before.
