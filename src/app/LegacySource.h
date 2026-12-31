@@ -34,6 +34,9 @@ public:
     const muzaiten::native::Json &preview() const;
     const std::string &originIdentity() const;
     void recheck() const;
+    // Keeps the library's scrobbler sign-ins at this path for a settled pair.
+    // Returns whether the file now holds those of this cut.
+    bool keepScrobbleSettings(const std::string &scratchParent, const std::string &cachePath) const;
 
 private:
     friend std::unique_ptr<Capture> capture(const StoreGeneration &, const CaptureOptions &);

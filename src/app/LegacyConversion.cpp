@@ -1730,9 +1730,14 @@ void retainPlaybackWitnesses(const Capture &source, const LegacyPreparation &req
         fail(CoreErrorCode::UnsafePath, "Legacy playback witness directory must be private");
 
     // A settled pair reads the kept sign-ins without the old library, so every
-    // cut that becomes active replaces them.
-    (void)readOriginalScrobbleSettings(source.path(Store::Library), runtime.cache,
-        (state / legacyScrobbleSettingsName).string());
+    // cut that becomes active replaces them. When it cannot, an earlier copy
+    // must not stand in for them, and the adoption stays unsettled.
+    const auto kept = state / legacyScrobbleSettingsName;
+    if (!source.keepScrobbleSettings(runtime.cache, kept.string())) {
+        for (const auto &path : {std::filesystem::path(request.home.data) / "generations" / legacySettledName, kept})
+            if (::unlink(path.c_str()) != 0 && errno != ENOENT)
+                fail(CoreErrorCode::Storage, "Cannot retire the kept scrobbler sign-ins");
+    }
 
     if (const auto existing = readPlaybackWitnesses(target)) {
         validatePlaybackWitnesses(*existing);

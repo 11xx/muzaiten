@@ -15,6 +15,7 @@
 #include "native/Crypto.h"
 #include "native/Fs.h"
 #include "native/Json.h"
+#include "native/Log.h"
 
 #include <sqlite3.h>
 
@@ -4358,9 +4359,14 @@ CoreResult<native::Json> selectLegacyPair(const LegacyPreparation &command, Lega
         const bool active = (selected && !revert) || publish;
         bool settled = false;
         try {
-            settled = active && StoreGeneration::settleLegacyAdoption(command.home);
-        } catch (const StorePaths::Refusal &) {
-            // The selection stands. The next start settles it.
+            // Match recovery does not keep the sign-ins that settling needs.
+            if (active)
+                settled = enrichMatches
+                    ? StoreGeneration::legacyAdoption(command.home) == StoreGeneration::LegacyAdoption::Settled
+                    : StoreGeneration::settleLegacyAdoption(command.home);
+        } catch (const StorePaths::Refusal &failure) {
+            // The selection stands. The next start tries again.
+            native::logWarn("Cannot settle the adopted library: " + std::string(failure.what()) + " (" + failure.path + ")");
         }
         return native::Json{
             {"ok", true},

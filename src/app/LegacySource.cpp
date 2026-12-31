@@ -1274,6 +1274,16 @@ std::unordered_map<std::string, std::string> readOriginalScrobbleSettings(const 
     return result;
 }
 
+bool Capture::keepScrobbleSettings(const std::string &scratchParent, const std::string &cachePath) const
+{
+    const auto settings = readOriginalScrobbleSettings(path(Store::Library), scratchParent);
+    const auto library = std::ranges::find(m_data->locked, Store::Library, &LockedStore::store);
+    if (library == m_data->locked.end()) return false;
+    const auto witness = scrobbleSourceWitness(library->path, *library);
+    writeScrobbleSettingsCache(cachePath, witness, settings);
+    return readScrobbleSettingsCache(cachePath, &witness) == settings;
+}
+
 std::unordered_map<std::string, std::string> readSettledScrobbleSettings(const std::string &library,
     const std::string &scratchParent, const std::string &cachePath)
 {
@@ -1292,9 +1302,14 @@ void settleAdoption(const StoreGeneration &generation)
     const auto &home = generation.profile();
     if (!generation.legacyBridge()
         || StoreGeneration::legacyAdoption(home) != StoreGeneration::LegacyAdoption::Active) return;
-    if (const auto runtime = generation.legacyContinuityProfile())
-        (void)readOriginalScrobbleSettings(pathIn(home.data, mainName(Store::Library)), runtime->cache,
-            pathIn(runtime->state, muzaiten::domain::legacyScrobbleSettingsName));
+    if (const auto runtime = generation.legacyContinuityProfile()) {
+        const auto library = pathIn(home.data, mainName(Store::Library));
+        const auto kept = pathIn(runtime->state, muzaiten::domain::legacyScrobbleSettingsName);
+        (void)readOriginalScrobbleSettings(library, runtime->cache, kept);
+        const auto witness = scrobbleSourceWitness(library, LockedStore(Store::Library, library));
+        if (!readScrobbleSettingsCache(kept, &witness))
+            throw StoreGeneration::Refusal(kept, "The original library's scrobbler sign-ins cannot be kept");
+    }
     (void)StoreGeneration::settleLegacyAdoption(home);
 }
 

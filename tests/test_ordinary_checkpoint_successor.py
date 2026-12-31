@@ -318,13 +318,20 @@ class OrdinaryCheckpointSuccessorTest(unittest.TestCase):
             self.assertTrue(ledger.is_file())
             self.assertFalse((app_dirs["state"] / "scrobble-delivery.sqlite").exists())
 
-            # Source ownership check: cloning the ordinary data/state into a second ordinary profile
-            # must be refused by both --check-storage and checkpoint preview.
-            clone_base = base / "stolen-ordinary"
+            # A settled adoption opens in a second ordinary profile, through its successor and
+            # without the old databases. An unsettled one is refused by the storage check and
+            # the checkpoint preview.
+            clone_base = base / "copied-ordinary"
             clone_base.mkdir(mode=0o700)
             _, clone_dirs, clone_env = make_split_xdg(clone_base)
             for key in ("data", "state", "cache", "config"):
                 shutil.copytree(app_dirs[key], clone_dirs[key])
+            for old in (*clone_dirs["data"].glob("*.sqlite*"), *clone_dirs["state"].glob("state.sqlite*")):
+                old.unlink()
+            run_cmd(APP, "--check-storage", env=clone_env)
+            self.assertEqual(json.loads(run_cmd(CTL, "--json", "genre-alias", "list", env=clone_env).stdout), succ_aliases)
+            run_cmd(CTL, "checkpoint", "preview", *choice, "--ordinary", env=clone_env)
+            (clone_dirs["data"] / "generations/.legacy-settled.json").unlink()
             run_cmd(APP, "--check-storage", env=clone_env, expected=2)
             run_cmd(CTL, "checkpoint", "preview", *choice, "--ordinary", env=clone_env, expected=1)
 

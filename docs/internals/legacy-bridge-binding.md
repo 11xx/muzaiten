@@ -443,9 +443,14 @@ pair, and carries the SHA-256 of `.legacy-adoption.json`. `confirm` and
 active adoption without one, the next start of the player writes it after
 taking the profile lock. Both first require the comparison in place, the
 pair's own identity, and the bridge runtime's library, settings, delivery
-ledger and kept scrobbler sign-ins (`.legacy-scrobble-settings.cache`). The
-file is synced and renamed into place, so a kill leaves the adoption either
-unsettled or settled. Commands that only read never write it.
+ledger and kept scrobbler sign-ins (`.legacy-scrobble-settings.cache`).
+Commands that only read never write it. The file is synced and renamed into
+place, so a kill leaves the adoption either unsettled or settled.
+
+The kept sign-ins are read back and must carry the witness of the current
+original library. Without that the adoption stays unsettled, a warning is
+logged, and the next start tries again. `recover-matches` reports the state
+and never settles.
 
 A settled adoption opens wherever the profile lives and whatever became of the
 original databases, including through later checkpoint successors. Selection
@@ -458,7 +463,11 @@ requires:
 - a successor chain that leads back to it, with the head's identity matching
   its activation receipt
 
-A damaged settled receipt is refused. The receipt has no effect while the
+The settled receipt only spares a start the comparison in place. One that is
+unreadable, malformed or made for another adoption counts as absent: the start
+logs a warning, compares in place, and settles again when that passes. When it
+does not, the refusal names the damaged receipt along with the original
+database or the directory they belong in. The receipt has no effect while the
 adoption is interrupted or rolled back. Opening the original databases, by
 `MUZAITEN_STORE_GENERATION=legacy` or after a rollback, always repeats the
 comparison in place. `rollback`, `resume`, `recover-matches` and repeated

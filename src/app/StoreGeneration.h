@@ -50,10 +50,12 @@ public:
     // An active adoption opens only in place: its home path, inodes and old
     // databases are compared at every start. A settled one is known by the
     // identity stored in the pair, wherever the profile lives and whatever
-    // became of the old databases. Both throw when a receipt is damaged.
+    // became of the old databases. Both throw when the adoption, rollback or
+    // selection is damaged. An unusable settled receipt counts as absent.
     enum class LegacyAdoption { None, Interrupted, Active, Settled, RolledBack };
     static LegacyAdoption legacyAdoption(const AppPaths::Profile &profile);
-    // Records an active adoption as settled. The caller owns the profile lock.
+    // Records an active adoption as settled. The caller owns the profile lock
+    // and has checked the kept scrobbler sign-ins against the old library.
     // Returns whether the adoption is settled afterwards, and throws when an
     // active one cannot be.
     static bool settleLegacyAdoption(const AppPaths::Profile &profile);

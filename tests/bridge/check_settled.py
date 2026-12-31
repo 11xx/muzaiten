@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -72,6 +73,8 @@ class SettledAdoption(unittest.TestCase):
         self.assertEqual(self.receipt_file.stat().st_mode & 0o777, 0o600)
         self.kept = self.data / "generations" / self.generation / "bridge-runtime/state" / KEPT
         self.known = self.facts(self.root)
+        self.ids = self.pair_ids(self.data)
+        self.assertTrue(all(self.ids), self.ids)
 
     def unsettle(self):
         """Leave the receipts of an adoption that predates settling."""
@@ -100,8 +103,7 @@ class SettledAdoption(unittest.TestCase):
         """The profile opens with everything it held, for readers, writers and the player."""
         self.assertTrue(self.storage(root)["ok"])
         self.assertEqual(self.facts(root)["facts"], self.known["facts"])
-        self.assertEqual(self.pair_ids(root / "data"), self.pair_ids(self.data) if root != self.root else
-                         self.pair_ids(root / "data"))
+        self.assertEqual(self.pair_ids(root / "data"), self.ids)
         self.run_cli(prep.CTL, "genre-alias", "set", "written", "here", env=self.at(root))
         if run:
             before = {path: path.stat().st_mtime_ns for path in old_files(root)}
@@ -242,26 +244,188 @@ class SettledAdoption(unittest.TestCase):
             shutil.copy2(other.data / "generations/.legacy-settled.json", borrowed / RECEIPT)
             self.refused(borrowed, "does not match the legacy adoption receipt")
 
-        for name, text in ((".legacy-settled.json", "Invalid settled adoption receipt"),
-                           (".legacy-adoption.json", "Invalid legacy adoption receipt")):
-            path = self.data / "generations" / name
-            valid = path.read_bytes()
-            for damage in (b"", b"{", b"[]", valid[:-9]):
-                with self.subTest(receipt=name, damage=damage[-20:]):
-                    path.write_bytes(damage)
-                    self.refused(self.root, text)
-                    self.assertEqual(path.read_bytes(), damage)
-            path.write_bytes(valid)
-            path.chmod(0o644)
-            self.refused(self.root, text)
-            path.chmod(0o600)
-        adoption = self.data / "generations/.legacy-adoption.json"
+        adoption, text = self.data / "generations/.legacy-adoption.json", "Invalid legacy adoption receipt"
         valid = adoption.read_bytes()
+        for damage in (b"", b"{", b"[]", valid[:-9]):
+            with self.subTest(damage=damage[-20:]):
+                adoption.write_bytes(damage)
+                self.refused(self.root, text)
+                self.assertEqual(adoption.read_bytes(), damage)
+        adoption.write_bytes(valid)
+        adoption.chmod(0o644)
+        self.refused(self.root, text)
+        adoption.chmod(0o600)
         adoption.write_bytes(valid.replace(b'"operation":"settled"', b'"operation":"another"'))
         self.assertNotEqual(adoption.read_bytes(), valid)
-        self.refused(self.root, "does not match the legacy adoption receipt")
+        self.refused(self.root, "The current selector differs from the reviewed legacy adoption")
         adoption.write_bytes(valid)
         self.opens(self.root, run=False)
+
+    def damages(self):
+        """The ways to leave the settled receipt unusable, each with what a refusal says of it."""
+        valid = self.receipt_file.read_bytes()
+        another = valid.replace(b'"operation":"settled"', b'"operation":"another"')
+        self.assertNotEqual(another, valid)
+        malformed, foreign = "Invalid settled adoption receipt", "does not match the legacy adoption receipt"
+
+        def damage(content, mode):
+            self.receipt_file.unlink(missing_ok=True)
+            if content is None:
+                self.receipt_file.symlink_to(self.workspace / "elsewhere.json")
+                return
+            self.receipt_file.write_bytes(content)
+            self.receipt_file.chmod(mode)
+        (self.workspace / "elsewhere.json").write_bytes(valid)
+        for name, content, mode, text in (("unreadable", valid, 0, malformed), ("shared", valid, 0o644, malformed),
+                                          ("linked", None, 0, malformed),
+                                          ("malformed", b"{", 0o600, malformed), ("mismatched", another, 0o600, foreign)):
+            yield name, lambda content=content, mode=mode: damage(content, mode), text
+            damage(valid, 0o600)
+
+    def settled_again(self, valid):
+        self.assertTrue(self.storage(self.root)["ok"])
+        self.assertEqual(self.receipt_file.lstat().st_mode, stat.S_IFREG | 0o600)
+        self.assertEqual(self.receipt_file.read_bytes(), valid)
+
+    def test_unusable_settled_receipt_is_replaced_by_the_steps_that_settle(self):
+        self.adopt()
+        valid = self.receipt_file.read_bytes()
+        selected = self.data / "generations/selected.cbor"
+        pointer = selected.read_bytes()
+        for name, damage, _ in self.damages():
+            with self.subTest(settled=name, step="resume"):
+                self.cutover("rollback")
+                damage()
+                self.assertTrue(self.cutover("resume")["settled"])
+                self.settled_again(valid)
+            with self.subTest(settled=name, step="interrupted confirm"):
+                selected.unlink()
+                damage()
+                self.assertTrue(self.cutover("confirm")["settled"])
+                self.settled_again(valid)
+            for verb in ("confirm", "resume"):
+                with self.subTest(settled=name, step="repeated " + verb):
+                    damage()
+                    self.assertTrue(self.cutover(verb)["settled"])
+                    self.settled_again(valid)
+            with self.subTest(settled=name, step="recover-matches"):
+                damage()
+                self.assertFalse(self.cutover("recover-matches")["settled"])
+                self.run_cli(prep.APP, "--startup-probe", env=self.at(self.root))
+                self.settled_again(valid)
+        self.assertEqual(selected.read_bytes(), pointer)
+        self.opens(self.copy("copied"))
+
+    def test_unusable_settled_receipt_needs_the_old_databases_in_place(self):
+        self.adopt()
+        valid = self.receipt_file.read_bytes()
+        history, spare = self.data / "history.sqlite", self.workspace / "spare"
+        probe = (prep.APP, "--startup-probe")
+        for name, damage, text in self.damages():
+            damage()
+            with self.subTest(settled=name, old="elsewhere"):
+                moved = self.root.rename(self.root.parent / "moved")
+                try:
+                    issue = self.storage(moved, 2)["issues"][0]
+                finally:
+                    moved.rename(self.root)
+                self.assertIn(text, issue["error"])
+            with self.subTest(settled=name, old="missing"):
+                history.rename(spare)
+                try:
+                    issue = self.storage(self.root, 2)["issues"][0]
+                    self.run_cli(*probe, env=self.at(self.root), expected=2)
+                finally:
+                    spare.rename(history)
+                self.assertEqual(issue["path"], str(history))
+                self.assertIn(text, issue["error"])
+                self.assertIn(str(self.receipt_file), issue["error"])
+            with self.subTest(settled=name, old="replaced"):
+                history.rename(spare)
+                try:
+                    shutil.copy2(spare, history)
+                    issue = self.storage(self.root, 2)["issues"][0]
+                finally:
+                    spare.replace(history)
+                self.assertIn(text, issue["error"])
+                self.assertIn(f"original databases in {self.data}", issue["error"])
+            with self.subTest(settled=name, old="in place"):
+                started = self.run_cli(*probe, env=self.at(self.root))
+                self.assertEqual(started.stderr.count(text), 1, started.stderr)
+                self.settled_again(valid)
+                self.assertNotIn(text, self.run_cli(*probe, env=self.at(self.root)).stderr)
+
+    def test_choosing_the_old_storage_ignores_the_settled_receipt(self):
+        self.adopt()
+        env = self.at(self.root, "legacy")
+        for name, damage, text in self.damages():
+            with self.subTest(settled=name):
+                damage()
+                before = self.receipt_file.lstat()
+                self.assertTrue(self.storage(self.root, generation="legacy")["ok"])
+                self.assertNotIn(text, self.run_cli(prep.APP, "--startup-probe", env=env).stderr)
+                self.assertEqual(self.receipt_file.lstat(), before)
+
+    def test_repeated_steps_leave_a_settled_adoption_alone(self):
+        self.adopt()
+        receipts = {path: path.read_bytes() for path in (self.data / "generations").glob(".legacy-*")}
+        kept = json.loads(self.kept.read_text())["settings"]
+        for verb in ("confirm", "resume", "recover-matches") * 2:
+            with self.subTest(verb=verb):
+                reply = self.cutover(verb)
+                self.assertEqual((reply["replayed"], reply["selected"], reply["settled"]),
+                                 (True, self.generation, True))
+                self.assertEqual({path: path.read_bytes() for path in receipts}, receipts)
+                self.assertEqual(json.loads(self.kept.read_text())["settings"], kept)
+                self.assertTrue(self.storage(self.root)["ok"])
+        self.opens(self.copy("copied"))
+
+    def sign_in(self, token):
+        with prep.connect(self.data / "library.sqlite") as db, db:
+            db.execute("INSERT OR REPLACE INTO app_settings VALUES('listenbrainz.token',?,'2026-01-01')", (token,))
+
+    def kept_token(self):
+        return json.loads(self.kept.read_text())["settings"]["listenbrainz.token"]
+
+    FAILING = ("strace", "-f", "-qq", "-o", "/dev/null", "-e", "trace=renameat", "-e", "inject=renameat:error=EIO")
+
+    def left_unsettled(self, result):
+        """An earlier copy of the sign-ins settles nothing, and the next start puts it right."""
+        self.assertFalse(self.receipt_file.exists())
+        self.assertEqual(result.stderr.count("Cannot settle the adopted library"), 1, result.stderr)
+        self.assertTrue(self.storage(self.root)["ok"])
+
+    @unittest.skipUnless(shutil.which("strace"), "strace makes the replacement fail")
+    def test_start_that_cannot_keep_the_sign_ins_leaves_the_adoption_unsettled(self):
+        probe = (prep.APP, "--startup-probe")
+        self.sign_in("first")
+        self.adopt()
+        self.assertEqual(self.kept_token(), "first")
+        self.receipt_file.unlink()
+        self.sign_in("second")
+        self.left_unsettled(self.run_cli(*self.FAILING, *probe, env=self.at(self.root)))
+        self.run_cli(*probe, env=self.at(self.root))
+        self.assertTrue(self.receipt_file.is_file())
+        self.assertEqual(self.kept_token(), "second")
+
+    @unittest.skipUnless(shutil.which("strace"), "strace makes the replacement fail")
+    def test_resume_that_cannot_keep_the_sign_ins_leaves_the_adoption_unsettled(self):
+        self.sign_in("first")
+        self.adopt()
+        self.cutover("rollback")
+        self.sign_in("second")
+        resume = [*self.command, "resume", self.workspace, self.operation, self.source_digest,
+                  self.receipt["preparation_digest"], "--prior", "legacy", "--current-source", self.digest()]
+        for replayed in (False, True):
+            with self.subTest(replayed=replayed):
+                result = self.run_cli(*self.FAILING, *resume)
+                reply = json.loads(result.stdout)
+                self.assertEqual((reply["selected"], reply["replayed"], reply["settled"]),
+                                 (self.generation, replayed, False))
+                self.left_unsettled(result)
+        self.run_cli(prep.APP, "--startup-probe", env=self.at(self.root))
+        self.assertTrue(self.receipt_file.is_file())
+        self.assertEqual(self.kept_token(), "second")
 
     def test_interrupted_and_rolled_back_keep_their_place(self):
         self.adopt()

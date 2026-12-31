@@ -4,9 +4,11 @@
 #include "native/Crypto.h"
 #include "native/Fs.h"
 #include "native/Json.h"
+#include "native/Log.h"
 #include "native/Utf8.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <charconv>
 #include <cstdint>
@@ -91,7 +93,6 @@ void validateContainedProfile(const AppPaths::Profile &profile, const std::files
                              child(child(profile.data, "generations"), ".muzaiten-restore.owner.tmp"),
                              child(child(profile.data, "generations"), muzaiten::domain::legacyAdoptionName),
                              child(child(profile.data, "generations"), muzaiten::domain::legacyRollbackName),
-                             child(child(profile.data, "generations"), muzaiten::domain::legacySettledName),
                              child(profile.cache, "extensions"), child(profile.cache, "mpd-artwork"),
                              child(profile.cache, "artwork-files"), child(profile.cache, "umber"),
                              child(profile.cache, "search-index.cache"), child(profile.state, "muzaiten.lock")}) {
@@ -469,13 +470,19 @@ struct InspectedLegacyAdoption {
     bool successorSelected = false;
 };
 
-bool readSettledReceipt(const std::string &parent, const BridgeReceipt &adoption)
+// The settled receipt only spares a start the comparison in place. One that
+// cannot be used counts as absent, and the problem says why.
+bool readSettledReceipt(const std::string &path, const BridgeReceipt &adoption, std::string &problem)
 {
-    const auto path = child(parent, muzaiten::domain::legacySettledName);
-    const auto settled = readBridgeReceipt(path, "Invalid settled adoption receipt");
-    if (settled && settled->body != settledReceiptFor(adoption))
-        throw StoreGeneration::Refusal(path, "The settled adoption receipt does not match the legacy adoption receipt");
-    return settled.has_value();
+    try {
+        const auto settled = readBridgeReceipt(path, "Invalid settled adoption receipt");
+        if (!settled || settled->body == settledReceiptFor(adoption)) return settled.has_value();
+        problem = "The settled adoption receipt does not match the legacy adoption receipt";
+    } catch (const StoreGeneration::Refusal &failure) {
+        problem = failure.what();
+    }
+    problem += " (" + path + ")";
+    return false;
 }
 
 // A settled receipt speaks for the adopted pair only. Opening the old
@@ -512,9 +519,21 @@ InspectedLegacyAdoption inspectLegacyAdoption(const AppPaths::Profile &profile, 
     if (selected && rollback)
         throw StoreGeneration::Refusal(parent, "The current selector differs from the reviewed legacy adoption");
 
-    const bool settled = selected && !opensLegacyStores && readSettledReceipt(parent, *receipt);
-    const auto adoption = validateAdoptionReceipt(profile, parent, adoptionPath, *receipt,
-        settled ? AdoptionCheck::Settled : AdoptionCheck::InPlace);
+    std::string problem;
+    const bool settled = selected && !opensLegacyStores
+        && readSettledReceipt(child(parent, legacySettledName), *receipt, problem);
+    const auto adoption = [&] {
+        try {
+            return validateAdoptionReceipt(profile, parent, adoptionPath, *receipt,
+                settled ? AdoptionCheck::Settled : AdoptionCheck::InPlace);
+        } catch (const StoreGeneration::Refusal &failure) {
+            if (problem.empty()) throw;
+            throw StoreGeneration::Refusal(failure.path, std::string(failure.what()) + ". " + problem
+                + ", so the library opens only beside its original databases in " + profile.data);
+        }
+    }();
+    if (static std::atomic_flag warned; !problem.empty() && !warned.test_and_set())
+        muzaiten::native::logWarn(problem + ". The original databases were checked instead.");
     if (rollback) {
         if (rollback->generation.text() != adoption.anchor ||
             rollback->operation != adoption.operation ||
@@ -673,7 +692,7 @@ AppPaths::Profile StoreGeneration::bridgeRuntimeProfile(const AppPaths::Profile 
 
 std::optional<AppPaths::Profile> StoreGeneration::legacyContinuityProfile() const
 {
-    const auto inspected = inspectLegacyAdoption(m_profile);
+    const auto inspected = inspectLegacyAdoption(m_profile, !m_selected);
     if (inspected.status == LegacyAdoption::None ||
         inspected.status == LegacyAdoption::Interrupted ||
         !inspected.adoption.deliveryContinuity)
@@ -695,7 +714,7 @@ std::string StoreGeneration::legacySourceIdentity() const
 bool StoreGeneration::matchesLegacySourceIdentity(std::string_view expected) const
 {
     if (expected.empty()) return false;
-    const auto inspected = inspectLegacyAdoption(m_profile);
+    const auto inspected = inspectLegacyAdoption(m_profile, !m_selected);
     if (inspected.adoption.settled) return expected == inspected.adoption.sourceIdentity;
     if (expected == computeLegacySourceIdentity(m_profile)) return true;
     const auto legacyCurrent = computeLegacySourceIdentityLegacy(m_profile, std::nullopt, 0);
