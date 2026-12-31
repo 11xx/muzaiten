@@ -767,7 +767,7 @@ private:
         if (static_cast<std::size_t>(local) == base.browseSources().size()) {
             for (std::vector<std::string> pending; ; ) {
                 std::ranges::set_difference(files, seen, std::back_inserter(pending));
-                if (pending.empty()) return;
+                if (pending.empty()) break;
                 seen.insert(pending.begin(), pending.end());
                 const auto paths = core.localFilePaths(pending);
                 if (!paths) throw AsyncStoreRejection(Async::errorFromCore(paths.error(), "search_index"));
@@ -775,10 +775,13 @@ private:
                 for (const auto &path : *paths)
                     base.forEachTrackByPath(representablePath(path), [&](std::uint32_t row) {
                         if (!files.contains(base.string(rows[row].fileId))) return;
+                        located.insert(base.str(rows[row].fileId));
                         if (const auto album = base.findBrowseAlbum(base.string(rows[row].albumKey)); album && !albums.contains(*album))
                             includeAlbum(*album);
                     });
             }
+            // A moved file still has its album under the former path.
+            if (std::ranges::includes(located, files)) return;
         }
         const auto count = static_cast<std::uint32_t>(base.browseAlbums().size());
         for (bool added = true; added;) {
@@ -868,7 +871,7 @@ private:
     const std::optional<std::vector<std::string>> &roots;
     const std::vector<std::string> &excluded;
     const std::function<bool()> &cancelled;
-    std::set<std::string, std::less<>> files, seen;
+    std::set<std::string, std::less<>> files, seen, located;
     std::set<std::uint32_t> albums;
 };
 

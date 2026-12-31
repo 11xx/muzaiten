@@ -27,6 +27,7 @@
 #include <vector>
 
 #include <fcntl.h>
+#include <sqlite3.h>
 #include <sys/stat.h>
 
 namespace domain = muzaiten::domain;
@@ -446,11 +447,13 @@ public:
     NT_SUITE(CatalogueRefreshTest)
         NT_CASE(randomEditsMatchFullBuild)
         NT_CASE(refreshTakesOverRatingOverlay)
+        NT_CASE(movedFileLeavesNoFormerRow)
         NT_CASE(unlistedChangeAsksForFullBuild)
     NT_END_SUITE()
 
     void randomEditsMatchFullBuild();
     void refreshTakesOverRatingOverlay();
+    void movedFileLeavesNoFormerRow();
     void unlistedChangeAsksForFullBuild();
 };
 
@@ -553,6 +556,40 @@ void CatalogueRefreshTest::refreshTakesOverRatingOverlay()
     music.add();
     NT_COMPARE(rowRating(overlayVersion()), 70);
     NT_VERIFY(overlay->isEmpty());
+}
+
+// A file that an older library recorded keeps its identity when it moves.
+void CatalogueRefreshTest::movedFileLeavesNoFormerRow()
+{
+    nt::TempDir temp;
+    NT_VERIFY(temp.isValid());
+    Library music(temp.path(), 5);
+    while (music.captured().size() < 5) music.add();
+    const auto cachePath = catalogueProjectionPath(music.path->corePath());
+    NT_VERIFY(compileCatalogueProjection(music.library, music.path->corePath()).ok);
+    auto &file = *music.captured().front();
+    const auto former = music.fullPath(file), moved = "0 moved/" + std::filesystem::path(former).filename().string();
+    sqlite3 *raw = nullptr;
+    NT_COMPARE(sqlite3_open_v2(music.path->corePath().filePath().c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
+    const auto change = std::format("UPDATE ops_file_placement SET relative_path='{}',pending=1 WHERE file_rid="
+        "(SELECT rid FROM identity WHERE public_id='{}')", moved, file.id);
+    NT_COMPARE(sqlite3_exec(raw, change.c_str(), nullptr, nullptr, nullptr), SQLITE_OK);
+    NT_COMPARE(sqlite3_changes(raw), 1);
+    sqlite3_close(raw);
+    file.relative = moved;
+    std::filesystem::create_directories(std::filesystem::path(music.fullPath(file)).parent_path());
+    std::filesystem::rename(former, music.fullPath(file));
+    music.capture(file);
+
+    auto core = domain::CoreStore::open(music.path->corePath());
+    const auto current = currentCatalogue(music.library, music.path->corePath(), *core);
+    NT_VERIFY(current != nullptr);
+    NT_VERIFY(!current->findFirstTrackByPath(former) && current->findFirstTrackByPath(music.fullPath(file)));
+    CatalogueRegistry::invalidate(cachePath);
+    const auto reference = compileCatalogueProjection(music.library, music.path->corePath()).snapshot;
+    NT_VERIFY(reference != nullptr);
+    const auto difference = firstDifference(contents(*current), contents(*reference));
+    NT_VERIFY2(difference.empty(), difference);
 }
 
 void CatalogueRefreshTest::unlistedChangeAsksForFullBuild()
