@@ -1374,6 +1374,51 @@ void AppCore::editGenreSettings(muzaiten::domain::GenreSettingsEdit edit, muzait
     if (!submitted) reply(std::unexpected(submitted.error()));
 }
 
+namespace {
+
+// The edit that prefers one copy of a content group, or none for an empty
+// path. Reads the whole library and the analysis store: worker threads only.
+muzaiten::domain::CoreResult<muzaiten::domain::EditRadioAnnotations> contentPinEdit(
+    const RadioStorePaths &paths, std::int64_t groupId, const std::string &path, std::int64_t at)
+{
+    using namespace muzaiten::domain;
+    const RadioWorkerStores stores(paths);
+    if (!stores.isOpen()) return std::unexpected(CoreError{CoreErrorCode::Unopened, stores.error()});
+    const auto sources = stores.sources();
+    FeatureStore features(paths.features);
+    if (!features.isOpen()) {
+        return std::unexpected(CoreError{CoreErrorCode::Unopened, "Analysis features are unavailable"});
+    }
+    const auto corePath = paths.selected->corePath();
+    const auto core = CoreStore::open(corePath);
+    if (!core) return std::unexpected(core.error());
+    const auto files = SelectedRadioLibrary::read(*core, *sources.library(), &corePath);
+    if (!files) return std::unexpected(files.error());
+    const auto analysis = SelectedRadioLibrary::analysis(features, *files);
+    if (!analysis || !analysis->isOpen()) {
+        return std::unexpected(CoreError{CoreErrorCode::Storage, "Selected analysis view is unavailable"});
+    }
+    EditRadioAnnotations edit{RadioAnnotation::ContentPin, at, {}};
+    std::unordered_set<std::string> seenFiles;
+    bool matched = path.empty();
+    for (const auto &member : analysis->pathsInGroup(groupId)) {
+        const auto file = files->find(member);
+        if (file == files->end() || !file->second.track.localFile) continue;
+        const std::string &fileId = file->second.track.localFile->id;
+        if (fileId.empty() || seenFiles.contains(fileId)) continue;
+        seenFiles.insert(fileId);
+        const bool chosen = member == path;
+        matched |= chosen;
+        edit.values.emplace_back(fileId, chosen);
+    }
+    if (!matched) {
+        return std::unexpected(CoreError{CoreErrorCode::Rejected, "The selected copy is not a current Core file in this content group"});
+    }
+    return edit;
+}
+
+} // namespace
+
 void AppCore::editContentGroupPin(std::int64_t groupId, const std::string &path, muzaiten::native::AliveToken requester,
     std::function<void(muzaiten::domain::CoreResult<void>)> reply)
 {
@@ -1386,58 +1431,42 @@ void AppCore::editContentGroupPin(std::int64_t groupId, const std::string &path,
         reply(std::unexpected(CoreError{CoreErrorCode::Rejected, "Content group id must be non-negative"}));
         return;
     }
-    FeatureStore features(featuresPath());
-    if (!features.isOpen()) {
-        reply(std::unexpected(CoreError{CoreErrorCode::Unopened, "Analysis features are unavailable"}));
-        return;
-    }
-    const auto corePath = m_selectedHistory->corePath();
-    const auto core = CoreStore::open(corePath);
-    if (!core) {
-        reply(std::unexpected(core.error()));
-        return;
-    }
-    const auto files = SelectedRadioLibrary::read(*core, *m_database, &corePath);
-    if (!files) {
-        reply(std::unexpected(files.error()));
-        return;
-    }
-    const auto analysis = SelectedRadioLibrary::analysis(features, *files);
-    if (!analysis || !analysis->isOpen()) {
-        reply(std::unexpected(CoreError{CoreErrorCode::Storage, "Selected analysis view is unavailable"}));
-        return;
-    }
-    EditRadioAnnotations edit{RadioAnnotation::ContentPin, nowEpochMs(), {}};
-    std::unordered_set<std::string> seenFiles;
-    const std::string pathStd = path;
-    bool matched = pathStd.empty();
-    for (const auto &member : analysis->pathsInGroup(groupId)) {
-        const auto file = files->find(member);
-        if (file == files->end() || !file->second.track.localFile) continue;
-        const std::string &fileId = file->second.track.localFile->id;
-        if (fileId.empty() || seenFiles.contains(fileId)) continue;
-        seenFiles.insert(fileId);
-        const bool chosen = member == pathStd;
-        matched |= chosen;
-        edit.values.emplace_back(fileId, chosen);
-    }
-    if (!matched) {
-        reply(std::unexpected(CoreError{CoreErrorCode::Rejected, "The selected copy is not a current Core file in this content group"}));
-        return;
-    }
-    if (edit.values.empty()) {
-        reply({});
-        return;
-    }
-    const auto commandId = muzaiten::native::randomUuidV4();
-    const auto submitted = m_catalogueOwner->submit(std::move(requester),
-        muzaiten::domain::CoreCommand{commandId, std::move(edit), {}},
-        [reply](CoreResult<CoreCommandOutcome> saved) {
-            if (!reply) return;
-            if (!saved) reply(std::unexpected(saved.error()));
-            else reply({});
-        });
-    if (!submitted && reply) reply(std::unexpected(submitted.error()));
+    m_contentPinEdits.push_back({groupId, path, std::move(requester), std::move(reply)});
+    if (m_contentPinEdits.size() == 1) startNextContentPinEdit();
+}
+
+void AppCore::startNextContentPinEdit()
+{
+    using namespace muzaiten::domain;
+    if (m_contentPinEdits.empty() || m_shutdownStarted) return;
+    const auto &next = m_contentPinEdits.front();
+    auto prepared = std::make_shared<std::optional<CoreResult<EditRadioAnnotations>>>();
+    startRadioWork([paths = radioStorePaths(), prepared, groupId = next.groupId, path = next.path, at = nowEpochMs()] {
+        *prepared = contentPinEdit(paths, groupId, path, at);
+    }, [this, prepared] {
+        const auto finished = std::move(m_contentPinEdits.front());
+        m_contentPinEdits.pop_front();
+        // The owner commits in submission order, so the next edit can be read
+        // as soon as this one is on its way.
+        const auto advance = muzaiten::native::makeScopeGuard([this] { startNextContentPinEdit(); });
+        const auto answer = [&finished](CoreResult<void> result) {
+            if (finished.requester.alive() && finished.reply) finished.reply(std::move(result));
+        };
+        if (!prepared->has_value()) {
+            return answer(std::unexpected(CoreError{CoreErrorCode::Storage, "The copies could not be read"}));
+        }
+        auto &edit = **prepared;
+        if (!edit) return answer(std::unexpected(edit.error()));
+        if (edit->values.empty()) return answer({});
+        const auto submitted = m_catalogueOwner->submit(finished.requester,
+            muzaiten::domain::CoreCommand{muzaiten::native::randomUuidV4(), std::move(*edit), {}},
+            [reply = finished.reply](CoreResult<CoreCommandOutcome> saved) {
+                if (!reply) return;
+                if (!saved) reply(std::unexpected(saved.error()));
+                else reply({});
+            });
+        if (!submitted) answer(std::unexpected(submitted.error()));
+    });
 }
 
 std::optional<muzaiten::domain::CorePath> AppCore::selectedCorePath() const
