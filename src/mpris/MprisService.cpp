@@ -207,14 +207,22 @@ std::string metaSort(const MetadataBlob::FullMetadata &meta, const std::string &
     return primary.empty() ? latin : primary + ' ' + latin;
 }
 
+// D-Bus refuses a message with invalid UTF-8. File names can hold any bytes,
+// so what does not decode is shown with replacement characters.
+std::string busText(const std::string &value)
+{
+    if (muzaiten::native::isValidUtf8(value)) return value;
+    return muzaiten::native::utf16ToUtf8(muzaiten::native::utf8ToUtf16Lossy(value));
+}
+
 int appendUtf8String(sd_bus_message *reply, const std::string &value)
 {
-    return sd_bus_message_append_basic(reply, 's', value.c_str());
+    return sd_bus_message_append_basic(reply, 's', busText(value).c_str());
 }
 
 int appendMetadataEntryString(sd_bus_message *reply, const char *key, const std::string &value)
 {
-    return sd_bus_message_append(reply, "{sv}", key, "s", value.c_str());
+    return sd_bus_message_append(reply, "{sv}", key, "s", busText(value).c_str());
 }
 
 int appendMetadataEntryObjectPath(sd_bus_message *reply, const char *key, const std::string &value)
@@ -232,7 +240,7 @@ int appendMetadataEntryStringArray(sd_bus_message *reply, const char *key, const
     if (r < 0) return r;
     r = sd_bus_message_open_container(reply, 'a', "s");
     if (r < 0) return r;
-    r = sd_bus_message_append_basic(reply, 's', singleValue.c_str());
+    r = appendUtf8String(reply, singleValue);
     if (r < 0) return r;
     r = sd_bus_message_close_container(reply);
     if (r < 0) return r;
@@ -496,7 +504,7 @@ int getMuzaitenCurrentTrackJson(sd_bus *, const char *, const char *, const char
 int onMuzaitenGetCurrentTrackJson(sd_bus_message *m, void *userdata, sd_bus_error *)
 {
     const auto *service = static_cast<const MprisService *>(userdata);
-    const std::string json = service->currentTrackJson();
+    const std::string json = busText(service->currentTrackJson());
     return sd_bus_reply_method_return(m, "s", json.c_str());
 }
 
