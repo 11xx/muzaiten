@@ -684,8 +684,8 @@ void ExtensionHost::Impl::sendCatalogueRoute(const std::string &key, CatalogueRo
     if (!detail && !append) closeCatalogueDetail(route);
     const auto previousRequest = slot ? slot->request : 0;
     if (!append) {
-        activeSerial = serial;
-        slot.reset();
+        // The view on screen keeps its serial and rows until a reply replaces it.
+        if (activeSerial == serial) slot.reset();
     } else if (activeSerial == serial) {
         // Observation requests also fence clients which reuse a serial.
         slot->request = 0;
