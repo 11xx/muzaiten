@@ -1606,6 +1606,8 @@
   refuses does not hold back the others.
   An answer from Last.fm that does not say which listens it took marks none of
   them as sent. They are sent again in smaller groups until the answer is clear.
+  A listen that Last.fm leaves out without a reason stays pending and is tried
+  again later, and the listens after it are still sent.
 - ListenBrainz submissions wait out the rate limit and then continue. Joined
   MusicBrainz IDs are sent separately.
 - An invalid token changes nothing. A connection test shows why it failed.

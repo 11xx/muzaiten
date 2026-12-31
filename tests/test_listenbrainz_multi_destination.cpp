@@ -261,6 +261,7 @@ public:
         NT_CASE(singleDestinationDisableAndReenableDoesNotDuplicatePost)
         NT_CASE(lastFmTracksAcceptedAndIgnoredDispositionsDirectlyAndAcrossLocalRetry)
         NT_CASE(lastFmSendsAnUnclearBatchAgainInSmallerParts)
+        NT_CASE(lastFmKeepsAListenIgnoredWithoutAReason)
         NT_CASE(lastFmDailyLimitKeepsRefusedListensPending)
         NT_CASE(permitRevokedAfterSkipSettlementPreventsPostAcrossBothScrobblers)
         NT_CASE(restartingWhileOfflineSettlesPersistedHttp200WithoutDuplicatePostAcrossBothScrobblers)
@@ -303,6 +304,7 @@ public:
     void singleDestinationDisableAndReenableDoesNotDuplicatePost();
     void lastFmTracksAcceptedAndIgnoredDispositionsDirectlyAndAcrossLocalRetry();
     void lastFmSendsAnUnclearBatchAgainInSmallerParts();
+    void lastFmKeepsAListenIgnoredWithoutAReason();
     void lastFmDailyLimitKeepsRefusedListensPending();
     void permitRevokedAfterSkipSettlementPreventsPostAcrossBothScrobblers();
     void restartingWhileOfflineSettlesPersistedHttp200WithoutDuplicatePostAcrossBothScrobblers();
@@ -1995,6 +1997,65 @@ void ListenBrainzMultiDestinationTest::lastFmSendsAnUnclearBatchAgainInSmallerPa
         }
         NT_TRY_COMPARE_WITH_TIMEOUT(store.pendingCount(dst), 0, 10000);
         NT_COMPARE(store.sentCount(dst), 2);
+    }
+}
+
+void ListenBrainzMultiDestinationTest::lastFmKeepsAListenIgnoredWithoutAReason()
+{
+    const std::string oneReasonForTwo =
+        R"(<lfm status="ok"><scrobbles accepted="0" ignored="2">)"
+        R"(<scrobble><ignoredMessage code="3">Timestamp was too old</ignoredMessage></scrobble>)"
+        R"(</scrobbles></lfm>)";
+    const std::string emptyReason =
+        R"(<lfm status="ok"><scrobbles accepted="0" ignored="2">)"
+        R"(<scrobble><ignoredMessage code="3">Timestamp was too old</ignoredMessage></scrobble><scrobble/>)"
+        R"(</scrobbles></lfm>)";
+    const std::string noReason = R"(<lfm status="ok"><scrobbles accepted="0" ignored="1"/></lfm>)";
+    const std::string tooOld =
+        R"(<lfm status="ok"><scrobbles accepted="0" ignored="1">)"
+        R"(<scrobble><ignoredMessage code="3">Timestamp was too old</ignoredMessage></scrobble>)"
+        R"(</scrobbles></lfm>)";
+    const std::string acceptedXml =
+        R"(<lfm status="ok"><scrobbles accepted="1" ignored="0">)"
+        R"(<scrobble><ignoredMessage code="0"/></scrobble></scrobbles></lfm>)";
+
+    for (const std::string &firstReply : {oneReasonForTwo, emptyReason}) {
+        nt::TempDir dir;
+        NT_VERIFY(dir.isValid());
+        const StoreFile historyFile = StoreFixtureFile::at(dir.filePathString("history.sqlite"));
+        const std::string dst = ListenHistoryStore::LastFm;
+        ListenHistoryStore store(historyFile.path());
+        NT_VERIFY(store.isOpen());
+        NT_VERIFY(store.recordListen(makeTrack("WithoutReason"), 1700001001, {dst}) > 0);
+        NT_VERIFY(store.recordListen(makeTrack("TooOld"), 1700001002, {dst}) > 0);
+
+        HoldingHttpServer server;
+        NT_VERIFY(server.listen(0));
+        const std::string endpoint = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/2.0/";
+        const auto answer = [&](const char *listen, const std::string &reply) {
+            NT_TRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1u, 10000);
+            NT_VERIFY(server.bodies.back().find(listen) != std::string::npos);
+            server.releaseOne(200, "application/xml", reply);
+        };
+        {
+            LastFmScrobbler fm;
+            nt::SignalSpy fmFail(fm.submissionFailed);
+            fm.setApiEndpoint(endpoint);
+            fm.configure(true, true, "key", "secret", "session", historyFile);
+            answer("WithoutReason", firstReply);
+            answer("WithoutReason", noReason);
+            // The next listen is not held up, and the unresolved one stays.
+            answer("TooOld", tooOld);
+            NT_TRY_COMPARE_WITH_TIMEOUT(store.pendingCount(dst), 1, 10000);
+            NT_COMPARE(fmFail.count(), 1u);
+            NT_WAIT(200);
+            NT_COMPARE(server.paths.size(), 3u);
+        }
+        LastFmScrobbler later;
+        later.setApiEndpoint(endpoint);
+        later.configure(true, true, "key", "secret", "session", historyFile);
+        answer("WithoutReason", acceptedXml);
+        NT_TRY_COMPARE_WITH_TIMEOUT(store.pendingCount(dst), 0, 10000);
     }
 }
 
