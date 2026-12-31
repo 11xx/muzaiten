@@ -1937,6 +1937,13 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_core_large_walk
+    SOURCES test_core_large_walk.cpp
+    LIBS testlib::runtime testlib::domain PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET}
+    TIMEOUT 120
+)
+
+muzaiten_add_native_test(
     TARGET test_queue_autoplay
     SOURCES test_queue_autoplay.cpp
     LIBS testlib::runtime
