@@ -15,16 +15,18 @@
 // scrobbling service: skips and stops are as much signal as completed listens.
 //
 // Timing is fully clock-driven (no timers): every accumulation is
-// computed from clock deltas at invocation time, so tests can inject a
-// deterministic fake clock via setClock(). Emits playEventReady once per spin;
+// computed from clock deltas at invocation time, so tests can inject
+// deterministic fake clocks via setClock(). Start and end times come from the
+// wall clock. Playing time comes from a monotonic clock, which stands still
+// while the computer sleeps and ignores clock corrections. Emits playEventReady once per spin;
 // the owner persists it into history.sqlite.
 class PlayEventRecorder final {
 public:
     PlayEventRecorder();
 
-    // Injects the millisecond wall-clock source. Defaults to
-    // system_clock wall milliseconds; tests supply a mutable fake.
-    void setClock(std::function<std::int64_t()> clock);
+    // Injects the millisecond clocks for tests. `playing` measures how long a
+    // track has played. Without it, playing time follows `wall`.
+    void setClock(std::function<std::int64_t()> wall, std::function<std::int64_t()> playing = {});
 
     // A track began playing. Finalizes any open event with outgoingOutcome,
     // rolls the listening session if the app was idle past the gap, then opens
@@ -58,9 +60,10 @@ private:
     void finalizeOpenEvent(const std::string &outcome);
     // How much of the open event has actually played so far, including the live
     // segment if currently playing.
-    std::int64_t playedMs(std::int64_t now) const;
+    std::int64_t playedMs() const;
 
     std::function<std::int64_t()> m_msecsNow;
+    std::function<std::int64_t()> m_playingMsecsNow;
 
     std::string m_sessionId;
     std::int64_t m_lastActivityMs = 0;
@@ -73,7 +76,7 @@ private:
     std::string m_eventShuffleMode;
     std::int64_t m_startedAtMs = 0;
     std::int64_t m_accumulatedMs = 0;
-    std::int64_t m_segmentStartMs = 0;
+    std::int64_t m_segmentStartMs = 0;   // on the playing clock
     bool m_playing = false;
     std::string m_previousTrackPath;
     std::string m_previousRecording;

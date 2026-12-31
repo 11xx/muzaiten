@@ -19,6 +19,8 @@
 namespace {
 
 constexpr int kListensPerPage = 100;
+// The most listens ListenBrainz returns for one request (MAX_ITEMS_PER_GET).
+constexpr int kMaxListensPerPage = 1000;
 constexpr int kTopTracksPerPage = 1000;
 // Floor between any two requests, regardless of what the service reports.
 constexpr int kMinRequestGapMs = 1100;
@@ -59,6 +61,13 @@ bool parseIntStrict(std::string_view sv, Int &out) noexcept
     if (ec != std::errc{} || ptr != trimmed.data() + trimmed.size()) return false;
     out = value;
     return true;
+}
+
+// Last.fm errors that go away on their own: operation failed, service offline,
+// temporary error and rate limit exceeded.
+bool isTemporaryLastFmError(int code) noexcept
+{
+    return code == 8 || code == 11 || code == 16 || code == 29;
 }
 
 void replaceAll(std::string &text, std::string_view from, std::string_view to)
@@ -191,6 +200,7 @@ bool ScrobbleBackfill::beginJob(Job job, const StoreFile &history)
     m_pageRetries = 0;
     m_rateLimitRetries = 0;
     m_lbTotalListens = 0;
+    m_lbPageSize = kListensPerPage;
     if (!m_deliveryPath.isEmpty()) m_delivery = std::make_unique<ScrobbleDeliveryStore>(m_deliveryPath);
     else m_history = history.isEmpty() ? nullptr : std::make_unique<ListenHistoryStore>(history.path());
     return true;
@@ -428,7 +438,7 @@ void ScrobbleBackfill::requestListenBrainzPage()
     }
     std::string url = m_listenBrainzEndpoint
         + "/user/" + encodeQueryParam(m_username)
-        + "/listens?count=" + std::to_string(kListensPerPage);
+        + "/listens?count=" + std::to_string(m_lbPageSize);
     if (m_lbCursor > 0) {
         url += "&max_ts=" + std::to_string(m_lbCursor);
     }
@@ -515,11 +525,22 @@ void ScrobbleBackfill::handleListenBrainzPage(const muzaiten::native::HttpRespon
         return;
     }
 
+    // A server may cap a larger request at the usual page size.
+    const bool full = page.received >= static_cast<std::size_t>(m_lbPageSize)
+        || page.received == static_cast<std::size_t>(kListensPerPage);
+    // A full page of listens from the second right before the cursor cannot
+    // move it, so all listens of that second have to fit on one page.
+    if (full && m_lbCursor > 0 && page.oldestListenedAt + 1 >= m_lbCursor
+        && m_lbPageSize < kMaxListensPerPage) {
+        m_lbPageSize = kMaxListensPerPage;
+        m_timer.start(nextDelay);
+        return;
+    }
+
     std::vector<ListenHistoryStore::ImportedListen> rows;
     rows.reserve(page.listens.size());
     std::unordered_map<std::string, int> duplicates;
     std::unordered_set<std::string> eventIds;
-    const bool full = page.received >= static_cast<std::size_t>(kListensPerPage);
     for (const BackfillParse::ListenBrainzListen &listen : page.listens) {
         if (!listen.providerId.empty()) {
             if (eventIds.contains(listen.providerId)) continue;
@@ -573,6 +594,7 @@ void ScrobbleBackfill::finishListenBrainzPage(int processed, int insertedThisPag
         return;
     }
     m_lbCursor = next;
+    m_lbPageSize = kListensPerPage;
     progress(ListenHistoryStore::ListenBrainz, m_processed, m_inserted, m_lbCursor, m_lbTotalListens);
 
     // Incremental refresh may stop once it reaches a full page of known history.
@@ -676,26 +698,29 @@ void ScrobbleBackfill::handleLastFmPage(const muzaiten::native::HttpResponse &re
         ? BackfillParse::parseLastFmTopTracks(body)
         : BackfillParse::LastFmTopTracksPage();
     if (!networkOk || !page.ok) {
+        std::string problem = "HTTP " + std::to_string(httpStatus) + ", " + errorText;
         if (page.errorCode != 0) {
-            // A service-level error (bad key, no such user) is terminal.
             std::string safeMessage = page.errorMessage;
             if (!m_apiKey.empty()) {
                 replaceAll(safeMessage, m_apiKey, "[redacted]");
             }
-            finishFailed("Last.fm error " + std::to_string(page.errorCode) + ": " + safeMessage);
-            return;
+            problem = "Last.fm error " + std::to_string(page.errorCode) + ": " + safeMessage;
+            // Any other service error (bad key, no such user) is terminal.
+            if (!isTemporaryLastFmError(page.errorCode)) {
+                finishFailed(problem);
+                return;
+            }
         }
         if (m_pageRetries < kMaxPageRetries) {
             const int delay = retryDelayMs(m_pageRetries++);
             muzaiten::native::logWarn("muzaiten.backfill",
                 muzaiten::native::formatLogString(
-                    "Last.fm page failed (HTTP %d, %s); retry in %d ms",
-                    httpStatus, errorText.c_str(), delay));
+                    "Last.fm page failed (%s); retry in %d ms", problem.c_str(), delay));
             m_timer.start(delay);
             return;
         }
         finishFailed("Last.fm sync failed after " + std::to_string(kMaxPageRetries)
-                     + " retries (last: HTTP " + std::to_string(httpStatus) + ", " + errorText + ")");
+                     + " retries (last: " + problem + ")");
         return;
     }
     m_pageRetries = 0;

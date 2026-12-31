@@ -78,7 +78,9 @@ comes first. Changes to this threshold apply from the next song.
 Select past listens and choose **Scrobble selected** to send them too.
 **History > Offline mode (buffer listens locally)** holds new submissions
 until you go back online. **Retry pending** tries again. **Clear backlog**
-discards pending deliveries and keeps local history.
+discards pending deliveries and keeps local history. Last.fm limits how many
+scrobbles it takes in a day. The rest stay pending and are sent later. A listen
+that a ListenBrainz server refuses stays pending, and the others are still sent.
 
 To bring history in, first check the service on the **Scrobblers** tab.
 **History > Backfill listening history** can start immediately. ListenBrainz

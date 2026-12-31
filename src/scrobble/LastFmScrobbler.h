@@ -5,6 +5,7 @@
 
 #include "core/Track.h"
 #include "native/BackgroundHttpClient.h"
+#include "native/Deadline.h"
 #include "scrobble/LastFmApi.h"
 #include "scrobble/ScrobbleDeliveryStore.h"
 
@@ -103,6 +104,8 @@ private:
         std::vector<std::string> remainingSkippedIds;
         int settledAcceptedCount = 0;
         int settledSkippedCount = 0;
+        // Some submitted listens met the daily limit and stay queued.
+        bool dailyLimitReached = false;
         LastFmApi::Response response;
         bool networkError = false;
         std::string transportMessage;
@@ -115,6 +118,8 @@ private:
         std::vector<std::string> submittedIds;
         std::optional<CompletedScrobbleOutcome> completed;
         bool ackPersisted = false;
+        int ackRetryDelayMs = 50;
+        bool ackFailureReported = false;
     };
 
     ScrobblePermit m_sessionPermit;
@@ -135,6 +140,10 @@ private:
     PendingAckWriteResult persistPendingAck(const RouteKey &route, const ScrobbleQueueEpoch &queueEpoch,
                                             const CompletedScrobbleOutcome &outcome);
     void retainUnpersistedAck(const std::shared_ptr<InFlightScrobble> &inFlight);
+    // Tries a failed local write again, less often the longer it fails, and
+    // reports it once.
+    void scheduleAckRetry(InFlightScrobble &inFlight);
+    void reportAckFailure(InFlightScrobble &inFlight);
     void retryPendingAckPersistence();
     bool clearDurablePendingAck();
     bool settlePersistedAck();
@@ -150,6 +159,8 @@ private:
     void handleNowPlayingResponse(const LastFmApi::Response &response, const std::string &transportMessage);
     void handleScrobbleResponse(const LastFmApi::Response &response, bool networkError,
                                 const std::string &transportMessage, const std::vector<std::string> &submittedIds);
+    // Leaves the rest of the backlog queued until the next hourly attempt.
+    void waitForDailyLimit();
     void disableScrobbling(const std::string &message);
     bool hasCredentials() const;
 
@@ -172,7 +183,12 @@ private:
     bool m_hasCurrentTrack = false;
     bool m_playing = false;
     bool m_scrobbleSubmissionInFlight = false;
-    std::int64_t m_lastNowPlayingSecs = 0;
+    // Last.fm refuses a malformed request as a whole. Smaller batches find the
+    // listen it objects to, so the others in the batch are not dropped with it.
+    int m_batchLimit = 0;
+    int m_droppedInARow = 0;
+    // Runs since the last announcement, on a clock that corrections do not move.
+    muzaiten::native::ElapsedTimer m_lastNowPlaying;
     // Path of the track last announced as now playing, so an announcement is
     // made once per track rather than once per settings save.
     std::string m_announcedNowPlayingPath;

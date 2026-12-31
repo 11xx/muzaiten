@@ -10,6 +10,10 @@
 
 namespace LastFmApi {
 
+// ignoredMessage code for "Daily scrobble limit exceeded". Unlike the other
+// codes it says nothing about the scrobble, which can be sent again later.
+constexpr int ignoredDailyLimit = 5;
+
 using Params = std::vector<std::pair<std::string, std::string>>;
 
 struct Scrobble {
