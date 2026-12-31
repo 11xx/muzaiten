@@ -2,6 +2,7 @@
 #include "features/FeatureStoreLock.h"
 #include "native/Fs.h"
 #include "native/Json.h"
+#include "native/NetworkActivity.h"
 #include "native/SqliteDb.h"
 #include "native/Utf8.h"
 
@@ -492,6 +493,7 @@ void AnalysisService::downloadSemanticModel(const std::string &binary, const std
     statusChanged(status());
     notice("Starting semantic model download...", 0);
     semanticModelProgress(muzaiten::native::Json::object());
+    muzaiten::native::NetworkActivity::record(muzaiten::native::NetworkUse::ModelDownload, "huggingface.co");
     process->start();
 }
 

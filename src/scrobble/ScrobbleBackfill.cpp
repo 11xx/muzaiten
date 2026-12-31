@@ -339,6 +339,7 @@ void ScrobbleBackfill::startListenBrainzImport(const std::string &token, const S
 void ScrobbleBackfill::validateListenBrainzToken()
 {
     muzaiten::native::HttpRequest request;
+    request.use = muzaiten::native::NetworkUse::ListenImport;
     request.method = "GET";
     request.url = m_listenBrainzEndpoint + "/validate-token";
     request.timeout = std::chrono::milliseconds(30000);
@@ -389,6 +390,7 @@ void ScrobbleBackfill::validateListenBrainzToken()
 void ScrobbleBackfill::requestListenBrainzListenCount()
 {
     muzaiten::native::HttpRequest request;
+    request.use = muzaiten::native::NetworkUse::ListenImport;
     request.method = "GET";
     request.url = m_listenBrainzEndpoint + "/user/" + encodeQueryParam(m_username) + "/listen-count";
     request.timeout = std::chrono::milliseconds(30000);
@@ -434,6 +436,7 @@ void ScrobbleBackfill::requestListenBrainzPage()
     }
 
     muzaiten::native::HttpRequest request;
+    request.use = muzaiten::native::NetworkUse::ListenImport;
     request.method = "GET";
     request.url = std::move(url);
     // Deep max_ts pagination is slow on ListenBrainz's side for old history;
@@ -642,6 +645,7 @@ void ScrobbleBackfill::requestLastFmPage()
          + "&format=json";
 
     muzaiten::native::HttpRequest request;
+    request.use = muzaiten::native::NetworkUse::ListenImport;
     request.method = "GET";
     request.url = std::move(url);
     request.timeout = std::chrono::milliseconds(30000);

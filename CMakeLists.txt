@@ -931,6 +931,7 @@ add_library(muzaiten_native STATIC
     src/native/Json.cpp
     src/native/Log.cpp
     src/native/NetAddr.cpp
+    src/native/NetworkActivity.cpp
     src/native/Process.cpp
     src/native/Sockets.cpp
     src/native/SqliteDb.cpp

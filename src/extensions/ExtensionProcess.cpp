@@ -6,6 +6,7 @@
 #include "native/EventLoop.h"
 #include "native/Fs.h"
 #include "native/Json.h"
+#include "native/NetworkActivity.h"
 #include "native/Process.h"
 #include "native/Utf8.h"
 
@@ -512,6 +513,7 @@ bool ExtensionProcess::start()
     m_runState = state;
     const std::uint64_t gen = ++m_runGeneration;
     m_running = true;
+    muzaiten::native::NetworkActivity::record(muzaiten::native::NetworkUse::ExtensionHelper, m_manifest.status.id);
     m_helloDeadline = now() + 5000;
     m_timer.start();
 

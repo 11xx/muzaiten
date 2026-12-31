@@ -13,6 +13,7 @@
 #include <unordered_set>
 #include <vector>
 #include "native/Crypto.h"
+#include "native/NetworkActivity.h"
 #include "native/Utf8.h"
 #include "native/Json.h"
 
@@ -2159,6 +2160,8 @@ std::optional<Json> RuntimeIpcV2::dispatch(const std::string &command, const Jso
     if (command == "analysis-cancel") return handleAnalysisCancel();
     if (command == "semantic-search-status") return handleSemanticSearchStatus();
     if (command == "semantic-search-query") return handleSemanticSearchQuery(args);
+
+    if (command == "network-activity") return handleNetworkActivity();
 
     // Checkpoints, Recovery Folder, Legacy Adoption
     if (command == "checkpoints-list") return handleCheckpointsList(args);
@@ -5379,6 +5382,32 @@ Json RuntimeIpcV2::handleRecoveryFolderSet(const Json &args)
     }
     replyWithCheckpointsList({}, std::move(reply));
     return Json::object();
+}
+
+Json RuntimeIpcV2::handleNetworkActivity()
+{
+    using muzaiten::native::NetworkActivity;
+    const auto contacts = NetworkActivity::contacts();
+    Json uses = Json::array();
+    for (const auto &use : muzaiten::native::networkUses()) {
+        Json rows = Json::array();
+        for (const auto &contact : contacts) {
+            if (contact.use != use.use) continue;
+            rows.push_back(Json{
+                {"to", contact.to},
+                {"count", static_cast<std::int64_t>(contact.count)},
+                {"bytes_sent", static_cast<std::int64_t>(contact.bytesSent)},
+                {"last_at", contact.lastAt},
+            });
+        }
+        uses.push_back(Json{
+            {"id", std::string(use.id)},
+            {"title", std::string(use.title)},
+            {"sends", std::string(use.sends)},
+            {"contacts", std::move(rows)},
+        });
+    }
+    return Json{{"uses", std::move(uses)}};
 }
 
 Json RuntimeIpcV2::handleLegacyAdoptionStatus()

@@ -355,6 +355,7 @@ private:
         const bool loopback = muzaiten::native::toLowerAscii(std::string_view(url).substr(0, std::min<std::size_t>(url.size(), 7))) == "http://";
 
         muzaiten::native::HttpRequest req;
+        req.use = muzaiten::native::NetworkUse::Stream;
         req.method = "GET";
         req.url = url;
         req.redirectPolicy = muzaiten::native::RedirectPolicy::None;

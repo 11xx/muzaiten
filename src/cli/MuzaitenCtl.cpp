@@ -397,6 +397,7 @@ void printUsage()
         "  runtime start|status|stop  start, inspect, or cleanly stop the standalone runtime\n"
         "  telemetry-query status|enable|disable|artwork [--missing] [--limit N] [--view queue|current] [--json]\n"
         "                          inspect or toggle debug telemetry and explain artwork resolution\n"
+        "  network                 show what the running player contacted and what it sent there\n"
         "  import FILE [--base FILE ...]  import portable data into the selected library\n"
         "  export playlist ID FILE | history LISTENER FILE | library FILE\n"
         "  proposals PLAYLIST [DIGEST [FIRST]]  inspect imported order proposals\n"
@@ -4578,6 +4579,9 @@ int main(int argc, char **argv) try
             }
         }
         if (!arguments.empty()) return fail("Unexpected annotation argument");
+    } else if (command == "network") {
+        if (!arguments.empty()) return fail("network accepts only --json");
+        command = "network-activity";
     } else if (command == "telemetry-query") {
         if (arguments.empty()) {
             return fail("telemetry-query needs a subcommand: status, enable, disable, or artwork");
@@ -4933,6 +4937,28 @@ int main(int argc, char **argv) try
             std::printf("showing rows %d..%d of %d%s\n", offset, endRow, totalCount,
                         nj::getBool(response, "has_more") ? " (more available)" : "");
         }
+        return 0;
+    }
+    if (command == "network-activity") {
+        std::string unused;
+        bool contacted = false;
+        for (const auto &use : nj::getValue(response, "uses")) {
+            const auto title = nj::getString(use, "title");
+            const auto &contacts = nj::getValue(use, "contacts");
+            if (!contacts.is_array() || contacts.empty()) {
+                unused += "  " + title + "\n";
+                continue;
+            }
+            std::printf("%s%s\n  Sends: %s\n", contacted ? "\n" : "Since the player started:\n\n", title.c_str(), nj::getString(use, "sends").c_str());
+            contacted = true;
+            for (const auto &contact : contacts) {
+                const auto count = static_cast<long long>(nj::getInt64(contact, "count"));
+                std::printf("  %s: %lld %s, last %s\n", nj::getString(contact, "to").c_str(), count, count == 1 ? "time" : "times",
+                            formatLocalIsoDateTime(nj::getInt64(contact, "last_at")).c_str());
+            }
+        }
+        if (!contacted) std::printf("The player has contacted no other computer since it started.\n");
+        if (!unused.empty()) std::printf("\nNot used yet:\n%s", unused.c_str());
         return 0;
     }
     if (command == "scrobble-backfill") {

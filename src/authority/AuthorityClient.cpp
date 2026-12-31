@@ -66,12 +66,13 @@ struct HttpResponse {
     std::string networkError;
 };
 
-HttpResponse sendSyncRequest(native::EventLoop &loop, native::HttpClient &client,
+HttpResponse sendSyncRequest(native::EventLoop &loop, native::HttpClient &client, native::NetworkUse use,
     std::string_view url, std::string_view userAgent, const std::vector<native::HttpHeader> &headers,
     const std::string *postBody, int timeoutMs)
 {
     constexpr size_t kMaxResponseBytes = 16 * 1024 * 1024;
     native::HttpRequest req;
+    req.use = use;
     req.method = postBody != nullptr ? "POST" : "GET";
     req.url = std::string(url);
     req.userAgent = std::string(userAgent);
@@ -240,7 +241,8 @@ MusicBrainzResolution AuthorityClient::resolveMusicBrainzRecording(
             headers.push_back({"If-None-Match", cachedEtag});
         }
 
-        const HttpResponse response = sendSyncRequest(loop, client, urlText, ua, headers, nullptr, config.timeoutMs);
+        const HttpResponse response = sendSyncRequest(loop, client,
+            native::NetworkUse::RecordingLookup, urlText, ua, headers, nullptr, config.timeoutMs);
         result.httpStatus = response.statusCode;
 
         if (response.statusCode == 304 && !cacheJsonPath.empty()) {
@@ -340,7 +342,7 @@ std::expected<AcoustIdLookupResult, std::string> AuthorityClient::lookupAcoustId
     };
 
     const HttpResponse response = sendSyncRequest(
-        loop, client, config.baseUrl, ua, headers, &payload, config.timeoutMs);
+        loop, client, native::NetworkUse::FingerprintLookup, config.baseUrl, ua, headers, &payload, config.timeoutMs);
     if (!response.networkError.empty()) {
         return std::unexpected(response.networkError);
     }

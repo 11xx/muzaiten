@@ -127,6 +127,7 @@ CommandCategory classifyRuntimeCommand(std::string_view command, const muzaiten:
     if (command == "diagnostic-status"
         || command == "playback-timing"
         || command == "ipc-diagnostics"
+        || command == "network-activity"
         || command == "extensions-log"
         || command == "extensions-status"
         || command == "extensions-list"

@@ -97,7 +97,8 @@ The [CLI](cli.md#portable-files) can also include personal or unclassified
 information. Keep private exports and recovery folders to yourself.
 
 Local analysis, library search and Radio work offline once any required
-model is installed. Downloads, online playlist imports, connected
+model is installed. [`muzaiten network`](cli.md#what-contacts-the-network)
+shows what the running player contacted. Downloads, online playlist imports, connected
 [extensions](extensions.md), scrobbling and [recording lookups](cli.md#identify-recordings)
 can contact outside services. Scrobbler offline mode only buffers listens.
 Changing a server URL can send pending listens to the new address.

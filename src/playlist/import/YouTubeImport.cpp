@@ -2,6 +2,7 @@
 
 #include "native/EventLoop.h"
 #include "native/Json.h"
+#include "native/NetworkActivity.h"
 #include "native/Process.h"
 #include "native/Utf8.h"
 
@@ -503,6 +504,7 @@ void YouTubePlaylistFetcher::fetch(const std::string &url)
                 });
             };
 
+            muzaiten::native::NetworkActivity::record(muzaiten::native::NetworkUse::PlaylistImport, "youtube.com");
             auto started = muzaiten::native::AsyncProcess::start(
                 fetchState->loop, spec, std::move(callbacks));
             if (!started) {

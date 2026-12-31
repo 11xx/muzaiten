@@ -789,6 +789,7 @@ bool LastFmScrobbler::postParams(LastFmApi::Params params, RequestKind kind,
 
     const std::string requestBody = LastFmApi::formBody(params);
     muzaiten::native::HttpRequest request;
+    request.use = muzaiten::native::NetworkUse::Scrobble;
     request.method = "POST";
     request.url = m_apiEndpoint;
     request.timeout = std::chrono::milliseconds(30000);

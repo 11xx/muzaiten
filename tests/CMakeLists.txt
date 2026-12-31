@@ -624,6 +624,11 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_network_activity
+    SOURCES test_network_activity.cpp
+)
+
+muzaiten_add_native_test(
     TARGET test_feature_store
     SOURCES test_feature_store.cpp
     LIBS testlib::features testlib::sql
@@ -1001,6 +1006,8 @@ add_test(NAME test_gui_launcher COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/check_gui_launcher.py" "$<TARGET_FILE:muzaiten>")
 add_test(NAME test_storage_cli COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/check_storage_cli.py" "$<TARGET_FILE:muzaiten>")
+add_test(NAME test_network_command COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_network_activity.py" "$<TARGET_FILE:muzaiten>")
 add_test(NAME test_runtime_timing COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/check_runtime_timing.py" "$<TARGET_FILE:muzaiten>")
 add_test(NAME test_umber_control COMMAND ${umber_display} "${Python3_EXECUTABLE}" -IB
