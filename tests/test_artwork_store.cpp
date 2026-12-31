@@ -1545,6 +1545,50 @@ void testIndexMaintenance()
     std::cout << "PASS testIndexMaintenance\n";
 }
 
+// Closing leaves the rest of a startup sweep for the next launch.
+void testShutdownAbandonsStartupSweep()
+{
+    constexpr int kShards = 256;
+    constexpr int kFilesPerShard = 80;
+    TempDir tmp;
+    StoreConfig cfg;
+    cfg.cacheDir = (tmp.path / "cache").string();
+    cfg.workerThreads = 1;
+    const auto orphan = [&](int shard, int file) {
+        char prefix[3];
+        char suffix[7];
+        std::snprintf(prefix, sizeof(prefix), "%02x", static_cast<unsigned>(shard) & 0xFFU);
+        std::snprintf(suffix, sizeof(suffix), "%06x", static_cast<unsigned>(file) & 0xFFFFFFU);
+        return tmp.path / "cache/artwork-v2" / prefix / (prefix + std::string(56, 'a') + suffix + "-64.jpg");
+    };
+    for (int s = 0; s < kShards; ++s) {
+        for (int f = 0; f < kFilesPerShard; ++f) writeFileBytes(orphan(s, f), {1});
+    }
+    {
+        ArtworkStore store(cfg);
+        const auto started = [&] {
+            for (int s = 0; s < kShards; ++s) {
+                if (!fs::exists(orphan(s, 0))) return true;
+            }
+            return false;
+        };
+        while (!started()) std::this_thread::yield();
+        store.shutdown();
+        CHECK(!store.stats().startupSweepDone);
+    }
+    int left = 0;
+    for (int s = 0; s < kShards; ++s) {
+        for (int f = 0; f < kFilesPerShard; ++f) left += fs::exists(orphan(s, f)) ? 1 : 0;
+    }
+    CHECK(left > 0);
+
+    ArtworkStore store(cfg);
+    store.waitForIdle();
+    CHECK(store.stats().startupSweepDone);
+    CHECK(store.stats().orphanFilesRemoved == static_cast<std::uint64_t>(left));
+    std::cout << "PASS testShutdownAbandonsStartupSweep\n";
+}
+
 // 10. Extension multi-size ingest never downgrades a higher-tier ext_ref_alias,
 //     and higher-tier ingest upgrades a lower-tier alias cleanly.
 void testExtensionMultiSizeAliasNoDowngrade()
@@ -2046,6 +2090,7 @@ int main()
     testAlbumNameIsNotAnotherSleevePart();
     testExtensionOwnershipAndSelection();
     testIndexMaintenance();
+    testShutdownAbandonsStartupSweep();
     testExtensionMultiSizeAliasNoDowngrade();
     testProbeByContentIdLowerTierFallback();
     testExtensionSubjectAliasPrivacyAndReplacement();

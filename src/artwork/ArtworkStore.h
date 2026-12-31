@@ -486,6 +486,7 @@ private:
     std::vector<std::thread> workers_;
     std::size_t activeWorkers_ = 0;
     bool stopping_ = false;
+    std::atomic<bool> abandonSweep_{false}; // set by shutdown() for a running sweep
     std::uint64_t nextJobId_ = 1;
     std::uint64_t nextSeq_ = 1;
     std::atomic<std::uint64_t> clearEpoch_{0};
