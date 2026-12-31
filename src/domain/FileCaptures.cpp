@@ -15,6 +15,7 @@
 #include <limits>
 #include <map>
 #include <set>
+#include <span>
 
 namespace muzaiten::domain::detail {
 namespace {
@@ -854,6 +855,116 @@ std::string_view releaseSubject(const Value &references)
     return {};
 }
 
+constexpr std::string_view restoredFileRule = "org.muzaiten.restored-file/1";
+
+// What the library kept about a path in a recovery point, for the recording
+// that listeners rated, played and listed.
+struct RestoredFile {
+    RowId rid{};
+    std::string file, recording, evidence;
+    Value observed;
+    // The evidence of this file for its recording, edition and credited artists.
+    Value references = object();
+};
+
+// The latest private observation of a subject through one file. Only writers
+// that this library descends from are asked.
+std::pair<std::string, Value> latestObservation(const Database &db, std::string_view subject, std::string_view file)
+{
+    std::pair<std::string, Value> latest{{}, object()};
+    std::uint64_t latestAt = 0;
+    Query rows(db, R"(SELECT i.public_id,r.body FROM identity s JOIN evidence e ON e.subject_rid=s.rid
+        JOIN identity i ON i.rid=e.rid JOIN record r ON r.rid=e.rid
+        WHERE s.public_id=?1 AND e.kind='private-metadata/1' AND EXISTS(SELECT 1 FROM principal_trust t
+            WHERE t.origin_rid=e.origin_rid AND t.basis='predecessor'))", subject);
+    while (rows.next()) {
+        auto body = decodeRecord(rows.bytes(1));
+        const auto *at = get<std::uint64_t>(member(body, "at"));
+        const auto *source = member(member(body, "value"), "source");
+        if (!at || !source || textMember(*source, "file") != file || (!latest.first.empty() && *at < latestAt)) continue;
+        auto *value = editMember(body, "value");
+        auto *fields = editMember(*value, "fields");
+        if (!fields) continue;
+        latestAt = *at;
+        latest = {std::string(rows.text(0)), std::move(*fields)};
+    }
+    return latest;
+}
+
+// The same path alone does not prove the same song. Without a checksum the
+// length has to agree and the tags have to name the same recording. A song
+// without a title has to have its stored size and stream.
+bool sameSong(const RestoredFile &prior, const Value &fields, const FileTagCapture &tags,
+    const Value &recording, const Value &stream)
+{
+    const auto *duration = get<std::uint64_t>(member(fields, "duration_ms"));
+    const auto measured = static_cast<std::uint64_t>(tags.duration);
+    if (!duration || std::max(*duration, measured) - std::min(*duration, measured) > 50) return false;
+    const auto oldMbid = recordingMbid(fields), newMbid = recordingMbid(recording);
+    if (oldMbid && newMbid) return oldMbid == newMbid;
+    const auto oldTitle = textMember(fields, "title"), newTitle = textMember(recording, "title");
+    if (!oldTitle.empty() || !newTitle.empty()) return oldTitle == newTitle;
+    const auto *size = get<std::uint64_t>(member(prior.observed, "size"));
+    const auto *audio = member(member(prior.observed, "format"), "org.muzaiten.scanner-audio");
+    return !oldMbid && !newMbid && size && *size == static_cast<std::uint64_t>(tags.size)
+        && audio && !differentStreams(*audio, stream);
+}
+
+// Finds the recordings that a restored library knows for the file at a path.
+std::vector<RestoredFile> restoredFiles(const Database &db, std::string_view path, const FileTagCapture &tags,
+    const Value &recording, const Value &stream)
+{
+    std::vector<RestoredFile> result;
+    for (auto &kept : unplacedFilesAt(db, path)) {
+        std::vector<std::string> targets;
+        Query bound(db, R"(SELECT to_term FROM link_key WHERE from_rid=?1 AND relation='file-of' AND state=3
+            AND to_term GLOB 'recording_*' LIMIT 2)", kept.rid);
+        while (bound.next()) targets.emplace_back(bound.text(0));
+        if (targets.size() == 1) {
+            RestoredFile prior{kept.rid, std::move(kept.file), std::move(targets.front()), {}, std::move(kept.body)};
+            auto [evidence, fields] = latestObservation(db, prior.recording, prior.file);
+            if (!evidence.empty() && sameSong(prior, fields, tags, recording, stream)) {
+                setMember(prior.references, prior.recording, stringValue(evidence));
+                prior.evidence = std::move(evidence);
+                result.push_back(std::move(prior));
+                continue;
+            }
+        }
+        keepUnplacedFile(db, kept.rid);
+    }
+    return result;
+}
+
+// Completes the references of a restored file so that its credits keep their artists.
+void recallCredits(const Database &db, RestoredFile &prior, std::string_view release)
+{
+    const auto recall = [&](std::string_view subject) {
+        if (subject.empty()) return object();
+        auto [evidence, fields] = latestObservation(db, subject, prior.file);
+        if (!evidence.empty()) setMember(prior.references, subject, stringValue(evidence));
+        return std::move(fields);
+    };
+    for (const auto &fields : {recall(prior.recording), recall(release)}) {
+        const auto &credits = items(member(fields, "credits"));
+        // Only a single credit carries a code of its own.
+        if (credits.size() == 1) recall(textMember(credits.front(), "artist"));
+    }
+}
+
+// The scanned file takes the place of the restored records of its path.
+void replaceRestoredFiles(const Database &db, AdmitCatalogue &batch, const scanner::FileObservationIds &ids,
+    std::span<const RestoredFile> restored, std::string_view recording, std::string_view evidence,
+    std::vector<std::string> &changedLocalFiles)
+{
+    for (const auto &prior : restored) {
+        appendAdHocSameAsLink(db, batch, ids.origin, ids.at, prior.recording, recording, restoredFileRule,
+            prior.evidence, evidence);
+        retractFileBindings(db, batch, ids.origin, ids.at, prior.rid, prior.file);
+        forgetUnplacedFile(db, prior.rid);
+        changedLocalFiles.push_back(prior.file);
+    }
+}
+
 auto credits(const Database &db, Value &assignments, std::string_view role,
     const scanner::PreparedFileObservation::CreditList &list, const Value &previous,
     std::string_view subject, std::string_view file)
@@ -990,6 +1101,7 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
     setMember(comparable, "duration", Value{static_cast<std::uint64_t>(tags.duration)});
     setMember(comparable, "stream", std::move(stream));
     const auto comparison = encodeRecord(comparable);
+    auto restored = restoredFiles(db, file.path, tags, prepared->recordingFields(), *member(comparable, "stream"));
     const auto installation = readInstallation(db);
     std::int64_t at = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
@@ -1027,6 +1139,7 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
                     binding::adHocPromotionRule, retired->evidence, old.text(3));
             }
         }
+        replaceRestoredFiles(db, batch, ids, restored, old.text(1), old.text(3), retiredAdHoc);
         if (!batch.records.empty()) {
             commit = acceptBatch(db, batch, cancelled);
             keepRecordingRevision(db, file.rid, recording);
@@ -1057,6 +1170,7 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
         return {{target.handle.file, version}, std::string(old.text(1)), std::string(old.text(3))};
     }
 
+    const RestoredFile *recalled = nullptr;
     const auto &position = prepared->releasePosition();
     const auto slotKey = position ? "/" + std::to_string(position->medium) + "/" + std::to_string(position->track) : "";
     if (reconcileDiffers) {
@@ -1082,6 +1196,17 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
             setMember(assignments, "recording", stringValue(exact->recording));
             setMember(assignments, "release" + slotKey, stringValue(exact->edition));
             setMember(assignments, "track" + slotKey, stringValue(exact->track));
+        } else if (!held && !restored.empty()) {
+            auto &prior = restored.front();
+            setMember(assignments, "recording", stringValue(prior.recording));
+            auto slot = position ? exactSlot(db, prior.rid, file.path, *position) : std::nullopt;
+            if (slot && slot->recording != prior.recording) slot.reset();
+            if (slot) {
+                setMember(assignments, "release" + slotKey, stringValue(slot->edition));
+                setMember(assignments, "track" + slotKey, stringValue(slot->track));
+            }
+            recallCredits(db, prior, slot ? std::string_view(slot->edition) : std::string_view());
+            recalled = &prior;
         }
     }
     if (reconciling) {
@@ -1115,12 +1240,14 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
     ids.work = subject(db, assignments, "work", "work", prepared->workFields().has_value());
     const auto previous = retained ? decodeRecord(old.bytes(8))
         : reconcileDiffers ? decodeRecord(encodeRecord(reconcile->subjectEvidence))
+        : recalled ? decodeRecord(encodeRecord(recalled->references))
         : object();
+    const std::string_view previousFile = recalled ? recalled->file : ids.file;
     ids.performers = credits(db, assignments, "performer", prepared->performers(), previous,
-        ids.recording.subject, ids.file);
+        ids.recording.subject, previousFile);
     if (ids.release)
         ids.albumArtists = credits(db, assignments, "albumArtist", prepared->albumArtists(), previous,
-            releaseSubject(previous), ids.file);
+            releaseSubject(previous), previousFile);
 
     auto batch = prepared->materialize(ids);
     if (!batch) fail(CoreErrorCode::Rejected, "Unable to materialize checked file capture");
@@ -1161,6 +1288,7 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
                 binding::adHocPromotionRule, retired->evidence, ids.recording.evidence);
         }
     }
+    replaceRestoredFiles(db, *batch, ids, restored, ids.recording.subject, ids.recording.evidence, retiredAdHoc);
     auto evidenceBySubject = object();
     for (const auto &record : batch->records) {
         if (record.kind == RecordKind::Evidence) {

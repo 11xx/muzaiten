@@ -326,6 +326,8 @@ SourceProof currentSourceProof(const Database &db, RowId file);
 
 std::optional<ScanReadWitness> directDiskWitness(const std::string &path);
 void verifyAdHocDiskWitness(const std::string &nativePath, const ScanReadWitness &expected, bool invokeTestHook = false);
+void retractFileBindings(const Database &db, AdmitCatalogue &batch, std::string_view origin, std::int64_t at,
+    RowId fileRid, std::string_view file);
 std::optional<RetiredAdHocFile> retireAdHocFileAtPath(const Database &db, AdmitCatalogue &batch,
     std::string_view origin, std::int64_t at, std::string_view nativePath, std::vector<std::string> &changedLocalFiles);
 bool adHocContentMatches(const RetiredAdHocFile &retired, const binding::AdHocContentProof &current,

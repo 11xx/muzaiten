@@ -485,6 +485,20 @@ and continues reading metadata for files it observed. Previously indexed
 files outside the readable part retain their presence and history. A later
 complete scan can determine which files are missing.
 
+A recovery point holds file records and their links, but no placements. A
+scan can therefore find an unplaced file record from a predecessor origin
+that names the path of a scanned file. The capture compares the two. They are
+the same song if their durations differ by at most 50 ms and they name the
+same MusicBrainz recording. Without one on both sides, the titles have to be
+equal. Two files without a title need the same size and stream. A first
+capture then uses the recording, edition and artists of the restored record.
+A file that already has its own capture keeps its recording, and an accepted
+same-as link with the rule `org.muzaiten.restored-file/1` joins the two. In
+both cases the capture retracts the `file-of` links of the unplaced record. A
+file that was captured before its restored record was known receives one more
+reading in the next ordinary scan. A record that describes another song stays
+unplaced, and each later capture at its path compares it again.
+
 Playing a pending file prioritizes metadata for that exact path. The player
 can use the first completed capture of the selected placement if its file ID
 and native observation still match. The window reports a refusal if the file

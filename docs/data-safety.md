@@ -90,6 +90,13 @@ outside the archive and active profile. **Verify only** checks the choice.
 **Restore selected** creates a separate copy. If only part of the archive
 is usable, check which later changes you'll lose before accepting.
 
+The restored copy has no files until you add your music folders and scan
+them. Ratings, likes, plays and playlist entries return to a file at the
+same path if its length and its title, or its MusicBrainz recording, are
+unchanged. A file without a title also needs its former size. A file in
+another folder or with another title counts as a new song. Its old rating
+stays in the library without a file.
+
 Keep the entire recovery directory. Later points can depend on earlier
 files. A copy on another computer works if only you can write to it.
 Recovery doesn't copy the audio, analysis, sign-ins or complete

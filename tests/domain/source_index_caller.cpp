@@ -29,6 +29,8 @@
 #include "scanner/CoreRatingMirror.h"
 #include "scanner/FileTagCapture.h"
 #include "domain/AudioVerifyLoader.h"
+#include "domain/Checkpoint.h"
+#include "domain/CheckpointRestore.h"
 #include "domain/binding/FileContentProof.h"
 #include "domain/binding/LocalBindingRestore.h"
 
@@ -4032,6 +4034,276 @@ int holdAnalysisWriter()
     std::cout << "locked" << std::endl;
     std::string response;
     std::getline(std::cin, response);
+    return 0;
+}
+
+// Songs of a library that is saved, restored into an empty profile and scanned
+// from the folder it was saved with. A song is found again by what the
+// listener kept for it: a score, plays and a place on a playlist.
+struct RestoredLibrary {
+    struct Song {
+        std::string name;
+        unsigned score;
+        bool sameSong = true;
+    };
+    std::vector<Song> songs{{"coded.flac", 90}, {"titled.flac", 80}, {"untagged.flac", 70},
+        {"regenre.flac", 60}, {"replaced.flac", 50, false}};
+    std::string root, playlist;
+    std::map<std::string, std::string> recordings;
+
+    static std::string placedFile(const d::CoreStore &core, const std::string &root, const std::string &name)
+    {
+        const auto token = take(core.fileRoot(root));
+        require(token.has_value(), "Restored library has no scanned folder");
+        const auto placement = take(core.filePlacement(token->root, name));
+        require(placement.has_value(), "Restored library has no file at " + name);
+        return placement->handle.file;
+    }
+
+    static std::string recordingOf(const d::CoreStore &core, const std::string &file)
+    {
+        const auto held = take(core.currentFileCapture(file));
+        require(held.has_value(), "Restored library did not read a scanned file");
+        return held->recording;
+    }
+
+    // Reads what a listener sees for every song and compares it with what was saved.
+    void check(const d::HistoryPath &path, const std::string &when) const
+    {
+        const auto core = take(d::CoreStore::open(path.corePath()));
+        const auto history = take(d::HistoryStore::open(path));
+        const auto listener = take(core.installation()).listener;
+        std::map<std::string, int> plays;
+        for (const auto &row : take(history.recentListens(64)))
+            ++plays[std::string(m::textMember(m::decodeRecord(row.entry.listen.body), "recording"))];
+        const auto places = take(core.playlistOccurrences(playlist));
+        require(places.size() == songs.size(), when + ": the playlist lost a place");
+        for (std::size_t i = 0; i < songs.size(); ++i) {
+            const auto &song = songs[i];
+            const auto file = placedFile(core, root, song.name);
+            const std::vector subject{recordingOf(core, file)};
+            const auto group = take(core.canonical(d::AliasRelation::SameAs, subject.front()));
+            const auto views = take(core.personalViews(listener, subject));
+            const auto &view = views.front();
+            const auto label = when + ": " + song.name;
+            require(view.active.score == (song.sameSong ? std::optional(song.score) : std::nullopt),
+                label + " shows the wrong score");
+            const bool liked = view.preference.value == std::optional(d::Preference::Like);
+            require(liked == song.sameSong, label + " shows the wrong like");
+            int played = 0;
+            for (const auto &member : group.members)
+                if (const auto found = plays.find(member); found != plays.end()) played += found->second;
+            require(played == (song.sameSong ? 1 : 0), label + " shows the wrong number of plays");
+
+            const std::string kept(m::textMember(places[i].body, "recording"));
+            require(kept == recordings.at(song.name), label + ": the playlist changed its recording");
+            std::vector<std::string> local;
+            for (const auto &source : take(core.recordingSources(kept)))
+                if (source.kind == d::RecordingSourceKind::File) local.push_back(source.id);
+            require(!song.sameSong || local == std::vector{file}, label + ": the playlist does not lead to the one scanned file");
+            require(song.sameSong || !std::ranges::contains(local, file), label + ": the playlist leads to another song");
+        }
+    }
+};
+
+void writeCore(const d::HistoryPath &path, const char *sql)
+{
+    sqlite3 *raw = nullptr;
+    const auto opened = sqlite3_open_v2(path.corePath().filePath().c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr);
+    const auto close = nt::makeScopeGuard([&] { sqlite3_close(raw); });
+    require(opened == SQLITE_OK && sqlite3_exec(raw, sql, nullptr, nullptr, nullptr) == SQLITE_OK, sqlite3_errmsg(raw));
+}
+
+int qualifyRestoredLibrary()
+{
+    nt::TempDir scratch;
+    RestoredLibrary library;
+    library.root = joinPath(scratch, "music"s);
+    require(scratch.isValid() && mkdirOne(library.root), "Missing private music folder");
+    const auto song = [&](const std::string &name) { return joinPath(library.root, name); };
+    retag(media(library.root, "coded.flac", 330), "Coded", "1", beforeCode);
+    retag(media(library.root, "titled.flac", 440), "Titled", "2", {});
+    media(library.root, "untagged.flac", 550);
+    retag(media(library.root, "regenre.flac", 660), "Regenre", "3", {});
+    retag(media(library.root, "replaced.flac", 770), "Before", "4", {});
+
+    const auto saved = joinPath(scratch, "saved"s);
+    require(setEnvVar("MUZAITEN_STATE_ROOT", saved), "Missing private profile");
+    const auto profile = StoreGeneration::select();
+    const auto generation = d::GenerationId::mint();
+    const auto path = take(d::HistoryPath::checked(profile.profile(), generation));
+    auto owner = open(path, d::DomainOpen::InitializePair);
+    owner.reset();
+    {
+        ScanRuntime scanner(profile, generation);
+        scanner.scan(library.root);
+        scanner.stop();
+    }
+
+    // The edition, its track and the credited artists of a tagged song.
+    const auto described = [&](const d::HistoryPath &of, std::string_view name) {
+        const auto file = capture(of.corePath(), library.root, name);
+        return std::tuple{file.edition, *file.capture.track,
+            capturedCredit(of.corePath(), file, file.capture.recording),
+            capturedCredit(of.corePath(), file, file.edition)};
+    };
+    const auto coded = described(path, "coded.flac"), titled = described(path, "titled.flac");
+
+    // Everything a listener keeps is stored for the recording of a file.
+    {
+        const auto core = take(d::CoreStore::open(path.corePath()));
+        for (const auto &entry : library.songs)
+            library.recordings[entry.name] = RestoredLibrary::recordingOf(core,
+                RestoredLibrary::placedFile(core, library.root, entry.name));
+    }
+    owner = open(path, d::DomainOpen::ExistingPair);
+    const auto listener = take(take(d::CoreStore::open(path.corePath())).installation()).listener;
+    d::CreatePlaylist list{.name = "Every song", .description = {}, .occurrences = {}};
+    std::int64_t at = 1'770'000'000'000;
+    for (const auto &entry : library.songs) {
+        const auto &recording = library.recordings[entry.name];
+        take(submit<d::CoreCommandOutcome>(*owner, d::CoreCommand{id("edit"),
+            d::EditAnnotation{listener, recording, ++at, d::RatingEdit{entry.score}}, {}}));
+        take(submit<d::CoreCommandOutcome>(*owner, d::CoreCommand{id("edit"),
+            d::EditAnnotation{listener, recording, ++at, d::PreferenceEdit{d::Preference::Like}}, {}}));
+        take(submit<d::NativeListenOutcome>(*owner, d::ListenCommand{.id = id("listen"), .recording = recording,
+            .at = m::encodeRecord(object({{"utc", number(static_cast<std::uint64_t>(++at))},
+                {"precision", text("millisecond")}, {"anchor", text("start")}})),
+            .source = {}, .expectedFrontier = {}}));
+        list.occurrences.push_back({m::encodeRecord(object({
+            {"display", object({{"title", text(entry.name)}})}, {"status", text("resolved")},
+            {"recording", text(recording)}, {"extensions", object({})}}))});
+    }
+    library.playlist = *take(submit<d::CoreCommandOutcome>(*owner,
+        d::CoreCommand{"keep-list", d::PlaylistCommand{list}, {}})).playlistId;
+    struct RecoveryPoint {
+        std::string folder;
+        d::CheckpointManifest manifest;
+    };
+    const auto keep = [&](d::DomainCoordinator &from, const std::string &name) {
+        const auto folder = joinPath(scratch, name);
+        require(mkdirOne(folder) && ::chmod(folder.c_str(), 0700) == 0, "Missing private recovery folder");
+        return RecoveryPoint{folder, take(await<d::CoreResult<d::CheckpointOutcome>>([&](auto done) {
+            take(d::checkpoint(from, from.aliveToken(), folder, d::CheckpointMode::Advance, std::move(done)));
+        })).manifest};
+    };
+    const auto original = keep(*owner, "recovery");
+    owner.reset();
+
+    // The saved library itself has every song connected.
+    for (auto &entry : library.songs) entry.sameSong = true;
+    library.check(path, "before the restore");
+    library.songs.back().sameSong = false;
+
+    // After the backup one song got another genre and another was replaced.
+    retag(song("regenre.flac"), "Regenre", "3", {}, false);
+    const auto aside = joinPath(scratch, "aside.flac"s);
+    require(renamePath(song("replaced.flac"), aside), "Could not set a private song aside");
+    retag(media(library.root, "replaced.flac", 880), "After", "4", {});
+
+    const auto restore = [&](const RecoveryPoint &point, const std::string &name) {
+        const auto destination = joinPath(scratch, name);
+        const auto restored = take(d::restoreCheckpoint({.source = point.folder, .destination = destination,
+            .lineage = point.manifest.lineage, .point = point.manifest.segments.back(), .operation = "restore-" + name,
+            .listener = point.manifest.localListener}, {}, {}));
+        require(setEnvVar("MUZAITEN_STATE_ROOT", destination), "Missing restored profile");
+        return take(d::GenerationId::parse(restored.installed.installation));
+    };
+    const auto pathOf = [](const StoreGeneration &selected, const d::GenerationId &installed) {
+        return take(d::HistoryPath::checked(selected.profile(), installed));
+    };
+    const auto scan = [&](const StoreGeneration &selected, const d::GenerationId &installed, bool force = false) {
+        ScanRuntime scanner(selected, installed);
+        scanner.scan(library.root, force);
+        scanner.stop();
+    };
+    // Every reading of a file advances its version.
+    const auto versions = [&](const d::HistoryPath &of) {
+        const auto core = take(d::CoreStore::open(of.corePath()));
+        std::vector<std::int64_t> result;
+        for (const auto &entry : library.songs)
+            result.push_back(take(core.currentFileCapture(
+                RestoredLibrary::placedFile(core, library.root, entry.name)))->version);
+        return result;
+    };
+
+    const auto installed = restore(original, "restored");
+    const auto selected = StoreGeneration::select();
+    const auto restoredPath = pathOf(selected, installed);
+    scan(selected, installed);
+    library.check(restoredPath, "after the first scan");
+    require(described(restoredPath, "coded.flac") == coded && described(restoredPath, "titled.flac") == titled,
+        "A restored song changed its edition, track or artists");
+    const auto read = versions(restoredPath);
+    scan(selected, installed);
+    require(versions(restoredPath) == read, "An unchanged folder was read again");
+    library.check(restoredPath, "after the second scan");
+    scan(selected, installed, true);
+    library.check(restoredPath, "after a full scan");
+
+    // The song that was missing during these scans comes back to its path.
+    require(copyFile(song("replaced.flac"), joinPath(scratch, "after.flac"s)) && removeFile(song("replaced.flac"))
+        && copyFile(aside, song("replaced.flac")), "Could not put a private song back");
+    scan(selected, installed);
+    library.songs.back().sameSong = true;
+    library.check(restoredPath, "after a missing song came back");
+    library.songs.back().sameSong = false;
+    require(removeFile(song("replaced.flac")) && copyFile(joinPath(scratch, "after.flac"s), song("replaced.flac")),
+        "Could not replace a private song again");
+
+    // Activation puts the same recovery point in the place of a scanned library.
+    const auto active = take(d::activateCheckpointRestore({.source = original.folder,
+        .destination = joinPath(scratch, "restored"s), .lineage = original.manifest.lineage,
+        .point = original.manifest.segments.back(), .priorGeneration = std::string(installed.text()),
+        .operation = "activate-original", .listener = original.manifest.localListener}));
+    const auto activated = take(d::GenerationId::parse(active.installed.installation));
+    const auto activeProfile = StoreGeneration::select();
+    scan(activeProfile, activated);
+    library.check(pathOf(activeProfile, activated), "after activating the recovery point");
+    scan(activeProfile, activated);
+    library.check(pathOf(activeProfile, activated), "after scanning an activated library");
+
+    // A library that was scanned while the paths of its restored files were
+    // unknown holds each song twice. The next scan joins the two.
+    const auto split = restore(original, "split");
+    const auto splitProfile = StoreGeneration::select();
+    const auto splitPath = pathOf(splitProfile, split);
+    writeCore(splitPath, "INSERT INTO ops_file_locator SELECT rid,'' FROM entity WHERE kind='file'");
+    scan(splitProfile, split);
+    {
+        const auto core = take(d::CoreStore::open(splitPath.corePath()));
+        for (const auto &entry : library.songs)
+            require(RestoredLibrary::recordingOf(core, RestoredLibrary::placedFile(core, library.root, entry.name))
+                != library.recordings[entry.name], "The split library is not split");
+    }
+    owner = open(splitPath, d::DomainOpen::ExistingPair);
+    const auto splitPoint = keep(*owner, "split-recovery");
+    owner.reset();
+    writeCore(splitPath, "DELETE FROM ops_file_locator");
+    scan(splitProfile, split);
+    library.check(splitPath, "after joining a split library");
+    const auto joined = versions(splitPath);
+    scan(splitProfile, split);
+    require(versions(splitPath) == joined, "A joined library was read again");
+    library.check(splitPath, "after scanning a joined library");
+    {
+        // A new score reaches the one file that is left.
+        ScanRuntime rating(splitProfile, split);
+        const auto [edit, state] = rateThroughRuntime(rating, splitPath.corePath(), song("titled.flac"), 85);
+        rating.stop();
+        const auto rows = take(take(d::CoreStore::open(splitPath.corePath())).ratingIntents(edit));
+        require(rows.size() == 1 && state == d::RatingIntentState::Published, "A joined song left a rating for a missing file");
+        library.songs[1].score = 85;
+    }
+    library.check(splitPath, "after rating a joined song");
+    library.songs[1].score = 80;
+
+    // A recovery point of a split library names two recordings for each path.
+    const auto again = restore(splitPoint, "again");
+    const auto againProfile = StoreGeneration::select();
+    scan(againProfile, again);
+    library.check(pathOf(againProfile, again), "after restoring a split library");
+    std::cout << "Restored library keeps scores, likes, plays and playlists across scans\n";
     return 0;
 }
 
@@ -13528,6 +13800,7 @@ int main(int argc, char **argv)
         if (argc == 2 && std::string_view(argv[1]) == "--large-file-moves") return qualifyLargeFileMoves();
         if (argc == 2 && std::string_view(argv[1]) == "--binding-backlog") return qualifyBindingBacklog();
         if (argc == 2 && std::string_view(argv[1]) == "--binding-root-coverage") return qualifyBindingRootCoverage();
+        if (argc == 2 && std::string_view(argv[1]) == "--restored-library") return qualifyRestoredLibrary();
         if (argc == 5 && std::string_view(argv[1]) == "--binding-migration-read") return readBindingMigration(argv);
         if (argc == 3 && std::string_view(argv[1]) == "--file-rating-scan") return scanFileRatings(std::string(argv[2]));
         if (argc == 2 && std::string_view(argv[1]) == "--rating-intents") return qualifyRatingIntents();
