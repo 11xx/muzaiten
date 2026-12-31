@@ -159,7 +159,9 @@ std::optional<std::string> restoredRecording(const Database &db, CoreView &view,
     const auto installation = readInstallation(db);
     const auto witness = capture.witness();
     Query rows(db, R"(SELECT source.rule,source.target,previous.recording,
-            (source.capture_evidence=?2 AND source.digest=?3)
+            (source.capture_evidence=?2 AND (source.digest=?3 OR EXISTS (
+                SELECT 1 FROM ops_binding_audio_proof ap WHERE ap.file_rid=source.file_rid
+                    AND ap.audio_basis||':'||ap.audio_digest=source.digest)))
         FROM ops_binding_source source
         LEFT JOIN ops_binding_restore previous ON source.rule=?4
             AND previous.file_rid=source.former_rid AND previous.target=source.target

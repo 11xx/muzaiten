@@ -543,7 +543,9 @@ std::vector<IndexedSource> indexedSources(const Database &db, CoreView &view, st
                             WHERE i.public_id=?1 AND NOT EXISTS (
                                 SELECT 1 FROM ops_file_capture c JOIN ops_binding_content w ON w.file_rid=c.file_rid
                                 WHERE c.file_rid=i.rid AND c.evidence=s.capture_evidence
-                                    AND w.version=c.version AND w.whole=s.digest
+                                    AND w.version=c.version AND (w.whole=s.digest OR EXISTS (
+                                        SELECT 1 FROM ops_binding_audio_proof ap WHERE ap.file_rid=w.file_rid
+                                            AND ap.version=w.version AND ap.audio_basis||':'||ap.audio_digest=s.digest))
                             ) AND NOT EXISTS (
                                 SELECT 1 FROM link_head h JOIN link l ON l.rid=h.rid
                                 WHERE h.k=k.k AND l.state='accepted'
