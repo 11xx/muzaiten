@@ -943,6 +943,12 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_paired_read_during_import
+    SOURCES test_paired_read_during_import.cpp
+    LIBS testlib::core testlib::domain testlib::musicdata PkgConfig::GLIB
+)
+
+muzaiten_add_native_test(
     TARGET test_mpd_import_worker
     SOURCES test_mpd_import_worker.cpp
     LIBS testlib::mpd testlib::db
