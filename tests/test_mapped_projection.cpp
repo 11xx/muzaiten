@@ -5,6 +5,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -25,6 +26,7 @@ class MappedProjectionTest final {
 public:
     NT_SUITE(MappedProjectionTest)
         NT_CASE(roundTripSectionsAndVerifyChecksum)
+        NT_CASE(writeRemovesWhatAKilledProcessLeft)
         NT_CASE(rejectsCorruptStaleWrongVersionAndNonLocalFs)
         NT_CASE(concurrentAtomicSwapKeepsOldSnapshotValid)
         NT_CASE(sqliteStampDetectsWalWritesAndCheckpoints)
@@ -77,6 +79,33 @@ public:
         NT_VERIFY(gotText.has_value());
         NT_COMPARE(std::string_view(gotText->data(), gotText->size()), std::string_view(text));
         NT_VERIFY(!res.snapshot->section(999).has_value());
+    }
+
+    void writeRemovesWhatAKilledProcessLeft()
+    {
+        nt::TempDir dir;
+        NT_VERIFY(dir.isValid());
+        const std::string path = dir.filePathString("sample.idx");
+        const auto leave = [&](const std::string &name, std::chrono::hours age) {
+            const std::filesystem::path file = dir.filePath(name);
+            NT_VERIFY(nt::writeFile(file, std::string("half")));
+            std::filesystem::last_write_time(file, std::filesystem::file_time_type::clock::now() - age);
+            return file;
+        };
+        using std::chrono::hours;
+        const auto oldWrite = leave("sample.idx.tmp.123.4", hours(2));
+        const auto oldRatings = leave("sample.idx.ratings-staged-1", hours(2));
+        const auto running = leave("sample.idx.tmp.124.0", hours(0));
+        const auto otherIndex = leave("other.idx.tmp.123.4", hours(2));
+
+        const std::vector<std::uint64_t> ids = {1, 2, 3};
+        const std::array<SectionSpec, 1> sections{{{1, 8, std::as_bytes(std::span(ids))}}};
+        NT_VERIFY(writeMappedProjection(path, kTestMagic, kTestVersion, "stamp", sections));
+        NT_VERIFY(std::filesystem::exists(path));
+        NT_VERIFY(!std::filesystem::exists(oldWrite));
+        NT_VERIFY(!std::filesystem::exists(oldRatings));
+        NT_VERIFY(std::filesystem::exists(running));
+        NT_VERIFY(std::filesystem::exists(otherIndex));
     }
 
     void rejectsCorruptStaleWrongVersionAndNonLocalFs()

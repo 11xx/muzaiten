@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <limits>
 #include <string>
@@ -222,6 +223,25 @@ bool writeZeros(int fd, std::size_t count) noexcept
         count -= chunk;
     }
     return true;
+}
+
+// Removes what a killed process left of earlier writes to `path`. A write takes
+// seconds, so an hour without a change means that nobody is behind the file.
+void removeAbandonedWrites(const std::filesystem::path &path) noexcept
+{
+    constexpr std::time_t kAbandonedAfterSeconds = 60 * 60;
+    const std::string name = path.filename().string();
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(path.parent_path(), ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string candidate = it->path().filename().string();
+        if (!candidate.starts_with(name)) continue;
+        const std::string_view suffix = std::string_view(candidate).substr(name.size());
+        if (!suffix.starts_with(".tmp.") && !suffix.starts_with(".ratings-staged-")) continue;
+        struct stat info{};
+        if (::lstat(it->path().c_str(), &info) != 0 || !S_ISREG(info.st_mode)) continue;
+        if (std::time(nullptr) - info.st_mtim.tv_sec < kAbandonedAfterSeconds) continue;
+        ::unlink(it->path().c_str());
+    }
 }
 
 bool fsyncDirectory(const std::string &dirPath) noexcept
@@ -738,6 +758,7 @@ bool writeMappedProjection(std::string_view path,
         return fail("Failed publishing projection " + finalEncoded + ": " + std::strerror(renErr));
     }
     (void)fsyncDirectory(parentStr);
+    removeAbandonedWrites(finalEncoded);
     return true;
 }
 
