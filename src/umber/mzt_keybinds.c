@@ -1110,7 +1110,8 @@ static bool parse_single_stroke(const char *raw, SDL_Keycode *out_key, SDL_Keymo
     else if ((p[0] == 'F' || p[0] == 'f') && isdigit((unsigned char)p[1])) {
         char *end = NULL;
         long fn = strtol(p + 1, &end, 10);
-        if (end != NULL && *end == '\0' && fn >= 1 && fn <= 12) key = SDLK_F1 + (SDL_Keycode)(fn - 1);
+        if (end != NULL && *end == '\0' && fn >= 1 && fn <= 24)
+            key = fn <= 12 ? SDLK_F1 + (SDL_Keycode)(fn - 1) : SDLK_F13 + (SDL_Keycode)(fn - 13);
     } else {
         SDL_Keycode from_sdl = SDL_GetKeyFromName(p);
         if (from_sdl != SDLK_UNKNOWN) key = from_sdl;
