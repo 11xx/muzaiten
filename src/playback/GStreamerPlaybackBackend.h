@@ -163,6 +163,7 @@ private:
     // neither the next song nor the end of the program waits without a limit.
     struct Retirements;
     std::shared_ptr<Retirements> m_retirements;
+    bool tooManyUnfinishedCloses() const;
     struct ClosingGraph {
         std::uint64_t id;
         bool exclusive;

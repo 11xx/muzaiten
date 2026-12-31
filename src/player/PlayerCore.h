@@ -434,6 +434,7 @@ private:
         bool userInitiated = false;
         bool recordHistory = true;
         bool startPaused = false;
+        bool startsOnPlay = false; // found while paused, and started only by Play
         std::uint64_t providerRevision = 0;
         std::uint64_t startGeneration = 0;
         std::uint64_t queueRevision = 0;
@@ -561,6 +562,8 @@ private:
     bool sourceUsable(const PlayableSource &source) const;
     // Whether a row has a file or a source that is not switched off for now.
     bool rowCanStart(int index) const;
+    void stepBack(int position, std::uint64_t attempt, std::uint64_t search);
+    std::uint64_t m_previousSearch = 0;
     void skipCurrentTrack(const std::string &excludePath = {});
     // Passes over a local song that cannot be opened or decoded.
     void skipBrokenSong(const std::string &code, const std::string &reason);
