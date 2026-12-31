@@ -17,6 +17,18 @@ for 三線の花, `ak dan chil` for 악단광칠 or `yinyue` for 音乐.
 A reading saved in a sort tag can also help with a person's name.
 When a name has several readings, try the original spelling too.
 
+## Typing slips
+
+When nothing matches, the player looks for words in your library that are one
+slip away: a letter replaced, left out, added or swapped with the next. Words
+of eight letters or more may have two. `mlies davis` finds Miles Davis, and the
+line beside the results says which words were used instead. A search that
+matches something is never changed. Words of three letters or less, quoted or
+anchored terms, exclusions, alternatives, paths and numbers are left as typed.
+
+`muzaiten search` keeps its empty answer and suggests the other spelling on
+standard error.
+
 ## Query syntax
 
 | Type | Find |

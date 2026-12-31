@@ -4096,7 +4096,7 @@ void RuntimeIpcV2::executeSearchRequest(PendingSearchRequest req)
                 + std::chrono::duration_cast<std::chrono::microseconds>(assembleEnd - assembleStart).count();
             const std::int64_t totalUs = std::chrono::duration_cast<std::chrono::microseconds>(assembleEnd - submitStart).count();
 
-            req.reply(Json{
+            Json reply{
                 {"query_id", static_cast<std::int64_t>(req.queryId)},
                 {"index_state", searchIndexStateName()},
                 {"indexed_tracks", res.indexedTracks},
@@ -4113,7 +4113,9 @@ void RuntimeIpcV2::executeSearchRequest(PendingSearchRequest req)
                     {"narrowing_cache_hit", res.narrowingCacheHit},
                 }},
                 {"results", std::move(resultsArr)},
-            });
+            };
+            if (!res.correctedQuery.empty()) reply["corrected_query"] = std::move(res.correctedQuery);
+            req.reply(std::move(reply));
         },
         std::move(project));
 }

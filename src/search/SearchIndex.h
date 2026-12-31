@@ -64,6 +64,11 @@ public:
 
     std::uint64_t generation() const { return m_generation; }
 
+    // Calls visit with the folded title, artist, album artist and album of every
+    // record. The views stay valid until the index changes.
+    void visitNames(std::function_ref<void(std::string_view title, std::string_view artist,
+                                           std::string_view albumArtist, std::string_view album)> visit) const;
+
     int size() const;
     bool isEmpty() const { return size() == 0; }
 

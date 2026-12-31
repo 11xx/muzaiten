@@ -702,6 +702,20 @@ void RuntimeIpcV2Test::fullV2SurfaceEndToEnd()
     NT_COMPARE(jInt(narrowRep, std::string("total_matches")), 1);
     NT_VERIFY(jBool(jObj(narrowRep, std::string("timing_us")), std::string("narrowing_cache_hit")));
 
+    // A typing slip is answered with the closest words of the library, and
+    // the reply says which query it answered. A query that matches does not.
+    const Json slipRep = client.request(std::string("search-query"), {
+        {std::string("query"), std::string("cafe sunrsie")},
+        {std::string("include_spans"), true},
+    });
+    NT_VERIFY(jBool(slipRep, std::string("ok")));
+    NT_COMPARE(jInt(slipRep, std::string("total_matches")), 1);
+    NT_COMPARE(jStr(slipRep, std::string("corrected_query")), std::string("cafe sunrise"));
+    const Json slipHit = asObj(jArr(slipRep, std::string("results")).at(0));
+    NT_VERIFY(jObj(slipHit, std::string("track")) == jObj(hit0, std::string("track")));
+    NT_COMPARE(jArr(jObj(slipHit, std::string("spans")), std::string("title")).size(), 2);
+    NT_VERIFY(!narrowRep.contains(std::string("corrected_query")));
+
     const Json searchStatus = client.request(std::string("search-status"));
     NT_VERIFY(jBool(searchStatus, std::string("ok")));
     NT_COMPARE(jInt(searchStatus, std::string("indexed_tracks")), 3);

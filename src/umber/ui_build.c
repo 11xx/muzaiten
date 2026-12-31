@@ -9432,6 +9432,9 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                                        (unsigned long long)total_items, ui->catalog.track_count,
                                        mode_s, hid_s);
             }
+            if (live_v2 && !ipc->search_pending && search_q[0] != '\0' && ipc->search_corrected[0] != '\0') {
+                tel = mzt_arena_printf(ui, "No match as typed. Showing results for %s", ipc->search_corrected);
+            }
             bool index_error = ipc->search_index_error[0] != '\0' && strcmp(ipc->search_index_state, "error") == 0;
             if (index_error) {
                 tel = mzt_arena_printf(ui, "Index error: %s%s", ipc->search_index_error, hid_s);

@@ -40,7 +40,7 @@ and `telemetry`. Other domains available through `subscribe` include
   for append, the selected playlist's IDs and the playlist list's `revision`
   as `playlists_revision`. Leave out `paths` and `tracks`. The matching reply
   confirms the playlist and the number of tracks added.
-- **Resident library search:** `search-query` runs against the runtime's resident search index (supporting libraries of 98k+ tracks) and returns paged hits, UTF-8 byte highlight spans (`title`, `artist`, `album`, `path`), narrowing-cache state, and `timing_us` telemetry. A query sent while an earlier one is still being prepared may be answered first, so match replies by request id or `query_id`.
+- **Resident library search:** `search-query` runs against the runtime's resident search index (supporting libraries of 98k+ tracks) and returns paged hits, UTF-8 byte highlight spans (`title`, `artist`, `album`, `path`), narrowing-cache state, and `timing_us` telemetry. When the query matches nothing, the reply may answer one with closer spelling and names it in `corrected_query`. A query sent while an earlier one is still being prepared may be answered first, so match replies by request id or `query_id`.
 - **Artwork delivery** uses `artwork-resolve` for one request and
   `artwork-sync` for an ordered set of visible and anticipated items.
   Warm results can arrive in the reply. Later results use client-specific

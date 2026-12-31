@@ -1396,6 +1396,7 @@ typedef struct mzt_ipc_state {
     int search_indexed_tracks;
     int search_total_matches;
     int search_hidden_count;
+    char search_corrected[256]; /* the query answered when the typed one matched nothing */
     int64_t search_parse_us;
     int64_t search_match_us;
     int64_t search_spans_us;

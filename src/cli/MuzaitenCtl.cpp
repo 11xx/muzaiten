@@ -48,6 +48,7 @@
 #include "reco/WeightLearner.h"
 #include "reco/WeightLearnerData.h"
 #include "search/SearchIndex.h"
+#include "search/Spelling.h"
 #include "search/SearchQuery.h"
 #include "search/SearchRecord.h"
 #include "core/Version.h"
@@ -2082,6 +2083,14 @@ int runSearch(std::vector<std::string> arguments, bool json)
         const Search::SearchQuery query = Search::SearchQuery::parse(joinStd(queryWords, " "));
         int total = 0;
         results = index.match(query, fuzzy, {}, &total);
+        if (total == 0) {
+            // Scripts read an empty answer as "not there", so this only suggests.
+            Search::Spelling spelling;
+            const auto fixed = spelling.fix(index, query, [&](const Search::SearchQuery &candidate) {
+                return !index.match(candidate, fuzzy).empty();
+            });
+            if (fixed) std::fprintf(stderr, "No match. Did you mean '%s'?\n", fixed->text.c_str());
+        }
         records.reserve(static_cast<std::ptrdiff_t>(results.size()));
         for (const Search::ScoredResult &sr : results) {
             records.push_back(&sr.rec);

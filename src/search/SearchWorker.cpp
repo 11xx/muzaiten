@@ -856,6 +856,7 @@ void SearchWorker::clearIndex()
     m_coreReader.reset();
     m_staging.clear();
     m_index.clear();
+    m_spelling.clear();
     m_installedSignature = {};
     m_buildSignature = {};
     m_cacheWriteSignature = {};
@@ -873,6 +874,7 @@ void SearchWorker::releaseIdleMemory()
         m_db->shrinkCacheMemory();
     }
     m_narrowingCache = {};
+    m_spelling.clear();
     trimMallocHeap();
 }
 
@@ -946,6 +948,16 @@ void SearchWorker::submitDetailedQuery(std::uint64_t queryId, const std::string 
             out.results = m_narrowingCache.run(
                 m_index, q, fuzzyMode, m_excludes, m_exclusionVersion,
                 &out.totalMatches, {}, &out.hiddenMatches, &out.narrowingCacheHit);
+            if (out.totalMatches == 0 && out.hiddenMatches == 0) {
+                auto fixed = m_spelling.fix(m_index, q, [&](const SearchQuery &candidate) {
+                    out.results = m_index.match(candidate, fuzzyMode, m_excludes, &out.totalMatches);
+                    return !out.results.empty();
+                });
+                if (fixed) {
+                    out.correctedQuery = std::move(fixed->text);
+                    q = std::move(fixed->query);
+                }
+            }
             m_detailedRanker.sort(out.results);
         }
         const auto t2 = std::chrono::steady_clock::now();
