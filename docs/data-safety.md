@@ -72,6 +72,33 @@ the listens that were waiting when the backup was made.
 A library on Core storage uses [recovery points](#recovery-points) instead,
 and `backup create` says so.
 
+## Move your music or change computers
+
+On the older storage, ratings, playlists, history and the queue hold the path
+of each song. After you move or rename a music folder, tell the player where
+the songs are now:
+
+1. For another computer, copy the music and restore a
+   [backup](#back-up-while-the-player-runs) there.
+2. Run `muzaiten relocate OLD NEW` with the old and the new place of the
+   folder. The old one doesn't need to exist any more.
+3. Read what was found. Then close the player and run the command that is
+   shown at the end. It makes a backup before it changes anything.
+4. Open the player and scan the library once.
+
+A song is found at the same place below the new folder, or under another name
+if exactly one file has its artist, title, album, track number and length. A
+song in doubt keeps its old path, for example when another recording has its
+place or when two files could be the one. So does a song that is missing, and
+one that has different ratings under both paths. You can run the command
+again after you have sorted them out.
+
+It also works after you have scanned the new folder, and after you have
+cleared the songs that were gone. Sound analysis isn't moved. Songs on
+Core storage are followed by their content during a scan instead.
+
+To undo it, set the current profile aside and restore the backup.
+
 ## Back up the whole profile
 
 1. Use **Help > Quit** and wait for the player to exit. If you started
