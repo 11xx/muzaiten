@@ -279,6 +279,7 @@ public:
         NT_CASE(unresolvedPinnedCandidateLeavesConstraintsUntouched)
         NT_CASE(artistThrottleNeverPicksSameArtistConsecutively)
         NT_CASE(albumCapLimitsTracksPerAlbum)
+        NT_CASE(throttlesGiveWayInSmallLibraries)
         NT_CASE(songKeyDedupUsesRecordingMbid)
         NT_CASE(songKeyDedupFallsBackToArtistTitle)
         NT_CASE(albumCapUsesReleaseGroupKey)
@@ -432,6 +433,7 @@ public:
     void unresolvedPinnedCandidateLeavesConstraintsUntouched();
     void artistThrottleNeverPicksSameArtistConsecutively();
     void albumCapLimitsTracksPerAlbum();
+    void throttlesGiveWayInSmallLibraries();
     void songKeyDedupUsesRecordingMbid();
     void songKeyDedupFallsBackToArtistTitle();
     void albumCapUsesReleaseGroupKey();
@@ -1958,6 +1960,41 @@ void RadioTest::artistThrottleNeverPicksSameArtistConsecutively()
     };
     for (std::size_t i = 1; i < picks.size(); ++i) {
         NT_VERIFY(artistOf(picks.at(i - 1).path) != artistOf(picks.at(i).path));
+    }
+}
+
+void RadioTest::throttlesGiveWayInSmallLibraries()
+{
+    // Three artists with one album of ten songs each. The strict rules leave
+    // two songs of each at most. Relaxed, all songs play and the artists still
+    // take turns for as long as more than one has songs left.
+    std::vector<TrackScorer::Candidate> pool;
+    for (int i = 0; i < 30; ++i) {
+        const std::string artist = "artist " + std::to_string(i % 3);
+        pool.push_back(makeCandidate("/" + padInt(i, 2), artist, {"dub"}));
+    }
+    const auto resolve = [](const std::string &path) {
+        Track track;
+        track.path = path;
+        return track;
+    };
+    const auto artistOf = [](const Track &track) { return std::stoi(track.path.substr(1)) % 3; };
+    for (const RadioSession::ContextMode mode :
+         {RadioSession::ContextMode::PermanentAnchor, RadioSession::ContextMode::MovingContext}) {
+        const auto draw = [&](bool giveWay) {
+            std::mt19937_64 rng(9);
+            RadioSession session(pool, {}, {{"dub", 2.0}},
+                                 std::vector<TrackScorer::Candidate>{makeCandidate("/seed", "s", {"dub"})}, mode,
+                                 30, 1'900'000'000, &rng);
+            session.setThrottlesGiveWay(giveWay);
+            return session.nextTracks(30, {}, resolve);
+        };
+        NT_VERIFY(draw(false).size() <= 6);
+        const std::vector<Track> picks = draw(true);
+        NT_COMPARE(picks.size(), std::size_t(30));
+        for (std::size_t i = 1; i < 25; ++i) {
+            NT_VERIFY(artistOf(picks.at(i)) != artistOf(picks.at(i - 1)));
+        }
     }
 }
 

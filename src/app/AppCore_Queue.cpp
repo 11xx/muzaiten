@@ -577,6 +577,9 @@ void AppCore::finishRestoredRadioSession(const RestoredRadioRequest &request, Re
 void AppCore::replaceRadioSession(std::unique_ptr<RadioSession> session)
 {
     m_radioSession = std::move(session);
+    if (m_radioSession) {
+        m_radioSession->setThrottlesGiveWay(true);
+    }
     m_radioGroupPeers.reset();
     m_radioProposal.reset();
     ++m_radioSessionRevision;

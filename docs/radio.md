@@ -28,6 +28,10 @@ In **Radio > Radio customization...**, raise **Exploration** to hear
 more unfamiliar music. For just this session, try **Radio > Adventurous
 (this session)**. Use **Refresh** in the customization window for new picks.
 
+Radio leaves room between songs by one artist and takes at most two songs
+from an album. When your library is too small for that, it relaxes these
+rules one at a time instead of running out of songs.
+
 **Batch size** sets how many songs Radio adds at a time. **Refill threshold**
 sets how many can be left when it starts looking for more. If your next
 song takes a while to appear, raise the threshold.
