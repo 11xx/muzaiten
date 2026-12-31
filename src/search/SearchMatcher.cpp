@@ -2,6 +2,7 @@
 
 #include "native/Utf8.h"
 #include "search/FuzzyMatch.h"
+#include "search/NameMatch.h"
 #include "search/SearchRecord.h"
 
 #include <algorithm>
@@ -431,6 +432,19 @@ int matchTerms(auto termMatcher, const SearchQuery &query)
     return static_cast<int>(total);
 }
 
+int withNameScore(std::int64_t total, const SearchRecord &rec, const SearchQuery &query)
+{
+    return static_cast<int>(std::min<std::int64_t>(INT_MAX - 1,
+        total + nameScore(query, rec.normTitle, rec.normArtist, rec.normAlbumArtist, rec.normAlbum)));
+}
+
+int withNameScore(std::int64_t total, const MappedRecordView &rec, const SearchQuery &query)
+{
+    return static_cast<int>(std::min<std::int64_t>(INT_MAX - 1,
+        total + nameScore(query, rec.norms[NormTitle], rec.norms[NormArtist], rec.norms[NormAlbumArtist],
+                          rec.norms[NormAlbum])));
+}
+
 struct NormField {
     const std::string SearchRecord::*norm;
     NormSlot slot;
@@ -801,7 +815,7 @@ int matchSearchRecordBound(const SearchRecord &rec, const NormMasks &masks,
         total = std::min<std::int64_t>(INT_MAX - 1, total + group);
         group = INT_MIN;
     }
-    return static_cast<int>(total);
+    return withNameScore(total, rec, query);
 }
 
 int scoreSearchRecord(const SearchRecord &rec, const NormMasks &masks,
@@ -833,7 +847,7 @@ int scoreSearchRecord(const SearchRecord &rec, const NormMasks &masks,
         total = std::min<std::int64_t>(INT_MAX - 1, total + group);
         group = INT_MIN;
     }
-    return static_cast<int>(total);
+    return withNameScore(total, rec, query);
 }
 
 int matchSearchRecordBound(const MappedRecordView &rec, const NormMasks &masks,
@@ -891,7 +905,7 @@ int matchSearchRecordBound(const MappedRecordView &rec, const NormMasks &masks,
         total = std::min<std::int64_t>(INT_MAX - 1, total + group);
         group = INT_MIN;
     }
-    return static_cast<int>(total);
+    return withNameScore(total, rec, query);
 }
 
 int scoreSearchRecord(const MappedRecordView &rec, const NormMasks &masks,
@@ -925,7 +939,7 @@ int scoreSearchRecord(const MappedRecordView &rec, const NormMasks &masks,
         total = std::min<std::int64_t>(INT_MAX - 1, total + group);
         group = INT_MIN;
     }
-    return static_cast<int>(total);
+    return withNameScore(total, rec, query);
 }
 
 int matchDocument(const MatchDocument &doc, const SearchQuery &query, bool fuzzyMode)
@@ -955,9 +969,10 @@ std::vector<PanelMatch> matchDocumentsInDisplayOrder(const std::vector<MatchDocu
 
 int matchSearchRecord(const SearchRecord &rec, const SearchQuery &query, bool fuzzyMode)
 {
-    return matchTerms([&](const Term &term, int *score) {
+    const int total = matchTerms([&](const Term &term, int *score) {
         return termMatches(rec, term, fuzzyMode, score);
     }, query);
+    return total == INT_MIN ? INT_MIN : withNameScore(total, rec, query);
 }
 
 } // namespace Search

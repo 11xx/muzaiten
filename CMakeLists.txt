@@ -400,6 +400,7 @@ set(MUZAITEN_SEARCH_SOURCES
     src/search/fold/Fold.cpp
     src/search/FuzzyMatch.cpp
     src/search/IndexCache.cpp
+    src/search/NameMatch.cpp
     src/search/NarrowingCache.cpp
     src/search/RankConfig.cpp
     src/search/ResultRanker.cpp

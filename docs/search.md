@@ -50,6 +50,12 @@ another view. This opens a separate dialog and needs the full
 
 ## Ranking and exclusions
 
+A name typed in full comes first. For `river`, songs called River go before
+River of Glass, and an exact artist or album name goes before songs that only
+contain its words. `river davis` puts River by Davis above longer titles by
+the same artist. A studio version goes before a title with an addition such
+as (Live) unless you type the addition.
+
 In **Settings > Search ranking...**, put the most important criterion
 first. By default muzaiten compares relevance, then audio quality, then
 library order. Quality combines lossless encoding, bit depth, sample rate,
