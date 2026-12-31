@@ -56,6 +56,7 @@ public:
         NT_CASE(recorderEarlySkipChainsPrevious)
         NT_CASE(recorderNavigationIsNotARejection)
         NT_CASE(recorderPauseExcludedFromPlayed)
+        NT_CASE(recorderSleepIsNotPlayingTime)
         NT_CASE(recorderStoppedAndSessionEnd)
         NT_CASE(recorderSessionRollover)
         NT_CASE(recorderLongPlayingTrackKeepsSession)
@@ -369,6 +370,36 @@ public:
 
         NT_COMPARE(sink.events.size(), std::size_t{1});
         NT_COMPARE(sink.events.front().playedMs, std::int64_t{5000}); // 3000 + 2000, pause excluded
+    }
+
+    void recorderSleepIsNotPlayingTime()
+    {
+        // Real clocks: only the wall clock moves while the computer sleeps, so
+        // the two sources are injected separately.
+        std::int64_t wall = 2'000'000;
+        std::int64_t playing = 500;
+        PlayEventRecorder rec;
+        rec.setClock([&wall] { return wall; }, [&playing] { return playing; });
+        EventSink sink(rec);
+
+        rec.trackStarted(makeTrack("/a"), true, "queue_manual");
+        wall += 10'000;
+        playing += 10'000;
+        wall += 3'600'000; // an hour asleep
+        rec.trackStarted(makeTrack("/b"), true, "queue_manual");
+
+        // A clock correction during playback takes nothing away either.
+        wall -= 7'200'000;
+        playing += 4'000;
+        rec.playbackStateChanged(false);
+        rec.playbackCleared();
+
+        NT_COMPARE(sink.events.size(), std::size_t{2});
+        NT_COMPARE(sink.events.at(0).outcome, std::string("skipped"));
+        NT_COMPARE(sink.events.at(0).playedMs, std::int64_t{10'000});
+        NT_FUZZY_COMPARE(sink.events.at(0).completion, 0.05, 1e-12);
+        NT_COMPARE(sink.events.at(0).endedAtSecs, std::int64_t{5'610});
+        NT_COMPARE(sink.events.at(1).playedMs, std::int64_t{4'000});
     }
 
     void recorderStoppedAndSessionEnd()
