@@ -904,6 +904,10 @@ void RadioTest::poorRatingCountsLessThanNone()
     const auto scoreFor = [&](int rating) {
         return TrackScorer::score(makeCandidate("/song", "a", {}, 0, rating, rating >= 0), {}, seed).score;
     };
+    NT_COMPARE(TrackScorer::ratingSignal(100), 1.0);
+    NT_COMPARE(TrackScorer::ratingSignal(60), 0.6);
+    NT_COMPARE(TrackScorer::ratingSignal(50), 0.0);
+    NT_COMPARE(TrackScorer::ratingSignal(0), -1.0);
     NT_VERIFY(scoreFor(20) < scoreFor(40));
     NT_VERIFY(scoreFor(40) < scoreFor(-1));
     NT_VERIFY(scoreFor(-1) < scoreFor(60));

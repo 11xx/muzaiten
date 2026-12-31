@@ -262,7 +262,8 @@ double applyDecayToRatingWeight(double baseWeight, int trackNumber, const RadioS
 
 double ratingSignal(int rating0To100)
 {
-    return (static_cast<double>(std::clamp(rating0To100, 0, 100)) - 50.0) / 50.0;
+    const double rating = std::clamp(rating0To100, 0, 100);
+    return rating > 50.0 ? rating / 100.0 : (rating - 50.0) / 50.0;
 }
 
 Weights getWeights(bool dspAvailable)

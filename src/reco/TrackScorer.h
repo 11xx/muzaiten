@@ -146,7 +146,8 @@ double applyDecayToNoveltyWeight(double baseWeight, int trackNumber,
 double applyDecayToRatingWeight(double baseWeight, int trackNumber,
                                 const RadioSessionDecay &decay);
 // What a rating of 0 to 100 says for or against a song, from -1 to 1. An unrated
-// song counts 0, so a poor rating has to count less than none.
+// song counts 0, so a poor rating has to count less than none. The scale jumps
+// at the middle to keep liked songs well ahead of unrated ones.
 double ratingSignal(int rating0To100);
 // Effective per-pair weights. Complete DSP/CLAP pairs suppress genre; incomplete
 // pairs suppress DSP/CLAP and use genre as the metadata fallback.
