@@ -29,6 +29,8 @@ namespace muzaiten::artwork {
 namespace {
 
 constexpr int kSweepBatch = 128;
+// Room for the covers on screen. A smaller pool evicts each one as the next arrives.
+constexpr std::int64_t kWorkingSetBytes = 32LL * 1024 * 1024;
 constexpr std::int64_t kThirtyDaysSeconds = 30LL * 24 * 60 * 60;
 
 struct StmtGuard {
@@ -893,7 +895,16 @@ ArtworkSizing::PoolBudgetResult ArtworkStore::computeBudgetLocked(std::int64_t n
     in.autoFloorBytes = config_.autoFloorBytes;
     in.minFixedBudgetBytes = config_.minFixedBudgetBytes;
     in.minFreeReserveBytes = config_.minFreeReserveBytes;
-    return ArtworkSizing::computePoolBudget(in);
+    auto budget = ArtworkSizing::computePoolBudget(in);
+    if (budget.limitedByFreeSpace && budget.effectiveBudgetBytes < kWorkingSetBytes) {
+        // The reserve grows with the volume, so a large disk can fall below it
+        // with plenty of room left. Scale down only with the space that remains.
+        const std::int64_t available = std::max<std::int64_t>(0, space.freeBytes) + poolBytes_;
+        const std::int64_t floor = std::min<std::int64_t>(kWorkingSetBytes, available / ArtworkSizing::kFreeSpaceDivisor);
+        budget.effectiveBudgetBytes = std::max<std::int64_t>(budget.effectiveBudgetBytes, floor);
+        if (!budget.isFixed) budget.autoCeilingBytes = budget.effectiveBudgetBytes;
+    }
+    return budget;
 }
 
 StoreStatus ArtworkStore::buildStatusLocked() const

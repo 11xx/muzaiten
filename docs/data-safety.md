@@ -44,9 +44,11 @@ and `umber/workspace.state` holds adjustments to your [layout](customizing.md).
 ### Artwork cache
 
 Use **View > Artwork cache...** to set a disk budget and **View > Retry
-missing artwork** to try again. The cache includes `artwork-v2.sqlite` and
-`artwork-v2/`. Clearing cached artwork can cost time or network traffic
-when you next browse. Deleting the model cache requires another download.
+missing artwork** to try again. The cache leaves disk space free for other
+programs, so on a nearly full disk it keeps only the most recent covers. It
+includes `artwork-v2.sqlite` and `artwork-v2/`. Clearing cached artwork can
+cost time or network traffic when you next browse. Deleting the model cache
+requires another download.
 
 ## Back up the whole profile
 

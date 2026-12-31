@@ -1025,6 +1025,41 @@ void testLegacyMigrationCleanup()
     std::cout << "PASS testLegacyMigrationCleanup\n";
 }
 
+// The free-space reserve is a share of the volume. Falling below it on a large
+// disk must not evict every cover but the newest.
+void testNearlyFullDiskKeepsVisibleCovers()
+{
+    TempDir tmp;
+    StoreConfig cfg;
+    cfg.cacheDir = (tmp.path / "cache").string();
+    cfg.workerThreads = 1;
+    std::atomic<std::int64_t> freeBytes{30LL * 1024 * ArtworkSizing::kMiB};
+    cfg.volumeSpaceProvider = [&](const std::string &) {
+        return VolumeSpace{freeBytes.load(), 4096LL * 1024 * ArtworkSizing::kMiB}; // 4 TiB volume
+    };
+    ArtworkStore store(cfg);
+    store.waitForIdle();
+    std::vector<std::string> paths;
+    for (int i = 0; i < 6; ++i) {
+        const fs::path d = tmp.path / ("album_" + std::to_string(i));
+        writeFileBytes(d / "cover.jpg", makeNoisyJpegBytes(256, 256, static_cast<std::uint32_t>(300 + i * 17)));
+        const auto r = resolveLocalSync(store, d.string(), "", 256);
+        CHECK(r.status == ResolveStatus::Ready);
+        paths.push_back(r.path);
+    }
+    for (const auto &path : paths) CHECK(fs::exists(path));
+    CHECK(store.stats().evictionCount == 0);
+    CHECK(store.status().limitedByFreeSpace);
+
+    // With no room left the pool still gives most of its space back.
+    const auto used = store.status().usedBytes;
+    freeBytes = 0;
+    store.setLibraryMetrics(1, 256);
+    store.waitForIdle();
+    CHECK(store.status().usedBytes <= used / 4);
+    std::cout << "PASS testNearlyFullDiskKeepsVisibleCovers\n";
+}
+
 // 8. Priority ordering (Critical preempts Prefetch) & cancellation of not-yet-started jobs.
 void testPriorityOrderingAndCancellation()
 {
@@ -2004,6 +2039,7 @@ int main()
     testOneDialBudgetLruAndOrphanSweep();
     testDamagedIndexIsRebuilt();
     testLegacyMigrationCleanup();
+    testNearlyFullDiskKeepsVisibleCovers();
     testPriorityOrderingAndCancellation();
     testBusyFileIsNotAMissingCover();
     testWarmProbesBatchedTouchAndReconcile();
