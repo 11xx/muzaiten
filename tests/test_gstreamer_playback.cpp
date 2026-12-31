@@ -12,6 +12,7 @@
 #include "native/ScopeGuard.h"
 #include "playback/GStreamerInit.h"
 #include "playback/OutputEndpointMonitor.h"
+#include "playback/PlaybackProfileJson.h"
 #include "player/PlayerCore.h"
 
 #include "native_test/NativeSockets.h"
@@ -3116,6 +3117,33 @@ public:
         const bool hasRgPlugin = (rgFactory != nullptr);
         if (rgFactory != nullptr) gst_object_unref(rgFactory);
         NT_COMPARE(backend.playbinReplayGainActive(), hasRgPlugin);
+
+        // The mode and the pre-amp reach the element, and a change of either counts.
+        const auto applied = [&backend] {
+            GstElement *filter = nullptr;
+            g_object_get(G_OBJECT(backend.m_playbin), "audio-filter", &filter, nullptr);
+            gboolean album = FALSE;
+            double preamp = 0.0;
+            g_object_get(G_OBJECT(filter), "album-mode", &album, "pre-amp", &preamp, nullptr);
+            gst_object_unref(filter);
+            return std::pair{album != FALSE, preamp};
+        };
+        PlaybackProfile saved;
+        applyReplayGainSettings(saved, "album", "-1.50");
+        NT_COMPARE(saved.replayGainMode, std::string("album"));
+        NT_COMPARE(saved.replayGainPreampDb, -1.5);
+        applyReplayGainSettings(saved, "off", "90");
+        NT_COMPARE(saved.replayGainMode, std::string("album"));
+        NT_COMPARE(saved.replayGainPreampDb, -1.5);
+        if (hasRgPlugin) {
+            NT_VERIFY(applied() == std::pair(false, 0.0));
+            withRg.replayGainMode = "album";
+            backend.setProfile(withRg);
+            NT_VERIFY(applied() == std::pair(true, 0.0));
+            withRg.replayGainPreampDb = -1.5;
+            backend.setProfile(withRg);
+            NT_VERIFY(applied() == std::pair(true, -1.5));
+        }
 
         // Bit-perfect mode clears GST_PLAY_FLAG_SOFT_VOLUME and never attaches rgvolume.
         PlaybackProfile bitPerfect = withRg;

@@ -1125,6 +1125,7 @@ Json RuntimeIpcV2::handleAudioProfileSet(const Json &args)
                              "invalid-request");
         }
         profile.replayGain = (rg != "off");
+        if (profile.replayGain) profile.replayGainMode = rg;
         if (m_core.m_database != nullptr) {
             m_core.m_database->setSetting("playback.replayGainMode", rg);
         }
@@ -1135,6 +1136,7 @@ Json RuntimeIpcV2::handleAudioProfileSet(const Json &args)
             return makeError("audio-profile-set \"replaygain_preamp_db\" must be between -24 and 24",
                              "invalid-request");
         }
+        profile.replayGainPreampDb = preamp;
         if (m_core.m_database != nullptr) {
             m_core.m_database->setSetting("playback.replayGainPreampDb", std::format("{:.2f}", preamp));
         }
