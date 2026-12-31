@@ -11103,6 +11103,18 @@ static bool dispatch_scope_library(mzt_ui *ui, const char *act, mzt_ipc *ipc,
             queue_marked_albums(ui, ipc, st, strcmp(act, "play_next") == 0 ? MZT_LIBRARY_QUEUE_NEXT : MZT_LIBRARY_QUEUE_APPEND);
             return true;
         }
+        /* The loaded tracks are one page of one grouping. The library knows the whole group. */
+        if (ui->lib_focus_panel == MZT_LP_ARTISTS && strcmp(act, "add_to_playlist") != 0) {
+            for (int i = 0; i < ui->catalog.facet_count && ui->selected_facet[0] != '\0'; ++i) {
+                const mzt_cat_facet *facet = &ui->catalog.facets[i];
+                if (strcmp(facet->label, ui->selected_facet) != 0) continue;
+                (void)queue_library_selection(ui, ipc, st, strcmp(act, "play_next") == 0
+                                              ? MZT_LIBRARY_QUEUE_NEXT : MZT_LIBRARY_QUEUE_APPEND,
+                                              facet->selection_key[0] ? facet->selection_key : facet->label,
+                                              facet->label, NULL, 0U);
+                return true;
+            }
+        }
         const char **paths = NULL;
         size_t n = library_collect_panel_paths(ui, st, &paths);
         if (n > 0U) {
