@@ -1743,6 +1743,11 @@ void mzt_ipc_set_runtime(mzt_ipc *c, const mzt_paths *paths, const mzt_paths_cli
  * the runtime. */
 mzt_link_state mzt_ipc_tend_link(mzt_ipc *c);
 mzt_link_state mzt_ipc_link(const mzt_ipc *c);
+/* Whether a linked player has stopped answering. One slow answer is no sign of
+ * that, so an old request is followed by a small one, and only its silence
+ * counts. Anything the player sends ends it. Call it on the UI thread, after
+ * mzt_ipc_poll. */
+bool mzt_ipc_player_silent(mzt_ipc *c);
 /* Start a runtime on the user's request if none is linked. A child which is
  * still draining is replaced once it exits. */
 void mzt_ipc_revive_runtime(mzt_ipc *c);
