@@ -7652,6 +7652,7 @@ const char *mzt_menu_key_hint(mzt_ui *ui, const mzt_ipc_state *st, const mzt_men
     case MZT_ACT_LIB_SEMANTIC_SEARCH:
         if (ui->view == MZT_VIEW_SEARCH) return "Ctrl+S";
         return fallback_available(ui, e->shortcut) ? e->shortcut : NULL;
+    case MZT_ACT_VIEW_KEY_LABELS:
     case MZT_ACT_LIB_SCAN: case MZT_ACT_PB_PLAY_PAUSE: case MZT_ACT_PB_NEXT: case MZT_ACT_PB_PREV:
         return fallback_available(ui, e->shortcut) ? e->shortcut : NULL;
     default: return NULL;
@@ -7810,6 +7811,9 @@ bool mzt_ui_execute_menu_action(mzt_ui *ui, mzt_menu_action action_id, mzt_ipc *
         break;
 
     /* View */
+    case MZT_ACT_VIEW_KEY_LABELS:
+        mzt_key_labels_open(ui);
+        break;
     case MZT_ACT_VIEW_TAB_BAR:
         ui->layout.show_nav_bar = !ui->layout.show_nav_bar;
         mzt_ui_persist_workspace_runtime(ui);
@@ -15570,6 +15574,15 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
         return true;
     }
     ui->files_ipc = ipc;
+    if (ev->type == SDL_EVENT_KEY_DOWN && ev->key.key == SDLK_J &&
+        mzt_kb_norm_mod(ev->key.key, ev->key.mod) == SDL_KMOD_CTRL && !mzt_ui_is_capturing_keybind(ui) &&
+        !ui->kb.chord_pending && fallback_available(ui, "Ctrl+J")) {
+        if (ev->key.repeat) return true;
+        if (mzt_key_labels_visible(ui)) mzt_key_labels_close(ui);
+        else mzt_key_labels_open(ui);
+        return true;
+    }
+    if (mzt_key_labels_event(ui, ev, ipc, win)) return true;
     mzt_playlist_sync_marks(ui, mzt_ipc_get_state(ipc));
     /* A button can disappear or open a dialog on activation. Held Enter
      * and Space must not activate the next recipient of keyboard focus. */

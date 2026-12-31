@@ -99,6 +99,7 @@ Playlists and Global show their shortcuts for reference.
 | Player | `[`, `]` | Previous or next song |
 | Player | `Space`, `r`, `s` | Play or pause, cycle repeat, cycle shuffle when the pane leaves the key free |
 | Menus | `F10`, `Shift+F10` | Open the menu bar or the focused item's menu |
+| Any control | `Ctrl+J` | Show a letter on every control in sight, then type it to press the control. `Shift` with the last letter opens its menu |
 | Settings | `Ctrl+,`, `Ctrl+Shift+A` | Preferences or the extensions manager |
 | Library | `h`, `l`, `/` | Previous panel, next panel, search this panel |
 | Library tracks | `Enter`, `Space`, `Alt+Space` | Play, queue, play next |

@@ -12581,6 +12581,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
         if (ui->drop.collecting || ui->drop_notice) emit_status_notice_toast(ui, ipc, vw, vh);
     }
     if (ui->tray_prompt_until) emit_tray_prompt(ui, vw, vh);
+    else mzt_key_labels_emit(ui, ipc, vw, vh);
     out_frame->count = ui->cmd_count;
     return true;
 }

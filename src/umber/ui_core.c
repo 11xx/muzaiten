@@ -64,6 +64,8 @@ static const mzt_menu_entry MENU_LIBRARY_ITEMS[] = {
 };
 
 static const mzt_menu_entry MENU_VIEW_ITEMS[] = {
+    {"Show key labels", "Ctrl+J", false, false, false, MZT_ACT_VIEW_KEY_LABELS},
+    {NULL, NULL, true, false, false, MZT_ACT_NONE},
     {"Show tab bar", NULL, false, true, false, MZT_ACT_VIEW_TAB_BAR},
     {"Customize tabs...", NULL, false, false, false, MZT_ACT_VIEW_CUSTOMIZE_TABS},
     {"Panel order...", NULL, false, false, false, MZT_ACT_VIEW_PANEL_ORDER},
@@ -3214,6 +3216,7 @@ fail:
 void mzt_ui_destroy(mzt_ui *ui) {
     if (ui == NULL) return;
     ush_drop_batch_cancel(&ui->drop);
+    mzt_key_labels_destroy(ui);
     ush_overlay_stack_close(ui->overlays);
     ush_selection_close(ui->history_view.selection);
     ush_selection_close(ui->history_modal.selection);
