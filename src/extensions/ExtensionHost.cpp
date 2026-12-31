@@ -743,7 +743,7 @@ void ExtensionHost::Impl::rollbackRelease(const std::string &id, const std::stri
     const auto saved = muzaiten::native::getString(record, "restore_approval");
     const auto approval = readApproval(saved);
     if (!adoptRollback) {
-        auto previous = ExtensionManifestReader::read(releases.manifest(id, record));
+        auto previous = ExtensionManifestReader::read(releases.manifest(id, record), paths.dataRoot);
         const bool incompatible = previous.status.state == ExtensionStatus::State::NeedsUpdate;
         const bool previousFilesOk = incompatible || releases.verifyManagedFiles(id, record);
         if ((!incompatible && (!previous.valid || previous.fingerprint != approval.fingerprint || !previousFilesOk))
@@ -825,6 +825,19 @@ void ExtensionHost::Impl::rollbackRelease(const std::string &id, const std::stri
     });
 }
 
+// A managed release can run an interpreter or script outside its verified directory.
+// Explicit approval pins the current fingerprint in the release record too.
+bool ExtensionHost::Impl::pinReleaseApproval(const Entry &entry, const std::string &fingerprint)
+{
+    const auto &id = entry.manifest.status.id;
+    auto record = releaseRecordFor(releases, id);
+    if (record.empty() || entry.manifest.path != releases.manifest(id, record)
+        || muzaiten::native::getString(record, "approved_files") == fingerprint) return true;
+    if (record.contains("probation") || record.contains("restore_approval")) return false;
+    record["approved_files"] = fingerprint;
+    return releases.save(id, record);
+}
+
 void ExtensionHost::Impl::resumeReleaseApprovals()
 {
     // Activation records the exact old approval before account migration. A crash can
@@ -881,10 +894,10 @@ void ExtensionHost::Impl::loadConnections()
             muzaiten::native::ThreadPool::global().submitTo(
                 *loop,
                 alive.token(),
-                [pathsById = std::move(connectedPaths)] {
+                [pathsById = std::move(connectedPaths), dataRoot = paths.dataRoot] {
                     Results results;
                     for (const auto &[id, path] : pathsById)
-                        results.insert_or_assign(id, ExtensionManifestReader::read(path));
+                        results.insert_or_assign(id, ExtensionManifestReader::read(path, dataRoot));
                     return results;
                 },
                 [this](Results results) {
@@ -1051,10 +1064,10 @@ void ExtensionHost::Impl::verifyApprovals()
     muzaiten::native::ThreadPool::global().submitTo(
         *loop,
         alive.token(),
-        [inputs = std::move(inputs), managedRoot = paths.managedRoot] {
+        [inputs = std::move(inputs), managedRoot = paths.managedRoot, dataRoot = paths.dataRoot] {
             Results results;
             for (const auto &[id, input] : inputs) {
-                auto manifest = ExtensionManifestReader::read(input.path);
+                auto manifest = ExtensionManifestReader::read(input.path, dataRoot);
                 const bool tampered = manifest.valid && input.checkManaged
                     && !ExtensionReleaseStore::verifyManagedFilesInRoot(managedRoot, id, input.release);
                 results.insert_or_assign(id, ApprovalCheckOutput{std::move(manifest), tampered});
@@ -2187,7 +2200,7 @@ bool ExtensionHost::Impl::start(Entry &entry, std::optional<ExtensionConnectionR
 {
     if (!eligible(entry)) return false;
     if (entry.process && entry.process->running()) return true;
-    const auto reread = ExtensionManifestReader::read(entry.manifest.path);
+    const auto reread = ExtensionManifestReader::read(entry.manifest.path, paths.dataRoot);
     if (recordIncompatibility(entry, reread)) return false;
     const auto release = releaseRecordFor(releases, entry.manifest.status.id);
     const bool managedFilesValid = release.empty()
@@ -3095,7 +3108,7 @@ std::vector<ExtensionStatus> ExtensionHost::extensionStatuses(const std::string 
             || (connRow && !connRow->fingerprint.empty());
         const auto disk = inspectFiles && hasStoredFingerprint
             && (entry.manifest.valid || status.state == ExtensionStatus::State::NeedsUpdate)
-            ? ExtensionManifestReader::read(entry.manifest.path) : entry.manifest;
+            ? ExtensionManifestReader::read(entry.manifest.path, d->paths.dataRoot) : entry.manifest;
         if (disk.status.id == id && disk.status.state == ExtensionStatus::State::NeedsUpdate) {
             status.state = disk.status.state;
             status.lastError = disk.status.lastError;
@@ -3395,12 +3408,11 @@ bool ExtensionHost::setEnabledForFingerprint(const std::string &id, bool enabled
         d->error = std::string("Disabling retains pending reports; acknowledge the backlog explicitly"); return false;
     }
     if (enabled) {
-        auto current = ExtensionManifestReader::read(entry->manifest.path);
+        auto current = ExtensionManifestReader::read(entry->manifest.path, d->paths.dataRoot);
         if (d->recordIncompatibility(*entry, current)) { d->error = current.status.compatibilityMessage(); return false; }
         const auto release = releaseRecordFor(d->releases, id);
         if (!release.empty() && entry->manifest.path == d->releases.manifest(id, release)
-            && (muzaiten::native::getString(release, "approved_files") != current.fingerprint
-                || !d->releases.verifyManagedFiles(id, release))) {
+            && !d->releases.verifyManagedFiles(id, release)) {
             d->error = std::string("Managed files changed. Install a verified release again.");
             return false;
         }
@@ -3433,7 +3445,7 @@ bool ExtensionHost::setEnabledForFingerprint(const std::string &id, bool enabled
         if (entry->enabled && !entry->blocked && !entry->approval.legacy
             && entry->manifest.status.state != ExtensionStatus::State::NeedsApproval
             && current.fingerprint == entry->approval.fingerprint && current.status.granted == entry->manifest.status.granted) return true;
-        if (!saveApproval(d->settings, id, approval)) {
+        if (!d->pinReleaseApproval(*entry, current.fingerprint) || !saveApproval(d->settings, id, approval)) {
             d->error = std::string("Cannot save extension approval"); return false;
         }
         d->invalidateCatalogue(*entry, std::string("capability_denied"));
@@ -3696,7 +3708,7 @@ void ExtensionHost::releaseCommand(const std::string &operation, Json args, std:
                 if (path.empty() || !d->releases.verifyManagedFiles(ext, staged))
                     return failed(std::string("Invalid staged extension files"));
                 record = staged;
-                auto manifest = ExtensionManifestReader::read(path);
+                auto manifest = ExtensionManifestReader::read(path, d->paths.dataRoot);
                 if (adoptLocal) {
                     if (!prior.empty())
                         return failed(std::string("Extension is already managed"));
@@ -4026,12 +4038,11 @@ void ExtensionHost::approveUpdateInternal(const std::string &id, const std::vect
     if (!d->initialized || !d->backlogsLoaded) { finish(false, std::string("Extension report storage is not ready")); return; }
     if (entry->updating) { finish(false, std::string("An update for this extension is already in progress")); return; }
 
-    auto current = ExtensionManifestReader::read(entry->manifest.path);
+    auto current = ExtensionManifestReader::read(entry->manifest.path, d->paths.dataRoot);
     if (d->recordIncompatibility(*entry, current)) { finish(false, current.status.compatibilityMessage()); return; }
     const auto release = releaseRecordFor(d->releases, id);
     if (!release.empty() && entry->manifest.path == d->releases.manifest(id, release)
-        && (muzaiten::native::getString(release, "approved_files") != current.fingerprint
-            || !d->releases.verifyManagedFiles(id, release))) {
+        && !d->releases.verifyManagedFiles(id, release)) {
         finish(false, std::string("Managed files changed. Install a verified release again."));
         return;
     }
@@ -4077,7 +4088,7 @@ void ExtensionHost::approveUpdateInternal(const std::string &id, const std::vect
         if (ok && !release.empty()
             && muzaiten::native::getValue(release, "review_digest") == muzaiten::native::getValue(release, "installed_digest")
             && !release.contains("probation")) {
-            auto cleaned = release;
+            auto cleaned = releaseRecordFor(d->releases, id);
             cleaned.erase("review_digest");
             cleaned.erase("auto_reason");
             d->releases.save(id, cleaned);
@@ -4088,6 +4099,10 @@ void ExtensionHost::approveUpdateInternal(const std::string &id, const std::vect
     }
     if (row->fingerprint != oldFingerprint) {
         finish(false, std::string("Saved connection does not match the approved extension"));
+        return;
+    }
+    if (!d->pinReleaseApproval(*entry, current.fingerprint)) {
+        finish(false, std::string("Cannot save extension approval"));
         return;
     }
     const ExtensionConnectionRef oldRef = row->status.ref;

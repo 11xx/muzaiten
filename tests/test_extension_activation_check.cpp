@@ -261,7 +261,7 @@ public:
         if (activationCheckVal.has_value()) obj["activation_check"] = *activationCheckVal;
         const fs::path path = dir.filePath("example.check.extension.json");
         if (!writeFile(path, obj.dump())) return ExtensionManifest{};
-        return ExtensionManifestReader::read(path.string());
+        return ExtensionManifestReader::read(path.string(), {});
     };
 
     // Omitted activation_check is valid with declared == false.
@@ -550,7 +550,7 @@ public:
     }.dump();
     NT_VERIFY(writeFile(versionDir / ".release/metadata.json", metaBytes));
 
-    const auto manifest = ExtensionManifestReader::read((versionDir / (ext + ".extension.json")).string());
+    const auto manifest = ExtensionManifestReader::read((versionDir / (ext + ".extension.json")).string(), {});
     NT_VERIFY(manifest.valid);
 
     const nj::Json record{
@@ -566,6 +566,31 @@ public:
 
     ExtensionReleaseStore store(fx.paths.managedRoot);
     NT_VERIFY(store.verifyManagedFiles(ext, record));
+
+    // Intact release files with a different approved fingerprint accept an explicit approval.
+    const fs::path activePath = fs::path(fx.paths.managedRoot) / ext / "active.json";
+    const std::string earlier(64, 'a');
+    auto earlierRecord = record;
+    earlierRecord["approved_files"] = earlier;
+    NT_VERIFY(writeFile(activePath, earlierRecord.dump()));
+    fx.settings = std::make_unique<SettingsStore>(fx.temp.filePath("settings.sqlite").string());
+    NT_VERIFY(fx.settings->setSetting("extensions/approval/" + ext, earlier));
+    NT_VERIFY(fx.start());
+    const auto state = [&] {
+        for (const auto &status : fx.host->extensions())
+            if (status.id == ext) return status.state;
+        return ExtensionStatus::State::Refused;
+    };
+    NT_COMPARE(state(), ExtensionStatus::State::NeedsApproval);
+    std::optional<std::string> problem;
+    fx.host->approveUpdate(ext, {}, [&](bool ok, std::string message) { problem = ok ? std::string{} : message; });
+    NT_VERIFY(nt::waitFor([&] { return problem.has_value(); }, 5000));
+    NT_COMPARE(*problem, std::string{});
+    NT_COMPARE(nj::parseJsonObject(nt::readFile(activePath).value_or(std::string{})).value_or(nj::Json{}).dump(), record.dump());
+    NT_VERIFY(fx.close());
+    NT_VERIFY(fx.start());
+    NT_COMPARE(state(), ExtensionStatus::State::Stopped);
+    NT_VERIFY(fx.close());
 
     // Modify sibling file bytes -> verifyManagedFiles rejects and ExtensionHost refuses enable.
     const fs::path siblingPath = versionDir / "solver.js";

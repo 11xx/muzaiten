@@ -68,8 +68,10 @@ are separate from [scrobbles](umber.md#history).
 ## Managed releases
 
 **Manage > Approve local changes** accepts changes to files already on
-your computer. Review their source first. **Manage > Check for updates**
-looks for a new release.
+your computer. Review their source first. An extension asks for this when
+its manifest, its program or a script it is started with changes. Its logs
+and saved settings can normally change freely, unless they are marked as
+executable. **Manage > Check for updates** looks for a new release.
 
 **Check GitHub Releases for extension updates** enables periodic online
 checks. To let a signed release install when the extension is idle,

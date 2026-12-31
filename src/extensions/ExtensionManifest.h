@@ -34,7 +34,8 @@ struct ExtensionManifest {
     bool valid = false;
 };
 namespace ExtensionManifestReader {
-ExtensionManifest read(const std::string &path);
+// dataRoot holds each extension's working directory, where launch resolves relative arguments.
+ExtensionManifest read(const std::string &path, const std::string &dataRoot);
 // Discovery returns descriptors. Approval and launch use a fully fingerprinted read.
 std::vector<ExtensionManifest> discover(const std::vector<std::string> &directories);
 }

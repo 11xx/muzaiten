@@ -525,6 +525,7 @@ public:
     void finishLaunch(const std::string &id);
     void checkLaunch(const std::string &id, const muzaiten::native::Deadline &deadline);
     void rollbackRelease(const std::string &id, const std::string &code);
+    bool pinReleaseApproval(const Entry &entry, const std::string &fingerprint);
     void resumeReleaseApprovals();
     void startReportStorage();
     void loadConnections();

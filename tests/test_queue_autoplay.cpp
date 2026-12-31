@@ -1197,7 +1197,7 @@ for line in sys.stdin:
             if (!nt::writeFile(path, obj.dump())) {
                 throw std::runtime_error("Cannot prepare test extension manifest");
             }
-            return ExtensionManifestReader::read(path);
+            return ExtensionManifestReader::read(path, {});
         };
 
         const auto omitted = readManifest("label.omitted", Json::object());

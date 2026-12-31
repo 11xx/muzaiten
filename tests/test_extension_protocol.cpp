@@ -380,7 +380,7 @@ void helperDirectionRejectsRepeatedAndOverLimitIds_data()
         nt::TempDir dir("muzaiten-ext-proto-decl-");
         NT_VERIFY(dir.isValid());
         const fs::path samplePath = fs::path(fixturePath()).parent_path() / "extension_preferences_sample.extension.json";
-        ExtensionManifest manifest = ExtensionManifestReader::read(samplePath.string());
+        ExtensionManifest manifest = ExtensionManifestReader::read(samplePath.string(), {});
         NT_VERIFY2(manifest.valid, manifest.status.message);
         manifest.status.granted = manifest.status.capabilities;
 
