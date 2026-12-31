@@ -62,6 +62,32 @@ struct PipeWireStreamWatch::Impl {
 
     mutable std::mutex mutex;
     std::string linked;
+    bool threadEntered = false; // Guarded by the loop's lock.
+
+    static void onThreadEntered(void *data, uint64_t)
+    {
+        auto *self = static_cast<Impl *>(data);
+        self->threadEntered = true;
+        pw_thread_loop_signal(self->loop, false);
+    }
+
+    // PipeWire loses a stop that comes before the new thread has entered its
+    // loop, and then waits for that thread forever. Return once it is inside.
+    bool startThread()
+    {
+        auto *control = pw_thread_loop_get_loop(loop);
+        auto *entered = pw_loop_add_event(control, onThreadEntered, this);
+        if (entered == nullptr) return false;
+        pw_thread_loop_lock(loop);
+        const bool started = pw_thread_loop_start(loop) >= 0;
+        if (started) {
+            pw_loop_signal_event(control, entered);
+            while (!threadEntered) pw_thread_loop_wait(loop);
+        }
+        pw_loop_destroy_source(control, entered);
+        pw_thread_loop_unlock(loop);
+        return started;
+    }
 
     void publish()
     {
@@ -182,7 +208,7 @@ bool PipeWireStreamWatch::start(std::string_view nodeName)
     if (d->loop != nullptr) {
         d->context = pw_context_new(pw_thread_loop_get_loop(d->loop), nullptr, 0);
     }
-    if (d->context == nullptr || pw_thread_loop_start(d->loop) < 0) {
+    if (d->context == nullptr || !d->startThread()) {
         stop();
         return false;
     }
