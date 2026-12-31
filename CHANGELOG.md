@@ -1521,6 +1521,173 @@
   connection, so starting a scan of a large library no longer stalls the
   window. A failed read still ends the scan before enumeration with one error.
 
+### Fixed: playback and queue
+
+- Early jumps in a song take effect, also in a streamed song that has just
+  started, and changing the output keeps the listening position.
+- Pausing just before the next song, or while a service loads one, keeps the
+  song ready to resume. Play/Pause also acts on a song that is being fetched.
+- A damaged song is passed over instead of stopping the queue. The player stops
+  after five in a row. A broken next song no longer cuts off the current one.
+- A stream recovers when its connection and the first retry go silent, and a
+  short streamed song that has fully arrived joins the next without a gap.
+- The player starts when PipeWire is not running and no longer freezes when a
+  paused song leaves it. A stuck audio shutdown does not block later playback.
+- When the selected output cannot be used, a retry never sends the sound to
+  another one. A busy exclusive output reports an error.
+- Pausing native DSD frees the audio device, and the song keeps its place while
+  the device reconnects. After you approve a takeover the song resumes there.
+- ReplayGain uses the chosen mode and preamp, with track gain as the default.
+- Changing read-ahead during a song does not interrupt it.
+- The player keeps volume, repeat and shuffle when the saved queue cannot be
+  read.
+- **Play next** keeps the order you asked for with shuffle on. **Next** starts a
+  new queue with shuffle or Repeat all on, and **Previous** skips missing files.
+- Undoing **Clear queue** brings back the songs, the playlist link and pending
+  edits. A queue you saved by name stays in the list after you restore it, and
+  a restored queue starts at its saved song with current ratings and tags.
+- When Radio or another collection replaces an edited playlist queue, the edits
+  can be restored from the saved queues.
+- If the player refuses songs from the queue, the playlist keeps its own songs.
+- Media keys and desktop controls follow seeks, repeats and buffering, show
+  file names in older encodings, and offer Next where the queue goes on.
+
+### Fixed: library, scanning and tags
+
+- A song that is moved, renamed or retagged keeps its rating and listening
+  history in more cases: large folders, moves between source folders, FLAC files
+  rewritten by a tag editor, and files whose audio alone still matches.
+- A scan continues while playlists are edited, tries songs again that it could
+  not open, and keeps a song waiting when its drive goes away before it is
+  saved. One offline folder does not hold back the others.
+- Scans read large embedded pictures and track and disc totals, and skip the
+  companion files of macOS and temporary copies.
+- Ratings are written to more MP3, Ogg and FLAC files and drives. Other tags,
+  permissions and attributes stay, and a file that refuses the rating is left as
+  it was.
+- Albums can be rated on the new storage, and album ratings from an older
+  library are shown.
+- Each genre in a tag is listed separately on the new storage.
+- Large song lists sort by artist, length, rating and date added. The selection
+  stays on its songs when the list changes.
+- A large selection that changes while it is queued is reported instead of
+  queueing the wrong songs.
+- Searches use ratings you gave while Search was closed, accept rates such as
+  `khz:=44.1`, and leave the library visible when an exclusion is only stars.
+- **Remove duplicates** keeps songs that share only a title or a file name.
+- Removing or changing many folders, links and preferred copies keeps the
+  settings you had, and quick changes to excluded folders do not undo each
+  other.
+- MPD imports keep every artist name, read very large libraries folder by
+  folder, and place songs without an album artist under their artist.
+- On older libraries, excluded folders stay out of shuffle, Radio and genre
+  counts, folders that differ only in letter case stay separate, and a rating
+  that cannot be saved completely reports an error.
+
+### Fixed: playlists and history
+
+- Exporting a playlist never replaces a file that already exists.
+- Playlists imported with full history can be renamed, edited, undone and
+  deleted, and their older history keeps pointing at the right songs.
+- Creating or replacing a playlist leaves nothing half written when saving
+  fails.
+- Listens are saved while history is being read, after large removals and
+  during exports.
+- Portable exports work on phones and network drives without hard links or
+  separate permissions, and larger histories can be exported and imported.
+
+### Fixed: scrobbling
+
+- Listens over the daily limit of Last.fm stay queued. One listen that a service
+  refuses does not hold back the others.
+- ListenBrainz submissions wait out the rate limit and then continue. Joined
+  MusicBrainz IDs are sent separately.
+- An invalid token changes nothing. A connection test shows why it failed.
+- **Disconnect** removes the saved sign-in and reports whether that worked.
+- A song counts once after a restart, a change of output or a seek. Time asleep
+  is not counted as listening.
+
+### Fixed: Radio and sound analysis
+
+- **Never pick in radio** and changed exclusions apply to a running session.
+  Artists and albums excluded in a taste profile are skipped everywhere.
+- Rediscovery and Deep cuts choose from the whole library. Artist Radio works
+  for artists who appear only on compilations.
+- Radio uses current ratings, release years and genre aliases, counts a play and
+  its listen once, and ignores songs you stopped after a moment.
+- Low Novelty and Rating weights are respected, and a restart keeps their
+  influence at the same point of the session.
+- A tuning profile that cannot be read is copied before it is replaced.
+- Analysis works after a library upgrade, keeps the results of songs on a
+  disconnected drive, continues past damaged songs and says when `ffmpeg` is
+  missing.
+- **Force Re-analyze** measures known songs again, also with `--force`.
+- A long sound comparison keeps running while it makes progress, and the next
+  run finishes one that was interrupted.
+
+### Fixed: window
+
+- The window refreshes its pages after it reconnects to the player, says when it
+  is disconnected, and refuses changes that it cannot save.
+- Menus act on the song or playlist you opened them for, also when the list or
+  the playing song changes meanwhile.
+- Panel sizes, columns and tab order survive an update and are kept for each
+  layout. A layout, skin or preference that cannot be saved leaves the previous
+  file in place.
+- Deleting a saved queue and resetting **Genre Curation** ask first.
+- `Space` and `Alt+Space` in the first Library panel queue the whole group.
+- Long names, long tracks and many playlists are shown in full or can be
+  scrolled to.
+- The window opens again after a reset of the graphics driver while music keeps
+  playing, finds fonts in more places, and hides to a tray that answers slowly.
+- Screen readers read notices and playback warnings.
+- `F13` to `F24` can be used in shortcuts.
+- In development builds, Studio saves your edits from every tab and undoes one
+  drag at a time.
+
+### Fixed: covers
+
+- Covers return after a damaged index, a full disk or a temporary read problem.
+- The front cover is preferred over other embedded pictures, a damaged image
+  gives way to the next one, and photos follow their saved orientation.
+- A cover that is still loading shows a plain tile, never another album.
+
+### Fixed: extensions
+
+- Installing and updating works over slow connections and with a linked data
+  folder. Declining an optional permission does not hold up later updates.
+- Songs and covers follow the service that plays them after a change of
+  provider.
+- An action that only shows a message needs no permission to play music.
+
+### Fixed: recovery and storage
+
+- Automatic recovery copies finish for libraries with very long queues, and
+  resume when a full disk has space again or the drive returns.
+- A recovery point with large records can be restored, holds the latest song
+  paths, and still plays and scrobbles songs known only from History.
+- Two starts at the same time open the library once.
+
+### Fixed: command line
+
+- Commands report an error when their output cannot be written, and `--json`
+  covers argument and connection errors.
+- Commands for the older library refuse to change a player that uses the new
+  one.
+- A repeated command runs once. Scripts can stop sending and still read the
+  results they asked for.
+- `muzaiten quit --force` works while a helper is starting.
+
+### Faster
+
+- First scans read several songs at once on slow drives and network folders.
+- Large queue edits, playlist removals and their undo steps finish sooner, and
+  long runs of missing songs are skipped quickly.
+- Choosing preferred copies, saving service details and marking many songs do
+  not hold up the player.
+- An idle window and a paused player use less processor time.
+- Search keeps one copy of its index where it can.
+
 ## [2026.10.11]
 
 ### Distribution
