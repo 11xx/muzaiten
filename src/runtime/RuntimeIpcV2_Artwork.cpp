@@ -174,6 +174,7 @@ Json RuntimeIpcV2::buildArtworkMissReply(const std::string &missStatus,
     const bool matchesCurrentTrack = isCurrentTrack && m_core.m_player &&
         currentTrackIdentity == artworkKeyForTrack(m_core.m_player->currentTrack());
     if (matchesCurrentTrack && missStatus == "definitive_missing") {
+        m_currentArtworkKey = currentTrackIdentity;
         m_currentArtworkPath.clear();
     }
     return Json{
@@ -1915,6 +1916,10 @@ void RuntimeIpcV2::admitArtworkSyncEntry(std::uint64_t clientId, DesiredArtworkE
                                                         && generation == m_artworkGeneration) {
                                                         rememberLocalArtworkMiss(fbNegKey);
                                                     }
+                                                    (void)buildArtworkMissReply(
+                                                        "definitive_missing",
+                                                        isCurrentTrack && generation == m_artworkGeneration,
+                                                        currentIdentity);
                                                     onArtworkSyncJobCompleted(
                                                         flight,
                                                         buildArtworkSyncResultObject(
@@ -1930,6 +1935,9 @@ void RuntimeIpcV2::admitArtworkSyncEntry(std::uint64_t clientId, DesiredArtworkE
                         const std::string status = definitive
                             ? "definitive_missing"
                             : "transient_missing";
+                        // Status must stop naming a cover the current song no longer has.
+                        (void)buildArtworkMissReply(
+                            status, isCurrentTrack && generation == m_artworkGeneration, currentIdentity);
                         onArtworkSyncJobCompleted(
                             flight,
                             buildArtworkSyncResultObject(key, status, {}, fallbackContentId, 0, true, std::nullopt, pal, ph));
