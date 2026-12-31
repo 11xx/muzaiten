@@ -14,13 +14,28 @@ public:
         NT_CASE(preservesMultiValuedTags)
         NT_CASE(emptyMetadataIsEmpty)
         NT_CASE(decodeRejectsGarbage)
+        NT_CASE(totalsAreReadFromTheNumberFields)
     NT_END_SUITE()
 
     void roundTripsTagsAndTech();
     void preservesMultiValuedTags();
     void emptyMetadataIsEmpty();
     void decodeRejectsGarbage();
+    void totalsAreReadFromTheNumberFields();
 };
+
+void MetadataBlobTest::totalsAreReadFromTheNumberFields()
+{
+    const auto totals = [](std::vector<std::pair<std::string, std::string>> tags) {
+        MetadataBlob::FullMetadata metadata;
+        for (auto &[key, value] : tags) metadata.tags.emplace(key, std::vector<std::string>{value});
+        const auto summary = MetadataBlob::summarizeCaptured(metadata, "song.mp3");
+        return std::pair{summary.trackTotal, summary.discTotal};
+    };
+    NT_VERIFY(totals({{"TRACKNUMBER", "3/12"}, {"DISCNUMBER", "1/2"}}) == std::pair(12, 2));
+    NT_VERIFY(totals({{"TRACKNUMBER", "3/12"}, {"TRACKTOTAL", "14"}, {"DISCNUMBER", "1"}}) == std::pair(14, 0));
+    NT_VERIFY(totals({{"TRACKNUMBER", "3/12x"}, {"DISCNUMBER", "1/"}}) == std::pair(0, 0));
+}
 
 void MetadataBlobTest::roundTripsTagsAndTech()
 {

@@ -133,7 +133,8 @@ public:
         return roots;
     }
 
-    std::vector<std::string> pendingPaths(const std::string &directory, int limit) const override
+    std::vector<std::string> pendingPaths(const std::string &directory, int limit,
+        const std::vector<std::string> &) const override
     {
         pendingReads.emplace_back(directory, limit);
         std::vector<std::string> paths;

@@ -16,9 +16,10 @@ LegacyScanStore::LegacyScanStore(StoreFile library, Database &database, StoreFil
 LegacyScanStore::~LegacyScanStore() = default;
 
 std::vector<ScanRoot> LegacyScanStore::enabledRoots() const { return m_database.enabledScanRoots(); }
-std::vector<std::string> LegacyScanStore::pendingPaths(const std::string &directory, int limit) const
+std::vector<std::string> LegacyScanStore::pendingPaths(const std::string &directory, int limit,
+    const std::vector<std::string> &excludedRoots) const
 {
-    return m_database.enumeratedOnlyPaths(directory, limit);
+    return m_database.enumeratedOnlyPaths(directory, limit, excludedRoots);
 }
 int LegacyScanStore::pendingCount() const { return m_database.enumeratedOnlyCount(); }
 

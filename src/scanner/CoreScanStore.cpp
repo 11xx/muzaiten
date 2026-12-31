@@ -328,7 +328,17 @@ std::expected<std::unordered_map<std::string, TrackFingerprint>, std::string> Co
 void CoreScanStore::configurePipeline(ScanPipeline *pipeline, const Run &run,
     const std::shared_ptr<ScanDelivery> &delivery)
 {
-    if (run.kind == Kind::Directory) ++m_discard;
+    if (run.kind == Kind::Directory) {
+        ++m_discard;
+        // A new scan looks at the unread files again. A canceled fill keeps the
+        // list it started with, so what it still finds does not end up here.
+        auto fresh = std::make_shared<UnreadFiles>();
+        {
+            const std::lock_guard lock(m_unread->mutex);
+            fresh->walked = m_unread->walked;
+        }
+        m_unread = std::move(fresh);
+    }
     auto &previous = run.kind == Kind::Directory ? m_previousScan : m_previousFill;
     m_counts.erase(std::exchange(previous, run.id));
     m_counts[run.id] = CaptureCounts{};
@@ -350,11 +360,12 @@ void CoreScanStore::configurePipeline(ScanPipeline *pipeline, const Run &run,
 
     pipeline->fileUnread.connect(guard, [this, loop, guard, id = run.id, unread = m_unread](const PendingFileRead &file) {
         {
+            const auto rootPath = rootOf(file);
+            // Opening the folder can block on a stalled drive, and the event loop takes this lock.
+            const auto live = binding::FileContentProof::observeRoot(rootPath);
             const std::lock_guard lock(unread->mutex);
             unread->files.insert(file.target.handle.file);
-            const auto rootPath = rootOf(file);
             const auto walked = unread->walked.find(rootPath);
-            const auto live = binding::FileContentProof::observeRoot(rootPath);
             if (!live || (walked != unread->walked.end() && *live != walked->second))
                 unread->roots.insert(file.target.scan.root);
         }
@@ -378,9 +389,10 @@ void CoreScanStore::configurePipeline(ScanPipeline *pipeline, const Run &run,
                 }
                 return reads;
             }
-            const std::lock_guard lock(unread->mutex);
+            // The store is read without the lock, which the event loop takes too.
             const auto select = [&](std::string_view directory, unsigned limit) {
                 auto selected = reader->pendingFileReads(directory, limit);
+                const std::lock_guard lock(unread->mutex);
                 if (selected) std::erase_if(*selected, [&](const auto &file) { return unread->holds(file); });
                 return selected;
             };
@@ -391,24 +403,33 @@ void CoreScanStore::configurePipeline(ScanPipeline *pipeline, const Run &run,
             }
             auto selected = select({}, 512);
             if (!selected) return std::unexpected(errorText(selected.error()));
-            if (!selected->empty() || (unread->files.empty() && unread->roots.empty())) return std::move(*selected);
+            {
+                const std::lock_guard lock(unread->mutex);
+                if (!selected->empty() || (unread->files.empty() && unread->roots.empty())) return std::move(*selected);
+            }
             // The first page holds unread files only. Look behind them.
             for (const auto &root : roots) {
                 const auto scan = reader->fileRoot(root);
                 if (!scan) return std::unexpected(errorText(scan.error()));
-                if (!*scan || unread->roots.contains((**scan).root)) continue;
-                auto &passed = unread->passed[(**scan).root];
+                if (!*scan) continue;
+                std::string passed;
+                {
+                    const std::lock_guard lock(unread->mutex);
+                    if (unread->roots.contains((**scan).root)) continue;
+                    passed = unread->passed[(**scan).root];
+                }
                 for (;;) {
                     auto page = reader->filePlacements((**scan).root, passed, maxFilePlacementPage, FilePlacementFilter::Pending);
                     if (!page) return std::unexpected(errorText(page.error()));
                     if (page->empty()) break;
+                    const std::lock_guard lock(unread->mutex);
                     for (auto &file : *page) {
                         if (unread->files.contains(file.handle.file)) continue;
                         const auto absolutePath = absolute(root, file.relativePath);
                         selected->push_back({{**scan, file.relativePath, file.handle, file.signature}, absolutePath});
                     }
                     if (!selected->empty()) return std::move(*selected);
-                    passed = page->back().relativePath;
+                    unread->passed[(**scan).root] = passed = page->back().relativePath;
                 }
             }
             return std::move(*selected);
@@ -416,13 +437,6 @@ void CoreScanStore::configurePipeline(ScanPipeline *pipeline, const Run &run,
         return;
     }
 
-    // A new scan looks at the unread files again.
-    {
-        const std::lock_guard lock(m_unread->mutex);
-        m_unread->files.clear();
-        m_unread->roots.clear();
-        m_unread->passed.clear();
-    }
     const auto &root = run.rootPath;
     const auto token = m_activeRoot = std::make_shared<std::optional<Token>>();
     const auto walkedRoot = m_enumeratedRoot = std::make_shared<EnumeratedRoot>();

@@ -30,7 +30,7 @@ public:
     std::int64_t deferredCaptures(std::uint64_t run) const override;
     void cancelRun(std::uint64_t run) override;
     std::vector<ScanRoot> enabledRoots() const override;
-    std::vector<std::string> pendingPaths(const std::string &, int) const override { return {}; }
+    std::vector<std::string> pendingPaths(const std::string &, int, const std::vector<std::string> &) const override { return {}; }
     int pendingCount() const override;
     void clearPendingFill(std::function<void(bool ok, std::string error)> done) override;
     std::expected<std::unordered_map<std::string, TrackFingerprint>, std::string> fingerprints(
