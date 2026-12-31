@@ -91,11 +91,11 @@ inside `tools/test-session` with:
   contend)
 
 Only tests whose mechanics conflict with sanitizer instrumentation carry the
-`no-sanitizer` CTest label (14 tests):
+`no-sanitizer` CTest label (15 tests):
 
 | Reason | Excluded tests |
 | --- | --- |
-| `LD_PRELOAD` interposition conflicts with ASan requiring `libasan` first in the initial library list | `test_startup_long_queue`, `test_extension_switch_exclusive`, `test_extension_switch_quit-during-retirement`, `test_extension_switch_stall`, `test_extension_service_gapless_core`, and `test_extension_service_gapless_leases` |
+| `LD_PRELOAD` interposition conflicts with ASan requiring `libasan` first in the initial library list | `test_startup_long_queue`, `test_extension_switch_exclusive`, `test_extension_switch_quit-during-retirement`, `test_extension_switch_stall`, `test_extension_service_gapless_core`, `test_extension_service_gapless_leases`, and `test_rating_without_inode_flags` |
 | `RLIMIT_AS` address-space cap prevents ASan virtual shadow memory reservation | `test_musicdata_structure`, `test_musicdata_reader` |
 | `/proc/self/io` `wchar == 0` accounting trips on libsanitizer `IsAccessibleMemoryRange` `pipe2`/`write` probes | `test_file_rating_mirrors` |
 | Strict wall-clock latency or RSS/quarantine budgets incompatible with ASan overhead | `test_features_projection`, `test_p4_scale_witness`, `test_p4_ipc_boundary`, `test_p4_ipc_multiclient`, `test_domain_checkpoint` |
