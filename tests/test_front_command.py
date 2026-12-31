@@ -141,6 +141,28 @@ class FrontCommandTest(unittest.TestCase):
                 self.assertEqual(client.returncode, 0, (output, error))
                 self.assertEqual(json.loads(output)["pid"], 42)
 
+    def test_older_storage_is_named_in_requests(self):
+        profile = self.root / "older"
+        identity = hashlib.sha1(str(profile / "state").encode()).hexdigest()[:8]
+        endpoint = Path(self.env["XDG_RUNTIME_DIR"]) / f"muzaiten-{identity}.sock"
+        self.env["MUZAITEN_STORE_GENERATION"] = "legacy"
+        with socket.socket(socket.AF_UNIX) as server:
+            server.bind(str(endpoint))
+            self.addCleanup(endpoint.unlink)
+            server.settimeout(5)
+            server.listen(1)
+            with subprocess.Popen([self.front, "--state-root", profile, "--json", "rate", "3"], env=self.env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as client:
+                connection, _ = server.accept()
+                with connection:
+                    connection.settimeout(5)
+                    with connection.makefile("rb") as stream:
+                        request = json.loads(stream.readline())
+                    connection.sendall(b'{"ok":false,"error":"refused"}\n')
+                client.communicate(timeout=5)
+        # A player on Core compares this with its own name and refuses the rating.
+        self.assertEqual(request["args"].get("store_generation"), "")
+
     def test_state_root_selects_cli_socket(self):
         profile = self.root / "isolated-profile"
         result = self.run_front("--state-root", str(profile), "status", "--json")
