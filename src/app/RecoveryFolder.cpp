@@ -41,6 +41,13 @@ namespace fs = std::filesystem;
 
 namespace {
 
+// A copy reads the whole library, however small the change is. Copies that take
+// longer than quickCopyMs are followed by a pause in proportion, so that they
+// stay a small part of the running time.
+constexpr std::int64_t quickCopyMs = 1000;
+constexpr std::int64_t pausePerCopyMs = 50;
+constexpr std::int64_t maximumPauseMs = 600000;
+
 constexpr std::int64_t quietMs = 2000;
 constexpr std::int64_t startupDelayMs = 15000;
 constexpr std::int64_t maximumDelayMs = 60000;
@@ -1257,6 +1264,7 @@ void RecoveryFolder::start()
     }
     m_cancelled = false;
     m_error.clear();
+    m_startedAt = m_clock.elapsedMs();
     const auto folder = StorePaths::absolute(pathOf(m_choice));
     auto sent = checkpoint(m_owner, m_alive.token(), folder, CheckpointMode::Rollover,
         [this](auto result) { finish(std::move(result)); }, {}, {}, *selected);
@@ -1286,6 +1294,9 @@ void RecoveryFolder::finish(CoreResult<CheckpointOutcome> result)
     }
     if (result) {
         resetFailureBackoff();
+        const auto now = m_clock.elapsedMs();
+        const auto slow = std::max<std::int64_t>(0, now - m_startedAt - quickCopyMs);
+        m_retryAfter = now + std::min(slow * pausePerCopyMs, maximumPauseMs);
         m_verified = result->manifest.cut;
         m_lastPoint = pointStatus(result->manifest);
         m_choice["last"] = m_lastPoint;
