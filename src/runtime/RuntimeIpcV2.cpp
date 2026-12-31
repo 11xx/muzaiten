@@ -5259,7 +5259,7 @@ void RuntimeIpcV2::replyWithCheckpointsList(const std::string &folderOverride, I
         std::string discoveryError;
         const std::filesystem::path fsFolder = toFsPath(folder);
         const std::int64_t dirSize = checkpointDirSizeBytes(folder);
-        const auto scan = muzaiten::domain::discoverCheckpoints(
+        auto scan = muzaiten::domain::discoverCheckpoints(
             fsFolder, {}, {}, muzaiten::domain::CheckpointDiscovery::IncludeEarlier);
         if (!scan) {
             discoveryError = scan.error().detail;
@@ -5309,10 +5309,14 @@ void RuntimeIpcV2::replyWithCheckpointsList(const std::string &folderOverride, I
 
         muzaiten::native::postGuarded(
             *ownerLoop, alive,
-            [this, folder, recoveryStatus, checkpointsArr = std::move(checkpointsArr), discoveryError, sharedReply]() mutable {
-                if (!*sharedReply) return;
+            [this, folder, recoveryStatus, checkpointsArr = std::move(checkpointsArr), discoveryError, sharedReply,
+             scan = std::move(scan)]() mutable {
                 // The search of the folder takes long. The status may have changed since.
-                if (m_core.m_recoveryFolder != nullptr) recoveryStatus = m_core.m_recoveryFolder->status();
+                if (m_core.m_recoveryFolder != nullptr) {
+                    if (scan) m_core.m_recoveryFolder->searched(folder, nj::getObjectOrEmpty(recoveryStatus, "last"), *scan);
+                    recoveryStatus = m_core.m_recoveryFolder->status();
+                }
+                if (!*sharedReply) return;
                 Json out{
                     {"recovery_folder", folder},
                     {"checkpoints", std::move(checkpointsArr)},

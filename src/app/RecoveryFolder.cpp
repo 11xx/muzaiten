@@ -1599,6 +1599,21 @@ void RecoveryFolder::retry()
     changed();
 }
 
+void RecoveryFolder::searched(const std::string &folder, const Json &last, const CheckpointRecoveryScan &found)
+{
+    // Without a claim there is nothing to end, and the next attempt has its time.
+    if (m_stopped || !m_verified || folder != pathOf(m_choice) || last != m_lastPoint) return;
+    const auto identity = m_owner.identity();
+    const CheckpointLineage own{identity->installation, identity->coreOrigin, identity->historyOrigin};
+    const auto copies = std::ranges::find(found.lineages, own, &CheckpointRecoveryLineage::lineage);
+    if (copies != found.lineages.end() && copies->current == CheckpointRecoveryLineage::Current::Verified) return;
+    m_verified.reset();
+    m_readFilesAgain = true;
+    if (!m_unavailable) m_error = plainReason(CoreErrorCode::RecoveryRequired, {});
+    markDirty(true);
+    changed();
+}
+
 std::string RecoveryFolder::exportFile(const std::string &path)
 {
     if (m_stopped || m_job) return "Wait for the current recovery operation to finish.";

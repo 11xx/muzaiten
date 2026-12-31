@@ -26,6 +26,10 @@ public:
     static std::filesystem::path archiveAt(const std::filesystem::path &directory);
     std::string decline();
     void retry();
+    // Damage that a search of the folder found ends the claim that the library
+    // is protected. The search began when `last` was the last point.
+    void searched(const std::string &folder, const muzaiten::native::Json &last,
+                  const muzaiten::domain::CheckpointRecoveryScan &found);
     std::string exportFile(const std::string &path);
     void cancel();
     void stop();

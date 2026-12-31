@@ -254,6 +254,9 @@
   you save the folder that is shown, or the one around it. It created a second
   **Muzaiten Recovery** inside the first, and the earlier points were gone from
   the page. A folder that lies in another one because of this stays in use.
+- **Recovery & checkpoints...** says that a file of the last copy is damaged,
+  missing or changed when it finds that while it lists the points. It went on to
+  say **Current work protected** where the system reports no changes of files.
 - Recovery copies go on after a recovery folder did not answer for a moment, and
   no sleep or change of the clock makes the wait for the next copy longer.
 - On the older storage, a finished listen that cannot be saved at once, because
