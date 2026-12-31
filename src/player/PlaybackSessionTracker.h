@@ -78,6 +78,7 @@ private:
     std::int64_t m_gaplessStartMs = 0;
     bool m_monotonicValid = false;
     bool m_gaplessValid = false;
+    std::int64_t m_unclaimedMs = 0;
     std::int64_t m_lastPosition = -1;
     std::int64_t m_lastProgress = 0;
     std::int64_t m_gaplessPrevPositionMs = -1;
