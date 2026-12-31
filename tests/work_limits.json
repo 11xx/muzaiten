@@ -1,0 +1,13 @@
+{
+    "statements that write for each song of a first scan": 5,
+    "rows read for the next 50 songs of 1201": 1300,
+    "SQLite operations for the next 50 songs of 1201": 130000,
+    "rows read for a search": 1500,
+    "bytes on disk for each song": 2000,
+    "wakeups a second of a player at rest": 3,
+    "pictures a second of a desktop at rest": 2,
+    "pictures a second while a 4 minute song plays": 22,
+    "wakeups a second of the player's own threads while playing": 24,
+    "statements that write for each song of a first Core scan": 80,
+    "bytes on disk for each song in the Core storage": 7500
+}
