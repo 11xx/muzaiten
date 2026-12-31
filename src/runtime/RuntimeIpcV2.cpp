@@ -4523,11 +4523,27 @@ Json RuntimeIpcV2::handleFilesImportDirectory(const Json &args)
     if (m_core.m_scanService == nullptr) {
         return makeError("Scan service is unavailable");
     }
-    m_core.m_scanService->startScan(cleaned, 0);
+    bool started = false;
+    std::string message;
+    const auto scope = m_core.m_database != nullptr
+        ? m_core.m_database->localExplorerScope(cleaned) : std::optional<std::vector<std::string>>{};
+    if (m_core.m_scanService->scanning()) {
+        message = "A scan is already running.";
+    } else if (scope && scope->empty()) {
+        // The library shows only songs under an enabled source directory.
+        message = "This folder is not in an enabled source directory. "
+                  "Add it under Library > Source directories...";
+    } else {
+        m_core.m_scanService->startScan(cleaned, 0);
+        started = m_core.m_scanService->scanning();
+        message = started ? std::format("Started scan of {}.", cleaned)
+                          : std::format("Could not start scan of {}.", cleaned);
+    }
     return Json{
-        {"started", true},
+        {"started", started},
         {"directory", cleaned},
         {"running", m_core.m_scanService->running()},
+        {"message", std::move(message)},
     };
 }
 
