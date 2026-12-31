@@ -2258,9 +2258,10 @@ std::vector<Track> AppCore::portableTracks(const std::string &kind, const std::s
     if (kind == "file" || kind == "recording") {
         for (const auto &[_, file] : *files) {
             const auto &track = file.track;
-            if (!isRegularFile(track.path)) continue;
-            if (kind == "file" ? (track.localFile && track.localFile->id == idStd) : recordingMatch(track, idStd))
-                return {track};
+            const bool matches = kind == "file" ? track.localFile && track.localFile->id == idStd
+                                                : recordingMatch(track, idStd);
+            // The disk is asked last, since it may be slow or asleep.
+            if (matches && isRegularFile(track.path)) return {track};
         }
         return {};
     }
