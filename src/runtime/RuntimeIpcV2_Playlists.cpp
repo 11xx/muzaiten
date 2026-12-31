@@ -4391,6 +4391,31 @@ Json RuntimeIpcV2::handlePlaylistEdit(const std::string &command, const Json &ar
                 constexpr std::size_t historyLimit = 50;
                 if (history.undo.size() > historyLimit) history.undo.erase(history.undo.begin());
                 if (history.redo.size() > historyLimit) history.redo.erase(history.redo.begin());
+
+                // Each step holds the whole playlist twice, so long playlists keep fewer
+                // steps. Other playlists and clients give up theirs first.
+                constexpr std::size_t rowLimit = 100'000;
+                const auto stepRows = [](const PlaylistUndoEntry &step) {
+                    return step.before.items.size() + step.after.items.size();
+                };
+                std::size_t rows = 0;
+                for (const auto &[owner, steps] : m_playlistHistory) {
+                    for (const auto &step : steps.undo) rows += stepRows(step);
+                    for (const auto &step : steps.redo) rows += stepRows(step);
+                }
+                const auto dropOldest = [&](std::vector<PlaylistUndoEntry> &steps, std::size_t keep) {
+                    std::size_t count = 0;
+                    while (rows > rowLimit && steps.size() - count > keep) rows -= stepRows(steps[count++]);
+                    steps.erase(steps.begin(), steps.begin() + static_cast<std::ptrdiff_t>(count));
+                };
+                for (auto it = m_playlistHistory.begin(); rows > rowLimit && it != m_playlistHistory.end();) {
+                    if (&it->second == &history) { ++it; continue; }
+                    dropOldest(it->second.undo, 0);
+                    dropOldest(it->second.redo, 0);
+                    it = it->second.undo.empty() && it->second.redo.empty() ? m_playlistHistory.erase(it) : std::next(it);
+                }
+                dropOldest(history.redo, undo ? 1 : 0);
+                dropOldest(history.undo, 1);
             };
             if (undo || redo) response[undo ? "undone" : "redone"] = true;
             if (core) {
