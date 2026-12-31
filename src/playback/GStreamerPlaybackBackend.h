@@ -195,7 +195,8 @@ private:
     // Streaming-thread half of applyStreamTarget(): a format change reopens
     // the PulseAudio stream inside the sink, so release it one step early and
     // retarget before the sink reconnects.
-    void retargetBeforeFormatChange(GstElement *sink, GstEvent *capsEvent);
+    static void retargetBeforeFormatChange(const std::shared_ptr<GraphCallbacks> &graph, GstElement *sink,
+                                           GstEvent *capsEvent);
     void poll();
     void pollBus();
     void pollPosition();
@@ -392,8 +393,9 @@ private:
     // streamTarget() as the streaming thread reads it; guarded by m_mutex.
     std::string m_streamTargetUtf8;
     // Serializes this backend's writes of the sink's target, which happen on
-    // the runtime thread and, for format reopens, on the streaming thread.
-    std::mutex m_sinkTargetMutex;
+    // the runtime thread and, for format reopens, on the streaming thread, which
+    // can still be in there after a stalled output has outlived this object.
+    std::shared_ptr<std::mutex> m_sinkTargetMutex = std::make_shared<std::mutex>();
     // A card returned from exclusive use is pinned for the first stream only:
     // it dodges a transient default while the card's sink is rebuilt, and must
     // not outlive that into a lasting choice.

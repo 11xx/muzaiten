@@ -22,6 +22,7 @@
 
 #include <gst/audio/audio.h>
 #include <gst/gst.h>
+#include <sys/resource.h>
 
 #include <algorithm>
 #include <atomic>
@@ -370,6 +371,7 @@ public:
         NT_CASE(retiringPrerollingPipelineDoesNotDeadlock)
         NT_DATA_CASE(hungClosesDoNotBlockTheNextSong)
         NT_CASE(quittingDoesNotWaitForAHungClose)
+        NT_CASE(closingWorksWithoutAFreeThread)
         NT_CASE(immediatePauseOnAboutToNeedNextDoesNotDeadlock)
         NT_CASE(nonServiceGaplessBoundaryNeverEmitsSpuriousSeek)
         NT_CASE(profileFlagsControlSoftVolumeAndReplayGain)
@@ -3169,6 +3171,31 @@ public:
         const auto waited = elapsed.elapsed();
         gate.release();
         NT_VERIFY2(waited < 8000, ("waited " + std::to_string(waited) + " ms").c_str());
+    }
+
+    void closingWorksWithoutAFreeThread()
+    {
+        nt::TempDir dir;
+        const std::string path = dir.filePathString("tone.wav");
+        NT_VERIFY(writeToneWav(path, 440.0, 30000));
+        auto backend = std::make_unique<GStreamerPlaybackBackend>();
+        backend->play(fileUrlStd(path));
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend->state() == PlaybackBackend::State::Playing && backend->position() > 0, 5000);
+        rlimit before{};
+        NT_VERIFY(::getrlimit(RLIMIT_NPROC, &before) == 0);
+        const rlimit none{0, before.rlim_max};
+        NT_VERIFY(::setrlimit(RLIMIT_NPROC, &none) == 0);
+        const auto restore = nt::makeScopeGuard([&before] { (void)::setrlimit(RLIMIT_NPROC, &before); });
+        bool refused = false;
+        try {
+            std::thread([] {}).join();
+        } catch (const std::system_error &) {
+            refused = true;
+        }
+        if (!refused) NT_SKIP("this user may always start threads");
+        const std::weak_ptr retirements = backend->m_retirements;
+        backend.reset();
+        NT_VERIFY2(retirements.expired(), "the song is still closing");
     }
 
     void immediatePauseOnAboutToNeedNextDoesNotDeadlock()

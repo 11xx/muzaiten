@@ -3,6 +3,7 @@
 #include "core/StartupTiming.h"
 #include "core/ThreadGuard.h"
 #include "native/Fs.h"
+#include "native/Log.h"
 #include "native/NetAddr.h"
 #include "native/Url.h"
 #include "playback/AudioDeviceControl.h"
@@ -35,6 +36,8 @@
 #include <mutex>
 #include <future>
 #include <limits>
+#include <shared_mutex>
+#include <system_error>
 #include <thread>
 #include <utility>
 
@@ -389,10 +392,32 @@ struct GStreamerPlaybackBackend::GraphCallbacks {
     std::promise<void> drained;
     std::vector<gulong> handlers;
 
-    static GStreamerPlaybackBackend *backend(gpointer data)
+    static bool isActive(gpointer data) { return (*static_cast<Ref *>(data))->active.load(); }
+    // Keeps the backend in place for one short use on a GStreamer thread. Null
+    // once the graph is retired. Retiring waits for it, so nothing that can
+    // stall, such as a call into the sink, may happen while it is held.
+    struct Owner {
+        explicit Owner(GraphCallbacks &graph)
+            : lock(graph.ownerMutex)
+            , backend(graph.active.load() ? graph.owner : nullptr)
+        {
+        }
+        explicit operator bool() const { return backend != nullptr; }
+        GStreamerPlaybackBackend *operator->() const { return backend; }
+        std::shared_lock<std::shared_mutex> lock;
+        GStreamerPlaybackBackend *backend;
+    };
+    std::shared_mutex ownerMutex;
+    void retire()
     {
-        const auto &callbacks = *static_cast<Ref *>(data);
-        return callbacks->active.load() ? callbacks->owner : nullptr;
+        const std::unique_lock lock(ownerMutex);
+        active.store(false);
+    }
+    // The event loop can be gone once the backend is, so it is held in place too.
+    void post(muzaiten::native::EventLoop::Task task)
+    {
+        const Owner held(*this);
+        if (held && loop != nullptr) muzaiten::native::postGuarded(*loop, alive, std::move(task));
     }
     static void drop(gpointer data) { delete static_cast<Ref *>(data); }
     static void dropClosure(gpointer data, GClosure *) { drop(data); }
@@ -420,13 +445,11 @@ void GStreamerPlaybackBackend::GraphCallbacks::observeBuffer(const Ref &graph, G
         PlaybackTiming::record(route->attempt, PlaybackTiming::attemptToken(route->attempt),
                                "gapless-handoff", gap.has_value(), nullptr, gap);
         PlaybackTiming::mark(route->attempt, "first-audio-rendered");
-        if (graph->loop != nullptr) {
-            muzaiten::native::postGuarded(*graph->loop, graph->alive, [weak = std::weak_ptr(graph), route] {
-                const auto live = weak.lock();
-                if (live && live->active.load() && live->owner->m_hostSession == route->session)
-                    live->owner->firstAudioRendered(route->attempt);
-            });
-        }
+        graph->post([weak = std::weak_ptr(graph), route] {
+            const auto live = weak.lock();
+            if (live && live->active.load() && live->owner->m_hostSession == route->session)
+                live->owner->firstAudioRendered(route->attempt);
+        });
     });
 }
 
@@ -1493,11 +1516,10 @@ bool GStreamerPlaybackBackend::playbinReplayGainActive() const
 
 void GStreamerPlaybackBackend::sourceSetupCallback(GstElement *playbin, GstElement *source, void *userData)
 {
-    auto *self = GraphCallbacks::backend(userData);
     const auto &graph = *static_cast<GraphCallbacks::Ref *>(userData);
     graph->boundary.store(0);
     auto *factory = gst_element_get_factory(source);
-    if (factory != nullptr && std::strcmp(GST_OBJECT_NAME(factory), "appsrc") == 0 && self != nullptr) {
+    if (factory != nullptr && std::strcmp(GST_OBJECT_NAME(factory), "appsrc") == 0 && graph->active.load()) {
         const auto route = graph->route.load();
         if (route) {
             gchar *uri = gst_uri_handler_get_uri(GST_URI_HANDLER(source));
@@ -1511,8 +1533,9 @@ void GStreamerPlaybackBackend::sourceSetupCallback(GstElement *playbin, GstEleme
         }
         std::shared_ptr<HostStreamSession> session;
         {
+            const GraphCallbacks::Owner self(*graph);
+            if (!self) return;
             std::scoped_lock locker(self->m_mutex);
-            if (!GraphCallbacks::backend(userData)) return;
             session = self->m_hostSession;
         }
         if (session) {
@@ -3099,8 +3122,7 @@ void GStreamerPlaybackBackend::stabilizeGaplessHandoff()
 
 void GStreamerPlaybackBackend::aboutToFinishCallback(GstElement *playbin, void *userData)
 {
-    auto *self = GraphCallbacks::backend(userData);
-    if (!self) return;
+    if (!GraphCallbacks::isActive(userData)) return;
     const auto &graph = *static_cast<GraphCallbacks::Ref *>(userData);
     // playbin never ends the outgoing song once it holds a successor whose
     // source cannot start. Without one the song drains to an ordinary EOS.
@@ -3123,8 +3145,9 @@ void GStreamerPlaybackBackend::aboutToFinishCallback(GstElement *playbin, void *
     std::string preparedUri;
     bool setNextUri = false;
     if (graph->localPrepared.exchange(false)) {
+        const GraphCallbacks::Owner self(*graph);
+        if (!self) return;
         std::scoped_lock locker(self->m_mutex);
-        if (!GraphCallbacks::backend(userData)) return;
         if (!self->m_gaplessStopPending) {
             preparedUri = self->m_preparedUri;
         }
@@ -3146,17 +3169,13 @@ void GStreamerPlaybackBackend::aboutToFinishCallback(GstElement *playbin, void *
             graph->localPrepared.store(true);
         }
     }
-    if (setNextUri && GraphCallbacks::backend(userData)) {
+    if (setNextUri && graph->active.load()) {
         g_object_set(G_OBJECT(playbin), "uri", preparedUri.c_str(), nullptr);
     }
 
-    const auto &graphRef = *static_cast<GraphCallbacks::Ref *>(userData);
-    std::weak_ptr callbacks = graphRef;
-    if (graphRef->loop != nullptr) {
-        muzaiten::native::postGuarded(*graphRef->loop, graphRef->alive, [self, callbacks]() {
-            if (auto live = callbacks.lock(); live && live->active.load()) self->aboutToNeedNext();
-        });
-    }
+    graph->post([weak = std::weak_ptr(graph)]() {
+        if (auto live = weak.lock(); live && live->active.load()) live->owner->aboutToNeedNext();
+    });
 }
 
 void GStreamerPlaybackBackend::retirePipeline()
@@ -3170,7 +3189,7 @@ void GStreamerPlaybackBackend::retirePipeline()
     }
     std::future<void> callbacksDrained;
     if (m_callbacks) {
-        m_callbacks->active.store(false);
+        m_callbacks->retire();
         callbacksDrained = m_callbacks->drained.get_future();
         for (const auto handler : m_callbacks->handlers) g_signal_handler_disconnect(previous, handler);
         m_callbacks.reset();
@@ -3193,8 +3212,8 @@ void GStreamerPlaybackBackend::retirePipeline()
         std::scoped_lock lock(m_retirements->mutex);
         ++m_retirements->running;
     }
-    std::thread([this, alive, previous, attempt, id, shared = m_retirements,
-                 drained = std::move(callbacksDrained)] {
+    auto close = [this, alive, previous, attempt, id, shared = m_retirements,
+                  drained = std::move(callbacksDrained)] {
         ::pthread_setname_np(::pthread_self(), "mzt-gst-retire");
         const auto started = std::chrono::steady_clock::now();
         gst_element_set_state(previous, GST_STATE_NULL);
@@ -3208,7 +3227,19 @@ void GStreamerPlaybackBackend::retirePipeline()
             muzaiten::native::postGuarded(*shared->loop, alive, [this, id] { retirementFinished(id); });
         }
         shared->idle.notify_all();
-    }).detach();
+    };
+    try {
+        std::thread(std::move(close)).detach();
+    } catch (const std::system_error &) {
+        // The system has no thread left. Closing here can wait for a stuck output,
+        // but the sound ends and the device is freed.
+        muzaiten::native::logWarn("muzaiten.playback", "No thread is left to close a song, so the player waits for it");
+        gst_element_set_state(previous, GST_STATE_NULL);
+        gst_object_unref(previous);
+        m_closingGraphs.pop_back();
+        std::scoped_lock lock(m_retirements->mutex);
+        --m_retirements->running;
+    }
 }
 
 void GStreamerPlaybackBackend::rebuildPipeline(bool resetPosition)
@@ -3304,10 +3335,10 @@ void GStreamerPlaybackBackend::rebuildPipeline(bool resetPosition)
         auto *factory = gst_element_get_factory(element);
         const auto *kind = factory ? gst_element_factory_get_metadata(factory, GST_ELEMENT_METADATA_KLASS) : nullptr;
         if (!kind || std::string_view(kind).find("/Adaptive") == std::string_view::npos) return;
-        const auto *self = GraphCallbacks::backend(data);
-        if (!self) return;
         bool isHttp = false;
         {
+            const GraphCallbacks::Owner self(**static_cast<GraphCallbacks::Ref *>(data));
+            if (!self) return;
             std::scoped_lock locker(self->m_mutex);
             isHttp = isHttpOrHttps(self->m_currentUri);
         }
@@ -3377,16 +3408,12 @@ bool GStreamerPlaybackBackend::configureSink()
         // pulsesink announces every change to its stream (moves included) as
         // a current-device notification from the streaming thread.
         const auto notify = +[](GObject *, GParamSpec *, gpointer userData) {
-            auto *self = GraphCallbacks::backend(userData);
-            if (!self) return;
             const auto &graph = *static_cast<GraphCallbacks::Ref *>(userData);
-            if (graph->loop != nullptr) {
-                muzaiten::native::postGuarded(*graph->loop, graph->alive, [weak = std::weak_ptr(graph)]() {
-                    if (auto live = weak.lock(); live && live->active.load()) {
-                        live->owner->m_routeCheckTimer.start();
-                    }
-                });
-            }
+            graph->post([weak = std::weak_ptr(graph)]() {
+                if (auto live = weak.lock(); live && live->active.load()) {
+                    live->owner->m_routeCheckTimer.start();
+                }
+            });
         };
         m_currentDeviceHandler = g_signal_connect_data(m_audioSink, "notify::current-device", G_CALLBACK(notify),
             new GraphCallbacks::Ref(m_callbacks), GraphCallbacks::dropClosure, GConnectFlags(0));
@@ -3394,8 +3421,7 @@ bool GStreamerPlaybackBackend::configureSink()
     m_audioSinkPad = gst_element_get_static_pad(sink, "sink");
     if (m_audioSinkPad != nullptr) {
         const auto probe = +[](GstPad *pad, GstPadProbeInfo *info, gpointer userData) -> GstPadProbeReturn {
-            auto *self = GraphCallbacks::backend(userData);
-            if (!self) return GST_PAD_PROBE_OK;
+            if (!GraphCallbacks::isActive(userData)) return GST_PAD_PROBE_OK;
             const auto &graph = *static_cast<GraphCallbacks::Ref *>(userData);
             if ((GST_PAD_PROBE_INFO_TYPE(info) & GST_PAD_PROBE_TYPE_BUFFER) != 0) {
                 GstBuffer *buffer = gst_pad_probe_info_get_buffer(info);
@@ -3447,19 +3473,17 @@ bool GStreamerPlaybackBackend::configureSink()
                         }
                     }
                     const std::int64_t ptsMs = clockTimeToMs(static_cast<gint64>(pts));
-                    if (graph->loop != nullptr) {
-                        muzaiten::native::postGuarded(*graph->loop, graph->alive, [weak = std::weak_ptr(graph), gen, ptsMs] {
-                            const auto live = weak.lock();
-                            if (live && live->active.load()) {
-                                live->owner->completeAudioSkip(gen, ptsMs);
-                            }
-                        });
-                    }
+                    graph->post([weak = std::weak_ptr(graph), gen, ptsMs] {
+                        const auto live = weak.lock();
+                        if (live && live->active.load()) {
+                            live->owner->completeAudioSkip(gen, ptsMs);
+                        }
+                    });
                 }
                 GraphCallbacks::observeBuffer(graph, pad, buffer);
                 graph->analysis.observe(pad, graph->segment, buffer);
-                // The segment event above can block until after the backend is gone.
-                if (!GraphCallbacks::backend(userData)) return GST_PAD_PROBE_OK;
+                const GraphCallbacks::Owner self(*graph);
+                if (!self) return GST_PAD_PROBE_OK;
                 self->m_sinkBuffers.fetch_add(1, std::memory_order_relaxed);
                 if (self->m_fpArmed.load(std::memory_order_acquire) && buffer != nullptr) {
                     self->handleSinkBufferForFingerprint(buffer);
@@ -3504,28 +3528,26 @@ bool GStreamerPlaybackBackend::configureSink()
                 const auto route = graph->route.load();
                 graph->incoming = route && route->attached.load() ? route : nullptr;
                 if (graph->incoming && !route->atSink.exchange(true)) {
-                    if (graph->loop != nullptr) {
-                        muzaiten::native::postGuarded(*graph->loop, graph->alive, [weak = std::weak_ptr(graph), route] {
-                            const auto live = weak.lock();
-                            if (!live || !live->active.load()) return;
-                            live->owner->commitServiceHandoff(route);
-                            live->owner->retireFetcher(std::move(live->owner->m_drainingServiceFetcher));
-                        });
-                    }
+                    graph->post([weak = std::weak_ptr(graph), route] {
+                        const auto live = weak.lock();
+                        if (!live || !live->active.load()) return;
+                        live->owner->commitServiceHandoff(route);
+                        live->owner->retireFetcher(std::move(live->owner->m_drainingServiceFetcher));
+                    });
                 }
                 if (!graph->expectInitialStreamStart.exchange(false, std::memory_order_acq_rel)) {
-                    self->queueGaplessAdvanceFromSink();
+                    if (const GraphCallbacks::Owner self(*graph); self) self->queueGaplessAdvanceFromSink();
                 }
             } else if (GST_EVENT_TYPE(event) == GST_EVENT_CAPS) {
-                self->handleSinkCapsForFingerprint(event);
+                if (const GraphCallbacks::Owner self(*graph); self) self->handleSinkCapsForFingerprint(event);
                 if (GstElement *element = gst_pad_get_parent_element(pad)) {
-                    self->retargetBeforeFormatChange(element, event);
+                    retargetBeforeFormatChange(graph, element, event);
                     gst_object_unref(element);
                 }
             } else if (GST_EVENT_TYPE(event) == GST_EVENT_EOS) {
                 graph->skipTargetNs.store(-1, std::memory_order_release);
                 graph->skipPrerollMode.store(false, std::memory_order_release);
-                self->handleSinkEosForFingerprint();
+                if (const GraphCallbacks::Owner self(*graph); self) self->handleSinkEosForFingerprint();
             }
             return GST_PAD_PROBE_OK;
         };
@@ -3614,7 +3636,7 @@ void GStreamerPlaybackBackend::setSinkTarget(std::string_view target)
     if (m_audioSink == nullptr || property == nullptr) {
         return;
     }
-    std::scoped_lock locker(m_sinkTargetMutex);
+    std::scoped_lock locker(*m_sinkTargetMutex);
     if (g_object_class_find_property(G_OBJECT_GET_CLASS(m_audioSink), property) == nullptr) {
         return;
     }
@@ -3622,7 +3644,7 @@ void GStreamerPlaybackBackend::setSinkTarget(std::string_view target)
     g_object_set(G_OBJECT(m_audioSink), property, targetStr.empty() ? nullptr : targetStr.c_str(), nullptr);
 }
 
-void GStreamerPlaybackBackend::retargetBeforeFormatChange(GstElement *sink, GstEvent *capsEvent)
+void GStreamerPlaybackBackend::retargetBeforeFormatChange(const GraphCallbacks::Ref &graph, GstElement *sink, GstEvent *capsEvent)
 {
     GstElementFactory *factory = gst_element_get_factory(sink);
     if (factory == nullptr || !GST_IS_AUDIO_BASE_SINK(sink)
@@ -3644,10 +3666,19 @@ void GStreamerPlaybackBackend::retargetBeforeFormatChange(GstElement *sink, GstE
         return;
     }
     const auto unrefRing = [ring]() { gst_object_unref(ring); };
+    // The calls into the ring buffer below can stall until after the backend is
+    // gone, so everything it contributes is taken here.
     std::string target;
-    {
-        std::scoped_lock locker(m_mutex);
-        target = m_streamTargetUtf8;
+    std::uint64_t run = 0;
+    std::shared_ptr<std::mutex> targetMutex;
+    if (const GraphCallbacks::Owner self(*graph); self) {
+        std::scoped_lock locker(self->m_mutex);
+        target = self->m_streamTargetUtf8;
+        run = self->m_sinkRun.load();
+        targetMutex = self->m_sinkTargetMutex;
+    } else {
+        unrefRing();
+        return;
     }
     if (gst_audio_ring_buffer_is_acquired(ring)) {
         if (ring->spec.caps != nullptr && gst_caps_is_equal(ring->spec.caps, caps)) {
@@ -3664,10 +3695,10 @@ void GStreamerPlaybackBackend::retargetBeforeFormatChange(GstElement *sink, GstE
             g_free(device);
             if (!current.empty() && current != target) {
                 target = current;
-                muzaiten::native::postGuarded(*m_loop, aliveToken(), [this, route = current,
-                                                                      run = m_sinkRun.load()]() {
-                    if (run == m_sinkRun.load()) {
-                        noteObservedRoute(route);
+                graph->post([weak = std::weak_ptr(graph), route = current, run]() {
+                    const auto live = weak.lock();
+                    if (live && live->active.load() && run == live->owner->m_sinkRun.load()) {
+                        live->owner->noteObservedRoute(route);
                     }
                 });
             }
@@ -3679,7 +3710,7 @@ void GStreamerPlaybackBackend::retargetBeforeFormatChange(GstElement *sink, GstE
         gst_audio_ring_buffer_release(ring);
     }
     unrefRing();
-    std::scoped_lock locker(m_sinkTargetMutex);
+    std::scoped_lock locker(*targetMutex);
     g_object_set(G_OBJECT(sink), "device", target.empty() ? nullptr : std::string(target).c_str(), nullptr);
 }
 
