@@ -1604,15 +1604,16 @@ void ExtensionLeasesReportingTest::selectedHistoryOwnsTheListen()
             NT_TRY_VERIFY(std::ranges::any_of(notices, [](const auto &args) {
                 return std::get<0>(args).starts_with("Listening history write failed");
             }));
-            NT_COMPARE(sqlite3_exec(writer, "ROLLBACK", nullptr, nullptr, nullptr), SQLITE_OK);
         } else {
             NT_TRY_COMPARE(outboxQuery(historyFile, count).toInt(), 1);
             listen = outboxQuery(historyFile, first).toString();
             NT_VERIFY(listen.starts_with("listen_"));
         }
         runtime.shutdown();
-        NT_TRY_COMPARE(stopped.size(), 1);
+        // Each write of the close waits for the lock.
+        NT_TRY_COMPARE_WITH_TIMEOUT(stopped.size(), 1, 20000);
         NT_COMPARE(stopped.arg<0>(0), !refuseHistory);
+        if (refuseHistory) NT_COMPARE(sqlite3_exec(writer, "ROLLBACK", nullptr, nullptr, nullptr), SQLITE_OK);
     }
 
     RuntimeHost runtime(RuntimeHost::Mode::Inline, backend);

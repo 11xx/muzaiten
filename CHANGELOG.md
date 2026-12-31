@@ -252,10 +252,10 @@
   open, and an open **Recovery & checkpoints...** follows a copy by itself.
 - Recovery copies go on after a recovery folder did not answer for a moment, and
   no sleep or change of the clock makes the wait for the next copy longer.
-- On the older storage, a finished listen that cannot be saved at once, because
-  the disk is full or another program holds the history, is kept and tried again
-  while the player runs and once more when it closes. It was missing from the
-  history and never scrobbled. **Clear backlog** and removing a scrobbler also
+- A finished listen that cannot be saved at once, because the disk is full or
+  another program holds the history, is kept and tried again while the player
+  runs and once more when it closes. It was missing from the history and never
+  scrobbled. **Clear backlog** and removing a scrobbler also
   apply to a listen that still waits.
 - A song left, paused or stopped right after enough of it was heard counts as a
   listen. The check ran once a second, and a song that ended between two checks

@@ -534,6 +534,7 @@ Json RuntimeIpcV2::handleScrobblerClearBacklog(const Json &args)
                 ? "Failed to clear pending scrobbles"
                 : err);
         }
+        m_core.releaseWaitingListens(destIdsStd);
     } else if (m_core.m_listenHistory != nullptr) {
         const auto clear = [&] {
             cleared = m_core.m_listenHistory->clearPending(destIdsStd);

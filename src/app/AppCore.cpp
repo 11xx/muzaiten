@@ -1108,6 +1108,7 @@ void AppCore::beginShutdown(std::function<void(bool)> done, std::chrono::millise
     // The time heard ends here, so that what is counted and what is saved agree.
     m_listenTracker->playbackStateChanged(false);
     m_playbackStateKeeper->shutdown();
+    saveWaitingListens();
     m_queueSession->saveQueueState();
     saveRadioSessionState();
     saveExtensionMetadataCache(true);
@@ -1837,7 +1838,9 @@ void AppCore::removeScrobbleDestination(const std::string &id)
             });
         };
         if (m_delivery) {
-            remove(m_delivery->forgetDestination(idStd) >= 0);
+            const bool forgotten = m_delivery->forgetDestination(idStd) >= 0;
+            if (forgotten) releaseWaitingListens({idStd});
+            remove(forgotten);
         } else {
             // Legacy barriers order removal behind already accepted listens.
             m_historyWriter->forgetDestination(idStd,

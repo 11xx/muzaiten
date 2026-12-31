@@ -14,6 +14,21 @@
 
 #include <algorithm>
 #include <format>
+#include <utility>
+
+namespace {
+
+constexpr int firstListenRetryMs = 1000;
+constexpr int lastListenRetryMs = 60'000;
+constexpr std::size_t maxWaitingListens = 1000;
+constexpr std::size_t maxWaitingListenBytes = 8 * 1024 * 1024;
+
+std::size_t listenBytes(const muzaiten::domain::ListenCommand &command)
+{
+    return command.at.size() + command.source.size() + command.display.size() + command.snapshot.size();
+}
+
+} // namespace
 
 StoreFile AppCore::legacyHistoryFile() const
 {
@@ -206,7 +221,6 @@ void AppCore::recordSelectedListen(const Track &track, std::int64_t startedAt, c
         if (!get<Value::Map>(&source)->empty()) command.source = encodeRecord(source);
     }
     command.snapshot = muzaiten::native::dumpJson(ListenHistoryStore::trackSnapshot(track));
-    const std::string id = command.id;
     if (m_player && m_extensions && track.hasServiceSource()) {
         if (const auto scope = m_player->admittedReportScope(track)) {
             std::string extId = m_player->activeSource().extensionId;
@@ -223,46 +237,84 @@ void AppCore::recordSelectedListen(const Track &track, std::int64_t startedAt, c
             }
         }
     }
-    const bool staged = m_delivery->owe({id, startedAt, track}, owed, false) >= 0;
-    if (!staged) historyFailed(m_delivery->lastError());
+    const std::size_t bytes = listenBytes(command);
+    if (m_waitingListens.size() >= maxWaitingListens || m_waitingListenBytes + bytes > maxWaitingListenBytes)
+        return historyFailed("Too many listens wait to be saved");
     ++m_pendingSelectedListens;
-    const std::string listenFileId = track.localFile ? track.localFile->id : std::string{};
-    const std::string listenRecId = !command.recording.empty()
-        ? command.recording
-        : (track.localCatalogue ? track.localCatalogue->canonicalRecording : std::string{});
-    const auto done = [this, id, association = command.association, accepted = std::move(accepted), staged,
-                       listenFileId, listenRecId, startedAt](CoreResult<NativeListenOutcome> result) {
-        const auto drained = muzaiten::native::makeScopeGuard([this] { finishSelectedListen(); });
-        if (!result) {
-            // An ambiguous write leaves the private effects for recovery at
-            // the next acknowledged History cut.
-            historyFailed(result.error().detail);
+    m_playingListenId = command.id;
+    m_waitingListenBytes += bytes;
+    m_waitingListens.push_back({std::move(command), track, startedAt, owed, std::move(accepted)});
+    saveWaitingListens();
+}
+
+void AppCore::saveWaitingListens()
+{
+    using namespace muzaiten::domain;
+    if (m_listenInFlight || m_waitingListens.empty()) return;
+    m_listenRetry.stop();
+    auto &listen = m_waitingListens.front();
+    if (!listen.staged)
+        listen.staged = m_delivery->owe({listen.command.id, listen.startedAt, listen.track}, listen.owed, false) >= 0;
+    m_listenInFlight = true;
+    const auto sent = m_catalogueOwner->submit(m_alive.token(), listen.command,
+        [this](CoreResult<NativeListenOutcome> result) { waitingListenAttempted(std::move(result)); });
+    if (!sent) waitingListenAttempted(std::unexpected(sent.error()));
+}
+
+void AppCore::waitingListenAttempted(muzaiten::domain::CoreResult<muzaiten::domain::NativeListenOutcome> result)
+{
+    using enum muzaiten::domain::CoreErrorCode;
+    m_listenInFlight = false;
+    if (!result && (result.error().code == Storage || result.error().code == Busy
+            || result.error().code == Unopened || result.error().code == RecoveryRequired)) {
+        // The write may have landed all the same. The next attempt under the
+        // same ID then finds it, and what the listen owes stays staged.
+        if (!m_shutdownStarted) {
+            if (m_listenRetryMs == 0) notice(std::format("Listening history write failed: {}", result.error().detail), 15000);
+            m_listenRetryMs = std::clamp(m_listenRetryMs * 2, firstListenRetryMs, lastListenRetryMs);
+            m_listenRetry.setSingleShot(true);
+            m_listenRetry.onTimeout([this] { saveWaitingListens(); });
+            m_listenRetry.start(m_listenRetryMs);
             return;
         }
-        if (m_playingListenId == id) m_acceptedPlayingListenId = id;
-        if (association) {
-            if (m_player) m_player->attachListenId(association->session, id);
-            publishSelectedSessionListen(id, *association);
-        }
-        if (m_selectedHistory) {
-            const std::string projPath = muzaiten::projections::historyAffinityProjectionPath(*m_selectedHistory);
-            if (const auto delta = muzaiten::projections::HistoryAffinityRegistry::deltaFor(projPath)) {
-                delta->recordListen(listenFileId, listenRecId, startedAt, /*isImported=*/false);
-            }
-        }
-        if (staged && !m_delivery->accept(id)) {
-            historyFailed(m_delivery->lastError());
-            return;
-        }
-        accepted();
-    };
-    auto sent = m_catalogueOwner->submit(m_alive.token(), std::move(command), done);
-    if (!sent) {
-        m_delivery->discard(id);
-        done(std::unexpected(sent.error()));
+        historyFailed(result.error().detail);
+        for (auto lost = std::exchange(m_waitingListens, {}).size(); lost > 0; --lost) finishSelectedListen();
         return;
     }
-    m_playingListenId = id;
+    const auto listen = std::move(m_waitingListens.front());
+    m_waitingListens.pop_front();
+    m_waitingListenBytes -= listenBytes(listen.command);
+    m_listenRetryMs = 0;
+    const auto drained = muzaiten::native::makeScopeGuard([this] {
+        saveWaitingListens();
+        finishSelectedListen();
+    });
+    if (!result) return historyFailed(result.error().detail);
+
+    const std::string &id = listen.command.id;
+    if (m_playingListenId == id) m_acceptedPlayingListenId = id;
+    if (const auto &association = listen.command.association) {
+        if (m_player) m_player->attachListenId(association->session, id);
+        publishSelectedSessionListen(id, *association);
+    }
+    const std::string projPath = muzaiten::projections::historyAffinityProjectionPath(*m_selectedHistory);
+    if (const auto delta = muzaiten::projections::HistoryAffinityRegistry::deltaFor(projPath)) {
+        const auto &track = listen.track;
+        delta->recordListen(track.localFile ? track.localFile->id : std::string{},
+            !listen.command.recording.empty() ? listen.command.recording
+                : (track.localCatalogue ? track.localCatalogue->canonicalRecording : std::string{}),
+            listen.startedAt, /*isImported=*/false);
+    }
+    if ((!listen.staged && m_delivery->owe({id, listen.startedAt, listen.track}, listen.owed, false) < 0)
+        || !m_delivery->accept(id))
+        return historyFailed(m_delivery->lastError());
+    listen.accepted();
+}
+
+void AppCore::releaseWaitingListens(const std::vector<std::string> &destinations)
+{
+    for (auto &listen : m_waitingListens)
+        std::erase_if(listen.owed, [&](const std::string &id) { return std::ranges::contains(destinations, id); });
 }
 
 bool AppCore::recordSelectedHistoryEvent(std::string kind, const muzaiten::native::Json &body)

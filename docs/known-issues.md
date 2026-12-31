@@ -107,8 +107,6 @@ is not listed, [open an issue](https://github.com/11xx/muzaiten/issues).
   ([#172](https://github.com/11xx/muzaiten/issues/172))
 - A scrobbler keeps showing its last error after it has recovered. Press
   **Test**. ([#163](https://github.com/11xx/muzaiten/issues/163))
-- On the new storage, a listen that ends while the disk is full is not saved.
-  The older storage keeps it and tries again.
 
 ## Window and access
 

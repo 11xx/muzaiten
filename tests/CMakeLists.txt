@@ -2002,6 +2002,14 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_waiting_core_listen
+    SOURCES test_waiting_core_listen.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    TIMEOUT 60
+    ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+
+muzaiten_add_native_test(
     TARGET test_waiting_listen_scrobblers
     SOURCES test_waiting_listen_scrobblers.cpp
     LIBS testlib::runtime
