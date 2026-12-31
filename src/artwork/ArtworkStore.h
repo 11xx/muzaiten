@@ -256,8 +256,10 @@ public:
     // Reads untouched original local artwork bytes (sidecar image or TagLib
     // embedded PICTURE) off the display path for post-delivery Core signing.
     // embeddedPicture receives the position of the chosen picture in the file.
+    // A contentId chooses the embedded picture with that content.
     [[nodiscard]] static std::vector<std::uint8_t> readLocalArtworkSourceBytes(
-        LocalArtSourceKind kind, const std::string &sourcePath, std::uint32_t *embeddedPicture = nullptr);
+        LocalArtSourceKind kind, const std::string &sourcePath, std::uint32_t *embeddedPicture = nullptr,
+        std::string_view contentId = {});
 
     // Batched LRU touch for resident/warm renditions in one SQLite transaction.
     // Returns the number of rendition rows updated.
@@ -367,7 +369,8 @@ private:
     struct LocalValidation;
     std::unique_ptr<LocalValidation> localValidation_;
     void executeLocalResolve(const Job &job, ResolveResult &out);
-    void readLocalSource(const Job &job, const std::string &dir, ResolveResult &out,
+    // Whether the folder's own cover answered, for all of its songs.
+    bool readLocalSource(const Job &job, const std::string &dir, ResolveResult &out,
                          const std::function<void(const std::string &)> &watch);
     void executeExtensionLookup(const Job &job, ResolveResult &out);
     void executeExtensionIngest(const Job &job, ResolveResult &out);

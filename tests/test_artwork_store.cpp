@@ -661,6 +661,25 @@ void testLocalEmbeddedSelectionAcrossRestart()
     std::cout << "PASS testLocalEmbeddedSelectionAcrossRestart\n";
 }
 
+// An image that replaces a damaged folder cover answers only for the song that asked.
+void testReplacementCoverStaysWithItsSong()
+{
+    TempDir tmp;
+    StoreConfig cfg;
+    cfg.cacheDir = (tmp.path / "cache").string();
+    cfg.workerThreads = 1;
+    ArtworkStore store(cfg);
+    const fs::path album = tmp.path / "album";
+    const auto artist = makeSolidPngBytes(180, 180, 20, 40, 210);
+    const auto own = makeSolidPngBytes(180, 180, 210, 40, 20);
+    writeFileBytes(album / "cover.jpg", {});
+    writeFileBytes(album / "photo.png", artist);
+    writeFlacWithPicture(album / "b.flac", own, "image/png");
+    CHECK(resolveLocalSync(store, album.string(), "", 128).contentId == sha256Hex(artist));
+    CHECK(resolveLocalSync(store, album.string(), (album / "b.flac").string(), 128).contentId == sha256Hex(own));
+    std::cout << "PASS testReplacementCoverStaysWithItsSong\n";
+}
+
 // A file can hold an icon, a back cover and the front cover in any order.
 void testEmbeddedFrontCoverIsPreferred()
 {
@@ -686,6 +705,17 @@ void testEmbeddedFrontCoverIsPreferred()
     std::uint32_t position = 99;
     CHECK(ArtworkStore::readLocalArtworkSourceBytes(LocalArtSourceKind::Embedded, all.string(), &position) == front);
     CHECK(position == 2);
+
+    // A damaged front cover leaves the place to the next picture.
+    const fs::path damaged = tmp.path / "damaged" / "a.flac";
+    const std::vector<std::uint8_t> cut(front.begin(), front.begin() + 40);
+    writeFileBytes(damaged, empty);
+    addFlacPicture(damaged, back, Picture::BackCover);
+    addFlacPicture(damaged, cut, Picture::FrontCover);
+    CHECK(resolveLocalSync(store, "", damaged.string(), 256).contentId == sha256Hex(back));
+    CHECK(ArtworkStore::readLocalArtworkSourceBytes(LocalArtSourceKind::Embedded, damaged.string(), &position,
+                                                    sha256Hex(back)) == back);
+    CHECK(position == 0);
 
     const fs::path noFront = tmp.path / "no-front" / "a.flac";
     writeFileBytes(noFront, empty);
@@ -1394,6 +1424,7 @@ void testAlbumNameIsNotAnotherSleevePart()
     for (const std::string part : {"back", "Back1", "scan 01", "Scans", "booklet-02", "obi", "insert"}) {
         CHECK(shown("Album " + std::to_string(++number), "photo.png", part + ".png"));
     }
+    CHECK(shown("Joined Names", "CoverFront.png", "CoverBack.png"));
     CHECK(shown("Back to the Porch", "photo.png", "back.png"));
     CHECK(shown("Back to the Garden", "photo.png", "back 2.png"));
     std::cout << "PASS testAlbumNameIsNotAnotherSleevePart\n";
@@ -2150,6 +2181,7 @@ int main()
     testFailedWriteIsNotAMissingCover();
     testLocalEmbeddedSelectionAcrossRestart();
     testEmbeddedFrontCoverIsPreferred();
+    testReplacementCoverStaysWithItsSong();
     testFolderProbeCacheAndInvalidation();
     testDamagedCoverFallsBackToAnotherImage();
     testExtensionAliasAndReconnectSurvival();

@@ -1675,6 +1675,11 @@
 - Covers return after a damaged index, a full disk or a temporary read problem.
 - The front cover is preferred over other embedded pictures, a damaged image
   gives way to the next one, and photos follow their saved orientation.
+- A damaged embedded front cover gives way to another picture in the song. An
+  image that replaces a damaged folder cover does not hide the pictures inside
+  other songs, and `CoverBack.jpg` comes after `CoverFront.jpg`.
+- The cover of the previous song goes away when the new song has none, and stays
+  while a cover cannot be read for the moment.
 - A cover that is still loading shows a plain tile, never another album.
 
 ### Fixed: extensions
