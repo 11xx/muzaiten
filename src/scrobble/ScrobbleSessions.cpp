@@ -232,8 +232,20 @@ bool ScrobbleSessions::setRetired(const std::string &id, const Route &copy, bool
     return true;
 }
 
+bool ScrobbleSessions::writeSetting(const std::string &key, const std::optional<std::string> &value)
+{
+    auto stmt = m_database.prepare(value
+        ? "INSERT INTO app_settings(key,value,updated_at) VALUES(?,?,datetime('now')) "
+          "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at"
+        : "DELETE FROM app_settings WHERE key=?");
+    if (!stmt) return false;
+    stmt->bind(1, key);
+    if (value) stmt->bind(2, *value);
+    return bool(stmt->exec());
+}
+
 bool ScrobbleSessions::publish(const std::string &id, const Route &selected, bool keepPendingLegacyCleanup,
-                               const std::vector<Route> &superseded)
+                               const std::vector<Route> &superseded, const SettingRows &settings)
 {
     auto tx = SqliteTransaction::begin(m_database, SqliteTransaction::Mode::Immediate);
     if (!tx) return false;
@@ -299,6 +311,8 @@ bool ScrobbleSessions::publish(const std::string &id, const Route &selected, boo
     if (retired(id, selected) && !writeRetired(id, selected, false)) return false;
     for (const auto &copy : superseded)
         if (!writeRetired(id, copy, true)) return false;
+    for (const auto &[key, value] : settings)
+        if (!writeSetting(key, value)) return false;
     if (!tx->commit()) return false;
     m_routes.insert_or_assign(id, selected);
     noteRetired(id, selected, false);
@@ -308,6 +322,9 @@ bool ScrobbleSessions::publish(const std::string &id, const Route &selected, boo
     } else {
         m_pendingDisconnects.erase(id);
     }
+    // The shared cache follows and overwrites an older edit it still has queued.
+    for (const auto &[key, value] : settings)
+        (void)(value ? m_settings.setSetting(key, *value) : m_settings.removeSetting(key));
     return true;
 }
 
@@ -510,7 +527,7 @@ void ScrobbleSessions::adopt(const std::string &id, Backend backend, Done done)
 }
 
 void ScrobbleSessions::store(const std::string &id, Backend backend, Value value, Done done, Epoch auth,
-                             std::string account)
+                             std::string account, Companion companion)
 {
     if (!m_ready || legacyKey(id).empty()) { done(Result::Unavailable); return; }
     if (!value) { done(Result::Missing); return; }
@@ -521,10 +538,10 @@ void ScrobbleSessions::store(const std::string &id, Backend backend, Value value
         if (pending.deleted || !pending.backend || !selected.backend
             || *selected.backend != *pending.backend || selected.slot != pending.slot) {
             auto resume = [this, id, backend, value = std::move(value), done = std::move(done),
-                           auth = std::move(auth), account = std::move(account)](Result r) mutable {
+                           auth = std::move(auth), account = std::move(account), companion = std::move(companion)](Result r) mutable {
                 m_mutating.erase(id);
                 if (r != Result::Ok) { done(Result::Unavailable); return; }
-                store(id, backend, std::move(value), std::move(done), std::move(auth), std::move(account));
+                store(id, backend, std::move(value), std::move(done), std::move(auth), std::move(account), std::move(companion));
             };
             if (!pending.backend && !selected.backend && m_routes.contains(id)) {
                 completeLegacyDisconnectCleanup(id, pending.clearLegacy, std::move(resume));
@@ -538,14 +555,14 @@ void ScrobbleSessions::store(const std::string &id, Backend backend, Value value
         // interruptions preserve the existing credential.
         request(id, selected, Operation::Get, {},
                 [this, id, backend, value = std::move(value), done = std::move(done),
-                 auth, account = std::move(account), clearLegacy = pending.clearLegacy](Result result, std::string_view) mutable {
+                 auth, account = std::move(account), companion = std::move(companion), clearLegacy = pending.clearLegacy](Result result, std::string_view) mutable {
             if (result == Result::Missing) {
                 finalizePendingDisconnect(id, clearLegacy,
                     [this, id, backend, value = std::move(value), done = std::move(done),
-                     auth = std::move(auth), account = std::move(account)](Result r) mutable {
+                     auth = std::move(auth), account = std::move(account), companion = std::move(companion)](Result r) mutable {
                         m_mutating.erase(id);
                         if (r != Result::Ok) { done(Result::Unavailable); return; }
-                        store(id, backend, std::move(value), std::move(done), std::move(auth), std::move(account));
+                        store(id, backend, std::move(value), std::move(done), std::move(auth), std::move(account), std::move(companion));
                     });
                 return;
             }
@@ -555,7 +572,7 @@ void ScrobbleSessions::store(const std::string &id, Backend backend, Value value
                     return;
                 }
                 m_mutating.erase(id);
-                store(id, backend, std::move(value), std::move(done), std::move(auth), std::move(account));
+                store(id, backend, std::move(value), std::move(done), std::move(auth), std::move(account), std::move(companion));
                 return;
             }
             finishMutation(id, done, result);
@@ -563,7 +580,8 @@ void ScrobbleSessions::store(const std::string &id, Backend backend, Value value
         return;
     }
     if (!m_routes.contains(id) && !legacy(id).empty()) { done(Result::Conflict); return; }
-    copy(id, backend, std::move(value), false, std::move(done), std::move(auth), std::move(account));
+    copy(id, backend, std::move(value), false, std::move(done), std::move(auth), std::move(account), false,
+         std::move(companion));
 }
 
 void ScrobbleSessions::probe(const std::string &id, Backend backend, Done done)
@@ -598,7 +616,7 @@ void ScrobbleSessions::move(const std::string &id, Backend backend, Done done)
 }
 
 void ScrobbleSessions::copy(const std::string &id, Backend backend, Value value, bool adopting, Done done, Epoch auth,
-                            std::string account, bool moving)
+                            std::string account, bool moving, Companion companion)
 {
     if (!value) { done(Result::Missing); return; }
     if (!startMutation(id, done)) return;
@@ -609,12 +627,13 @@ void ScrobbleSessions::copy(const std::string &id, Backend backend, Value value,
     if (previous.backend) superseded.push_back(previous);
     if (moving && hasPlainCopy(id)) superseded.push_back(plainCopy());
 
-    auto finish = [this, id, next, superseded, value, adopting, done](Result result) mutable {
+    auto finish = [this, id, next, superseded, value, adopting, done, companion = std::move(companion)](Result result) mutable {
         if (result == Result::Ok && adopting) {
             const auto source = secret(legacy(id));
             if (!source || source->bytes != value->bytes || status(id).account != next.account) result = Result::Conflict;
         }
-        if (result == Result::Ok && !publish(id, next, false, superseded)) result = Result::Unavailable;
+        if (result == Result::Ok && !publish(id, next, false, superseded, companion ? companion() : SettingRows{}))
+            result = Result::Unavailable;
         // Deletes the superseded copy after success, the new one after a failure.
         removeRetired(id, [this, id, result, done = std::move(done)](Result) { finishMutation(id, done, result); });
     };

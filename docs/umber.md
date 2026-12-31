@@ -76,11 +76,12 @@ on the **Scrobblers** tab.
 **Scrobbler Credentials** shows where a scrobbler's sign-in is saved. To change
 it, choose another **Storage**, enter a new token and use **Save credentials**.
 **Move to vault** moves the sign-in you already saved. Unlock the vault first.
-If the storage is locked, nothing changes and the dialog says so. If the
-connection to the player ends while it saves, the dialog keeps what you typed.
-Check the sign-in then, because the change may or may not be saved. Other
-scrobblers and extensions keep their own storage. The Last.fm API key and secret
-stay in player settings.
+If the storage is locked, nothing changes and the dialog says so. That includes
+an address or username you edited along with the token. If the connection to the
+player ends while it saves, the dialog keeps what you typed. Check the sign-in
+then, because the change may or may not be saved. Other scrobblers and
+extensions keep their own storage. The Last.fm API key and secret stay in player
+settings.
 
 A server on your home network may only offer an `http` address, which is not
 encrypted. Muzaiten asks before it uses one, because other people on the network

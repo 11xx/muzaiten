@@ -193,6 +193,12 @@ and the `storage_backend` in use. When `scrobbler-add` creates the destination
 but cannot save its token, the error carries the new `id`.
 `scrobbler-lastfm-auth-begin` accepts the same `backend`.
 
+A `scrobbler-credentials-set` with a `token` applies all of it or nothing. The
+`endpoint`, `name` and `username` take effect in the transaction that switches
+to the new sign-in, and an error leaves them as they were. With `clear_token`
+they change once the old sign-in is gone. For `lastfm` the command refuses a
+`token`, and `clear_token` together with other fields.
+
 Both commands refuse a new or changed `http` address with
 `unencrypted-confirmation-required` before anything is stored. The error names
 the reason and `endpoint` holds the normalized address. Repeat the request with

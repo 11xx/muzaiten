@@ -67,11 +67,13 @@ def keyring(env: dict[str, str]):
 
 class Handler(http.server.BaseHTTPRequestHandler):
     tokens: list[str] = []
+    paths: list[str] = []
 
     def log_message(self, *_args) -> None:
         pass
 
     def do_GET(self) -> None:
+        self.paths.append(self.path)
         self.tokens.append(self.headers.get("Authorization", "").removeprefix("Token "))
         body = b'{"valid":true,"user_name":"listener"}'
         self.send_response(200)
@@ -130,6 +132,7 @@ class Player:
 
     def works(self, ident: str, token: str) -> None:
         Handler.tokens.clear()
+        Handler.paths.clear()
         reply = self.ok("scrobbler-test", id=ident)
         assert reply["passed"] and Handler.tokens == [token], (reply, len(Handler.tokens))
 
@@ -169,6 +172,46 @@ def check(binary: str, root: Path) -> None:
     assert player.row(ident)["storage_backend"] == "keyring" and not player.row(ident)["storage_leftover"]
     player.works(ident, FIRST)
 
+    # A refused save leaves the address, the name and the user name alone too.
+    def unchanged(row: dict, code: str, **args) -> None:
+        reply = player.refused("scrobbler-credentials-set", id=row["id"], endpoint=second, name="Moved", username="new",
+                               **args)
+        assert reply["code"] == code and same(player.row(row["id"]), row), (reply, row)
+
+    def same(now: dict, row: dict) -> bool:
+        return all(now[key] == row[key] for key in ("endpoint", "name", "username", "storage_backend", "token_set"))
+
+    first, second = f"http://127.0.0.1:{server.server_port}/1", f"http://127.0.0.1:{server.server_port}/second/1"
+    player.ok("scrobbler-credentials-set", id=ident, username="listener")
+    home = player.row(ident)
+    assert (home["endpoint"], home["name"], home["username"]) == (first, "Home", "listener"), home
+    unchanged(home, "credential-storage-error", token=SECOND, backend="passphrase")
+    unchanged(home, "invalid-request", token=SECOND, backend="cloud")
+    unchanged(home, "invalid-request", token="two\nlines")
+    unchanged(home, "invalid-request", token="")
+    player.works(ident, FIRST)
+    # A retry with the token alone therefore belongs to the old address.
+    player.ok("scrobbler-credentials-set", id=ident, token=FIRST, backend="keyring")
+    assert same(player.row(ident), home)
+
+    # Success changes all of it, also in the stored settings.
+    player.ok("scrobbler-credentials-set", id=ident, endpoint=second, name="Moved", username="new", token=SECOND,
+              backend="keyring")
+    moved = player.row(ident)
+    assert (moved["endpoint"], moved["name"], moved["username"]) == (second, "Moved", "new"), moved
+    player.works(ident, SECOND)
+    assert Handler.paths == ["/second/1/validate-token"], Handler.paths
+    # Without a token the same fields change at once.
+    player.ok("scrobbler-credentials-set", id=ident, endpoint=first, name="Home", username="listener")
+    assert same(player.row(ident), home)
+    player.works(ident, SECOND)
+
+    # Last.fm takes no token here, and a refusal keeps its user name.
+    player.ok("scrobbler-credentials-set", id="lastfm", username="listener")
+    player.refused("scrobbler-credentials-set", id="lastfm", username="new", token=SECOND)
+    player.refused("scrobbler-credentials-set", id="lastfm", username="new", clear_token=True)
+    assert player.row("lastfm")["username"] == "listener"
+
     # A new token goes to the chosen storage and leaves nothing in the old one.
     player.vault(unlocked=True, create=True)
     saved = player.ok("scrobbler-credentials-set", id=ident, token=SECOND, backend="passphrase")
@@ -200,6 +243,10 @@ def check(binary: str, root: Path) -> None:
     player.vault(unlocked=False)
     player.refused("scrobbler-credentials-set", id=ident, token=FIRST)
     assert player.row(ident)["storage_backend"] == "passphrase"
+    # Nor does a disconnect that fails change the address.
+    locked = player.row(ident)
+    player.refused("scrobbler-credentials-set", id=ident, clear_token=True, endpoint=second, name="Moved", username="new")
+    assert same(player.row(ident), locked)
     player.vault(unlocked=True)
     player.works(ident, SECOND)
 
@@ -209,6 +256,10 @@ def check(binary: str, root: Path) -> None:
     other = player.ok("scrobbler-add", kind="custom", name="Other", endpoint=f"http://127.0.0.1:{server.server_port}/b",
                       token=FIRST)
     assert other["storage_backend"] == "memory" == player.row(other["id"])["storage_backend"], other
+    player.ok("scrobbler-credentials-set", id=other["id"], clear_token=True, endpoint=second, username="new")
+    cleared = player.row(other["id"])
+    assert (cleared["endpoint"], cleared["username"], cleared["token_set"]) == (second, "new", False), cleared
+    old = player.ok("scrobbler-add", kind="custom", name="Old", endpoint=first)["id"]
 
     # Last.fm keeps its API secret in the settings and shares the sign-in path.
     player.ok("scrobbler-credentials-set", id="lastfm", api_key="synthetic-key", api_secret=LASTFM_SECRET)
@@ -217,9 +268,12 @@ def check(binary: str, root: Path) -> None:
     player.stop()
     library = next(player.state.rglob("library.sqlite"))
     with closing(sqlite3.connect(library)) as db, db:
-        db.execute("INSERT OR REPLACE INTO app_settings(key, value, updated_at) VALUES('lastfm.sessionKey', ?, '')",
-                   (LASTFM_SESSION,))
+        db.executemany("INSERT OR REPLACE INTO app_settings(key, value, updated_at) VALUES(?, ?, '')",
+                       (("lastfm.sessionKey", LASTFM_SESSION), (f"scrobble.destination.{old}.token", FIRST)))
     player = Player(binary, root)
+    # A sign-in that is still in the settings has to be moved first.
+    assert player.row(old)["storage_backend"] == "legacy"
+    unchanged(player.row(old), "credential-storage-error", token=SECOND, backend="memory")
     lastfm = {**move, "id": "lastfm"}
     assert player.row("lastfm")["storage_backend"] == "legacy"
     player.refused("scrobbler-credential-action", **lastfm)

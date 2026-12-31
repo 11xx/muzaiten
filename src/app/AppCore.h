@@ -203,6 +203,11 @@ public:
     void sweepOrphanScrobbleTokens();
     void setScrobbleDestinations(const ScrobbleDestinationSet &destinations);
     void saveScrobbleDestination(const ScrobbleDestination &destination, bool newDestination);
+    // Only the named parts change. An empty user name removes it.
+    struct ScrobbleDestinationChange {
+        std::optional<std::string> apiRoot, name, username;
+    };
+    void changeScrobbleDestination(const std::string &id, const ScrobbleDestinationChange &change);
     void removeScrobbleDestination(const std::string &id);
     void reconfigureScrobblers();
     void setScrobbleOffline(bool offline);
@@ -211,8 +216,9 @@ public:
     void scrobbleCredentialStatus(const std::string &id, ScrobbleCredentialReply reply);
     void adoptScrobbleCredential(const std::string &id, ExtensionSecretBackend backend, ScrobbleSessions::Done done);
     void moveScrobbleCredential(const std::string &id, ExtensionSecretBackend backend, ScrobbleSessions::Done done);
+    // The change takes effect together with the new sign-in, or not at all.
     void storeScrobbleCredential(const std::string &id, ExtensionSecretBackend backend, ScrobbleSessions::Value value,
-                                 ScrobbleSessions::Done done);
+                                 ScrobbleSessions::Done done, ScrobbleDestinationChange change = {});
     void disconnectScrobbleCredential(const std::string &id, ScrobbleSessions::Done done);
     void retryScrobbleCredential(const std::string &id);
     void testScrobbleCredential(const std::string &id, std::uint64_t requestId, const std::string &apiRoot);
@@ -548,6 +554,8 @@ private:
     void invalidateAllScrobbleUploadPermits();
     void invalidateScrobbleDestination(const std::string &id);
     void restoreScrobblePermit(const std::string &id);
+    ScrobbleSessions::SettingRows scrobbleDestinationRows(const std::string &id,
+                                                          const ScrobbleDestinationChange &change) const;
     void finishScrobbleCredentialChange(const std::string &id, bool preserveSameRouteInFlight);
     std::string startListenBrainzBackfill(bool manual);
     void setupScrobbleWiring();

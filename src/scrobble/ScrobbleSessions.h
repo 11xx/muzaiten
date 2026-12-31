@@ -28,6 +28,11 @@ public:
     using Done = std::function<void(Result)>;
     using Epoch = ScrobblePermit;
     using RetainedSettings = std::function<std::string(const std::string &)>;
+    // Settings that belong to a new sign-in, such as its address. They are asked
+    // for when the sign-in takes over and commit with it, or not at all. Reads
+    // answer Busy from then until the completion. No value removes a row.
+    using SettingRows = std::vector<std::pair<std::string, std::optional<std::string>>>;
+    using Companion = std::function<SettingRows()>;
 
     struct Status {
         std::optional<Backend> backend;
@@ -53,7 +58,7 @@ public:
     void read(const std::string &id, ExtensionSecrets::Reply reply, bool upload = false);
     void adopt(const std::string &id, Backend backend, Done done);
     void store(const std::string &id, Backend backend, Value value, Done done, Epoch auth = {},
-               std::string account = {});
+               std::string account = {}, Companion companion = {});
     // Moves the saved credential unchanged. A failure before the new copy takes
     // over keeps the old one active. Ok means that `backend` is active; check
     // Status::leftover, and repeat the move to retry an unfinished deletion. A
@@ -88,7 +93,8 @@ private:
     std::string originalSetting(const std::string &key) const;
     Route route(const std::string &id) const;
     bool publish(const std::string &id, const Route &route, bool keepPendingLegacyCleanup = false,
-                 const std::vector<Route> &superseded = {});
+                 const std::vector<Route> &superseded = {}, const SettingRows &settings = {});
+    bool writeSetting(const std::string &key, const std::optional<std::string> &value);
     bool writeRetired(const std::string &id, const Route &copy, bool present);
     bool setRetired(const std::string &id, const Route &copy, bool present);
     void noteRetired(const std::string &id, const Route &copy, bool present);
@@ -105,7 +111,7 @@ private:
     bool startMutation(const std::string &id, const Done &done);
     void finishMutation(const std::string &id, const Done &done, Result result);
     void copy(const std::string &id, Backend backend, Value input, bool adopting, Done done, Epoch auth = {},
-              std::string account = {}, bool moving = false);
+              std::string account = {}, bool moving = false, Companion companion = {});
     ExtensionSecrets::Reply whileAlive(ExtensionSecrets::Reply reply) const;
     void request(const std::string &id, const Route &route, ExtensionSecrets::HostOperation operation,
                  Value value, ExtensionSecrets::Reply reply, Epoch auth = {});

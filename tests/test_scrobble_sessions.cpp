@@ -221,6 +221,7 @@ public:
         NT_CASE(movingBackAfterARestartKeepsTheSignIn)
         NT_CASE(repliesAfterTheEndTouchNothing)
         NT_CASE(moveRemovesThePlainCopyOfAnAdoptedSignIn)
+        NT_CASE(settingsTakeOverWithTheirSignInOrNotAtAll)
     NT_END_SUITE()
 
     void openWaitsForConcurrentWriteLock()
@@ -1230,6 +1231,54 @@ public:
             NT_WAIT(100);
             NT_COMPARE(profile.token(), std::string("older-token"));
         }
+    }
+
+    void settingsTakeOverWithTheirSignInOrNotAtAll()
+    {
+        Storage profile;
+        const auto save = [&](Backend backend, const char *token) {
+            return profile.finish([&](auto done) {
+                profile.sessions->store(profile.id, backend, ScrobbleSessions::secret(token), done, {}, {}, [] {
+                    return ScrobbleSessions::SettingRows{{"test.address", "second"}, {"test.user", std::nullopt}};
+                });
+            });
+        };
+        const auto rows = [&] { return profile.column("SELECT key || '=' || value FROM app_settings WHERE key LIKE 'test.%'"); };
+        const std::vector<std::string> before{"test.address=first", "test.user=listener"};
+        const auto unchanged = [&] {
+            NT_VERIFY(rows() == before);
+            NT_COMPARE(profile.db.setting("test.address"), std::string("first"));
+            NT_COMPARE(profile.db.setting("test.user"), std::string("listener"));
+            NT_COMPARE(profile.token(), std::string("old-token"));
+        };
+        NT_COMPARE(profile.store(Backend::SessionMemory, "old-token"), Result::Ok);
+        NT_VERIFY(profile.db.setSetting("test.address", "first") && profile.db.setSetting("test.user", "listener"));
+        NT_TRY_VERIFY(rows() == before);
+
+        profile.secrets->lockVault();
+        NT_TRY_VERIFY(!profile.secrets->vaultState().unlocked);
+        NT_COMPARE(save(Backend::Passphrase, "new-token"), Result::Locked);
+        unchanged();
+        // The route, then one of its settings, cannot be written.
+        for (const char *blocked : {"UPDATE ON scrobbler_session_routes", "DELETE ON app_settings"}) {
+            NT_VERIFY(execSqlOn(profile.dbPath, "CREATE TRIGGER blocked BEFORE " + std::string(blocked)
+                                                    + " BEGIN SELECT RAISE(ABORT, 'blocked'); END"));
+            NT_COMPARE(save(Backend::SessionMemory, "new-token"), Result::Unavailable);
+            unchanged();
+            NT_VERIFY(execSqlOn(profile.dbPath, "DROP TRIGGER blocked"));
+        }
+
+        // The commit that moves the route also holds the settings.
+        NT_VERIFY(execSqlOn(profile.dbPath,
+            "CREATE TABLE seen(rows INTEGER);"
+            "CREATE TRIGGER note BEFORE DELETE ON app_settings WHEN old.key = 'test.user' BEGIN INSERT INTO seen "
+            "SELECT count(*) FROM scrobbler_session_retired; END"));
+        NT_COMPARE(save(Backend::SessionMemory, "new-token"), Result::Ok);
+        NT_VERIFY(rows() == std::vector<std::string>{"test.address=second"});
+        NT_COMPARE(profile.column("SELECT rows FROM seen").at(0), std::string("1"));
+        NT_COMPARE(profile.db.setting("test.address"), std::string("second"));
+        NT_COMPARE(profile.db.setting("test.user"), std::string());
+        NT_COMPARE(profile.token(), std::string("new-token"));
     }
 
     void repliesAfterTheEndTouchNothing()

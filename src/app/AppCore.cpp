@@ -1677,6 +1677,36 @@ void AppCore::setScrobbleDestinations(const ScrobbleDestinationSet &destinations
     reconfigureScrobblers();
 }
 
+ScrobbleSessions::SettingRows AppCore::scrobbleDestinationRows(const std::string &id,
+                                                                const ScrobbleDestinationChange &change) const
+{
+    ScrobbleSessions::SettingRows rows;
+    auto destinations = scrobbleDestinations();
+    const auto found = std::ranges::find(destinations.items, id, &ScrobbleDestination::id);
+    if (found == destinations.items.end() || m_removingScrobblers.contains(id)) return rows;
+    if (change.apiRoot || change.name) {
+        if (change.apiRoot) found->apiRoot = *change.apiRoot;
+        if (change.name) found->name = *change.name;
+        ScrobbleDestinationConfig::save(
+            [&rows](const std::string &key, const std::string &value) { rows.emplace_back(key, value); }, destinations);
+    }
+    if (change.username) {
+        rows.emplace_back(id == ScrobbleDestinationConfig::listenBrainzId() ? "listenbrainz.username"
+                                                                          : "scrobble.destination." + id + ".username",
+                          change.username->empty() ? std::nullopt : change.username);
+    }
+    return rows;
+}
+
+void AppCore::changeScrobbleDestination(const std::string &id, const ScrobbleDestinationChange &change)
+{
+    for (const auto &[key, value] : scrobbleDestinationRows(id, change)) {
+        if (value) scrobbleSettings().setSetting(key, *value);
+        else scrobbleSettings().removeSetting(key);
+    }
+    reconfigureScrobblers();
+}
+
 void AppCore::saveScrobbleDestination(const ScrobbleDestination &destination, bool newDestination)
 {
     if (m_removingScrobblers.contains(destination.id)) return;
@@ -1934,7 +1964,7 @@ void AppCore::moveScrobbleCredential(const std::string &id, ExtensionSecretBacke
 }
 
 void AppCore::storeScrobbleCredential(const std::string &id, ExtensionSecretBackend backend, ScrobbleSessions::Value value,
-                                     ScrobbleSessions::Done done)
+                                     ScrobbleSessions::Done done, ScrobbleDestinationChange change)
 {
     using Result = ScrobbleSessions::Result;
     const std::string idStd = id;
@@ -1944,9 +1974,12 @@ void AppCore::storeScrobbleCredential(const std::string &id, ExtensionSecretBack
     }
     if (m_removingScrobblers.contains(id)) { done(Result::Busy); return; }
     m_scrobbleSessions->store(idStd, backend, std::move(value), [this, id, done = std::move(done)](Result result) {
-        if (result == Result::Ok) retryScrobbleCredential(id);
+        if (result == Result::Ok) {
+            reconfigureScrobblers();
+            retryScrobbleCredential(id);
+        }
         done(result);
-    });
+    }, {}, {}, [this, id, change = std::move(change)] { return scrobbleDestinationRows(id, change); });
 }
 
 void AppCore::disconnectScrobbleCredential(const std::string &id, ScrobbleSessions::Done done)

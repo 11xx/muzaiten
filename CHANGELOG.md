@@ -218,6 +218,8 @@
   If an old copy cannot be removed yet, **Scrobbler Credentials** says where it
   is, and removal is tried again when the player starts or the vault is
   unlocked.
+- Saving a new token together with another address or username changes all of
+  them or none.
 - `Ctrl+V` pastes into the token and password fields of dialogs. A line break at
   the end of the copied text is left out.
 - **Scrobbler Credentials** keeps what you typed when the connection to the
