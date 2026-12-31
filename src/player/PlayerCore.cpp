@@ -7382,7 +7382,7 @@ void PlayerCore::stageExistingAutoNext(const AutoNext &next)
             playCurrent({false, true, /*stagedStart=*/true});
         } else {
             m_activeSource = localSource(localFileUrl(candidatePath));
-            m_activePlaybackDetachedByReset = false;
+            mintPlayInstance(candidate.queueOccurrenceId, muzaiten::PlayInstanceState::Pending, 0);
             m_sessionTracker->stage(candidate, m_activeSource, false, ++m_playbackSessionGeneration);
             m_backend->loadPaused(toStd(m_activeSource.url));
             prepareNext();
