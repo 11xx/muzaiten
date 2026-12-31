@@ -3,13 +3,16 @@
 #include "native_test/NativeTest.h"
 #include "native_test/NativeTestSupport.h"
 
+#include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #if defined(__unix__) || defined(__APPLE__)
@@ -109,6 +112,8 @@ public:
     NT_CASE(validHandshakeAndDuplicateReply)
     NT_DATA_CASE(malformedMessagesFailPendingRequests)
     NT_CASE(cancelHasOneTerminalResultAndLateReplyKeepsProcessUsable)
+    NT_CASE(largeReplyToCanceledBulkRequestKeepsProcessUsable)
+    NT_CASE(repliesThatArriveTogetherKeepProcessUsable)
     NT_CASE(deadlineHasOneTerminalResultAfterCancelReply)
     NT_CASE(processExitFailsPendingRequest)
     NT_DATA_CASE(helperRequestsRespectCancelAndDeadline)
@@ -192,6 +197,46 @@ void malformedMessagesFailPendingRequests_data()
     NT_COMPARE(session.observed->replies.size(), std::size_t{2});
     NT_COMPARE(session.observed->replies.back().request, Async::RequestId(12));
     NT_VERIFY(session.observed->replies.back().ok());
+    NT_COMPARE(session.observed->stops, 0);
+}
+
+// Claim: a bulk reply that was already on its way when its request was canceled
+// is dropped at its full size. Rejects ending the helper for that reply.
+    void largeReplyToCanceledBulkRequestKeepsProcessUsable()
+{
+    Session session("late-bulk-reply");
+    NT_VERIFY(session.directory.isValid());
+    NT_VERIFY(session.process.start());
+    NT_VERIFY(nt::waitFor([&] { return session.process.ready(); }, 5000));
+    session.process.request(11, "actions.invoke", nj::Json{{"hold", true}}, 4000, session.reply());
+    session.process.cancel(11);
+    NT_COMPARE(session.observed->replies.size(), std::size_t{1});
+    NT_COMPARE(session.observed->replies.front().status, Async::Status::Canceled);
+    NT_VERIFY(nt::waitFor([&] { return session.observed->status == 1 || session.observed->stops > 0; }, 5000));
+    NT_COMPARE(session.observed->stopReason, std::string());
+    session.process.request(12, "actions.invoke", nj::Json::object(), 2000, session.reply());
+    NT_VERIFY(nt::waitFor([&] { return session.observed->status == 2; }, 5000));
+    NT_VERIFY(session.observed->replies.back().ok());
+    NT_COMPARE(session.observed->stops, 0);
+}
+
+// Claim: replies within the line limit are all delivered when they arrive while
+// the host is busy. Rejects counting complete replies as one oversized line.
+    void repliesThatArriveTogetherKeepProcessUsable()
+{
+    Session session("reply-burst");
+    NT_VERIFY(session.directory.isValid());
+    NT_VERIFY(session.process.start());
+    NT_VERIFY(nt::waitFor([&] { return session.process.ready(); }, 5000));
+    for (Async::RequestId id = 1; id <= 6; ++id)
+        session.process.request(id, "media.resolve", nj::Json{{"purpose", "play"}}, 8000, session.reply());
+    const fs::path written = session.directory.filePath("data") / "burst-written";
+    for (int i = 0; i < 500 && !fs::exists(written); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    NT_VERIFY(fs::exists(written));
+    NT_VERIFY(nt::waitFor([&] { return session.observed->replies.size() == 6; }, 5000));
+    NT_COMPARE(session.observed->stopReason, std::string());
+    NT_VERIFY(std::ranges::all_of(session.observed->replies, [](const auto &reply) { return reply.ok(); }));
     NT_COMPARE(session.observed->stops, 0);
 }
 
