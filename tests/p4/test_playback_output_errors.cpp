@@ -48,6 +48,7 @@ public:
         NT_DATA_CASE(pipelineFailure)
         NT_DATA_CASE(outputFailureOrder)
         NT_CASE(takeoverRequiresHeldDirectOutput)
+        NT_CASE(lostSystemOutputPauses)
     NT_END_SUITE()
 
     void pipelineFailure_data()
@@ -155,6 +156,27 @@ public:
             NT_VERIFY(player.playbackErrorMessage() != busy);
             NT_VERIFY(!output.takeoverAvailable());
         }
+    }
+
+    // A lost system output pauses like a press of Pause: the place is kept, one
+    // notice says why, and only Play starts the music again.
+    void lostSystemOutputPauses()
+    {
+        auto *backend = new muzaiten::p4::ContractFakeBackend;
+        PlayerCore player(backend);
+        OutputController output(&player, backend, nullptr);
+        nt::SignalSpy notices(output.notice);
+        backend->play(local);
+        NT_COMPARE(backend->state(), PlaybackBackend::State::Playing);
+
+        backend->systemOutputLost();
+        NT_COMPARE(backend->state(), PlaybackBackend::State::Paused);
+        NT_COMPARE(notices.count(), std::size_t{1});
+        NT_VERIFY(!std::get<0>(notices.last()).empty());
+
+        player.play();
+        NT_COMPARE(backend->state(), PlaybackBackend::State::Playing);
+        NT_COMPARE(notices.count(), std::size_t{1});
     }
 
     void takeoverRequiresHeldDirectOutput()

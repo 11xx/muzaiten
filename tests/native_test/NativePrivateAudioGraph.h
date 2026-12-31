@@ -135,13 +135,16 @@ public:
         return trimAscii(res.stdoutData);
     }
 
-    // Create a silent null sink named |name|; returns its module id.
-    std::string addSink(std::string_view name, std::string_view description = {})
+    // Create a silent null sink named |name|; returns its module id. With
+    // |device| the sink says that it belongs to that device id.
+    std::string addSink(std::string_view name, std::string_view description = {}, int device = 0)
     {
         std::vector<std::string> command{
             "pactl", "load-module", "module-null-sink", "sink_name=" + std::string(name)};
         if (!description.empty()) {
             command.push_back("sink_properties=\"device.description='" + std::string(description) + "'\"");
+        } else if (device != 0) {
+            command.push_back("sink_properties=device.id=" + std::to_string(device));
         }
         const std::string module = run(command);
         waitFor([&] {

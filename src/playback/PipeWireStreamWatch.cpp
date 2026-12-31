@@ -9,9 +9,11 @@
 #include <pipewire/pipewire.h>
 #include <spa/utils/string.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -47,11 +49,12 @@ struct PipeWireStreamWatch::Impl {
     spa_hook registryListener{};
 
     // Graph state, touched only on the loop thread: sinks as {name, object
-    // serial}, the node(s) carrying the stream's name, and links as {output
-    // node, input node}.
+    // serial, device id}, the node(s) carrying the stream's name, and links as
+    // {output node, input node}.
     struct Sink {
         std::string name;
         std::string serial;
+        uint32_t device = SPA_ID_INVALID;
     };
     std::unordered_map<uint32_t, Sink> sinks;
     std::unordered_set<uint32_t> devices;
@@ -59,6 +62,9 @@ struct PipeWireStreamWatch::Impl {
     pw_metadata *metadata = nullptr;
     std::set<uint32_t> streamNodes;
     std::map<uint32_t, std::pair<uint32_t, uint32_t>> links;
+    // The sink the stream feeds or fed last, and that sink once it was removed.
+    uint32_t carrier = SPA_ID_INVALID;
+    std::optional<Sink> removedCarrier;
 
     mutable std::mutex mutex;
     std::string linked;
@@ -70,6 +76,7 @@ struct PipeWireStreamWatch::Impl {
             if (streamNodes.contains(ends.first)) {
                 if (const auto sink = sinks.find(ends.second); sink != sinks.end()) {
                     route = sink->second.name;
+                    carrier = sink->first;
                     break;
                 }
             }
@@ -81,16 +88,22 @@ struct PipeWireStreamWatch::Impl {
             }
             linked = route;
         }
-        // Delivered on the owner's thread; dropped if the owner is gone or this
-        // run has ended there in the meantime.
-        PipeWireStreamWatch *target = owner;
-        if (eventLoop != nullptr) {
-            muzaiten::native::postGuarded(*eventLoop, alive, [target, route, run = run]() {
-                if (run == target->m_run) {
-                    target->linkedSinkChanged(route);
-                }
-            });
+        report([route](PipeWireStreamWatch &watch) { watch.linkedSinkChanged(route); });
+    }
+
+    // Delivered on the owner's thread; dropped if the owner is gone or this
+    // run has ended there in the meantime.
+    template <typename Emit>
+    void report(Emit emit)
+    {
+        if (eventLoop == nullptr) {
+            return;
         }
+        muzaiten::native::postGuarded(*eventLoop, alive, [target = owner, emit, run = run]() {
+            if (run == target->m_run) {
+                emit(*target);
+            }
+        });
     }
 
     static void onGlobal(void *data, uint32_t id, uint32_t, const char *type, uint32_t, const spa_dict *props)
@@ -112,7 +125,7 @@ struct PipeWireStreamWatch::Impl {
             }
             if (spa_streq(mediaClass, "Audio/Sink")) {
                 const char *serial = spa_dict_lookup(props, PW_KEY_OBJECT_SERIAL);
-                self->sinks[id] = {name, serial != nullptr ? serial : ""};
+                self->sinks[id] = {name, serial != nullptr ? serial : "", idProperty(props, PW_KEY_DEVICE_ID)};
                 AudioDeviceControl::invalidateSnapshot();
             }
             if (self->streamName == name) {
@@ -146,6 +159,12 @@ struct PipeWireStreamWatch::Impl {
                 self->metadata = nullptr;
             }
         }
+        const auto sink = self->sinks.find(id);
+        const bool lostCarrier = sink != self->sinks.end() && id == self->carrier;
+        if (lostCarrier) {
+            self->removedCarrier = sink->second;
+            self->carrier = SPA_ID_INVALID;
+        }
         const bool removedDevice = self->devices.erase(id) > 0;
         const bool removedSink = self->sinks.erase(id) > 0;
         if (removedDevice || removedSink) {
@@ -154,6 +173,9 @@ struct PipeWireStreamWatch::Impl {
         const bool changed = removedSink || self->streamNodes.erase(id) > 0 || self->links.erase(id) > 0;
         if (changed) {
             self->publish();
+        }
+        if (lostCarrier) {
+            self->report([](PipeWireStreamWatch &watch) { watch.linkedSinkRemoved(); });
         }
     }
 };
@@ -245,6 +267,26 @@ std::string PipeWireStreamWatch::linkedSink() const
     return d->linked;
 }
 
+bool PipeWireStreamWatch::linkedSinkLost() const
+{
+    if (!d || d->loop == nullptr) {
+        return false;
+    }
+    pw_thread_loop_lock(d->loop);
+    bool lost = false;
+    if (d->removedCarrier && !d->sinks.empty()) {
+        const Impl::Sink &gone = *d->removedCarrier;
+        lost = !d->devices.contains(gone.device)
+            && std::ranges::none_of(d->sinks, [&gone](const auto &entry) {
+                   const Impl::Sink &sink = entry.second;
+                   return sink.name == gone.name
+                       || (gone.device != SPA_ID_INVALID && sink.device == gone.device);
+               });
+    }
+    pw_thread_loop_unlock(d->loop);
+    return lost;
+}
+
 bool PipeWireStreamWatch::moveTo(std::string_view sinkName)
 {
     if (!d || d->loop == nullptr) {
@@ -311,6 +353,11 @@ bool PipeWireStreamWatch::running() const
 std::string PipeWireStreamWatch::linkedSink() const
 {
     return {};
+}
+
+bool PipeWireStreamWatch::linkedSinkLost() const
+{
+    return false;
 }
 
 bool PipeWireStreamWatch::moveTo(std::string_view)

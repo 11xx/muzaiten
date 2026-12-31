@@ -231,6 +231,12 @@ OutputController::OutputController(PlayerCore *player, PlaybackBackend *backend,
     m_nativeConns.push_back(backend->outputStatusChanged.connectScoped(alive, [this]() {
         outputStatusChanged(m_backend->outputStatus());
     }));
+    // Nobody asked for the music on the output that takes over, so it waits
+    // there for Play, also when the lost one returns.
+    m_nativeConns.push_back(backend->systemOutputLost.connectScoped(alive, [this]() {
+        m_player->pause();
+        notice("Paused because the sound output was disconnected", 6000);
+    }));
     m_nativeConns.push_back(backend->sharedEndpointChosenExternally.connectScoped(
         alive, [this](const std::string &name, const std::string &label) {
         m_profile.sharedEndpoint = name;

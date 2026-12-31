@@ -135,6 +135,9 @@ public:
         NT_DATA_CASE(nativeStreamWatchDropsEndedRuns)
         NT_CASE(endpointMonitorDropsEventsOfEndedRuns)
         NT_DATA_CASE(outputChangeDropsQueuedObservations)
+        NT_DATA_CASE(lostSystemOutputIsReported)
+        NT_DATA_CASE(movedSystemOutputIsNotLost)
+        NT_DATA_CASE(changedDeviceProfileIsNotLost)
     NT_END_SUITE()
 
     void initTestCase()
@@ -763,6 +766,105 @@ public:
         NT_VERIFY(monitor.contains(m_other));
         NT_COMPARE(removed.count(), std::size_t{0});
         monitor.stop();
+    }
+
+    void lostSystemOutputIsReported_data()
+    {
+        nt::addRow("pulse", std::string("pulse"));
+        nt::addRow("native", std::string("pipewire"));
+    }
+
+    void lostSystemOutputIsReported()
+    {
+        const auto &transport = nt::fetch<std::string>();
+        SKIP_UNLESS_TRANSPORT(transport);
+        GStreamerPlaybackBackend backend;
+        backend.setProfile(transportProfile(transport));
+        nt::SignalSpy lost(backend.systemOutputLost);
+        backend.play(url("long-a"));
+        NT_COMPARE(awaitRoute(m_main), m_main);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() >= 1000, 8000);
+        NT_COMPARE(lost.count(), std::size_t{0});
+
+        m_graph->removeModule(takeModule(m_modules, m_main));
+        NT_TRY_COMPARE_WITH_TIMEOUT(lost.count(), std::size_t{1}, 8000);
+        NT_COMPARE(awaitRoute(m_other), m_other);
+
+        // Its return is no loss, and neither is losing an output while paused.
+        m_modules[m_main] = m_graph->addSink(m_main);
+        NT_WAIT(1000);
+        NT_COMPARE(lost.count(), std::size_t{1});
+        backend.pause();
+        NT_COMPARE(backend.state(), PlaybackBackend::State::Paused);
+        m_graph->removeModule(takeModule(m_modules, m_main));
+        NT_WAIT(1000);
+        backend.resume();
+        NT_COMPARE(awaitRoute(m_other), m_other);
+        NT_WAIT(1000);
+        NT_COMPARE(lost.count(), std::size_t{1});
+        backend.stop();
+    }
+
+    // A stream that somebody moved goes on, also when the output it came from
+    // is switched off afterwards.
+    void movedSystemOutputIsNotLost_data()
+    {
+        nt::addRow("pulse", std::string("pulse"));
+        nt::addRow("native", std::string("pipewire"));
+    }
+
+    void movedSystemOutputIsNotLost()
+    {
+        const auto &transport = nt::fetch<std::string>();
+        SKIP_UNLESS_TRANSPORT(transport);
+        GStreamerPlaybackBackend backend;
+        backend.setProfile(transportProfile(transport));
+        nt::SignalSpy lost(backend.systemOutputLost);
+        backend.play(url("long-a"));
+        NT_COMPARE(awaitRoute(m_main), m_main);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() >= 1000, 8000);
+
+        NT_VERIFY(m_graph->mixerMove(m_other));
+        NT_WAIT(1000);
+        m_graph->removeModule(takeModule(m_modules, m_main));
+        NT_WAIT(1000);
+        NT_COMPARE(lost.count(), std::size_t{0});
+        NT_COMPARE(backend.state(), PlaybackBackend::State::Playing);
+        backend.stop();
+    }
+
+    // Another profile of a device removes one sink and adds another. That is a
+    // choice, and the device is still there.
+    void changedDeviceProfileIsNotLost_data()
+    {
+        nt::addRow("pulse", std::string("pulse"));
+        nt::addRow("native", std::string("pipewire"));
+    }
+
+    void changedDeviceProfileIsNotLost()
+    {
+        const auto &transport = nt::fetch<std::string>();
+        SKIP_UNLESS_TRANSPORT(transport);
+        const std::string device = "muz_card_" + std::to_string(m_round);
+        const std::string analog = device + ".analog";
+        const std::string digital = device + ".digital";
+        constexpr int deviceId = 424242;
+        m_modules[analog] = m_graph->addSink(analog, {}, deviceId);
+        NT_VERIFY(m_graph->setDefaultSink(analog));
+        GStreamerPlaybackBackend backend;
+        backend.setProfile(transportProfile(transport));
+        nt::SignalSpy lost(backend.systemOutputLost);
+        backend.play(url("long-a"));
+        NT_COMPARE(awaitRoute(analog), analog);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() >= 1000, 8000);
+
+        m_modules[digital] = m_graph->addSink(digital, {}, deviceId);
+        m_graph->removeModule(takeModule(m_modules, analog));
+        NT_VERIFY(nt::waitFor([&] { const auto route = m_graph->route(); return !route.empty() && route != analog; }, 8000));
+        NT_WAIT(1000);
+        NT_COMPARE(lost.count(), std::size_t{0});
+        NT_COMPARE(backend.state(), PlaybackBackend::State::Playing);
+        backend.stop();
     }
 
     void outputChangeDropsQueuedObservations_data()

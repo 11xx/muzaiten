@@ -236,6 +236,10 @@ public:
     // stayed available: a deliberate choice made outside the app, which the
     // backend now requests in its place.
     muzaiten::native::Signal<std::string, std::string> sharedEndpointChosenExternally;
+    // The output that the system chose went away while it played, so the sound
+    // server continues the stream on another one. Not sent when the stream was
+    // moved, or when it is unclear what happened.
+    muzaiten::native::Signal<> systemOutputLost;
     muzaiten::native::Signal<std::string, std::uint32_t, std::uint64_t, std::string> playbackFingerprintReady;
 
 private:
