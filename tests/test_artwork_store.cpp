@@ -776,6 +776,59 @@ void testOneDialBudgetLruAndOrphanSweep()
     std::cout << "PASS testOneDialBudgetLruAndOrphanSweep\n";
 }
 
+// 6a. A damaged index is rebuilt instead of leaving the listener without covers.
+void testDamagedIndexIsRebuilt()
+{
+    TempDir tmp;
+    StoreConfig cfg;
+    cfg.cacheDir = (tmp.path / "cache").string();
+    cfg.workerThreads = 1;
+    const fs::path index = tmp.path / "cache/artwork-v2.sqlite";
+    const fs::path album = tmp.path / "album";
+    writeFileBytes(album / "cover.png", makeSolidPngBytes(300, 300, 200, 30, 30));
+
+    // The header is not SQLite's.
+    writeFileBytes(index, std::vector<std::uint8_t>(8192, 'x'));
+    {
+        ArtworkStore store(cfg);
+        CHECK(store.status().persistent);
+        CHECK(resolveLocalSync(store, album.string(), "", 256).status == ResolveStatus::Ready);
+        store.waitForIdle();
+    }
+
+    // The header and schema are intact and the rendition table's root page is not.
+    int rootPage = 0;
+    int pageSize = 0;
+    {
+        sqlite3 *db = nullptr;
+        CHECK(sqlite3_open(index.c_str(), &db) == SQLITE_OK);
+        CHECK(sqlite3_exec(db, "PRAGMA wal_checkpoint(TRUNCATE)", nullptr, nullptr, nullptr) == SQLITE_OK);
+        const auto readInt = [](void *out, int, char **values, char **) {
+            *static_cast<int *>(out) = std::atoi(values[0]);
+            return 0;
+        };
+        sqlite3_exec(db, "SELECT rootpage FROM sqlite_schema WHERE name='renditions'", readInt, &rootPage, nullptr);
+        sqlite3_exec(db, "PRAGMA page_size", readInt, &pageSize, nullptr);
+        sqlite3_close(db);
+    }
+    CHECK(rootPage > 1 && pageSize > 0);
+    {
+        std::fstream file(index, std::ios::binary | std::ios::in | std::ios::out);
+        file.seekp(static_cast<std::streamoff>(rootPage - 1) * pageSize);
+        const std::vector<char> garbage(static_cast<std::size_t>(pageSize), '\x7f');
+        file.write(garbage.data(), pageSize);
+    }
+    {
+        ArtworkStore store(cfg);
+        CHECK(store.status().persistent);
+        const auto result = resolveLocalSync(store, album.string(), "", 256);
+        CHECK(result.status == ResolveStatus::Ready);
+        CHECK(fs::exists(result.path));
+        CHECK(store.status().entryCount == 3);
+    }
+    std::cout << "PASS testDamagedIndexIsRebuilt\n";
+}
+
 // 7. Disposable legacy migration: unlinks legacy artwork.sqlite* and artwork-files/ asynchronously.
 void testLegacyMigrationCleanup()
 {
@@ -1776,6 +1829,7 @@ int main()
     testDamagedCoverFallsBackToAnotherImage();
     testExtensionAliasAndReconnectSurvival();
     testOneDialBudgetLruAndOrphanSweep();
+    testDamagedIndexIsRebuilt();
     testLegacyMigrationCleanup();
     testPriorityOrderingAndCancellation();
     testBusyFileIsNotAMissingCover();

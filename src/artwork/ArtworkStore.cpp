@@ -665,7 +665,20 @@ void ArtworkStore::initializeDb()
 bool ArtworkStore::openDbLocked()
 {
     if (db_ != nullptr) return persistent_;
+    int rc = openIndexLocked();
+    if (rc == SQLITE_NOTADB || rc == SQLITE_CORRUPT) {
+        // Everything in the index can be derived again from the music files and
+        // services. The startup sweep collects the files it no longer names.
+        for (const char *suffix : {"", "-wal", "-shm", "-journal"}) {
+            ::unlink((dbPath_ + suffix).c_str());
+        }
+        rc = openIndexLocked();
+    }
+    return rc == SQLITE_OK;
+}
 
+int ArtworkStore::openIndexLocked()
+{
     // Pre-create DB file with 0600 permissions so SQLite sidecars inherit them.
     const int created = ::open(dbPath_.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (created >= 0) ::close(created);
@@ -678,14 +691,15 @@ bool ArtworkStore::openDbLocked()
             db_ = nullptr;
         }
         persistent_ = false;
-        return false;
+        return rc != SQLITE_OK ? rc : SQLITE_NOMEM;
     }
 
+    int lastResult = SQLITE_OK;
     auto execSql = [&](const char *sql) -> bool {
         char *err = nullptr;
-        const int r = sqlite3_exec(db_, sql, nullptr, nullptr, &err);
+        lastResult = sqlite3_exec(db_, sql, nullptr, nullptr, &err);
         if (err != nullptr) sqlite3_free(err);
-        return r == SQLITE_OK;
+        return lastResult == SQLITE_OK;
     };
 
     int currentVersion = 0;
@@ -777,35 +791,36 @@ bool ArtworkStore::openDbLocked()
             "PRAGMA user_version=3;"
             "COMMIT;"));
 
-    if (!ok) {
+    persistent_ = ok;
+    // The totals read every rendition row, so damage beyond the schema shows here.
+    if (ok) lastResult = reloadPoolTotalsLocked();
+    if (!ok || lastResult == SQLITE_NOTADB || lastResult == SQLITE_CORRUPT) {
         sqlite3_close(db_);
         db_ = nullptr;
         persistent_ = false;
-        return false;
+        return lastResult != SQLITE_OK ? lastResult : SQLITE_ERROR;
     }
-
-    persistent_ = true;
-    reloadPoolTotalsLocked();
-    return true;
+    return SQLITE_OK;
 }
 
-void ArtworkStore::reloadPoolTotalsLocked()
+int ArtworkStore::reloadPoolTotalsLocked()
 {
     poolBytes_ = 0;
     entryCount_ = 0;
-    if (!persistent_ || db_ == nullptr) return;
+    if (!persistent_ || db_ == nullptr) return SQLITE_MISUSE;
 
     StmtGuard st;
-    if (sqlite3_prepare_v2(
-            db_,
-            "SELECT COUNT(*), COALESCE(SUM(bytes), 0), COALESCE(MAX(last_access), 0) FROM renditions",
-            -1, &st.stmt, nullptr) == SQLITE_OK) {
-        if (sqlite3_step(st.stmt) == SQLITE_ROW) {
-            entryCount_ = sqlite3_column_int64(st.stmt, 0);
-            poolBytes_ = sqlite3_column_int64(st.stmt, 1);
-            lastAccessCounter_ = std::max<std::int64_t>(lastAccessCounter_, sqlite3_column_int64(st.stmt, 2));
-        }
-    }
+    int rc = sqlite3_prepare_v2(
+        db_,
+        "SELECT COUNT(*), COALESCE(SUM(bytes), 0), COALESCE(MAX(last_access), 0) FROM renditions",
+        -1, &st.stmt, nullptr);
+    if (rc != SQLITE_OK) return rc;
+    rc = sqlite3_step(st.stmt);
+    if (rc != SQLITE_ROW) return rc;
+    entryCount_ = sqlite3_column_int64(st.stmt, 0);
+    poolBytes_ = sqlite3_column_int64(st.stmt, 1);
+    lastAccessCounter_ = std::max<std::int64_t>(lastAccessCounter_, sqlite3_column_int64(st.stmt, 2));
+    return SQLITE_OK;
 }
 
 std::int64_t ArtworkStore::recentExtensionBytesLocked(std::int64_t nowSec) const
