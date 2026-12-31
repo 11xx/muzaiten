@@ -1194,6 +1194,12 @@ public:
         const std::string dbFile = pair.corePath->filePath();
         const std::string v29Sql = fmtSql(
             "DROP TABLE IF EXISTS ops_retired_listing_owner;"
+            "DROP INDEX IF EXISTS ops_track_owner_release;"
+            "DROP INDEX IF EXISTS occurrence_recording;"
+            "DROP INDEX IF EXISTS occurrence_bound;"
+            "DROP INDEX IF EXISTS ops_rating_act_recording;"
+            "DROP INDEX IF EXISTS ops_binding_restore_target;"
+            "DROP INDEX IF EXISTS ops_binding_restore_recording;"
             "DROP TABLE IF EXISTS ops_observation_identity_conversion;"
             "DROP TABLE IF EXISTS ops_observation_identity_v29_retired;"
             "DROP TABLE IF EXISTS ops_artwork_index;"
@@ -1343,6 +1349,12 @@ public:
         const std::string dbFile = pair.corePath->filePath();
         const std::string v29Sql = fmtSql(
             "DROP TABLE IF EXISTS ops_retired_listing_owner;"
+            "DROP INDEX IF EXISTS ops_track_owner_release;"
+            "DROP INDEX IF EXISTS occurrence_recording;"
+            "DROP INDEX IF EXISTS occurrence_bound;"
+            "DROP INDEX IF EXISTS ops_rating_act_recording;"
+            "DROP INDEX IF EXISTS ops_binding_restore_target;"
+            "DROP INDEX IF EXISTS ops_binding_restore_recording;"
             "DROP TABLE IF EXISTS ops_observation_identity_conversion;"
             "DROP TABLE IF EXISTS ops_observation_identity_v29_retired;"
             "DROP TABLE IF EXISTS ops_artwork_index;"
@@ -2261,6 +2273,12 @@ public:
             const std::string dbFile = pair.corePath->filePath();
             runSql(dbFile, fmtSql(
                 "DROP TABLE IF EXISTS ops_retired_listing_owner;"
+                "DROP INDEX IF EXISTS ops_track_owner_release;"
+                "DROP INDEX IF EXISTS occurrence_recording;"
+                "DROP INDEX IF EXISTS occurrence_bound;"
+                "DROP INDEX IF EXISTS ops_rating_act_recording;"
+                "DROP INDEX IF EXISTS ops_binding_restore_target;"
+                "DROP INDEX IF EXISTS ops_binding_restore_recording;"
                 "DROP TABLE IF EXISTS ops_observation_identity_conversion;"
                 "DROP TABLE IF EXISTS ops_observation_identity_v29_retired;"
                 "DROP TABLE IF EXISTS ops_artwork_index;"
@@ -2773,6 +2791,12 @@ public:
             "INSERT INTO ops_observation_identity_v29 VALUES('org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1',1,'recording','%2');"
             "INSERT INTO ops_observation_identity_v29 VALUES('org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1',1,'listing','%3');"
             "DROP TABLE ops_retired_listing_owner;"
+            "DROP INDEX IF EXISTS ops_track_owner_release;"
+            "DROP INDEX IF EXISTS occurrence_recording;"
+            "DROP INDEX IF EXISTS occurrence_bound;"
+            "DROP INDEX IF EXISTS ops_rating_act_recording;"
+            "DROP INDEX IF EXISTS ops_binding_restore_target;"
+            "DROP INDEX IF EXISTS ops_binding_restore_recording;"
             "DROP TABLE ops_observation_identity_conversion;"
             "DROP TABLE ops_observation_identity_v29_retired;"
             "PRAGMA user_version = 33;"

@@ -523,8 +523,14 @@ struct SteppedBack {
     bool contains(std::string_view target) const { return target == recording || track == target; }
 };
 
-std::optional<SteppedBack> steppedBack(const Database &db, std::string_view file,
-    std::optional<PlayedRecordings> &played)
+// What one projection has found out about moved files. Each file is met again
+// under every recording that it is bound to.
+struct MovedFiles {
+    std::optional<PlayedRecordings> played;
+    std::unordered_map<RowId, std::optional<SteppedBack>> own;
+};
+
+std::optional<SteppedBack> steppedBack(const Database &db, std::string_view file, MovedFiles &files)
 {
     Query own(db, R"(SELECT c.file_rid,c.recording,c.track FROM identity i
         JOIN ops_file_capture c ON c.file_rid=i.rid WHERE i.public_id=?1
@@ -532,6 +538,8 @@ std::optional<SteppedBack> steppedBack(const Database &db, std::string_view file
         file, binding::localMoveRule);
     if (!own.next()) return {};
     const auto rid = own.integer(0);
+    const auto [known, added] = files.own.try_emplace(rid);
+    if (!added) return known->second;
     SteppedBack result{std::string(own.text(1)),
         own.null(2) ? std::nullopt : std::optional(std::string(own.text(2)))};
     Query moved(db, R"(SELECT s.target,s.digest FROM ops_binding_source s
@@ -550,13 +558,13 @@ std::optional<SteppedBack> steppedBack(const Database &db, std::string_view file
     if (!provisionalScannerRecording(db, rid, result.recording, track)
         || (track && !provisionalScannerTrack(db, rid, *track, result.recording)))
         return {};
-    if (!played) played.emplace(db);
-    if (played->contains(result.recording)) return {};
-    return result;
+    if (!files.played) files.played.emplace(db);
+    if (files.played->contains(result.recording)) return {};
+    return known->second = std::move(result);
 }
 
 std::vector<IndexedSource> indexedSources(const Database &db, CoreView &view, std::string_view recording,
-    bool scannerManaged, bool bindingManaged, bool adHocManaged, std::optional<PlayedRecordings> &played)
+    bool scannerManaged, bool bindingManaged, bool adHocManaged, MovedFiles &moved)
 {
     std::vector<IndexedSource> result;
     for (auto &accepted : view.recordingSources(recording)) {
@@ -601,7 +609,7 @@ std::vector<IndexedSource> indexedSources(const Database &db, CoreView &view, st
                                 return binding.target == checked.text(0);
                             });
                         }
-                        if (const auto own = steppedBack(db, source.accepted.id, played)) {
+                        if (const auto own = steppedBack(db, source.accepted.id, moved)) {
                             std::erase_if(source.accepted.bindings, [&](const auto &binding) {
                                 return own->contains(binding.target);
                             });
@@ -639,14 +647,14 @@ void project(const Database &db, const AffectedRecordings &affected,
     const bool scannerManaged = Query(db, "SELECT 1 FROM sqlite_master WHERE name='ops_file_capture'").next();
     const bool bindingManaged = Query(db, "SELECT 1 FROM sqlite_master WHERE name='ops_binding_source'").next();
     const bool adHocManaged = Query(db, "SELECT 1 FROM sqlite_master WHERE name='ops_adhoc_file'").next();
-    std::optional<PlayedRecordings> played;
+    MovedFiles moved;
     std::set<std::string, std::less<>> visited;
     for (const auto &recording : affected.ids) {
         if (visited.contains(recording)) continue;
         CoreView view(db, {{}, cancelled});
         const auto &group = view.sourceGroup(recording);
         visited.insert(group.members.begin(), group.members.end());
-        visit(group, indexedSources(db, view, recording, scannerManaged, bindingManaged, adHocManaged, played));
+        visit(group, indexedSources(db, view, recording, scannerManaged, bindingManaged, adHocManaged, moved));
     }
 }
 

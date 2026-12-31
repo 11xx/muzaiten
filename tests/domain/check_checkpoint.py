@@ -9740,6 +9740,10 @@ def draft4_stored_headers_migration_and_checkpoint_advance(root):
                     (encode_cbor_value(hdr), rid, dig),
                 )
             db.execute("DROP TABLE IF EXISTS ops_retired_listing_owner")
+            for index in ("ops_track_owner_release", "occurrence_recording", "occurrence_bound",
+                          "ops_rating_act_recording",
+                          "ops_binding_restore_target", "ops_binding_restore_recording"):
+                db.execute(f"DROP INDEX IF EXISTS {index}")
             db.execute("DROP TABLE IF EXISTS ops_observation_identity_conversion")
             db.execute("DROP TABLE IF EXISTS ops_observation_identity_v29_retired")
             db.execute("DROP TABLE IF EXISTS ops_artwork_index")

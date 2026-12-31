@@ -381,6 +381,7 @@ const std::vector<std::string_view> &expectedCoreSchemaDefinitions(RowId version
     if (version >= fileSummaryPendingSchemaVersion) appendRange(fileSummaryPendingSchema);
     if (version >= artworkIndexSchemaVersion) appendRange(artworkIndexSchema);
     if (version >= observationRetirementSchemaVersion) appendRange(observationRetirementSchema);
+    if (version >= movedSourceSchemaVersion) appendRange(movedSourceSchema);
     std::sort(definitions.begin(), definitions.end());
     definitions.erase(std::unique(definitions.begin(), definitions.end()), definitions.end());
     return cache.emplace(version, std::move(definitions)).first->second;
@@ -1019,7 +1020,10 @@ void upgrade(const Database &db, const GenerationId &generation, const std::func
     if (version < observationRetirementSchemaVersion) {
         for (const auto *definition : observationRetirementSchema) db.exec(definition);
     }
-    if (version < movedSourceSchemaVersion) SourceIndexWriter::rebuildMoved(db, cancelled);
+    if (version < movedSourceSchemaVersion) {
+        for (const auto *definition : movedSourceSchema) db.exec(definition);
+        SourceIndexWriter::rebuildMoved(db, cancelled);
+    }
     if (sourceInputsMigrated) db.exec("UPDATE ops_catalogue_revision SET revision=revision+1 WHERE singleton=1");
     db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     tx.commit();
@@ -1104,6 +1108,7 @@ void initializeCoreSchema(const Database &db, std::string_view generation, std::
     for (const auto *definition : fileSummaryPendingSchema) db.exec(definition);
     for (const auto *definition : artworkIndexSchema) db.exec(definition);
     for (const auto *definition : observationRetirementSchema) db.exec(definition);
+    for (const auto *definition : movedSourceSchema) db.exec(definition);
     db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     write(db, "INSERT INTO core_meta VALUES(1,?1,?2,?3,0)", generation, listener, origin);
     write(db, "INSERT INTO identity(public_id,required_kind) VALUES(?1,'listener'),(?2,'origin')", listener, origin);

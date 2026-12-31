@@ -1429,6 +1429,12 @@ public:
         NT_COMPARE(sqlite3_open(coreDb.c_str(), &raw), SQLITE_OK);
         NT_VERIFY(sqlite3_exec(raw,
             "DROP TABLE IF EXISTS ops_retired_listing_owner;"
+            "DROP INDEX IF EXISTS ops_track_owner_release;"
+            "DROP INDEX IF EXISTS occurrence_recording;"
+            "DROP INDEX IF EXISTS occurrence_bound;"
+            "DROP INDEX IF EXISTS ops_rating_act_recording;"
+            "DROP INDEX IF EXISTS ops_binding_restore_target;"
+            "DROP INDEX IF EXISTS ops_binding_restore_recording;"
             "DROP TABLE IF EXISTS ops_observation_identity_conversion;"
             "DROP TABLE IF EXISTS ops_observation_identity_v29_retired;"
             "DROP TABLE ops_artwork_index; PRAGMA user_version=32;", nullptr, nullptr, nullptr) == SQLITE_OK);
@@ -1518,6 +1524,12 @@ public:
         NT_COMPARE(sqlite3_exec(sql,
             "PRAGMA foreign_keys=ON;"
             "DROP TABLE IF EXISTS ops_retired_listing_owner;"
+            "DROP INDEX IF EXISTS ops_track_owner_release;"
+            "DROP INDEX IF EXISTS occurrence_recording;"
+            "DROP INDEX IF EXISTS occurrence_bound;"
+            "DROP INDEX IF EXISTS ops_rating_act_recording;"
+            "DROP INDEX IF EXISTS ops_binding_restore_target;"
+            "DROP INDEX IF EXISTS ops_binding_restore_recording;"
             "DROP TABLE IF EXISTS ops_observation_identity_conversion;"
             "DROP TABLE IF EXISTS ops_observation_identity_v29_retired;"
             "DROP TABLE ops_artwork_index; PRAGMA user_version=32;",

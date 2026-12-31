@@ -239,8 +239,9 @@ but the scan stands behind them: a rating, an identifier, a playlist place or a
 listen in the paired History keeps them listed. When the file is replaced, the
 proof of the move no longer matches and the same commit lists the file's own
 recording. A track that only scans know takes its title, credits, dates and
-position from the tags of the present file. The upgrade to Core schema 35
-rebuilds the groups of moved files once.
+position from the tags of the present file. The upgrade to Core schema 35 adds
+the indexes that answer these questions and rebuilds the groups of moved files
+once.
 
 Core holds private scan roots and file placements. A normalized
 absolute root gets a durable local coordinate. Each scan reserves an epoch

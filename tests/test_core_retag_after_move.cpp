@@ -507,6 +507,9 @@ void CoreRetagAfterMoveTest::olderStoreListsMovedSongsOnce()
         db.exec("UPDATE ops_binding_source SET rule=(SELECT h.rule FROM temp.held h"
                 " WHERE h.file_rid=ops_binding_source.file_rid AND h.target=ops_binding_source.target)");
         db.exec("DROP TABLE temp.held");
+        for (const auto *index : {"ops_track_owner_release", "occurrence_recording", "occurrence_bound", "ops_rating_act_recording",
+                 "ops_binding_restore_target", "ops_binding_restore_recording"})
+            db.exec((std::string("DROP INDEX ") + index).c_str());
         db.exec("PRAGMA user_version=34");
         tx.commit();
     }

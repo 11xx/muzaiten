@@ -587,6 +587,10 @@ def test_survivor_suite(root: Path):
         con = sqlite3.connect(schema19_dir / "core.sqlite")
         try:
             con.execute("DROP TABLE IF EXISTS ops_retired_listing_owner")
+            for index in ("ops_track_owner_release", "occurrence_recording", "occurrence_bound",
+                          "ops_rating_act_recording",
+                          "ops_binding_restore_target", "ops_binding_restore_recording"):
+                con.execute(f"DROP INDEX IF EXISTS {index}")
             con.execute("DROP TABLE IF EXISTS ops_observation_identity_conversion")
             con.execute("DROP TABLE IF EXISTS ops_observation_identity_v29_retired")
             con.execute("DROP TABLE IF EXISTS ops_local_credit_artist")

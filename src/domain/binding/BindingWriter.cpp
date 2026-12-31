@@ -749,8 +749,10 @@ bool scannerPlaysRecordingHead(const Database &db, RowId writerOriginRid, std::s
     if (member(body, "rule")) return false;
     const auto *linkAt = get<std::uint64_t>(member(body, "at"));
     if (!linkAt) return false;
+    // One origin makes every private record of a library, so only the subject may
+    // choose the index.
     Query trackEvidence(db, R"(SELECT r.body FROM evidence e JOIN record r ON r.rid=e.rid
-        WHERE e.subject_rid=?1 AND e.kind='private-metadata/1' AND e.origin_rid=?2)",
+        WHERE e.subject_rid=?1 AND +e.kind='private-metadata/1' AND +e.origin_rid=?2)",
         trackRid, writerOriginRid);
     while (trackEvidence.next()) {
         const auto ev = decodeRecord(trackEvidence.bytes(0));
@@ -1684,8 +1686,10 @@ bool provisionalScannerTrack(const Database &db, RowId former, std::string_view 
     if (!provisionalScannerEvidence(db, *trackRid, *writerOriginRid, formerId)
         || !provisionalScannerEvidence(db, releaseRid, *writerOriginRid, formerId))
         return false;
-    if (Query(db, "SELECT 1 FROM ops_file_capture WHERE track=?1 AND file_rid<>?2 LIMIT 1",
-            trackId, former).next())
+    // Each file that a scan captured with the track also has a link to it.
+    if (Query(db, R"(SELECT 1 FROM link_key k JOIN ops_file_capture c ON c.file_rid=k.from_rid
+            WHERE k.to_rid=?1 AND k.relation='file-of' AND k.from_rid<>?2 AND c.track=?3 LIMIT 1)",
+            *trackRid, former, trackId).next())
         return false;
     if (Query(db, R"(SELECT 1 FROM link_key k JOIN ops_binding_source s ON s.file_rid=k.from_rid AND s.target=k.to_term
             WHERE k.to_rid=?1 AND k.relation='file-of' LIMIT 1)", *trackRid).next())

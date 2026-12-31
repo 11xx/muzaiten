@@ -39,7 +39,7 @@ inline constexpr int fileSummaryPendingSchemaVersion = 31;
 inline constexpr int draft5HeaderSchemaVersion = 32;
 inline constexpr int artworkIndexSchemaVersion = 33;
 inline constexpr int observationRetirementSchemaVersion = 34;
-// Adds no object. Its upgrade rebuilds the stored source groups of moved files.
+// Its upgrade also rebuilds the stored source groups of moved files.
 inline constexpr int movedSourceSchemaVersion = 35;
 inline constexpr int schemaVersion = movedSourceSchemaVersion;
 
@@ -934,6 +934,17 @@ inline constexpr const char *ratingIntentSchema[] = {
         settled INTEGER NOT NULL DEFAULT 0 CHECK(settled IN (0,1))
     ))",
     "CREATE INDEX ops_rating_recovery ON ops_rating_publication(intent) WHERE settled=0"
+};
+
+// Whether anything but a scan stands behind a recording is asked for each moved
+// file, so none of these questions may read a whole table.
+inline constexpr const char *movedSourceSchema[] = {
+    "CREATE INDEX ops_track_owner_release ON track_owner(release_rid)",
+    "CREATE INDEX occurrence_recording ON occurrence(recording_rid) WHERE recording_rid IS NOT NULL",
+    "CREATE INDEX occurrence_bound ON occurrence(bound_to_rid) WHERE bound_to_rid IS NOT NULL",
+    "CREATE INDEX ops_rating_act_recording ON ops_rating_act(recording)",
+    "CREATE INDEX ops_binding_restore_target ON ops_binding_restore(target)",
+    "CREATE INDEX ops_binding_restore_recording ON ops_binding_restore(recording)"
 };
 
 inline constexpr const char *sourceSchema = R"(CREATE TABLE ops_source_group(
