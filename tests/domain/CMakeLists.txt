@@ -136,6 +136,15 @@ muzaiten_add_native_helper(
 add_test(NAME test_domain_queue_replacement COMMAND test_domain_queue_replacement)
 
 muzaiten_add_native_helper(
+    TARGET test_domain_playlist_undo_import
+    LINK_TEST_RUNNER
+    SOURCES playlist_undo_import_caller.cpp
+    INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}/.."
+    LIBS testlib::domain ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB
+)
+add_test(NAME test_domain_playlist_undo_import COMMAND test_domain_playlist_undo_import)
+
+muzaiten_add_native_helper(
     TARGET test_domain_checkpoint_caller
     SOURCES checkpoint_caller.cpp
     LIBS testlib::domain PkgConfig::GLIB

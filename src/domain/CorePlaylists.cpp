@@ -241,7 +241,9 @@ void saveFullOrderChange(const Database &db, RowId row, Value &header, const Ord
     validatePlaylistCoordinates(db, row, header, checkStop);
 }
 
-void saveRevision(const Database &db, RowId row, Value &header, Order order, const Order &oldPlaces,
+// The held order is what the playlist contained before this command. A new
+// document and a queue have none.
+void saveRevision(const Database &db, RowId row, Value &header, Order order, const Order *held, const Order &oldPlaces,
     const std::set<std::string> &all, bool retire, bool undo, const std::function<bool()> &cancelled)
 {
     const auto checkCancellation = [&] {
@@ -259,6 +261,16 @@ void saveRevision(const Database &db, RowId row, Value &header, Order order, con
         auto body = decodeRecord(rows.bytes(2));
         auto saved = decodeOrder(body, revisions.empty() ? empty : revisions.back().order, oldPlaces);
         revisions.push_back({std::move(body), std::move(saved)});
+    }
+
+    if (revisions.empty() && held && *held != order) {
+        // A document imported without history has no entry for its order.
+        // Undo can only return to an order that has one.
+        auto opening = object();
+        setMember(opening, "id", stringValue(TypeId::mint("revision").format()));
+        setMember(opening, "at", number(now));
+        setMember(opening, "cause", stringValue("snapshot"));
+        revisions.push_back({std::move(opening), *held});
     }
 
     auto body = object();
@@ -4204,7 +4216,7 @@ CoreCommandOutcome writePlaylist(const Database &db, const PlaylistCommand &comm
         for (std::size_t place = 0; place < outcome.occurrenceIds.size(); ++place)
             write(db, "UPDATE occurrence SET current=1,place=?2 WHERE occurrence_rid=?1",
                 *identityRow(db, outcome.occurrenceIds[place]), static_cast<RowId>(place));
-        saveRevision(db, row, header, outcome.occurrenceIds, {},
+        saveRevision(db, row, header, outcome.occurrenceIds, nullptr, {},
             {outcome.occurrenceIds.begin(), outcome.occurrenceIds.end()}, false, false, cancelled);
         outcome.playlistId = id;
     } else {
@@ -4303,7 +4315,7 @@ CoreCommandOutcome writePlaylist(const Database &db, const PlaylistCommand &comm
         if (fullHistory && keepsSongs)
             saveFullOrderChange(db, row, header, order, original, oldPlaces, retire, undo, cancelled);
         else
-            saveRevision(db, row, header, std::move(order), oldPlaces, all, retire, undo, cancelled);
+            saveRevision(db, row, header, std::move(order), &original, oldPlaces, all, retire, undo, cancelled);
         if (retire) preserveRetiredInertContext(db, row, id, header, cancelled);
         outcome.playlistId = std::string(id);
     }
@@ -4608,7 +4620,7 @@ void storeQueue(const Database &db, std::string_view role, const QueueMetadata &
     for (std::size_t place = 0; place < order.size(); ++place)
         write(db, "UPDATE occurrence SET current=1,place=?2 WHERE occurrence_rid=?1",
             *identityRow(db, order[place]), static_cast<RowId>(place));
-    saveRevision(db, row, header, order, oldPlaces, all, false, false, cancelled);
+    saveRevision(db, row, header, order, nullptr, oldPlaces, all, false, false, cancelled);
 
     const auto key = metadata.key.empty() ? id : metadata.key;
     const auto source = metadata.sourcePlaylist.empty() ? std::nullopt : std::optional(metadata.sourcePlaylist);
@@ -4752,7 +4764,7 @@ void appendCurrentQueue(const Database &db, const AppendQueueOccurrences &edit, 
     for (std::size_t place = 0; place < order.size(); ++place)
         write(db, "UPDATE occurrence SET current=1,place=?2 WHERE occurrence_rid=?1",
             *identityRow(db, order[place]), static_cast<RowId>(place));
-    saveRevision(db, row, header, order, oldPlaces, all, false, false, cancelled);
+    saveRevision(db, row, header, order, nullptr, oldPlaces, all, false, false, cancelled);
 
     const auto key = metadata.key.empty() ? id : metadata.key;
     const auto source = metadata.sourcePlaylist.empty() ? std::nullopt : std::optional(metadata.sourcePlaylist);
