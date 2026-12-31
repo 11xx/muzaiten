@@ -4497,6 +4497,25 @@ void trimQueue(const Database &db, std::string_view role, std::int64_t limit)
     for (const auto row : evicted) retireQueue(db, row);
 }
 
+// The document a new current queue belongs to, or zero for a queue of its own.
+// A queue that shares a song with the held document edits it, and one that
+// shares songs with an earlier current queue returns to that queue. Keeping
+// separate queues apart bounds the cost of a save by the queue being edited.
+RowId continuedQueue(const Database &db, RowId held, const std::vector<QueueOccurrenceInput> &inputs)
+{
+    if (inputs.empty()) return held;
+    RowId earlier = 0;
+    for (const auto &input : inputs) {
+        if (input.id.empty()) continue;
+        Query owner(db, R"(SELECT o.playlist_rid FROM occurrence o JOIN identity i ON i.rid=o.occurrence_rid
+            JOIN ops_queue_doc q ON q.playlist_rid=o.playlist_rid WHERE i.public_id=?1 AND q.role='current')", input.id);
+        if (!owner.next()) continue;
+        if (owner.integer(0) == held) return held;
+        if (!earlier) earlier = owner.integer(0);
+    }
+    return earlier;
+}
+
 void storeQueue(const Database &db, std::string_view role, const QueueMetadata &metadata,
     const std::vector<QueueOccurrenceInput> &inputs, CoreCommandOutcome &outcome,
     const std::function<bool()> &cancelled)
@@ -4525,9 +4544,17 @@ void storeQueue(const Database &db, std::string_view role, const QueueMetadata &
     std::string id;
     if (existing.next()) {
         if (current) {
-            row = existing.integer(0);
-            id = existing.text(1);
-            header = decodeRecord(existing.bytes(2));
+            const auto held = existing.integer(0);
+            row = continuedQueue(db, held, inputs);
+            if (row != held) retireQueue(db, held);
+            if (row) {
+                Query kept(db, "SELECT i.public_id,p.header FROM playlist p JOIN identity i ON i.rid=p.playlist_rid "
+                    "WHERE p.playlist_rid=?1", row);
+                if (!kept.next()) fail(CoreErrorCode::Storage, "Queue document is unavailable");
+                id = kept.text(0);
+                header = decodeRecord(kept.bytes(1));
+                write(db, "UPDATE ops_queue_doc SET retired=0 WHERE playlist_rid=?1", row);
+            }
         } else {
             retireQueue(db, existing.integer(0));
         }
