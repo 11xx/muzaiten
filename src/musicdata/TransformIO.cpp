@@ -261,8 +261,9 @@ OutputStage::DescriptorIdentity OutputStage::descriptorIdentity() const
     requireRule(file != nullptr, "TRANSFORM-IO");
     struct stat info{};
     requireRule(::fstat(::fileno(file), &info) == 0, "TRANSFORM-IO");
-    requireRule(S_ISREG(info.st_mode) && info.st_uid == ::geteuid()
-        && (info.st_mode & 077) == 0 && info.st_size >= 0, "TRANSFORM-IO");
+    // vfat, exFAT and SMB mounts report the owner and mode chosen at mount time,
+    // whatever the stage was created with. The open descriptor identifies the file.
+    requireRule(S_ISREG(info.st_mode) && info.st_size >= 0, "TRANSFORM-IO");
     return {
         static_cast<std::uint64_t>(info.st_dev),
         static_cast<std::uint64_t>(info.st_ino),
@@ -283,8 +284,7 @@ void OutputStage::publish(std::ostream *destinationStream)
         requireRule(fdIdentity.size == bytes, "STAGE-REPLACED");
         struct stat pathInfo{};
         requireRule(::lstat(temporary.c_str(), &pathInfo) == 0
-            && S_ISREG(pathInfo.st_mode) && pathInfo.st_uid == ::geteuid()
-            && (pathInfo.st_mode & 077) == 0 && pathInfo.st_size >= 0
+            && S_ISREG(pathInfo.st_mode) && pathInfo.st_size >= 0
             && static_cast<std::uint64_t>(pathInfo.st_dev) == fdIdentity.device
             && static_cast<std::uint64_t>(pathInfo.st_ino) == fdIdentity.inode
             && static_cast<std::uint64_t>(pathInfo.st_size) == fdIdentity.size,

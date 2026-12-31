@@ -41,6 +41,12 @@ add_test(NAME test_musicdata_transforms
             "$<TARGET_FILE:mdm-conform>" "$<TARGET_FILE:test_musicdata_codec>"
             "${MUZAITEN_MUSICDATA_CONTRACT}" "$<TARGET_FILE:test_musicdata_transform_control>")
 
+add_executable(test_musicdata_transform_publish test_transform_publish.cpp)
+set_target_properties(test_musicdata_transform_publish PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+target_link_libraries(test_musicdata_transform_publish PRIVATE testlib::musicdata PkgConfig::GLIB)
+target_compile_options(test_musicdata_transform_publish PRIVATE ${MUZAITEN_TEST_CXX_OPT_FLAGS})
+add_test(NAME test_musicdata_transform_publish COMMAND test_musicdata_transform_publish)
+
 add_executable(test_musicdata_adapter_control test_adapter_control.cpp)
 set_target_properties(test_musicdata_adapter_control PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 target_link_libraries(test_musicdata_adapter_control PRIVATE testlib::musicdata_adapter)
