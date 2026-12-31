@@ -1132,7 +1132,7 @@ static void dialog(mzt_access *a, const char *root) {
         }
         const char *role = roles[h->control], *name = h->label;
         uint32_t flags = h->kind == MZT_DHIT_NONE ? 0 : ENABLED;
-        if (d->editor && d->editor_focus == i) flags |= FOCUSED;
+        if (d->editor ? d->editor_focus == i : mzt_dialogs_hit_focused(d, h)) flags |= FOCUSED;
         if (h->control == MZT_DHIT_TOGGLE) flags |= CHECKED(h->active);
         if (h->control == MZT_DHIT_ROW || h->control == MZT_DHIT_TAB ||
             (h->control == MZT_DHIT_BTN && h->active)) flags |= SELECTED(h->active);

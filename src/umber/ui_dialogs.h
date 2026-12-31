@@ -103,6 +103,13 @@ typedef struct mzt_dlg_hit {
     bool active, multiline;
 } mzt_dlg_hit;
 
+/* A control in keyboard order. Body controls keep their full rectangle, so
+ * focus can bring one into view that is scrolled away. */
+typedef struct mzt_dlg_stop {
+    mzt_dlg_hit hit;
+    bool body;
+} mzt_dlg_stop;
+
 typedef struct mzt_keybinding {
     char action_id[48];
     char label[96];
@@ -157,6 +164,16 @@ typedef struct mzt_dialog_state {
     mzt_dlg_hit *hits;
     int hit_count;
     int hit_cap;
+
+    mzt_dlg_stop *stops;
+    int stop_count;
+    int stop_cap;
+    /* Identity of the last used control. A pointer moves it without showing it. */
+    struct {
+        bool visible;
+        mzt_dlg_hit_kind control;
+        int action_id, index, aux;
+    } focus;
 
     /* Reusable plain text inputs (0..2) */
     p6_text_input inputs[3];
@@ -434,6 +451,8 @@ bool mzt_dialogs_tick(mzt_ui *ui, double now_ms);
 /* Text input / password focus integration. */
 p6_text_input *mzt_dialogs_active_text_input(mzt_ui *ui, uint32_t *out_style_id, gishur_box *out_text_box);
 bool mzt_dialogs_has_password_focus(const mzt_ui *ui);
+/* True for the control that Enter and Space act on, other than a text field. */
+bool mzt_dialogs_hit_focused(const mzt_dialog_state *d, const mzt_dlg_hit *hit);
 void mzt_dialogs_blur_inputs(mzt_ui *ui);
 
 /* Input handlers when ui->dlg.active != MZT_DLG_NONE. */

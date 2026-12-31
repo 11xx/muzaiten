@@ -100,6 +100,9 @@ Playlists and Global show their shortcuts for reference.
 | Player | `Space`, `r`, `s` | Play or pause, cycle repeat, cycle shuffle when the pane leaves the key free |
 | Menus | `F10`, `Shift+F10` | Open the menu bar or the focused item's menu |
 | Settings | `Ctrl+,`, `Ctrl+Shift+A` | Preferences or the extensions manager |
+| Dialogs | `Tab`, `Shift+Tab` | Next or previous control |
+| Dialogs | `Space`, `Enter` | Use the highlighted control |
+| Dialogs | `Up`, `Down`, `Left`, `Right` | Open a list, move in one, change tab or rating |
 | Library | `h`, `l`, `/` | Previous panel, next panel, search this panel |
 | Library tracks | `Enter`, `Space`, `Alt+Space` | Play, queue, play next |
 | Library / Search | `F5` | Scan enabled sources in Library or refresh the index in Search |
