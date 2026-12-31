@@ -70,6 +70,18 @@ std::vector<std::string> grantFor(const ExtensionManifest &manifest, const Appro
     return grant;
 }
 
+std::vector<std::string> unreviewedCapabilities(const ExtensionStatus &status, const Approval &approval)
+{
+    std::vector<std::string> added;
+    const auto declined = muzaiten::native::getStringList(approval.requested, "optional");
+    for (const auto &capability : status.capabilities)
+        if (approval.legacy || !containsStr(approval.capabilities, capability)) added.push_back(capability);
+    for (const auto &capability : status.optionalCapabilities)
+        if ((approval.legacy || !containsStr(approval.capabilities, capability)) && !containsStr(declined, capability))
+            added.push_back(capability);
+    return added;
+}
+
 Json failure(const std::string &error) { return Json{{"ok", false}, {"error", error}}; }
 
 std::string plainText(const std::string &text)
@@ -3718,10 +3730,7 @@ void ExtensionHost::releaseCommand(const std::string &operation, Json args, std:
                         hold = manifest.status.compatibilityMessage();
                     else if (!manifest.valid) hold = std::string("Invalid staged extension manifest");
                     else {
-                        auto added = manifest.status.capabilities;
-                        added.insert(added.end(), manifest.status.optionalCapabilities.begin(),
-                                     manifest.status.optionalCapabilities.end());
-                        for (const auto &granted : entry->approval.capabilities) std::erase(added, granted);
+                        const auto added = unreviewedCapabilities(manifest.status, entry->approval);
                         if (!added.empty()) {
                             hold = std::string("Approve new capabilities: ") + joinStrings(added, ", ");
                             reviewDigest = muzaiten::native::getString(record, "installed_digest");
@@ -3763,12 +3772,7 @@ void ExtensionHost::releaseCommand(const std::string &operation, Json args, std:
                     adoptedApproval = readApproval(priorApprovalRaw);
                     std::vector<std::string> added;
                     if (adoptedApproval.enabled) {
-                        added = manifest.status.capabilities;
-                        added.insert(added.end(), manifest.status.optionalCapabilities.begin(),
-                                     manifest.status.optionalCapabilities.end());
-                        if (!adoptedApproval.legacy) {
-                            for (const auto &granted : adoptedApproval.capabilities) std::erase(added, granted);
-                        }
+                        added = unreviewedCapabilities(manifest.status, adoptedApproval);
                     }
                     if (!adoptedApproval.enabled || adoptedApproval.fingerprint.empty() || !added.empty()) {
                         if (!added.empty()) {
