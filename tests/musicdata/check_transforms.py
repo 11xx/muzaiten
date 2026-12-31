@@ -245,6 +245,30 @@ def bundle_dependencies(files):
     assert claims[0]["value"] == {"member": "duration_ms", "value": 2000}
     out.unlink()
 
+    # A later segment can add a track to a held release and name it.
+    def album(*tracks):
+        return row("release", title="Album", media=[{"position": 1, "tracks": [
+            {"id": identity("track", number), "position": number} for number in tracks]}])
+
+    short_root = files.document("short-album.mlb", "mlb", [
+        archive_header("mlb", 1, playlists=[playlist]), album(1), row("recording"),
+        section, *places(recording, 1),
+    ])
+    long_delta_hdr = archive_header("mlb", 2)
+    long_delta_hdr["header"]["base"] = {
+        "generation": identity("generation", 1),
+        "sha256": {"$bytes": digest(files.fixture, short_root.read_bytes())},
+    }
+    long_delta = files.document("long-album.mlb", "mlb", [
+        long_delta_hdr, album(1, 2), link(1, identity("track", 2), recording, "plays-recording", state="accepted")])
+    files.run("extract", long_delta, playlist, out, "--base", short_root)
+    merged = files.inspect(out)
+    assert files.bodies(merged, "release") == [album(1, 2)["release"]]
+    assert [body["from"] for body in files.bodies(merged, "link")] == [identity("track", 2)]
+    claims = files.bodies(merged, "evidence")
+    assert [claim["value"] for claim in claims] == [{"member": "media", "value": album(1)["release"]["media"]}]
+    out.unlink()
+
     # Sharing MLB extraction enforces the tip's MZT disclosure policy across
     # inherited header and body records while preserving admitted history,
     # references, and occurrence order.
