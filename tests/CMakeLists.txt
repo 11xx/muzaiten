@@ -1539,6 +1539,7 @@ foreach(part NewLibrary NewOrdinaryLibrary Refusals OrdinaryRefusals Interrupted
 endforeach()
 add_library(test_no_watches MODULE no_watches.c)
 foreach(part a_search_that_finds_damage_withdraws_the_claim
+        a_warning_that_no_window_had_room_for_comes_later
         an_earlier_point_is_restored_without_a_damaged_later_part
         a_point_without_a_listener_names_the_command_that_restores_it)
     add_test(NAME test_recovery_page_${part}

@@ -489,7 +489,8 @@ private:
     muzaiten::native::Json extensionVaultStatusJson() const;
 
     void giveRecoveryWarning();
-    void publishDomainEvent(const std::string &domain, const std::vector<std::string> &changedKeys,
+    bool publishNotice(const std::string &message, int timeoutMs);
+    bool publishDomainEvent(const std::string &domain, const std::vector<std::string> &changedKeys,
                             const muzaiten::native::Json &extra = muzaiten::native::Json::object());
 
     // Command family handlers.

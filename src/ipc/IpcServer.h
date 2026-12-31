@@ -171,7 +171,8 @@ public:
     // Non-blocking bounded event push to subscribed clients (or one target
     // client when `onlyClientId` is non-zero). Transitions stalled or backlogged
     // clients to rebase-required without blocking playback or healthy clients.
-    void publishEvent(std::string_view domain, std::uint64_t revision, muzaiten::native::Json eventPayload,
+    // True when a client that asked for this domain by name was given the event.
+    bool publishEvent(std::string_view domain, std::uint64_t revision, muzaiten::native::Json eventPayload,
                       std::uint64_t onlyClientId = 0);
     // Whether a client that asked for this domain by name receives its next event.
     bool hasReceiver(std::string_view domain) const;
@@ -202,7 +203,8 @@ public:
     std::string lastError() const;
 
     muzaiten::native::Signal<std::uint64_t> clientDisconnected;
-    muzaiten::native::Signal<> clientSubscribed;
+    // A client subscribed, or caught up after it was behind.
+    muzaiten::native::Signal<> clientReceives;
     muzaiten::native::Signal<std::uint64_t> clientOutboundDrained;
 
 private:

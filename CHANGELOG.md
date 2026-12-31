@@ -268,6 +268,9 @@
 - **Recovery & checkpoints...** says when an older point does not name whose
   library it is, and which command restores it. The restore failed with an
   internal error.
+- The warning about failed recovery copies waits until a window received it. A
+  window that was too busy for it counted as told, and the next warning came a
+  week later.
 - Recovery copies go on after a recovery folder did not answer for a moment, and
   no sleep or change of the clock makes the wait for the next copy longer.
 - On the older storage, a finished listen that cannot be saved at once, because

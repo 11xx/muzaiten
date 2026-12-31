@@ -78,6 +78,33 @@ class RecoveryPage(unittest.TestCase):
             self.assertEqual(status()["failures"], 1)
             self.assertIn("damaged, missing or changed", status()["error"])
 
+    def test_a_warning_that_no_window_had_room_for_comes_later(self):
+        with self.runtime() as page:
+            page.ask("recovery-folder-set", path=str(self.archive))
+            until(lambda: page.ask("checkpoints-list")["recovery_status"]["current"], "the first copy")
+            with base.UnixJsonClient(str(self.socket), timeout=20) as client:
+                window = base.Session(self, client)
+                window.ask("hello", client_id="window", actor_id="window", access_tier="admin")
+                window.ask("subscribe", domains=["notices", "library", "playback"])
+                # The window falls behind. The status of the failed copy takes the last place in its queue.
+                waiting = lambda: next(row["unacked_deltas"] for row in page.ask("ipc-diagnostics")["ipc"]["clients"]
+                                       if row["client_id"] == "window")
+                volume = 0
+                while waiting() < 253:
+                    volume = (volume + 1) % 100
+                    page.ask("volume", percent=volume)
+                self.assertEqual(waiting(), 253)
+                segment, = self.archive.rglob("*.mlb")
+                segment.unlink()
+                until(lambda: page.ask("checkpoints-list")["recovery_status"]["failures"] == 1, "the failed copy")
+                self.assertIsNotNone(client.read_event(lambda event: event.get("type") == "rebase-required"))
+                failed = lambda event: "The automatic copy of your library failed." in json.dumps(event)
+                self.assertFalse(any(map(failed, client.events)))
+                window.ask("sync")
+                self.assertIsNotNone(client.read_event(failed), "the warning is lost")
+                window.ask("sync")
+                self.assertIsNone(client.read_event(failed, timeout=1))
+
     def test_an_earlier_point_is_restored_without_a_damaged_later_part(self):
         saved = self.copies(3)
         tip = saved[-1]["segments"][-1]["generation"]

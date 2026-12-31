@@ -809,7 +809,7 @@ void IpcServer::setCurrentClientSubscribed(bool subscribed, const std::vector<st
         it->second.unackedDeltas = 0;
         it->second.rebaseRequired = false;
         it->second.rebaseNoticePending = false;
-        clientSubscribed();
+        clientReceives();
     }
 }
 
@@ -865,6 +865,7 @@ std::uint64_t IpcServer::clearCurrentClientRebase(std::uint64_t rebasedRevision)
     it->second.acknowledgedRevision = std::max(it->second.acknowledgedRevision, rebasedRevision);
     it->second.lastOfferedRevision = std::max(it->second.lastOfferedRevision, rebasedRevision);
     it->second.latestSkippedRevision = 0;
+    if (it->second.subscribed) clientReceives();
     return dropped;
 }
 
@@ -883,17 +884,17 @@ bool IpcServer::isCurrentClientSubscribed(std::string_view domain) const
     return it->second.subscribedDomains.contains(muzaiten::native::toLowerAscii(domain));
 }
 
-void IpcServer::publishEvent(std::string_view domain, std::uint64_t revision, Json eventPayload,
+bool IpcServer::publishEvent(std::string_view domain, std::uint64_t revision, Json eventPayload,
                              std::uint64_t onlyClientId)
 {
     if (m_clients.empty()) {
-        return;
+        return false;
     }
     ClientConnection *targetSocket = nullptr;
     if (onlyClientId != 0) {
         const auto byIt = m_byConnId.find(onlyClientId);
         if (byIt == m_byConnId.end() || byIt->second == nullptr) {
-            return;
+            return false;
         }
         targetSocket = byIt->second;
     }
@@ -933,7 +934,7 @@ void IpcServer::publishEvent(std::string_view domain, std::uint64_t revision, Js
         }
     }
     if (sockets.empty()) {
-        return;
+        return false;
     }
 
     std::string frame;
@@ -950,6 +951,7 @@ void IpcServer::publishEvent(std::string_view domain, std::uint64_t revision, Js
         frame = encodeEvent(std::move(eventPayload));
     }
 
+    bool given = false;
     for (ClientConnection *socket : sockets) {
         auto clientIt = m_clients.find(socket);
         auto orderIt = m_replyOrder.find(socket);
@@ -988,7 +990,9 @@ void IpcServer::publishEvent(std::string_view domain, std::uint64_t revision, Js
         client.peakOutboundBytes = std::max(client.peakOutboundBytes, queuedAfter);
         client.lastOfferedRevision = std::max(client.lastOfferedRevision, revision);
         ++client.unackedDeltas;
+        given = given || client.subscribedDomains.contains(normalizedDomain);
     }
+    return given;
 }
 
 bool IpcServer::sendEventToClient(std::uint64_t clientId, Json eventPayload)
