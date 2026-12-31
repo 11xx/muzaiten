@@ -68,6 +68,7 @@ public:
         NT_CASE(narrowQueriesReadOnlyTheirRows)
         NT_CASE(databaseCacheMemoryCanBeReleasedAndRestored)
         NT_CASE(trackGenresPopulatedOnUpsert)
+        NT_CASE(radioCandidatesSampleLargeGenres)
         NT_CASE(trackGenresBackfillOnceFromBlobs)
         NT_CASE(trackGenresCascadeOnTrackDelete)
         NT_CASE(genreAliasesRoundTripAndMigrationIsIdempotent)
@@ -116,6 +117,7 @@ public:
     void narrowQueriesReadOnlyTheirRows();
     void databaseCacheMemoryCanBeReleasedAndRestored();
     void trackGenresPopulatedOnUpsert();
+    void radioCandidatesSampleLargeGenres();
     void trackGenresBackfillOnceFromBlobs();
     void trackGenresCascadeOnTrackDelete();
     void genreAliasesRoundTripAndMigrationIsIdempotent();
@@ -1698,6 +1700,49 @@ void SchemaTest::trackGenresPopulatedOnUpsert()
     NT_VERIFY2(database.upsertTrack(track), database.lastError());
     genres = database.genresForTrack(track.path);
     NT_COMPARE(genres, (std::vector<std::string>{"Ambient"}));
+}
+
+void SchemaTest::radioCandidatesSampleLargeGenres()
+{
+    nt::TempDir temp;
+    NT_VERIFY(temp.isValid());
+
+    Database database(uniqueConn("schema-genre-sample-"));
+    NT_VERIFY2(database.open(temp.filePathString("library.sqlite")), database.lastError());
+    MetadataBlob::FullMetadata meta;
+    meta.tags["GENRE"] = {"Ambient", "Drone"};
+    const MetadataBlob::Encoded encoded = MetadataBlob::encode(meta);
+    std::vector<std::string> paths;
+    for (int i = 0; i < 20; ++i) {
+        char name[16];
+        std::snprintf(name, sizeof(name), "%02d.flac", i);
+        Track track = makeTrack(temp, name, -1);
+        track.fullMetadataBlob = encoded.data;
+        track.fullMetadataRawSize = encoded.rawSize;
+        NT_VERIFY2(database.upsertTrack(track), database.lastError());
+        paths.push_back(track.path);
+    }
+
+    // Below the limit every match comes back, in library order.
+    const std::string genre = GenreTags::folded("Ambient");
+    std::vector<std::string> all;
+    for (const RadioCandidateRow &row : database.radioCandidates({genre}, 20)) all.push_back(row.path);
+    NT_COMPARE(all, paths);
+
+    // Above it, repeated reads reach songs beyond the first ones scanned.
+    // A read misses the later half with probability below 0.02.
+    std::unordered_set<std::string> seen;
+    for (int read = 0; read < 40; ++read) {
+        const auto rows = database.radioCandidates({genre}, 5);
+        NT_COMPARE(rows.size(), std::size_t{5});
+        for (const RadioCandidateRow &row : rows) {
+            NT_COMPARE(row.genresFolded.size(), std::size_t{2});
+            NT_VERIFY(seen.contains(row.path) || std::ranges::contains(paths, row.path));
+            seen.insert(row.path);
+        }
+    }
+    NT_VERIFY2(std::any_of(paths.begin() + 10, paths.end(), [&](const std::string &path) { return seen.contains(path); }),
+               "only the first songs scanned were offered");
 }
 
 void SchemaTest::trackGenresBackfillOnceFromBlobs()
