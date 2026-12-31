@@ -1401,16 +1401,18 @@ bool mzt_atomic_write_file(const char *path, const void *data, size_t len,
         }
     }
 
+    /* A name that is taken belongs to something else, which stays. */
     char tmp_path[PATH_MAX];
-    int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld", path, (long)getpid());
-    if (n <= 0 || (size_t)n >= sizeof(tmp_path)) {
-        if (err != NULL && err_cap > 0U) snprintf(err, err_cap, "path too long");
-        return false;
+    int fd = -1;
+    for (int attempt = 0; attempt < 1000 && fd < 0; ++attempt) {
+        int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld.%d", path, (long)getpid(), attempt);
+        if (n <= 0 || (size_t)n >= sizeof(tmp_path)) {
+            if (err != NULL && err_cap > 0U) snprintf(err, err_cap, "path too long");
+            return false;
+        }
+        fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, exists ? 0600 : 0666);
+        if (fd < 0 && errno != EEXIST) break;
     }
-
-    /* A copy left by an earlier process with the same number may have other permissions. */
-    (void)unlink(tmp_path);
-    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, exists ? 0600 : 0666);
     FILE *fp = fd >= 0 && (!exists || fchmod(fd, st.st_mode & 0777) == 0) ? fdopen(fd, "wb") : NULL;
     if (fp == NULL) {
         if (err != NULL && err_cap > 0U) snprintf(err, err_cap, "open %s: %s", tmp_path, strerror(errno));
