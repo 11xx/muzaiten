@@ -3746,6 +3746,18 @@ void mergePriorGeneration(const Database &db, const OwnCheckpoint &choice,
         }
     }
 
+    // Admission lists every merged listen as imported. The installation that stays
+    // in use still recorded these itself and holds their track snapshots.
+    if (hasTable(priorHistory, "history_timeline")) {
+        Query own(priorHistory, "SELECT public_id FROM history_timeline WHERE locally_recorded=1 ORDER BY rid");
+        while (own.next()) {
+            checkCancelled(stop);
+            write(db, R"(UPDATE history_timeline SET locally_recorded=1
+                WHERE locally_recorded=0 AND rid=(SELECT rid FROM history_identity WHERE public_id=?1))", own.text(0));
+            if (sqlite3_changes(db.get())) historyChanged = true;
+        }
+    }
+
     const auto isRestoredTargetHeld = [&](std::string_view target) { return restoredTargetHeld(db, target); };
     validateRestoredProposals(db, checkStop, isRestoredTargetHeld);
     validateRestoredPassageClosure(db, checkStop, &priorCore);

@@ -640,6 +640,16 @@ def used_activation_and_reconciliation(root):
     linked_canon = run(core, app_b.profile, new_gen, "canonical", "same-listener", listener_b)
     assert f"member {listener_a}" in linked_canon and f"member {listener_b}" in linked_canon
 
+    # Listens recorded by the library that stays in use remain its own. Listens from the checkpoint do not become so.
+    def own_listens(generation):
+        with sqlite3.connect(app_b.profile / "data/generations" / generation / "history.sqlite") as db:
+            return db.execute("""SELECT t.public_id,s.event_id IS NOT NULL FROM history_timeline t
+                LEFT JOIN history_runtime s ON s.event_id=t.public_id AND s.kind='native-snapshot'
+                WHERE t.locally_recorded=1 ORDER BY t.public_id""").fetchall()
+    prior_listens = own_listens(app_b.generation)
+    assert prior_listens and all(held for _, held in prior_listens)
+    assert own_listens(new_gen) == prior_listens
+
     # Explicit MUZAITEN_STORE_GENERATION=selected opens the activated generation for checkpoint advance.
     sel_folder = root / "used-selected-advance"
     sel_folder.mkdir(mode=0o700)
