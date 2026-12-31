@@ -287,9 +287,13 @@ void PlaybackStateKeeper::resumeAtWithListenState(int queueIndex, std::int64_t p
     m_resume = ResumeIntent{queueIndex, row.path, row.queueOccurrenceId,
                             positionMs, playing, settleDelayMs, generation, ResumePhase::PendingStart, listenState};
     m_issuingResume = true;
-    if (row.hasServiceSource() && !playing) m_player.restoreServicePaused(queueIndex, positionMs);
-    else m_player.playAt(queueIndex, false, !playing);
+    const bool service = row.hasServiceSource();
+    m_resume->positioned = !service;
+    if (service && !playing) m_player.restoreServicePaused(queueIndex, positionMs);
+    else if (service) m_player.playAt(queueIndex, false, false);
+    else m_player.playAtPosition(queueIndex, positionMs, !playing);
     if (m_player.pendingDsdTakeoverRequest()) {
+        if (m_resume) m_resume->positioned = false;
         m_player.setPendingDsdResumePosition(positionMs, /*seekOnResolve=*/false);
     }
     m_issuingResume = false;
@@ -310,10 +314,14 @@ void PlaybackStateKeeper::settleResume(const ResumeIntent &intent)
         const auto settled = *m_resume;
         m_resume.reset();
         if (settled.positionMs > 0) {
-            if (!m_player.currentTrack().hasServiceSource() || settled.playing) m_player.seekTo(settled.positionMs);
+            if (!settled.positioned && (!m_player.currentTrack().hasServiceSource() || settled.playing))
+                m_player.seekTo(settled.positionMs);
             positionRestored(settled.positionMs);
         }
-        const bool actuallyPlaying = settled.playing && m_backend.state() == PlaybackBackend::State::Playing;
+        const auto state = m_backend.state();
+        // A start that carries a position buffers until it has reached it.
+        const bool actuallyPlaying = settled.playing && (state == PlaybackBackend::State::Playing
+            || (settled.positioned && state == PlaybackBackend::State::Buffering));
         const Track current = m_player.currentTrack();
         m_settledListenTrack = current.path;
         m_settledListenOccurrence = current.queueOccurrenceId;
