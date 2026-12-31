@@ -106,6 +106,8 @@ private:
         int settledSkippedCount = 0;
         // Some submitted listens met the daily limit and stay queued.
         bool dailyLimitReached = false;
+        // The reply did not tell which listens were accepted. All stay queued.
+        bool unclear = false;
         LastFmApi::Response response;
         bool networkError = false;
         std::string transportMessage;

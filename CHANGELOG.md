@@ -1604,6 +1604,8 @@
 
 - Listens over the daily limit of Last.fm stay queued. One listen that a service
   refuses does not hold back the others.
+  An answer from Last.fm that does not say which listens it took marks none of
+  them as sent. They are sent again in smaller groups until the answer is clear.
 - ListenBrainz submissions wait out the rate limit and then continue. Joined
   MusicBrainz IDs are sent separately.
 - An invalid token changes nothing. A connection test shows why it failed.

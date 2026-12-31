@@ -260,6 +260,7 @@ public:
         NT_CASE(mixedBatchRetainsExactDeliveredCountAcrossPartialLocalRetry)
         NT_CASE(singleDestinationDisableAndReenableDoesNotDuplicatePost)
         NT_CASE(lastFmTracksAcceptedAndIgnoredDispositionsDirectlyAndAcrossLocalRetry)
+        NT_CASE(lastFmSendsAnUnclearBatchAgainInSmallerParts)
         NT_CASE(lastFmDailyLimitKeepsRefusedListensPending)
         NT_CASE(permitRevokedAfterSkipSettlementPreventsPostAcrossBothScrobblers)
         NT_CASE(restartingWhileOfflineSettlesPersistedHttp200WithoutDuplicatePostAcrossBothScrobblers)
@@ -301,6 +302,7 @@ public:
     void mixedBatchRetainsExactDeliveredCountAcrossPartialLocalRetry();
     void singleDestinationDisableAndReenableDoesNotDuplicatePost();
     void lastFmTracksAcceptedAndIgnoredDispositionsDirectlyAndAcrossLocalRetry();
+    void lastFmSendsAnUnclearBatchAgainInSmallerParts();
     void lastFmDailyLimitKeepsRefusedListensPending();
     void permitRevokedAfterSkipSettlementPreventsPostAcrossBothScrobblers();
     void restartingWhileOfflineSettlesPersistedHttp200WithoutDuplicatePostAcrossBothScrobblers();
@@ -1940,6 +1942,59 @@ void ListenBrainzMultiDestinationTest::lastFmTracksAcceptedAndIgnoredDisposition
         NT_VERIFY(verify.bindBridgedDeliveries(ledgerFile.path()));
         NT_COMPARE(verify.pendingCount(dst), 0);
         NT_COMPARE(verify.sentCount(dst), 2);
+    }
+}
+
+void ListenBrainzMultiDestinationTest::lastFmSendsAnUnclearBatchAgainInSmallerParts()
+{
+    // One listen met the limit, and the only listed result does not say which one.
+    const std::string unclearXml =
+        R"(<lfm status="ok"><scrobbles accepted="1" ignored="1">)"
+        R"(<scrobble><ignoredMessage code="5">Daily scrobble limit exceeded</ignoredMessage></scrobble>)"
+        R"(</scrobbles></lfm>)";
+    const std::string unclearRefusalXml =
+        R"(<lfm status="ok"><scrobbles accepted="1" ignored="1">)"
+        R"(<scrobble><ignoredMessage code="3">Timestamp was too old</ignoredMessage></scrobble>)"
+        R"(</scrobbles></lfm>)";
+    const std::string acceptedXml =
+        R"(<lfm status="ok"><scrobbles accepted="1" ignored="0">)"
+        R"(<scrobble><ignoredMessage code="0"/></scrobble></scrobbles></lfm>)";
+
+    for (const std::string &firstReply : {unclearXml, unclearRefusalXml}) {
+        nt::TempDir dir;
+        NT_VERIFY(dir.isValid());
+        const StoreFile historyFile = StoreFixtureFile::at(dir.filePathString("history.sqlite"));
+        const std::string dst = ListenHistoryStore::LastFm;
+        ListenHistoryStore store(historyFile.path());
+        NT_VERIFY(store.isOpen());
+        NT_VERIFY(store.recordListen(makeTrack("FirstOfTwo"), 1700001001, {dst}) > 0);
+        NT_VERIFY(store.recordListen(makeTrack("SecondOfTwo"), 1700001002, {dst}) > 0);
+
+        HoldingHttpServer server;
+        NT_VERIFY(server.listen(0));
+        LastFmScrobbler fm;
+        nt::SignalSpy fmFail(fm.submissionFailed);
+        fm.setApiEndpoint("http://127.0.0.1:" + std::to_string(server.serverPort()) + "/2.0/");
+        fm.configure(true, true, "key", "secret", "session", historyFile);
+
+        NT_TRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1u, 10000);
+        server.releaseOne(200, "application/xml", firstReply);
+        if (firstReply == unclearXml) {
+            NT_TRY_COMPARE_WITH_TIMEOUT(fmFail.count(), 1u, 10000);
+            NT_COMPARE(store.pendingCount(dst), 2);
+            fm.uploadBacklog();
+        }
+
+        // Each listen then gets an answer of its own.
+        for (int left = 2; left > 0; --left) {
+            NT_TRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1u, 10000);
+            NT_COMPARE(store.pendingCount(dst), left);
+            const std::string &body = server.bodies.back();
+            NT_VERIFY((body.find("FirstOfTwo") != std::string::npos) != (body.find("SecondOfTwo") != std::string::npos));
+            server.releaseOne(200, "application/xml", acceptedXml);
+        }
+        NT_TRY_COMPARE_WITH_TIMEOUT(store.pendingCount(dst), 0, 10000);
+        NT_COMPARE(store.sentCount(dst), 2);
     }
 }
 
