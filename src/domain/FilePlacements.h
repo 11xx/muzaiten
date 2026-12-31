@@ -33,6 +33,8 @@ struct UpdateFilePlacements {
     std::optional<binding::RootIdentity> enumeratedRoot = {};
 };
 
+// Clears one page. The caller repeats it until a reply reports no change, so that
+// other work reaches the writer in between.
 struct ClearPendingFileCaptures {};
 
 struct FilePlacementHandle {
