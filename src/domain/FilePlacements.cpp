@@ -34,8 +34,40 @@ FilePlacement placement(const Query &row, bool withWitness)
         } else if (!row.null(13)) {
             if (!file.failedCurrent) file.retry = true;
         }
+        if (row.integer(16) && !file.failedCurrent) file.retry = true;
     }
     return file;
+}
+
+// ops_file_locator also holds bridged files, whose locator is a file URL. A
+// scanned file has its plain path there.
+constexpr std::string_view unplacedFile = R"(instr(f.body,CAST('file://' AS BLOB))=0
+    AND NOT EXISTS(SELECT 1 FROM ops_file_placement placed WHERE placed.file_rid=f.rid)
+    AND NOT EXISTS(SELECT 1 FROM ops_adhoc_file loose WHERE loose.file_rid=f.rid))";
+
+// Only a library with an earlier writer can hold files without a placement.
+bool holdsEarlierWriter(const Database &db)
+{
+    return Query(db, "SELECT 1 FROM sqlite_master WHERE name='ops_adhoc_file'").next()
+        && Query(db, "SELECT 1 FROM principal_trust WHERE basis='predecessor' LIMIT 1").next();
+}
+
+// Makes the paths of restored files searchable before a folder is compared.
+void indexUnplacedFiles(const Database &db)
+{
+    if (!holdsEarlierWriter(db)) return;
+    const auto sql = R"(SELECT f.rid,f.body FROM entity e JOIN record f ON f.rid=e.rid
+        WHERE e.kind='file' AND NOT EXISTS(SELECT 1 FROM ops_file_locator l WHERE l.file_rid=e.rid)
+        AND EXISTS(SELECT 1 FROM link_key k WHERE k.from_rid=e.rid AND k.relation='file-of' AND k.state=3)
+        AND )" + std::string(unplacedFile);
+    std::vector<std::pair<RowId, std::string>> found;
+    Query files(db, sql);
+    while (files.next()) {
+        auto path = std::string(musicdata::textMember(musicdata::decodeRecord(files.bytes(1)), "locator"));
+        if (path.starts_with('/') && !path.starts_with("//")) found.emplace_back(files.integer(0), std::move(path));
+    }
+    for (const auto &[file, path] : found)
+        write(db, "INSERT INTO ops_file_locator VALUES(?1,?2)", file, path);
 }
 
 FilePlacementHandle assignPlacement(const Database &db, RowId root, std::string_view path,
@@ -97,6 +129,7 @@ std::optional<FileScanToken> findFileRoot(const Database &db, std::string_view a
 FileScanToken beginFileScan(const Database &db, const BeginFileScan &command)
 {
     checkScanPath(command.absoluteRoot, true);
+    indexUnplacedFiles(db);
     if (auto existing = findFileRoot(db, command.absoluteRoot)) {
         existing->epoch = nextVersion(existing->epoch);
         write(db, "UPDATE ops_file_root SET epoch=?2 WHERE root=?1", existing->root, existing->epoch);
@@ -108,7 +141,7 @@ FileScanToken beginFileScan(const Database &db, const BeginFileScan &command)
 
 namespace {
 
-std::string placementSelect(bool captureSchema, bool withWitness)
+std::string placementSelect(const Database &db, bool captureSchema, bool withWitness)
 {
     std::string sql = R"(SELECT p.relative_path,i.public_id,p.version,p.byte_size,p.mtime_seconds,
         p.mtime_nanoseconds,p.present,p.pending,)";
@@ -119,7 +152,13 @@ std::string placementSelect(bool captureSchema, bool withWitness)
         sql += "0";
     if (withWitness)
         sql += ",w.file_device,w.file_inode,w.ctime_seconds,w.ctime_nanoseconds,"
-               "c.byte_size,c.mtime_seconds,c.mtime_nanoseconds";
+               "c.byte_size,c.mtime_seconds,c.mtime_nanoseconds,";
+    if (withWitness && holdsEarlierWriter(db))
+        sql += "(c.file_rid IS NOT NULL AND EXISTS(SELECT 1 FROM ops_file_root r JOIN ops_file_locator l"
+               " ON l.native_path=rtrim(r.absolute_path,'/')||'/'||p.relative_path"
+               " JOIN record f ON f.rid=l.file_rid WHERE r.root=p.root AND " + std::string(unplacedFile) + "))";
+    else if (withWitness)
+        sql += "0";
     sql += " FROM ops_file_placement p JOIN identity i ON i.rid=p.file_rid";
     if (withWitness)
         sql += " LEFT JOIN ops_file_capture c ON c.file_rid=p.file_rid"
@@ -133,7 +172,7 @@ std::string placementSelect(bool captureSchema, bool withWitness)
 std::optional<FilePlacement> readFilePlacement(const Database &db, RowId root, std::string_view relativePath,
     bool captureSchema, bool withWitness)
 {
-    Query row(db, placementSelect(captureSchema, withWitness) + " AND p.relative_path=?2", root, relativePath);
+    Query row(db, placementSelect(db, captureSchema, withWitness) + " AND p.relative_path=?2", root, relativePath);
     if (!row.next()) return {};
     return placement(row, withWitness);
 }
@@ -158,7 +197,7 @@ std::optional<ScanReadWitness> storedFileWitness(const Query &row, int first, co
 std::vector<FilePlacement> readFilePlacements(const Database &db, RowId root, std::string_view after,
     unsigned limit, FilePlacementFilter filter, bool captureSchema, bool withWitness)
 {
-    auto sql = placementSelect(captureSchema, withWitness) + " AND p.relative_path>?2";
+    auto sql = placementSelect(db, captureSchema, withWitness) + " AND p.relative_path>?2";
     if (filter == FilePlacementFilter::Pending)
         sql += " AND p.present=1 AND p.pending=1";
     sql += " ORDER BY p.relative_path LIMIT ?3";
@@ -257,6 +296,32 @@ std::optional<PendingFileRead> pendingFileRead(const Database &db, std::string_v
         }
     }
     return {};
+}
+
+std::vector<UnplacedFile> unplacedFilesAt(const Database &db, std::string_view absolutePath)
+{
+    std::vector<UnplacedFile> result;
+    if (!holdsEarlierWriter(db)) return result;
+    const auto sql = R"(SELECT f.rid,i.public_id,f.body FROM ops_file_locator l
+        JOIN record f ON f.rid=l.file_rid JOIN identity i ON i.rid=f.rid
+        WHERE l.native_path IN (?1,'/'||?1) AND )" + std::string(unplacedFile) + " ORDER BY f.rid";
+    Query files(db, sql, absolutePath);
+    while (files.next())
+        result.push_back({files.integer(0), std::string(files.text(1)), musicdata::decodeRecord(files.bytes(2))});
+    return result;
+}
+
+void keepUnplacedFile(const Database &db, RowId file)
+{
+    // A scanned path never starts with two slashes, so the second one hides
+    // the record from the comparison of a folder with its placements.
+    write(db, "UPDATE ops_file_locator SET native_path='/'||native_path WHERE file_rid=?1 AND native_path NOT LIKE '//%'",
+        file);
+}
+
+void forgetUnplacedFile(const Database &db, RowId file)
+{
+    write(db, "DELETE FROM ops_file_locator WHERE file_rid=?1", file);
 }
 
 int pendingFileCount(const Database &db)

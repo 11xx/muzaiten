@@ -27,4 +27,17 @@ void verifyPlacementRoot(const Database &db, const UpdateFilePlacements &command
 PlacementUpdate updateFilePlacements(const Database &db, const UpdateFilePlacements &command,
     const std::function<bool()> &cancelled);
 
+// A File record of an earlier writer of this library, kept by a recovery point
+// that holds no placements. It names the path it was read from.
+struct UnplacedFile {
+    RowId rid{};
+    std::string file;
+    musicdata::Value body;
+};
+std::vector<UnplacedFile> unplacedFilesAt(const Database &db, std::string_view absolutePath);
+// The record describes another song than the file now at its path. A later
+// capture compares it again, but it no longer asks for one.
+void keepUnplacedFile(const Database &db, RowId file);
+void forgetUnplacedFile(const Database &db, RowId file);
+
 }

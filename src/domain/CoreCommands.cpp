@@ -3837,6 +3837,33 @@ void verifyAdHocDiskWitness(const std::string &nativePath, const ScanReadWitness
         fail(CoreErrorCode::StaleRevision, "Ad-hoc file witness changed before commit");
 }
 
+void retractFileBindings(const Database &db, AdmitCatalogue &batch, std::string_view origin, std::int64_t at,
+    RowId fileRid, std::string_view file)
+{
+    GraphBudget budget;
+    Query links(db, R"(SELECT k.k,k.to_term FROM link_key k
+        WHERE k.from_rid=?1 AND k.relation='file-of' AND k.state=3)", fileRid);
+    while (links.next()) {
+        const auto heads = storedHeads(db, {Link, links.integer(0)}, budget);
+        if (heads.empty()) continue;
+        Value::Array parents;
+        parents.reserve(heads.size());
+        for (const auto &head : heads) parents.push_back(stringValue(head.id));
+        auto link = object();
+        setMember(link, "id", stringValue(mintUnused(db, "link")));
+        setMember(link, "origin", stringValue(origin));
+        setMember(link, "from", stringValue(file));
+        setMember(link, "relation", stringValue("file-of"));
+        setMember(link, "to", stringValue(links.text(1)));
+        setMember(link, "state", stringValue("retracted"));
+        setMember(link, "at", signedInteger(at));
+        setMember(link, "supersedes", Value{std::move(parents)});
+        checkRecordShape(Link, link, batch.carrier, batch.profile);
+        checkSemanticRecord(Link, link);
+        batch.records.push_back({Link, encodeRecord(link)});
+    }
+}
+
 std::optional<RetiredAdHocFile> retireAdHocFileAtPath(const Database &db, AdmitCatalogue &batch,
     std::string_view origin, std::int64_t at, std::string_view nativePath, std::vector<std::string> &changedLocalFiles)
 {
@@ -3878,28 +3905,7 @@ std::optional<RetiredAdHocFile> retireAdHocFileAtPath(const Database &db, AdmitC
             }
         }
     }
-    GraphBudget budget;
-    Query links(db, R"(SELECT k.k,k.to_term FROM link_key k
-        WHERE k.from_rid=?1 AND k.relation='file-of' AND k.state=3)", fileRid);
-    while (links.next()) {
-        const auto heads = storedHeads(db, {Link, links.integer(0)}, budget);
-        if (heads.empty()) continue;
-        Value::Array parents;
-        parents.reserve(heads.size());
-        for (const auto &head : heads) parents.push_back(stringValue(head.id));
-        auto link = object();
-        setMember(link, "id", stringValue(mintUnused(db, "link")));
-        setMember(link, "origin", stringValue(origin));
-        setMember(link, "from", stringValue(retired.fileId));
-        setMember(link, "relation", stringValue("file-of"));
-        setMember(link, "to", stringValue(links.text(1)));
-        setMember(link, "state", stringValue("retracted"));
-        setMember(link, "at", signedInteger(at));
-        setMember(link, "supersedes", Value{std::move(parents)});
-        checkRecordShape(Link, link, batch.carrier, batch.profile);
-        checkSemanticRecord(Link, link);
-        batch.records.push_back({Link, encodeRecord(link)});
-    }
+    retractFileBindings(db, batch, origin, at, fileRid, retired.fileId);
     if (Query(db, "SELECT 1 FROM sqlite_master WHERE name='ops_adhoc_content'").next())
         write(db, "DELETE FROM ops_adhoc_content WHERE file_rid=?1", fileRid);
     write(db, "DELETE FROM ops_adhoc_file WHERE file_rid=?1", fileRid);
