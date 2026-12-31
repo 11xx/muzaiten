@@ -338,6 +338,12 @@ File assignments and prior observations stay resolvable. An accepted
 replacement source carries the specific recording or edition binding
 and is published with its current capture and content proof.
 
+The destination of a move can be captured before the walk that finds the
+former file gone, for example when the new directory is scanned first. Such a
+copy qualifies only while content matching is enabled and has made no decision
+about the two copies. Copies that a scan compared side by side keep that
+decision when one of them is deleted.
+
 ## Personal and catalogue views
 
 `groupedAnnotations` reads both independent alias axes and keeps each head's
