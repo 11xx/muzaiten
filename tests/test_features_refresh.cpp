@@ -42,6 +42,7 @@ public:
         NT_CASE(incrementalRescanPreservesFeatureRows)
         NT_CASE(recordedFailuresAreRetriedOnce)
         NT_CASE(unavailableSongsKeepTheirResults)
+        NT_CASE(stalledSongIsTriedAgain)
         NT_CASE(featurePhaseProgressAndStaleDenom)
         NT_CASE(featurePhaseCancelPreservesWrittenRows)
         NT_DATA_CASE(lateNativeCompletionCancelReportsCanceled)
@@ -66,6 +67,7 @@ public:
     void cancelPersistsCompletedRowsAndRerunSkipsThem();
     void incrementalRescanPreservesFeatureRows();
     void unavailableSongsKeepTheirResults();
+    void stalledSongIsTriedAgain();
     void recordedFailuresAreRetriedOnce();
     void featurePhaseProgressAndStaleDenom();
     void featurePhaseCancelPreservesWrittenRows();
@@ -1413,6 +1415,49 @@ void IndexerScanTest::unavailableSongsKeepTheirResults()
     std::filesystem::rename(dir.filePath("added.wav"), added);
     NT_COMPARE(muzaiten::native::getInt(runIndexer(arguments), "failed"), 0);
     NT_COMPARE(fileRowCount(features), 3);
+}
+
+// Claim: a song whose decoder never finishes counts as failed, stores nothing
+// and is analyzed once the decoder answers again, from staged bytes as well.
+void IndexerScanTest::stalledSongIsTriedAgain()
+{
+    requireTool("ffmpeg");
+
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    const std::string tone = dir.filePathString("tone.wav");
+    ffmpeg({"-f", "lavfi", "-i", "sine=frequency=440:duration=10:sample_rate=44100", tone});
+    const std::string library = dir.filePathString("library.sqlite");
+    createLibrary(library, {tone});
+    NT_VERIFY(dir.mkpath("stalled"));
+    const std::string stalled = dir.filePathString("stalled/ffmpeg");
+    NT_VERIFY(nt::writeFile(stalled, "#!/bin/sh\nPATH=${PATH#*:}\n"
+                                     "case \"$*\" in *-version*) exec ffmpeg \"$@\";; esac\nexec sleep 60\n"));
+    NT_COMPARE(::chmod(stalled.c_str(), 0700), 0);
+
+    for (const std::string staging : {"0", "64M"}) {
+        const std::string features = dir.filePathString("features-" + staging + ".sqlite");
+        const std::vector<std::string> arguments{
+            "refresh", "--library", library, "--features", features, "--state",
+            dir.filePathString("state.sqlite"), "--staging-bytes", staging, "--no-semantic", "--json"};
+        nt::ProcessSpec spec;
+        spec.executable = muzaitenIndexPath();
+        spec.args = arguments;
+        spec.args.insert(spec.args.begin(), "features");
+        spec.env = {{"PATH", dir.filePathString("stalled") + ":" + std::getenv("PATH")},
+                    {"MUZAITEN_TEST_DECODE_TIMEOUT_MS", "300"}};
+        const auto result = nt::runProcess(spec);
+        NT_VERIFY2(result.exitCode == 0, result.stderrData);
+        const auto report = muzaiten::native::parseJsonObject(result.stdoutData);
+        NT_VERIFY(report.has_value());
+        NT_COMPARE(muzaiten::native::getInt(*report, "failed"), 1);
+        NT_COMPARE(fileRowCount(features), 0);
+
+        const Json repaired = runIndexer(arguments);
+        NT_COMPARE(muzaiten::native::getInt(repaired, "scanned"), 1);
+        NT_COMPARE(muzaiten::native::getInt(repaired, "failed"), 0);
+        NT_COMPARE(fileRowCount(features), 1);
+    }
 }
 
 // Claim: a store from before failures were verified gets one more attempt at

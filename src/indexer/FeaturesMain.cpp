@@ -78,6 +78,15 @@ namespace {
 
 constexpr int kSchemaVersion = 5;
 constexpr int kProcessTimeoutMs = 10 * 60 * 1000;
+
+int decodeTimeoutMs()
+{
+    // Tests shorten the wait for a decoder that never finishes.
+    const char *text = std::getenv("MUZAITEN_TEST_DECODE_TIMEOUT_MS");
+    const int milliseconds = text != nullptr ? std::atoi(text) : 0;
+    return milliseconds > 0 ? milliseconds : kProcessTimeoutMs;
+}
+
 // Reader threads that stage compressed bytes ahead of the decode slots. A few
 // concurrent sequential reads saturate a network link; the byte budget, not
 // this count, bounds how far they run ahead.
@@ -1160,6 +1169,11 @@ struct DecodeLimits {
     std::int64_t ceilingBytes = kDefaultDecodeCeilingBytes;
 };
 
+// The decoder ran out of time. Unlike a decoder error, this can end well later.
+class DecodeTimedOut final : public std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 // A decode stopped by its memory admission or a stop request rather than by
 // its input.
 class DecodeInterrupted : public std::runtime_error {
@@ -1373,7 +1387,7 @@ DecodedAudio decodeCanonical(const std::string &path, bool hashPcm, DecodeAllowa
         proc->closeStdin();
     }
 
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kProcessTimeoutMs);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(decodeTimeoutMs());
     const EventLoop::TimerId watchTimer = loop.scheduleEvery(
         std::chrono::milliseconds{100},
         [&]() {
@@ -1401,7 +1415,7 @@ DecodedAudio decodeCanonical(const std::string &path, bool hashPcm, DecodeAllowa
         std::rethrow_exception(interrupted);
     }
     if (timedOut) {
-        fail(std::format("ffmpeg timed out for {}", path));
+        throw DecodeTimedOut(std::format("ffmpeg timed out for {}", path));
     }
     if (childTermSignal != 0 || childExitCode != 0) {
         const std::string detail = compactProcessErrorText(stderrBuf);
@@ -1649,6 +1663,9 @@ void analyzeAdmitted(FileAnalysis &analysis, DecodeAllowance &allowance, Staging
                 analysis.decodeInput = "pipe";
             } catch (const DecodeInterrupted &) {
                 throw;
+            } catch (const DecodeTimedOut &) {
+                staging->consume(*staged);
+                throw;
             } catch (const std::exception &) {
                 staging->consume(*staged);
                 // The extension is recorded only when the path decode
@@ -1689,6 +1706,9 @@ void analyzeAdmitted(FileAnalysis &analysis, DecodeAllowance &allowance, Staging
         }
     } catch (const DecodeInterrupted &) {
         throw;
+    } catch (const DecodeTimedOut &) {
+        // A drive that stopped answering says nothing about the audio.
+        analysis.status = kUnavailable;
     } catch (const std::exception &) {
         // The drive can also go away while the file is being decoded.
         analysis.status = isReadable(candidate.path) ? "decode_failed" : kUnavailable;
