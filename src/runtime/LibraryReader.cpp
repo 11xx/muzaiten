@@ -37,6 +37,7 @@
 #include "reco/SelectedRadioLibrary.h"
 #include "scanner/DirectoryExclusion.h"
 #include "scrobble/ListenHistoryStore.h"
+#include "search/PanelFilter.h"
 
 
 #include <mutex>
@@ -997,74 +998,14 @@ int cmpUtf8Natural(std::string_view a, std::string_view b)
     return muzaiten::native::compareNaturalCaseInsensitive(a, b);
 }
 
-bool containsAsciiCi(std::string_view haystack, std::string_view needleLower) noexcept
+bool albumMatchesFilter(const Album &album, const Search::PanelFilter &matcher)
 {
-    if (needleLower.empty()) return true;
-    if (needleLower.size() > haystack.size()) return false;
-    const std::size_t limit = haystack.size() - needleLower.size();
-    for (std::size_t i = 0; i <= limit; ++i) {
-        std::size_t j = 0;
-        while (j < needleLower.size()) {
-            unsigned char ch = static_cast<unsigned char>(haystack[i + j]);
-            if (ch >= 'A' && ch <= 'Z') ch = static_cast<unsigned char>(ch - 'A' + 'a');
-            if (static_cast<char>(ch) != needleLower[j]) break;
-            ++j;
-        }
-        if (j == needleLower.size()) return true;
-    }
-    return false;
+    return matcher.matches({album.title, album.albumArtistName, album.date}, Search::PanelFilter::Readings::All);
 }
 
-struct TrackFilterMatcher {
-    bool isEmpty = true;
-    bool isAscii = true;
-    std::string asciiLower;
-    std::string wide;
-
-    explicit TrackFilterMatcher(const std::string &filter)
-        : isEmpty(filter.empty())
-        , wide(filter)
-    {
-        if (isEmpty) return;
-        asciiLower.reserve(static_cast<std::size_t>(filter.size()));
-        for (const char ch : filter) {
-            const unsigned char u = static_cast<unsigned char>(ch);
-            if (u >= 0x80) {
-                isAscii = false;
-                asciiLower.clear();
-                break;
-            }
-            char c = ch;
-            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-            asciiLower.push_back(c);
-        }
-    }
-
-    bool matches(std::string_view fieldUtf8) const
-    {
-        if (isEmpty) return true;
-        if (fieldUtf8.empty()) return false;
-        if (isAscii) return containsAsciiCi(fieldUtf8, asciiLower);
-        return muzaiten::native::containsCaseInsensitive(fieldUtf8, wide);
-    }
-};
-
-bool albumMatchesFilter(const Album &album, const TrackFilterMatcher &matcher)
+bool trackMatchesFilter(const Track &track, const Search::PanelFilter &matcher)
 {
-    if (matcher.isEmpty) return true;
-    return matcher.matches(album.title)
-        || matcher.matches(album.albumArtistName)
-        || matcher.matches(album.date);
-}
-
-bool trackMatchesFilter(const Track &track, const TrackFilterMatcher &matcher)
-{
-    if (matcher.isEmpty) return true;
-    return matcher.matches(track.title)
-        || matcher.matches(track.artistName)
-        || matcher.matches(track.albumTitle)
-        || matcher.matches(track.albumArtistName)
-        || matcher.matches(track.filename);
+    return matcher.matches({track.title, track.artistName, track.albumTitle, track.albumArtistName, track.filename});
 }
 
 std::pair<int, int> computeSliceBounds(int total, const LibraryReader::CatalogueQuery &query) noexcept
@@ -1538,7 +1479,7 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
         return result;
     }
     const bool allArtistsMode = query.allArtists && query.artist.empty();
-    const TrackFilterMatcher filterMatcher(query.filter);
+    const Search::PanelFilter filterMatcher(query.filter);
 
     if (mappedBrowse) {
         const auto allBrowseAlbums = mappedBrowse->browseAlbums();
@@ -1949,10 +1890,10 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                 return result;
             }
 
-            const TrackFilterMatcher matcher(query.filter);
+            const Search::PanelFilter matcher(query.filter);
             const auto allTracks = mappedBrowse->tracks();
             std::vector<std::uint32_t> indices;
-            if (!filterByAlbumIds && matcher.isEmpty) {
+            if (!filterByAlbumIds && matcher.isEmpty()) {
                 indices.reserve(allTracks.size());
             }
             std::unordered_set<std::uint64_t> seenAlbumSlots;
@@ -1967,14 +1908,10 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                     const std::uint64_t slotKey = (static_cast<std::uint64_t>(tr.albumKey.off) << 32) | tr.slot.off;
                     if (!seenAlbumSlots.insert(slotKey).second) continue;
                 }
-                if (!matcher.isEmpty) {
-                    if (!matcher.matches(mappedBrowse->string(tr.title))
-                        && !matcher.matches(mappedBrowse->string(tr.artistName))
-                        && !matcher.matches(mappedBrowse->string(tr.albumTitle))
-                        && !matcher.matches(mappedBrowse->string(tr.albumArtistName))
-                        && !matcher.matches(mappedBrowse->string(tr.filename))) {
-                        continue;
-                    }
+                if (!matcher.matchesFolded({mappedBrowse->string(tr.normTitle), mappedBrowse->string(tr.normArtist),
+                                            mappedBrowse->string(tr.normAlbum), mappedBrowse->string(tr.normAlbumArtist),
+                                            mappedBrowse->string(tr.normFilename)})) {
+                    continue;
                 }
                 indices.push_back(static_cast<std::uint32_t>(i));
             }
@@ -2416,7 +2353,7 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                 }
                 applyPendingRatings(pendingRatings);
             }
-            if (!filterMatcher.isEmpty) {
+            if (!filterMatcher.isEmpty()) {
                 std::vector<Track> matched;
                 matched.reserve(result.tracks.size());
                 for (Track &t : result.tracks) {
@@ -2473,7 +2410,7 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
 
         // Scanner slots may lack a layout title. Use the same captured title
         // as the displayed track before choosing the page, even on a cache miss.
-        if (query.sortField == MusicSort::SortField::Title || !filterMatcher.isEmpty) {
+        if (query.sortField == MusicSort::SortField::Title || !filterMatcher.isEmpty()) {
             std::unordered_multimap<std::string_view, std::size_t> missing;
             for (std::size_t i = 0; i < refs.size(); ++i) {
                 const auto &ref = refs[i];
@@ -2501,12 +2438,10 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                     }
                 }, cancelled));
             }
-            if (!filterMatcher.isEmpty) {
+            if (!filterMatcher.isEmpty()) {
                 std::erase_if(refs, [&](const CompactBrowseSourceRef &ref) {
-                    return !filterMatcher.matches(ref.title)
-                        && !filterMatcher.matches(ref.album->display.title)
-                        && !filterMatcher.matches(ref.album->display.albumArtistName)
-                        && !filterMatcher.matches(ref.filename);
+                    return !filterMatcher.matches({ref.title, ref.album->display.title,
+                                                   ref.album->display.albumArtistName, ref.filename});
                 });
             }
         }

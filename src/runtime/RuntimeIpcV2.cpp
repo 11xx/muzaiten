@@ -2200,11 +2200,11 @@ Json RuntimeIpcV2::handleLibraryArtists(const Json &args)
     auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
     auto finish = [this, sharedReply, filter, sortKey, descending, offset, limit](std::vector<Artist> artists) mutable {
         if (!filter.empty()) {
+            const Search::PanelFilter matcher(filter);
             std::vector<Artist> matched;
             matched.reserve(artists.size());
             for (const Artist &a : artists) {
-                if (muzaiten::native::containsCaseInsensitive(a.name, filter)
-                    || muzaiten::native::containsCaseInsensitive(a.sortName, filter)) {
+                if (matcher.matches({a.name, a.sortName}, Search::PanelFilter::Readings::All)) {
                     matched.push_back(a);
                 }
             }
@@ -2343,12 +2343,12 @@ Json RuntimeIpcV2::handleLibraryAlbums(const Json &args)
     auto finish = [revision = m_libraryRevision, sharedReply, filter, field, descending, reverseGroups, offset, limit](
                       std::vector<AlbumRow> rows) mutable {
         if (!filter.empty()) {
+            const Search::PanelFilter matcher(filter);
             std::vector<AlbumRow> matched;
             matched.reserve(rows.size());
             for (auto &row : rows) {
-                if (muzaiten::native::containsCaseInsensitive(row.album.title, filter)
-                    || muzaiten::native::containsCaseInsensitive(row.album.albumArtistName, filter)
-                    || muzaiten::native::containsCaseInsensitive(row.album.date, filter)) {
+                if (matcher.matches({row.album.title, row.album.albumArtistName, row.album.date},
+                                    Search::PanelFilter::Readings::All)) {
                     matched.push_back(std::move(row));
                 }
             }
@@ -2567,14 +2567,11 @@ Json RuntimeIpcV2::handleLibraryTracks(const Json &args)
     auto finish = [this, sharedReply, filter, field, descending, offset, limit](TrackPage page) mutable {
         auto &tracks = page.tracks;
         if (!filter.empty()) {
+            const Search::PanelFilter matcher(filter);
             std::vector<Track> matched;
             matched.reserve(tracks.size());
             for (const Track &t : tracks) {
-                if (muzaiten::native::containsCaseInsensitive(t.title, filter)
-                    || muzaiten::native::containsCaseInsensitive(t.artistName, filter)
-                    || muzaiten::native::containsCaseInsensitive(t.albumTitle, filter)
-                    || muzaiten::native::containsCaseInsensitive(t.albumArtistName, filter)
-                    || muzaiten::native::containsCaseInsensitive(t.filename, filter)) {
+                if (matcher.matches({t.title, t.artistName, t.albumTitle, t.albumArtistName, t.filename})) {
                     matched.push_back(t);
                 }
             }
