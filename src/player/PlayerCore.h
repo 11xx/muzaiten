@@ -716,7 +716,6 @@ private:
     struct RouteWait {
         enum class Kind { PlayAt, PlayCurrent, AutoNext, StagedAutoNext, PreviousLinear, PreviousShuffle, NextLinear };
         std::string occurrenceId;
-        int rowIndex = -1;
         ServiceStart start;
         ResolvePurpose purpose;
         bool explicitJump;
@@ -728,7 +727,9 @@ private:
                            bool explicitJump = false, bool userInitiated = false,
                            RouteWait::Kind kind = RouteWait::Kind::PlayAt,
                            bool endSessionAsSkipped = false);
-    void cancelRouteWaitIfRowMovedOrRemoved();
+    // The wait belongs to an occurrence. It survives edits that keep that row
+    // in the queue, wherever the row lands, and ends when the row is gone.
+    void followRouteWaitRow();
     std::optional<ServiceStart> m_pendingServiceStart;
     std::optional<RouteWait> m_routeWait;
     std::string m_activeResolveExtensionId;

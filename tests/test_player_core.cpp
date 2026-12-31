@@ -5180,7 +5180,7 @@ void PlayerCoreTest::serviceDeferralCancellationAndNoEarlyMutation()
     const ServiceRouteResult blockedRoute{ServiceRouteResult::Status::AccountNotSignedIn, "ext.demo",
                                           {}, "svc", {}, {}, "Sign in required."};
 
-    // (a) Non-current removeRows and undo cancel m_routeWait so later routing never hijacks playback.
+    // (a) Removing the deferred row cancels m_routeWait and undo does not revive it, so later routing never hijacks playback.
     {
         const Track t0 = makeTrack(std::string("/local-0"));
         const Track t1 = makeExt(std::string("loading-1"));
@@ -5198,27 +5198,54 @@ void PlayerCoreTest::serviceDeferralCancellationAndNoEarlyMutation()
         NT_COMPARE(m_core->queueIndex(), 0);
     }
 
-    // (b) Queue mutations that move the deferred row (insert before it, move it, clearKeepingCurrent) cancel m_routeWait.
+    // (b) A deferred row keeps its wait when an edit moves it, and starts from where it landed.
     {
         const Track t0 = makeTrack(std::string("/local-a"));
         const Track t1 = makeExt(std::string("loading-move"));
-        resolver.routesByPath[(t1.path)] = loadingRoute;
-        m_core->resetQueue({t0, t1}, 0, 1);
-        m_core->playAt(1, true, false, true);
-        NT_VERIFY(m_core->hasPendingServiceResolution());
+        const auto defer = [&](const std::vector<Track> &tracks, int row) {
+            resolver.routesByPath[(t1.path)] = loadingRoute;
+            m_core->resetQueue(tracks, 0, 1);
+            m_core->playAt(row, true, false, true);
+            NT_VERIFY(m_core->hasPendingServiceResolution());
+            return m_core->queue().at(row).queueOccurrenceId;
+        };
+        const auto arrive = [&] {
+            resolver.routesByPath.erase(t1.path);
+            m_core->serviceRoutingChanged();
+        };
+
+        auto waiting = defer({t0, t1}, 1);
         m_core->insertTracksAt(0, {makeTrack(std::string("/inserted"))});
-        NT_VERIFY(!m_core->hasPendingServiceResolution());
-
-        m_core->resetQueue({t0, t1}, 0, 1);
-        m_core->playAt(1, true, false, true);
         NT_VERIFY(m_core->hasPendingServiceResolution());
+        arrive();
+        NT_COMPARE(m_core->queueIndex(), 2);
+        NT_COMPARE(m_core->currentOccurrenceId(), waiting);
+        NT_COMPARE(m_backend->state(), PlaybackBackend::State::Playing);
+
+        waiting = defer({t0, t1}, 1);
         m_core->moveRows({1}, 0);
-        NT_VERIFY(!m_core->hasPendingServiceResolution());
+        NT_VERIFY(m_core->undoQueueEdit());
+        m_core->moveRows({0}, 2);
+        arrive();
+        NT_COMPARE(m_core->queueIndex(), 0);
+        NT_COMPARE(m_core->currentOccurrenceId(), waiting);
 
-        m_core->resetQueue({t0, t1}, 0, 1);
-        m_core->playAt(1, true, false, true);
-        NT_VERIFY(m_core->hasPendingServiceResolution());
+        // The same song twice: the wait stays with the occurrence that was asked for.
+        waiting = defer({t0, t1, t1}, 2);
+        m_core->removeRows({1});
+        arrive();
+        NT_COMPARE(m_core->queueIndex(), 1);
+        NT_COMPARE(m_core->currentOccurrenceId(), waiting);
+
+        // Removing or replacing the deferred row ends the wait.
+        defer({t0, t1, t1}, 2);
+        m_core->removeRows({2});
+        NT_VERIFY(!m_core->hasPendingServiceResolution());
+        defer({t0, t1}, 1);
         m_core->clearKeepingCurrent();
+        NT_VERIFY(!m_core->hasPendingServiceResolution());
+        defer({t0, t1}, 1);
+        m_core->resetQueue({t0, t1}, 0, 1);
         NT_VERIFY(!m_core->hasPendingServiceResolution());
         resolver.routesByPath.erase(t1.path);
     }
