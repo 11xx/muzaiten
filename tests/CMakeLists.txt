@@ -1307,6 +1307,8 @@ if(NOT MUZAITEN_SANITIZERS)
     set_tests_properties(test_umber_fixtures PROPERTIES
         SKIP_RETURN_CODE 77 TIMEOUT 240 ENVIRONMENT "CC=${CMAKE_C_COMPILER}")
 endif()
+add_test(NAME test_make_smoke COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/test_make_smoke.py")
 add_test(NAME test_gui_launcher COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/check_gui_launcher.py" "$<TARGET_FILE:muzaiten>")
 add_test(NAME test_storage_cli COMMAND "${Python3_EXECUTABLE}" -IB
