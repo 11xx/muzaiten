@@ -1193,7 +1193,7 @@ std::string StoreGeneration::features(bool create) const
     return child(AppPaths::dataDir(m_profile, create), featuresName);
 }
 
-void StoreGeneration::checkFeaturesFile(const std::string &path) const
+void StoreGeneration::checkFeaturesFile(const std::string &path, const std::vector<std::string> &inputs) const
 {
     std::vector<std::string> others{library(false).path(), playlists(false).path(), history(false).path(),
                                     settings(false).path(), child(AppPaths::dataDir(m_profile, false), libraryName),
@@ -1202,6 +1202,7 @@ void StoreGeneration::checkFeaturesFile(const std::string &path) const
         others.push_back(m_selected->corePath().filePath());
         others.push_back(m_selected->filePath());
     }
+    others.insert(others.end(), inputs.begin(), inputs.end());
     const auto named = StorePaths::absolute(path);
     for (const auto &other : others) {
         std::error_code ec;

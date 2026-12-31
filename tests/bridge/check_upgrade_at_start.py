@@ -196,7 +196,9 @@ class Listening(Profile):
             self.assertIn("is being upgraded", self.cli("status", expected=1))
             self.assertIn("is being upgraded", self.cli("search", "song", expected=1))
             self.assertFalse(json.loads(self.cli("--json", "runtime", "status"))["startup_complete"])
-            self.assertIn("already running", self.cli("runtime", "start"))
+            # Another start waits for the same player and answers once it is ready.
+            start = subprocess.Popen([str(base.CTL), "--json", "runtime", "start"], env=self.environment(),
+                                     stdout=subprocess.PIPE, text=True)
             seen = {}
             while (state := player.upgrade()).get("state") == "running":
                 rows = seen.setdefault(state["phase"], [])
@@ -206,7 +208,11 @@ class Listening(Profile):
             for phase, rows in seen.items():
                 self.assertEqual(rows, sorted(rows), phase)
                 self.assertTrue(all(done <= total for done, total in rows), (phase, rows))
-            self.assertTrue(player.ready()["generation"])
+            generation = player.ready()["generation"]
+            self.assertTrue(generation)
+            started = json.loads(start.communicate(timeout=30)[0])
+            self.assertEqual((start.returncode, started["generation"], started["already_running"], started["startup_complete"]),
+                             (0, generation, True, True), started)
 
     def test_a_start_waits_as_long_as_the_upgrade_takes(self):
         self.seed()
@@ -236,6 +242,11 @@ class Listening(Profile):
         self.before = originals(self.root)
         self.assertTrue(self.opens())
         self.assertFalse(self.opens("legacy"))
+        # Nor is a player on the older library taken for the one that was asked for.
+        with self.player("legacy") as player:
+            player.ready()
+            self.assertIn("different store generation", self.cli("runtime", "start", expected=1))
+            self.assertIn("already running", self.cli("runtime", "start", generation="legacy"))
 
     def test_two_starts_at_once(self):
         self.seed()
@@ -403,7 +414,9 @@ class Outcomes(Profile):
                     player.quits(2)
                 self.assertNotIn(OLDER, self.said().replace("use " + OLDER, ""))
                 with self.player(window=True) as player:
-                    self.assertFalse(player.closed()["older_library"])
+                    closed = player.closed()
+                    self.assertFalse(closed["older_library"])
+                    self.assertIn(closed["detail"], self.cli("runtime", "start", expected=1))
 
     def test_an_interrupted_return_stays_closed(self):
         self.used()

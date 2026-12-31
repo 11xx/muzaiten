@@ -4304,10 +4304,19 @@ int runProgram(int argc, char **argv) try
                 return nj::getBool(outInfo, "ok");
             };
 
+            // With Core asked for, the selection is settled once the player is ready.
+            const auto holdsOtherLibrary = [&](const Json &info) {
+                if (core && nj::getBool(info, "startup_complete")) {
+                    const auto selected = StoreGeneration::process().selectedCore();
+                    expectedGen = selected ? selected->generationId().text() : std::string();
+                }
+                return expectedGen && nj::getString(info, "generation") != *expectedGen;
+            };
+
             Json existing = Json::object();
-            if (probeRuntimeInfo(existing, 250, 1000)) {
-                const std::string runningGen = nj::getString(existing, "generation");
-                if (expectedGen && runningGen != *expectedGen) {
+            const bool running = probeRuntimeInfo(existing, 250, 1000);
+            if (running && (!core || !wait || nj::getBool(existing, "startup_complete"))) {
+                if (holdsOtherLibrary(existing)) {
                     return reportStartError("The running instance has a different store generation");
                 }
                 existing["started"] = false;
@@ -4325,19 +4334,21 @@ int runProgram(int argc, char **argv) try
                 return 0;
             }
 
-            muzaiten::helper_paths::ResolveOptions runtimeOpts;
-            runtimeOpts.envVar = "MUZAITEN_RUNTIME_BINARY";
-            runtimeOpts.allowPathFallback = true;
-            const std::string resolvedRuntime = muzaiten::helper_paths::resolveHelperExecutable(
-                "muzaiten-runtime", runtimeOpts);
-            if (resolvedRuntime.empty()) {
-                return reportStartError("Runtime executable is not installed (muzaiten-runtime)");
-            }
-
             std::int64_t spawnedPid = 0;
-            if (!startDetachedNullIo(resolvedRuntime, spawnedPid) || spawnedPid <= 0) {
-                return reportStartError("Could not launch muzaiten-runtime");
+            if (!running) {
+                muzaiten::helper_paths::ResolveOptions runtimeOpts;
+                runtimeOpts.envVar = "MUZAITEN_RUNTIME_BINARY";
+                runtimeOpts.allowPathFallback = true;
+                const std::string resolvedRuntime = muzaiten::helper_paths::resolveHelperExecutable(
+                    "muzaiten-runtime", runtimeOpts);
+                if (resolvedRuntime.empty()) {
+                    return reportStartError("Runtime executable is not installed (muzaiten-runtime)");
+                }
+                if (!startDetachedNullIo(resolvedRuntime, spawnedPid) || spawnedPid <= 0) {
+                    return reportStartError("Could not launch muzaiten-runtime");
+                }
             }
+            const std::int64_t awaitedPid = running ? nj::getInt64(existing, "pid") : spawnedPid;
 
             if (!wait) {
                 const Json out{
@@ -4375,11 +4386,15 @@ int runProgram(int argc, char **argv) try
                         becameReady = true;
                         break;
                     }
+                    const Json upgrade = nj::getObjectOrEmpty(readyInfo, "upgrade");
+                    if (core && nj::getString(upgrade, "state") == "closed") {
+                        return reportStartError(nj::getString(upgrade, "detail", "The library stays closed"));
+                    }
                     // The time limit is for the start of the player, not for a large library.
-                    if (nj::getString(nj::getObjectOrEmpty(readyInfo, "upgrade"), "state") == "running")
+                    if (nj::getString(upgrade, "state") == "running")
                         waitDeadline = muzaiten::native::Deadline(timeoutMs);
                 }
-                if (::kill(static_cast<pid_t>(spawnedPid), 0) != 0 && errno == ESRCH && !profileIsHeld()) {
+                if ((awaitedPid <= 0 || (::kill(static_cast<pid_t>(awaitedPid), 0) != 0 && errno == ESRCH)) && !profileIsHeld()) {
                     if (core) {
                         // The player has no terminal. The same look says why nothing opens.
                         LegacyUpgrade::Options look{AppPaths::resolveProfile()};
@@ -4395,8 +4410,7 @@ int runProgram(int argc, char **argv) try
             if (!becameReady) {
                 return reportStartError("Timed out waiting for muzaiten-runtime to become ready");
             }
-            const std::string runningGen = nj::getString(readyInfo, "generation");
-            if (expectedGen && runningGen != *expectedGen) {
+            if (holdsOtherLibrary(readyInfo)) {
                 return reportStartError("The running instance has a different store generation");
             }
             const bool started = nj::getInt64(readyInfo, "pid", spawnedPid) == spawnedPid;

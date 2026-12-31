@@ -2131,21 +2131,26 @@ void testSocketReadsLongLineInOnePass()
     CHECK(peer >= 0);
 
     std::jthread writer([peer]() {
+        // The socket does not block, so every byte is sent again until it is taken.
+        const auto sendAll = [peer](std::string_view bytes) {
+            while (!bytes.empty()) {
+                const ssize_t n = ::send(peer, bytes.data(), bytes.size(), MSG_NOSIGNAL);
+                if (n > 0) {
+                    bytes.remove_prefix(static_cast<size_t>(n));
+                } else if (errno == EAGAIN || errno == EINTR) {
+                    pollfd pfd{peer, POLLOUT, 0};
+                    (void)::poll(&pfd, 1, 100);
+                } else {
+                    return false;
+                }
+            }
+            return true;
+        };
         const std::string piece(64 * 1024, 'x');
-        size_t left = kLineBytes;
-        while (left > 0) {
-            const ssize_t n = ::send(peer, piece.data(), std::min(left, piece.size()), MSG_NOSIGNAL);
-            if (n > 0) {
-                left -= static_cast<size_t>(n);
-                continue;
-            }
-            if (errno != EAGAIN && errno != EINTR) {
-                break;
-            }
-            pollfd pfd{peer, POLLOUT, 0};
-            (void)::poll(&pfd, 1, 100);
+        for (size_t sent = 0; sent < kLineBytes; sent += piece.size()) {
+            if (!sendAll(piece)) return;
         }
-        (void)::send(peer, "\nnext\n", 6, MSG_NOSIGNAL);
+        (void)sendAll("\nnext\n");
     });
     const auto started = std::chrono::steady_clock::now();
     const auto line = client.readLine(kLineBytes, 60000);

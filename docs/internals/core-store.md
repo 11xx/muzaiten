@@ -88,7 +88,9 @@ The last two rows come from the running player, in `runtime-info` and `hello`,
 until a client sends `library-notice-dismiss`. During the upgrade
 `runtime-shutdown` stops it. Every other request fails with the code
 `library-upgrading`, or `library-closed` while nothing opens.
-`runtime start --wait` does not count the time of the upgrade.
+`runtime start --wait` does not count the time of the upgrade. With Core asked
+for it also waits for a player that was already running, compares the library of
+that player with the selected one, and fails with the `detail` of `closed`.
 
 A refusal or failure opens the older library. The exceptions are
 `unproven-switch`, `damaged-selection`, `interrupted-return` and

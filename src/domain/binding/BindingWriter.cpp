@@ -1803,13 +1803,34 @@ void saveBindingContent(const Database &db, RowId file, RowId version, const Com
     if (newContentKey) enqueueContentKey(db, *newContentKey);
 }
 
+bool bindingMovesHold(const Database &db, RowId file, std::string_view evidence)
+{
+    const bool audio = hasTable(db, "ops_binding_audio_proof");
+    return !Query(db, std::string("SELECT 1 FROM ops_binding_source s JOIN ops_binding_content w ON w.file_rid=s.file_rid ")
+        + (audio ? "LEFT JOIN ops_binding_audio_proof ap ON ap.file_rid=s.file_rid " : "")
+        + "WHERE s.file_rid=?1 AND s.capture_evidence=?2 AND s.rule=?3 AND (s.digest='' OR (s.digest IS NOT w.whole AND "
+        + (audio ? "s.digest IS NOT ap.audio_basis||':'||ap.audio_digest AND COALESCE(w.whole,ap.audio_digest) IS NOT NULL))"
+                 : "w.whole IS NOT NULL))"), file, evidence, localMoveRule).next();
+}
+
+// Settling a published rating looks for the move under the capture that the
+// rating was authorized for, and advances it itself.
+static bool settlesRating(const Database &db, RowId file)
+{
+    return Query(db, R"(SELECT 1 FROM ops_rating_intent i JOIN ops_rating_publication p ON p.intent=i.intent
+            WHERE i.file_rid=?1 AND p.settled=0 LIMIT 1)", file).next();
+}
+
+void dropBindingMoves(const Database &db, RowId file, std::string_view evidence)
+{
+    if (settlesRating(db, file)) return;
+    write(db, "UPDATE ops_binding_source SET digest='' WHERE file_rid=?1 AND capture_evidence=?2 AND rule=?3",
+        file, evidence, localMoveRule);
+}
+
 void advanceBindingMoves(const Database &db, RowId file, std::string_view priorEvidence, std::string_view evidence)
 {
-    // Settling a published rating looks for the move under the capture that the
-    // rating was authorized for, and advances it itself.
-    if (Query(db, R"(SELECT 1 FROM ops_rating_intent i JOIN ops_rating_publication p ON p.intent=i.intent
-            WHERE i.file_rid=?1 AND p.settled=0 LIMIT 1)", file).next())
-        return;
+    if (settlesRating(db, file)) return;
     write(db, hasTable(db, "ops_binding_audio_proof")
         ? R"(UPDATE ops_binding_source SET capture_evidence=?3,
             digest=COALESCE((SELECT w.whole FROM ops_binding_content w WHERE w.file_rid=?1),
@@ -2288,11 +2309,14 @@ std::optional<binding::ContentMatch> binding::FileContentProof::readFlacStreamIn
         sampleRate, totalSamples, channels, bitDepth};
 }
 
+// Hashing more than this would hold up the store.
+constexpr std::uint64_t maxSilenceBytes = 64ull * 1024 * 1024;
+
 bool binding::FileContentProof::isZeroMd5(std::string_view hex, std::uint64_t byteCount)
 {
     if (hex.size() != 32) return false;
     if (byteCount == 0) return true;
-    if (byteCount > 64ull * 1024 * 1024) return false;
+    if (byteCount > maxSilenceBytes) return false;
     static constexpr std::array<std::uint8_t, 65536> zeros{};
     native::Md5Hasher hash;
     std::uint64_t remaining = byteCount;
@@ -2304,13 +2328,25 @@ bool binding::FileContentProof::isZeroMd5(std::string_view hex, std::uint64_t by
     return hash.finalizeHex() == hex;
 }
 
-bool binding::FileContentProof::isSilentFlac(const ContentMatch &audio)
+static std::uint64_t uncompressedBytes(const binding::ContentMatch &audio)
 {
-    if (audio.basis != ContentBasis::FlacStreamInfoMd5) return false;
     const auto bytesPerSample = static_cast<std::uint64_t>((audio.bitDepth + 7) / 8);
     const auto samples = audio.frames * audio.channels;
-    return isZeroMd5(audio.sha256, bytesPerSample > 0 && samples <= std::numeric_limits<std::uint64_t>::max() / bytesPerSample
-        ? samples * bytesPerSample : std::numeric_limits<std::uint64_t>::max());
+    return bytesPerSample > 0 && samples <= std::numeric_limits<std::uint64_t>::max() / bytesPerSample
+        ? samples * bytesPerSample : std::numeric_limits<std::uint64_t>::max();
+}
+
+bool binding::FileContentProof::isSilentFlac(const ContentMatch &audio)
+{
+    return audio.basis == ContentBasis::FlacStreamInfoMd5 && isZeroMd5(audio.sha256, uncompressedBytes(audio));
+}
+
+bool binding::FileContentProof::mayBeSilentFlac(const ContentMatch &audio, std::uint64_t fileSize)
+{
+    const auto bytes = uncompressedBytes(audio);
+    if (bytes <= maxSilenceBytes) return isSilentFlac(audio);
+    // Silence takes next to no space in a FLAC file, so a large file holds sound.
+    return audio.basis == ContentBasis::FlacStreamInfoMd5 && fileSize < bytes / 4;
 }
 
 bool binding::FileContentProof::isSilentWaveFile(std::string_view path)

@@ -22,9 +22,10 @@ constexpr int maxConsecutiveSubmissionFailures = 3;
 constexpr int retryIntervalMs = 60 * 1000;
 // Listens refused one after another before the drain waits for the next retry.
 constexpr int maxRefusedInARow = 3;
-// Every read passes over the refused listens, so their number is bounded.
+// Every read passes over the refused listens, so their number is bounded. A
+// refusal beyond it stays at the head of the queue until one of them is taken.
 constexpr std::size_t maxRefusedIds = 200;
-// The longest wait before a refused listen is offered again.
+// The longest time in which every refused listen gets one more turn.
 constexpr int maxRefusedRetryMs = 60 * 60 * 1000;
 // Minimum milliseconds between "playing_now" resubmissions on play/resume, to
 // prevent play-pause spam from flooding ListenBrainz with update requests.
@@ -144,7 +145,7 @@ ListenBrainzScrobbler::ListenBrainzScrobbler(muzaiten::native::EventLoop *loop)
         if (m_retryTimer.interval() != retryIntervalMs) {
             m_retryTimer.start(retryIntervalMs);
         }
-        drainBacklog(/*retryRefused=*/m_refusedRetryAt.hasExpired());
+        drainBacklog(/*retryRefused=*/false);
     });
     m_pendingAckRetryTimer.onTimeout([this]() { retryPendingAckPersistence(); });
     m_trackStartPlayingNowTimer.onTimeout([this]() { submitPendingTrackStartPlayingNow(); });
@@ -643,15 +644,28 @@ void ListenBrainzScrobbler::drainBacklog(bool retryRefused)
             m_refusedEpoch = submittedEpoch;
         }
         const auto &rows = batchRead->rows;
+        // A refused listen whose turn has come goes alone and before the others,
+        // so new arrivals cannot keep it waiting.
+        if (!m_refusedIds.empty() && m_refusedRetryAt.hasExpired()) {
+            const auto due = std::ranges::find_if(m_refusedIds, [&](const std::string &id) {
+                return std::ranges::contains(rows, id, &ScrobbleDeliveryStore::Listen::id);
+            });
+            if (due != m_refusedIds.end()) {
+                const auto &row = *std::ranges::find(rows, *due, &ScrobbleDeliveryStore::Listen::id);
+                listens.push_back(listenObject(row.track, row.listenedAtSecs));
+                submittedIds.push_back(row.id);
+            }
+        }
+        const bool taken = !listens.empty();
         // Rows the service can never accept (no artist/title) are marked sent
         // up front; left unsent at the head of the queue they would block
         // every valid listen behind them forever.
         std::vector<std::string> skippedIds;
         for (const ScrobbleDeliveryStore::Listen &row : rows) {
-            if (static_cast<int>(submittedIds.size()) >= m_batchLimit) {
+            if (taken || static_cast<int>(submittedIds.size()) >= m_batchLimit) {
                 break;
             }
-            if (m_refusedIds.contains(row.id)) {
+            if (std::ranges::contains(m_refusedIds, row.id)) {
                 continue;
             }
             if (!hasMinimumMetadata(row.track, /*warn=*/false)) {
@@ -705,7 +719,6 @@ void ListenBrainzScrobbler::drainBacklog(bool retryRefused)
             }
             retryRefused = false;
             m_refusedIds.clear();
-            m_refusedRetryMs = std::min(m_refusedRetryMs * 2, maxRefusedRetryMs);
         }
     }
     if (!canUpload()) {
@@ -1041,6 +1054,10 @@ void ListenBrainzScrobbler::settleCompletedListen()
     m_consecutiveFailures = 0;
     m_refusedInARow = 0;
     m_batchLimit = std::min(m_batchLimit * 2, maxListensPerImport);
+    if (std::erase_if(m_refusedIds, [&](const std::string &id) { return std::ranges::contains(outcome.submittedIds, id); }) > 0) {
+        // The service takes what it refused before, so the next one need not wait.
+        m_refusedRetryAt = muzaiten::native::Deadline(0);
+    }
     if (!outcome.submittedIds.empty() || outcome.settledCount > 0) {
         if (!outcome.submittedIds.empty()) {
             int settledNow = 0;
@@ -1119,16 +1136,33 @@ void ListenBrainzScrobbler::handleRefusedListens(const std::vector<std::string> 
         drainBacklog(/*retryRefused=*/false);
         return;
     }
-    m_refusedIds.insert(submittedIds.begin(), submittedIds.end());
-    m_refusedEpoch = epoch;
-    if (m_refusedRetryAt.hasExpired()) {
-        m_refusedRetryAt = muzaiten::native::Deadline(m_refusedRetryMs);
+    if (submittedIds.empty()) return;
+    const auto waitForTurn = [this] {
+        m_refusedRetryAt = muzaiten::native::Deadline(
+            std::max(retryIntervalMs, m_refusedRetryMs / static_cast<int>(m_refusedIds.size())));
+    };
+    if (const auto again = std::ranges::find(m_refusedIds, submittedIds.front()); again != m_refusedIds.end()) {
+        // Its turn is over. The others are sent as if it had not been tried.
+        std::rotate(again, again + 1, m_refusedIds.end());
+        m_refusedRetryMs = std::min(m_refusedRetryMs * 2, maxRefusedRetryMs);
+        waitForTurn();
+        drainBacklog(/*retryRefused=*/false);
+        return;
+    }
+    const bool held = m_refusedIds.size() < maxRefusedIds;
+    if (held) {
+        m_refusedIds.push_back(submittedIds.front());
+        m_refusedEpoch = epoch;
+        if (m_refusedIds.size() == 1) {
+            m_refusedRetryMs = retryIntervalMs;
+            waitForTurn();
+        }
     }
     submissionFailed(m_destinationId, m_displayName + " refused one listen (" + std::to_string(status)
                                           + "). It stays pending.");
     // A server that refuses everything is asked again at the retry interval,
     // not once for every listen in the backlog.
-    if (++m_refusedInARow < maxRefusedInARow && m_refusedIds.size() < maxRefusedIds) {
+    if (++m_refusedInARow < maxRefusedInARow && held) {
         drainBacklog(/*retryRefused=*/false);
     }
 }

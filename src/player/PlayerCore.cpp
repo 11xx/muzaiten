@@ -3128,7 +3128,10 @@ void PlayerCore::skipCurrentTrack(const std::string &excludePath)
     do {
         m_skipPending = false;
         m_backend->prepareNext({});
-        const AutoNext target = validatedRadioAutoNext(decideAutoNext());
+        // A song that is passed over can be the last one before a stop.
+        recountStopAfter();
+        const bool endsHere = m_stopAfterScope != StopAfterScope::Count && m_stopAfterRemainingCompletions == 1;
+        const AutoNext target = endsHere ? AutoNext{} : validatedRadioAutoNext(decideAutoNext());
         if (!target.injected.path.empty()) {
             if (const auto key = serviceSourceKey(target.injected);
                 key && m_sourceBreaker.isOpen(*key, monotonicNowMs())) {
@@ -3200,6 +3203,7 @@ void PlayerCore::skipCurrentTrack(const std::string &excludePath)
             disarmStopAfter(/*restoreGaplessPreparation=*/false);
             m_pendingStagedStartPath.clear();
             m_backend->stop();
+            if (endsHere) stopAfterTriggered();
             break;
         }
     } while (m_skipPending);
@@ -3214,6 +3218,7 @@ void PlayerCore::skipCurrentTrack(const std::string &excludePath)
 
 void PlayerCore::next()
 {
+    ++m_previousSearch;
     disarmServiceHandoff("skip");
     const auto attempt = PlaybackTiming::request(!m_queue.empty());
     m_routeWait.reset();
@@ -3382,6 +3387,7 @@ bool PlayerCore::pendingStartIsPaused() const
 
 void PlayerCore::pause()
 {
+    ++m_previousSearch;
     if (m_resumeAfterAdmission) m_resumeAfterAdmission = false;
     if (m_pendingServiceResume) m_pendingServiceResume->playing = false;
     if (m_pendingServiceStart) m_pendingServiceStart->startPaused = true;
@@ -3406,6 +3412,7 @@ void PlayerCore::resumeActiveSource()
 
 void PlayerCore::play()
 {
+    ++m_previousSearch;
     if (m_resumeAfterAdmission && m_sessionTracker->isAdmitting()) {
         m_resumeAfterAdmission = true;
         return;
@@ -3485,6 +3492,7 @@ void PlayerCore::play()
 
 void PlayerCore::stop()
 {
+    ++m_previousSearch;
     disarmServiceHandoff("stop");
     m_bootPrefetchEligible = false;
     clearPlaybackStall();
@@ -3651,6 +3659,7 @@ void PlayerCore::seekRelative(std::int64_t offsetMs)
 
 void PlayerCore::seekTo(std::int64_t positionMs)
 {
+    ++m_previousSearch;
     disarmServiceHandoff("seek");
     positionMs = std::max<std::int64_t>(0, positionMs);
     const std::int64_t serviceDuration = m_currentTrack.hasServiceSource()
@@ -6741,6 +6750,9 @@ PlayerCore::AutoNext PlayerCore::decideAutoNext(ShufflePull pull)
             return {-1, picks.front(), /*radioPick=*/true, /*radioDecided=*/true};
         }
     }
+    // On the way to a stop after the album or the queue, shuffle draws from the
+    // queue only, so that every draw brings the stop closer.
+    if (m_stopAfterScope != StopAfterScope::Count) pull = ShufflePull::Skip;
     // Library-wide shuffle: with the configured probability (or ForcePull when
     // re-picking a candidate after a positive roll), pull a fresh track from
     // the whole library instead of advancing within the queue.
@@ -6841,8 +6853,11 @@ int PlayerCore::pickShuffleIndex()
         if (m_repeatMode != RepeatMode::All) {
             return -1;
         }
-        m_shuffleVisited.clear();
-        m_shuffleVisited.insert(m_queueIndex);
+        // A stop after the album or the queue still counts the songs of this round.
+        if (m_stopAfterScope == StopAfterScope::Count) {
+            m_shuffleVisited.clear();
+            m_shuffleVisited.insert(m_queueIndex);
+        }
         for (int index = 0; index < size; ++index) {
             if (index != m_queueIndex) {
                 candidates.push_back(index);

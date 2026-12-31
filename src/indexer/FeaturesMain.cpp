@@ -4385,8 +4385,8 @@ ProviderOptions parseProviderOptions(std::vector<std::string> arguments, bool qu
     }
     const auto generation = StoreGeneration::process({toStdString(options.featuresPath), toStdString(statePath)});
     if (options.featuresPath.empty()) options.featuresPath = generation.features(false);
-    generation.checkFeaturesFile(toStdString(options.featuresPath));
     options.statePath = statePath.empty() ? generation.settings() : generation.inputFile(toStdString(statePath));
+    generation.checkFeaturesFile(toStdString(options.featuresPath), {options.statePath.path()});
     return options;
 }
 
@@ -4668,11 +4668,11 @@ RefreshOptions parseRefresh(std::vector<std::string> arguments)
     const auto generation = StoreGeneration::process(
         {toStdString(options.featuresPath), toStdString(libraryPath), toStdString(statePath)});
     if (options.featuresPath.empty()) options.featuresPath = generation.features();
-    generation.checkFeaturesFile(toStdString(options.featuresPath));
     options.libraryPath = libraryPath.empty() ? generation.library() : generation.inputFile(toStdString(libraryPath));
     // An isolated profile can still name another library file to analyze.
     if (options.libraryPath.path() == generation.library(false).path()) options.corePath = generation.selectedCore();
     options.statePath = statePath.empty() ? generation.settings() : generation.inputFile(toStdString(statePath));
+    generation.checkFeaturesFile(toStdString(options.featuresPath), {options.libraryPath.path(), options.statePath.path()});
     return options;
 }
 

@@ -10,6 +10,7 @@ class ScanUnavailableFolderTest final {
 public:
     NT_SUITE(ScanUnavailableFolderTest)
         NT_CASE(otherFoldersStillReadTheirTags)
+        NT_CASE(folderOfAReturnedDriveReadsItsTags)
     NT_END_SUITE()
 
 private:
@@ -82,6 +83,49 @@ private:
         std::filesystem::rename(unmounted, drive);
         NT_VERIFY(scan(client));
         NT_COMPARE(title(fx, waiting), "Harbor Light");
+    }
+
+    void folderOfAReturnedDriveReadsItsTags()
+    {
+        RuntimeFixture fx;
+        NT_VERIFY(fx.seed());
+        const std::string drive = joinPath(fx.tempDir.pathString(), "drive");
+        const std::string returned = joinPath(drive, "Album/01-file-name.wav");
+        const std::string other = joinPath(drive, "Other/02-file-name.wav");
+        NT_VERIFY(writeTagged(returned, "Harbor Light"));
+        NT_VERIFY(writeTagged(other, "Paper Lantern"));
+        {
+            Database library("scan-returned-drive-seed");
+            NT_VERIFY(library.open(joinPath(fx.dataDir, "library.sqlite")));
+            ScanRoot root;
+            root.name = "Drive";
+            root.path = drive;
+            NT_VERIFY(library.saveScanRoot(root));
+            std::vector<Track> waiting;
+            for (const std::string &path : {returned, other}) {
+                Track track;
+                track.path = path;
+                track.parentDir = std::filesystem::path(path).parent_path().string();
+                track.filename = std::filesystem::path(path).filename().string();
+                track.title = "file-name";
+                track.fileSize = fileSize64(path);
+                track.fileMtime = fileMtimeSecs(path);
+                waiting.push_back(std::move(track));
+            }
+            NT_VERIFY(library.insertEnumeratedPlaceholders(waiting));
+        }
+        const std::string unmounted = drive + "-unmounted";
+        std::filesystem::rename(drive, unmounted);
+        NT_VERIFY(fx.start());
+        JsonIpcClient client;
+        NT_VERIFY(client.connectTo(fx.socketPath));
+        NT_VERIFY(scan(client));
+
+        std::filesystem::rename(unmounted, drive);
+        NT_VERIFY(jBool(client.request("files-import-directory", Json{{"directory", joinPath(drive, "Album")}}), "started"));
+        NT_TRY_COMPARE_WITH_TIMEOUT(title(fx, returned), std::string("Harbor Light"), 20000);
+        NT_VERIFY(nt::waitFor([&] { return jBool(client.request("library-scan-status"), "idle"); }, 20000));
+        NT_COMPARE(title(fx, other), "file-name");
     }
 };
 

@@ -15,7 +15,6 @@
 #include <memory>
 #include <optional>
 #include <string>
-#include <unordered_set>
 #include <vector>
 
 // Uploads the shared local listen history (ListenHistoryStore) to one
@@ -74,8 +73,8 @@ public:
     // service reflects what is playing now without waiting for the next track.
     void resendNowPlaying();
     // Drain unsent history listens in batches, respecting service limits. Listens
-    // the server refused are tried again only when nothing else is waiting: here,
-    // and on the retry timer at growing intervals.
+    // the server refused take turns at growing intervals. Here all of them are
+    // tried again when nothing else is waiting.
     void uploadBacklog();
     // Check a token against a server's validate-token endpoint and report the
     // username. Destination, URL, and token are all explicit so a single
@@ -210,7 +209,7 @@ private:
     // others.
     int m_batchLimit = 0;
     int m_refusedInARow = 0;
-    std::unordered_set<std::string> m_refusedIds;
+    std::vector<std::string> m_refusedIds; // the one whose turn is next comes first
     ScrobbleQueueEpoch m_refusedEpoch;
     muzaiten::native::Deadline m_refusedRetryAt{0};
     int m_refusedRetryMs = 0;

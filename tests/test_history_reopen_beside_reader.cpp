@@ -102,6 +102,7 @@ public:
     NT_SUITE(HistoryReopenBesideReaderTest)
         NT_CASE(idleWriterReopensWhileASnapshotIsHeld)
         NT_CASE(snapshotStaysPinnedAcrossTheReopenedWriter)
+        NT_CASE(eventThatCouldNotOpenTheStoreIsNotWrittenLater)
     NT_END_SUITE()
 
     // Without a writable WAL index the listen is refused, and so is every
@@ -137,6 +138,37 @@ public:
         const auto current = HistoryStore::open(*fixture.path);
         NT_VERIFY2(current.has_value(), current ? "" : current.error().detail);
         NT_COMPARE(current->nativeListenCount().value_or(0), std::uint64_t{2});
+    }
+
+    // An event is over once its task has run, so nothing behind the flush may
+    // still write it.
+    void eventThatCouldNotOpenTheStoreIsNotWrittenLater()
+    {
+        Fixture fixture;
+        NT_COMPARE(fixture.event(), std::string());
+        NT_VERIFY(fixture.closesIdle());
+        std::optional<std::string> first, second;
+        std::optional<bool> flushed;
+        const auto send = [&](std::optional<std::string> &reply) {
+            return fixture.owner->submit(fixture.owner->aliveToken(),
+                HistoryRuntimeRecord{muzaiten::musicdata::TypeId::mint("evidence").format(), "play-event/1", "{}"},
+                [&reply](CoreResult<void> result) { reply.emplace(result ? "saved" : "refused"); }).has_value();
+        };
+        std::filesystem::permissions(fixture.file, std::filesystem::perms::none);
+        const bool sent = send(first);
+        // The worker tries to open the store while this thread takes no replies.
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        std::filesystem::permissions(fixture.file, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+        NT_VERIFY(sent);
+        fixture.owner->flush(fixture.owner->aliveToken(), [&](bool ok) { flushed = ok; });
+        NT_VERIFY(send(second));
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        NT_VERIFY(nt::waitFor([&] { return first && second && flushed; }, 10000));
+        NT_COMPARE(*first, std::string("refused"));
+        NT_COMPARE(*second, std::string("saved"));
+        const auto stored = HistoryStore::open(*fixture.path);
+        NT_VERIFY2(stored.has_value(), stored ? "" : stored.error().detail);
+        NT_COMPARE(stored->recentRuntimeRecords("play-event/1", 10)->size(), std::size_t{2});
     }
 };
 
