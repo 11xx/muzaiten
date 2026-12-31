@@ -991,7 +991,8 @@ add_test(NAME test_features_indexes
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_features_indexes.py $<TARGET_FILE:muzaiten>
 )
 add_test(NAME test_umber_scrobblers COMMAND muzaiten-umber --backend cpu --smoke-scrobblers)
-set_tests_properties(test_umber_scrobblers PROPERTIES ENVIRONMENT
+add_test(NAME test_umber_extension_trust COMMAND muzaiten-umber --backend cpu --smoke-extension-trust)
+set_tests_properties(test_umber_scrobblers test_umber_extension_trust PROPERTIES ENVIRONMENT
     "SDL_VIDEO_DRIVER=offscreen;SDL_AUDIO_DRIVER=dummy;MUZAITEN_DEMO_SILENT_AUDIO=1")
 add_test(NAME test_gui_launcher COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/check_gui_launcher.py" "$<TARGET_FILE:muzaiten>")

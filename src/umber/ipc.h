@@ -785,13 +785,23 @@ typedef struct mzt_report_group {
     bool can_retry;
 } mzt_report_group;
 
+/* Outcome of the runtime's release verification. Zero is unverified, so an
+   absent or unrecognised value never reads as signed. */
+typedef enum mzt_ext_trust {
+    MZT_EXT_TRUST_UNVERIFIED = 0,
+    MZT_EXT_TRUST_THIRD_PARTY,
+    MZT_EXT_TRUST_FIRST_PARTY,
+} mzt_ext_trust;
+
 typedef struct mzt_ext_info {
     char id[96];
     char name[128];
     char recommendation_label[96];
     char version[64];
     char latest_version[64];
-    char publisher[128];
+    char publisher[128]; /* declared by the extension, never evidence of trust */
+    char publisher_fingerprint[65];
+    mzt_ext_trust trust;
     char state[32];
     char message[192];
     char last_error[192];

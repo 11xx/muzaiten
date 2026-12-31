@@ -966,7 +966,10 @@ static void manager(mzt_access *a, const char *root, bool menu) {
             button(a, p, u->ext_disable_cancel_box, "extensions-manager/keep", "Cancel");
         }
         list = node(a, p, box(a, ID_SH_EXT_LIST_VP), "extensions-manager/list", "list", "Installed extensions", "", ENABLED, SCROLL);
-        details = node(a, p, box(a, ID_SH_EXT_DETAIL_VP), "extensions-manager/details", "panel", "Details", "", ENABLED, SCROLL);
+        const mzt_ext_info *selected = (size_t)u->ext_mgr_selected < s->extension_count
+            ? &s->extensions[u->ext_mgr_selected] : NULL;
+        details = node_with_desc(a, p, box(a, ID_SH_EXT_DETAIL_VP), "extensions-manager/details", "panel", "Details",
+                                 selected ? mzt_ext_trust_label(selected) : "", "", ENABLED, SCROLL);
     }
     static const char *const names[] = {
         "", "Extension", "Enabled", "Automatic updates", "Update", "Sign in", "Connect", "Open", "Remove account",

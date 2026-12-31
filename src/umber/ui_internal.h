@@ -3063,6 +3063,8 @@ void mzt_ext_mgr_hits_clear(mzt_ui *ui);
 int mzt_vault_choice(const char *backend);
 extern const char *const mzt_vault_labels[3];
 const char *mzt_ext_toggle_label(const mzt_ipc_state *state, bool enabled);
+/* Signed state from the runtime's verification alone; declared text never contributes. */
+const char *mzt_ext_trust_label(const mzt_ext_info *ext);
 bool mzt_ext_mgr_hits_push(mzt_ui *ui, mzt_ext_mgr_hit_kind kind, const gishur_box *rect,
                            int ext_index, int aux_index);
 const mzt_ext_mgr_hit *mzt_ext_mgr_hit_at(const mzt_ui *ui, float mx, float my);

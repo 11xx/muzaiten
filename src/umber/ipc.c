@@ -8940,6 +8940,15 @@ static uint64_t ext_readiness_signature(const mzt_ipc_state *s) {
     return h;
 }
 
+static mzt_ext_trust ext_trust_parse(const mzt_json *value) {
+    const char *trust = mzt_json_str(value, NULL);
+    /* An embedded NUL would end the comparison before the value does. */
+    if (trust == NULL || strlen(trust) != value->u.str.len) return MZT_EXT_TRUST_UNVERIFIED;
+    if (strcmp(trust, "first-party") == 0) return MZT_EXT_TRUST_FIRST_PARTY;
+    if (strcmp(trust, "third-party") == 0) return MZT_EXT_TRUST_THIRD_PARTY;
+    return MZT_EXT_TRUST_UNVERIFIED;
+}
+
 static void apply_extensions_list_reply(mzt_ipc *c, const mzt_json *msg) {
     mzt_ipc_state *s = &c->st;
     bool was_loaded = s->extensions_loaded;
@@ -9020,6 +9029,9 @@ static void apply_extensions_list_reply(mzt_ipc *c, const mzt_json *msg) {
             if (lver == NULL || lver[0] == '\0') lver = mzt_json_str(mzt_json_get(e, "remote_version"), "");
             copy_str(dst->latest_version, sizeof(dst->latest_version), lver);
             copy_str(dst->publisher, sizeof(dst->publisher), mzt_json_str(mzt_json_get(e, "publisher"), ""));
+            copy_str(dst->publisher_fingerprint, sizeof(dst->publisher_fingerprint),
+                     mzt_json_str(mzt_json_get(e, "publisher_fingerprint"), ""));
+            dst->trust = ext_trust_parse(mzt_json_get(e, "trust"));
             copy_str(dst->state, sizeof(dst->state), mzt_json_str(mzt_json_get(e, "state"), ""));
             copy_str(dst->message, sizeof(dst->message), mzt_json_str(mzt_json_get(e, "message"), ""));
             copy_str(dst->last_error, sizeof(dst->last_error), mzt_json_str(mzt_json_get(e, "last_error"), ""));
@@ -16796,7 +16808,11 @@ bool mzt_ipc_fetch_extensions_status(mzt_ipc *c) {
                 copy_str(exts[0].id, sizeof(exts[0].id), "example.service");
                 copy_str(exts[0].name, sizeof(exts[0].name), "Example Service");
                 copy_str(exts[0].version, sizeof(exts[0].version), "1.4.2");
-                copy_str(exts[0].publisher, sizeof(exts[0].publisher), "Signed · Managed");
+                copy_str(exts[0].publisher, sizeof(exts[0].publisher), "Example Publisher");
+                copy_str(exts[0].publisher_fingerprint, sizeof(exts[0].publisher_fingerprint),
+                         "0123456789ABCDEF0123456789ABCDEF01234567");
+                copy_str(exts[0].release_source, sizeof(exts[0].release_source), "managed");
+                exts[0].trust = MZT_EXT_TRUST_FIRST_PARTY;
                 copy_str(exts[0].state, sizeof(exts[0].state), "ready");
                 copy_str(exts[0].account_label, sizeof(exts[0].account_label), "Studio Listener");
                 copy_str(exts[0].account_handle, sizeof(exts[0].account_handle), "@studio");
@@ -16839,7 +16855,11 @@ bool mzt_ipc_fetch_extensions_status(mzt_ipc *c) {
                 copy_str(exts[1].id, sizeof(exts[1].id), "subsonic");
                 copy_str(exts[1].name, sizeof(exts[1].name), "Subsonic / Navidrome");
                 copy_str(exts[1].version, sizeof(exts[1].version), "0.9.1");
-                copy_str(exts[1].publisher, sizeof(exts[1].publisher), "Signed · Managed");
+                copy_str(exts[1].publisher, sizeof(exts[1].publisher), "Example Publisher");
+                copy_str(exts[1].publisher_fingerprint, sizeof(exts[1].publisher_fingerprint),
+                         "89ABCDEF0123456789ABCDEF0123456789ABCDEF");
+                copy_str(exts[1].release_source, sizeof(exts[1].release_source), "managed");
+                exts[1].trust = MZT_EXT_TRUST_THIRD_PARTY;
                 copy_str(exts[1].state, sizeof(exts[1].state), "needs-sign-in");
                 exts[1].enabled = true;
                 exts[1].connected = false;

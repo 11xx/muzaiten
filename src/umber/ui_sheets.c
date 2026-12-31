@@ -13,6 +13,12 @@ int mzt_vault_choice(const char *backend) {
     return !strcasecmp(backend, "passphrase") ? 2 : 0;
 }
 
+const char *mzt_ext_trust_label(const mzt_ext_info *ext) {
+    bool managed = strcmp(ext->release_source, "managed") == 0;
+    if (ext->trust != MZT_EXT_TRUST_UNVERIFIED) return managed ? "Signed, managed" : "Signed";
+    return managed ? "Unverified, managed" : "Unverified, local";
+}
+
 const char *mzt_ext_toggle_label(const mzt_ipc_state *state, bool enabled) {
     if (mzt_ext_storage_waiting(state))
         return state->ext_storage_error[0] ? "Storage unavailable" : "Waiting for storage...";
@@ -968,25 +974,33 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
                 mzt_emit_text(ui, ID_SH_EXT_DETAIL_VP, &pill_b, st_lbl, STYLE_SMALL_BOLD,
                               ext_state_badge_fg(th, st_lbl), true, false, dclip);
 
+                /* The trust label keeps its full width; the declared name and version share the rest. */
+                const char *trust_lbl = mzt_ext_trust_label(sel);
+                float trust_w = mzt_measure_text_w(ui, trust_lbl, STYLE_SMALL) + 4.0f;
                 const char *ename = sel->name[0] ? sel->name : sel->id;
                 float ename_w = mzt_measure_text_w(ui, ename, STYLE_HEADING);
-                float max_hdr_w = b.width - pill_w - 32.0f;
+                float max_hdr_w = b.width - pill_w - 42.0f - trust_w;
                 if (ename_w > max_hdr_w) ename_w = max_hdr_w;
                 gishur_box tb = {b.x + 14.0f, dy - 1.0f, ename_w + 4.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
                 mzt_emit_text(ui, ID_SH_EXT_DETAIL_VP, &tb, ename, STYLE_HEADING, th->text_primary, false, false, dclip);
 
                 const char *ver_meta = sel->latest_version[0] && sel->update_available
                     ? mzt_arena_printf(ui, "v%s -> v%s", sel->version, sel->latest_version)
-                    : (sel->publisher[0]
-                        ? mzt_arena_printf(ui, "v%s · %s", sel->version[0] ? sel->version : "0.0", sel->publisher)
-                        : (sel->version[0] ? mzt_arena_printf(ui, "v%s · Signed · Managed", sel->version) : "Signed · Managed"));
+                    : (sel->version[0] ? mzt_arena_printf(ui, "v%s", sel->version) : "");
                 float meta_x = b.x + 14.0f + ename_w + 10.0f;
-                float meta_w = (pill_b.x - 8.0f) - meta_x;
-                if (meta_w > 40.0f) {
-                    gishur_box mb = {meta_x, dy + 2.0f, meta_w, 20.0f, gishur_attach_idx_invalid(), 0U};
-                    mzt_emit_text(ui, ID_SH_EXT_DETAIL_VP, &mb, mzt_arena_ellipsize(ui, ver_meta, meta_w, STYLE_SMALL),
+                float ver_max_w = (pill_b.x - 8.0f) - trust_w - 10.0f - meta_x;
+                if (ver_meta[0] != '\0' && ver_max_w > 40.0f) {
+                    float ver_w = mzt_measure_text_w(ui, ver_meta, STYLE_SMALL) + 4.0f;
+                    if (ver_w > ver_max_w) ver_w = ver_max_w;
+                    gishur_box vb = {meta_x, dy + 2.0f, ver_w, 20.0f, gishur_attach_idx_invalid(), 0U};
+                    mzt_emit_text(ui, ID_SH_EXT_DETAIL_VP, &vb, ver_meta,
                                   STYLE_SMALL, th->text_secondary, false, false, dclip);
+                    meta_x += ver_w + 10.0f;
                 }
+                gishur_box trb = {meta_x, dy + 2.0f, trust_w, 20.0f, gishur_attach_idx_invalid(), 0U};
+                mzt_emit_text(ui, ID_SH_EXT_DETAIL_VP, &trb, trust_lbl, STYLE_SMALL,
+                              sel->trust == MZT_EXT_TRUST_UNVERIFIED ? th->status_warn : th->text_secondary,
+                              false, false, dclip);
                 dy += 30.0f;
 
                 if (ui->ext_mgr_prefs_open && has_declared_prefs) {
@@ -1019,7 +1033,9 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
                                      strcmp(ipc->ext_settings.extension_id, sel->id) == 0 &&
                                      ipc->ext_settings.error[0] != '\0');
                 float prefs_row_h = (has_declared_prefs || has_pref_err) ? 22.0f : 0.0f;
-                float total_ih = (float)sel->report_count * 76.0f + 10.0f + acct_rows_h + 10.0f + 42.0f + ready_h +
+                bool has_key = sel->trust != MZT_EXT_TRUST_UNVERIFIED && sel->publisher_fingerprint[0] != '\0';
+                float publisher_h = has_key ? 44.0f : 22.0f;
+                float total_ih = (float)sel->report_count * 76.0f + 10.0f + publisher_h + acct_rows_h + 10.0f + 42.0f + ready_h +
                     22.0f + prefs_row_h + (sel->last_error[0] || sel->message[0] ? 28.0f : 0.0f);
                 double dmax = (double)total_ih - (double)info_box.height;
                 if (dmax < 0.0) dmax = 0.0;
@@ -1033,6 +1049,32 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
                 float val_w = info_box.width - lbl_col_w - 18.0f;
 
                 report_rows(ui, ipc, sel, &info_box, iclip, popup_blocks_hover, &iy);
+                /* The verified standing leads the declared name, so neither length nor wording can hide it. */
+                gishur_box publbl = {info_box.x + 8.0f, iy, lbl_col_w, 20.0f, gishur_attach_idx_invalid(), 0U};
+                mzt_emit_text(ui, ID_SH_EXT_DETAIL_VP, &publbl, "Publisher", STYLE_SMALL,
+                              th->text_secondary, false, false, iclip);
+                const char *standing = sel->trust == MZT_EXT_TRUST_FIRST_PARTY ? "First-party"
+                    : sel->trust == MZT_EXT_TRUST_THIRD_PARTY ? "Third-party" : "Unverified";
+                const char *publisher = sel->publisher[0]
+                    ? mzt_arena_printf(ui, "%s: %s", standing, sel->publisher) : "Not declared";
+                gishur_box pubval = {val_x, iy, val_w, 20.0f, gishur_attach_idx_invalid(), 0U};
+                mzt_emit_text(ui, ID_SH_EXT_DETAIL_VP, &pubval, publisher, STYLE_SMALL,
+                              sel->publisher[0] ? th->text_primary : th->text_muted, false, false, iclip);
+                iy += 22.0f;
+                if (has_key) {
+                    gishur_box keylbl = {info_box.x + 8.0f, iy, lbl_col_w, 20.0f, gishur_attach_idx_invalid(), 0U};
+                    mzt_emit_text(ui, ID_SH_EXT_DETAIL_VP, &keylbl, "Signing key", STYLE_SMALL,
+                                  th->text_secondary, false, false, iclip);
+                    gishur_box keyval = {val_x, iy, val_w, 20.0f, gishur_attach_idx_invalid(), 0U};
+                    mzt_emit_text(ui, ID_SH_EXT_DETAIL_VP, &keyval, sel->publisher_fingerprint, STYLE_CAPTION,
+                                  th->text_secondary, false, false, iclip);
+                    if (ui->hover_deadline_ms > 0.0 && mzt_hover_hit(ui, &keyval, !popup_blocks_hover &&
+                        mzt_point_in_box(ui->mouse_x, ui->mouse_y, &info_box))) {
+                        ui->hover_text = sel->publisher_fingerprint;
+                    }
+                    iy += 22.0f;
+                }
+
                 /* Row 1: Account */
                 gishur_box albl = {info_box.x + 8.0f, iy, lbl_col_w, 20.0f, gishur_attach_idx_invalid(), 0U};
                 mzt_emit_text(ui, ID_SH_EXT_DETAIL_VP, &albl, "Account", STYLE_SMALL, th->text_secondary, false, false, iclip);
