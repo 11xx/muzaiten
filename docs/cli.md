@@ -134,7 +134,10 @@ muzaiten legacy-bridge go-back
 The preview lists what goes back and what stays, with counts and the names of
 up to 50 songs per kind, and writes nothing. Add `--json` after `muzaiten` for
 one JSON reply. Long names are shortened. If the command is interrupted, run it
-again with the same directories. It says which ones when they differ.
+again with the same directories, and leave its `go-back-` folders in place until
+then. It says which directories or folders it needs when they differ. When it
+says that the upgraded library still needs the older databases, start the player
+once with that library and quit it first.
 
 ## Portable files
 

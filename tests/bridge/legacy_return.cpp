@@ -159,6 +159,7 @@ public:
         } catch (const std::exception &failure) {
             problem = failure.what();
         }
+        std::puts(problem.c_str());
         NT_VERIFY(!problem.empty());
     }
 

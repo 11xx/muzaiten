@@ -92,7 +92,9 @@ waiting when you made the copy.
 
 An upgraded library can go back to the older databases and take your changes
 along. Quit the player and run `muzaiten legacy-bridge go-back --preview` to
-see what goes back, then the same command without `--preview`.
+see what goes back, then the same command without `--preview`. An upgraded
+library that still needs the older databases can't go back. The command says so:
+start the player once with the upgraded library, quit it and try again.
 
 Ratings, playlists, queues, listens, waiting scrobbles, genre rules, music
 folders and player settings go back. Items you didn't change keep their old
@@ -116,15 +118,26 @@ The preview also lists what stays in the newer library, by kind and count:
 - radio profiles, when the library was upgraded in a directory of its own
 
 The command keeps two things in a dated `go-back-` folder in the data
-directory, with a matching one in the state directory:
+directory. The state directory has a folder of the same name:
 
-- `originals`, the older databases exactly as they were at the upgrade
-- `generations`, the newer library in full
+- `originals`, the older databases exactly as they were at the upgrade.
+  `library.sqlite`, `playlists.sqlite` and `history.sqlite` are in the data
+  directory's folder and `state.sqlite` is in the state directory's folder
+- `generations`, the newer library in full, in the data directory's folder
 
-`report.json` in the same folder repeats what went back and what stayed.
+`report.json` beside `generations` repeats what went back and what stayed.
 
-`legacy-return.json` in the data directory names both. Delete the folders once
-you no longer need them. They take as much space as the libraries they hold.
+`legacy-return.json` in the data directory names both folders. Leave them where
+they are until it says `"complete": true`. If one was moved before that, the
+command changes nothing and says which folders to put back. After that, delete
+them once you no longer need them. They take as much space as the libraries they
+hold.
+
+A command that was stopped while it prepared the copies can leave a `go-back-`
+folder that nothing uses. Such a folder has an `updated` folder, an empty
+`originals` folder or none, and no `generations`. With the player closed, you
+can delete it and the folder of the same name in the state directory, unless
+`legacy-return.json` names it and doesn't say `"complete": true`.
 
 The older databases must still be in place with the contents they had at the
 upgrade. If they are missing or changed, the command says which and the newer

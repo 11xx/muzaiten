@@ -775,6 +775,7 @@ class LegacyReturnExchange(unittest.TestCase):
     def edited(self, case):
         case.upgrade()
         with case.client() as request:
+            request = steady(request)
             scan(request, case.music)
             ok(request("rate", path=case.songs[0], rating=80))
             ok(request("playlist-create", name="Nova", paths=[case.songs[0]]))
@@ -860,8 +861,7 @@ class LegacyReturnExchange(unittest.TestCase):
                 with self.subTest(failed=step):
                     case.caller("stopAt", step=step, action="fail")
                     after = tree(case.root)
-                    self.assertEqual({name for name in before.keys() | after.keys() if before.get(name) != after.get(name)
-                                      and not name.endswith(".legacy-settled.json")}, set())
+                    self.assertEqual({name for name in before.keys() | after.keys() if before.get(name) != after.get(name)}, set())
             self.assertEqual(self.opens(case), "newer")
 
     def test_kill_after_each_step(self):
@@ -908,6 +908,14 @@ class LegacyReturnExchange(unittest.TestCase):
             with case.client() as request:
                 scan(request, case.music)
                 ok(request("rate", path=case.songs[2], rating=40))
+            away = case.root.parent / "away"
+            first.rename(away)
+            before = tree(case.root)
+            for options in ((), ("--preview",)):
+                self.assertIn(str(first), case.refusal(*options))
+            self.assertEqual(self.choice(case), ("0", "0"))
+            self.assertEqual(tree(case.root), before)
+            away.rename(first)
             before = tree(case.root)
             self.assertEqual(case.go_back("--preview")["carried"]["ratings"], 1)
             self.assertEqual(tree(case.root), before)
@@ -918,6 +926,106 @@ class LegacyReturnExchange(unittest.TestCase):
             self.assertTrue((first / "generations").is_dir())
             self.assertFalse((first / "updated").exists())
             self.assertEqual(self.opens(case), "older")
+
+    def older_edits(self, case):
+        """What a listener does on the older side before the record is complete."""
+        with case.client(case.unset) as request:
+            ok(request("rate", path=case.songs[1], rating=60))
+            ok(request("playlist-create", name="After the return"))
+            ok(request("volume", percent=64))
+
+    def refuses_everything(self, case, *names, choice=("1", "0")):
+        """Neither side of a doubtful exchange is touched, and the answer names what is missing."""
+        before = tree(case.root)
+        prepare = case.fixture.run_cli(prep.CTL, "--json", "legacy-bridge", "prepare", case.fixture.workspace, "doubt",
+                                       "0" * 64, env=case.unset, expected=2)
+        for problem in (case.refusal(), case.refusal("--preview"), json.loads(prepare.stdout)["issues"][0]["error"]):
+            for name in names:
+                self.assertIn(str(name), problem)
+        self.assertEqual(self.choice(case), choice)
+        self.assertEqual(tree(case.root), before)
+
+    def test_archive_out_of_reach(self):
+        with installation() as case:
+            self.edited(case)
+            case.caller("stopAt", expected=-signal.SIGKILL, step="switched", action="kill")
+            self.older_edits(case)
+            data, = case.data.glob("go-back-*")
+            state, = case.state.glob("go-back-*")
+            away = case.root.parent / "away"
+            for folder in (data, data / "generations", state):
+                with self.subTest(moved=folder.name):
+                    folder.rename(away)
+                    self.refuses_everything(case, data / "generations", state)
+                    self.assertEqual(self.opens(case), "older")
+                    away.rename(folder)
+            # The newer library put back by hand looks like an exchange that never switched.
+            (data / "generations").rename(case.data / "generations")
+            before = tree(case.root)
+            self.assertIn("changed after", case.refusal())
+            self.assertEqual(tree(case.root), before)
+            (case.data / "generations").rename(data / "generations")
+            case.go_back()
+            self.finished(case)
+            self.assertEqual(older_ratings(case)[case.songs[1]], 60)
+            with case.client(case.unset) as request:
+                self.assertLessEqual({"Nova", "After the return"}, playlists(request).keys())
+            self.assertEqual(rows(case.live("state"), "SELECT value FROM settings WHERE key='volume'"), [("64",)])
+
+    def test_archive_out_of_reach_before_the_switch(self):
+        with installation() as case:
+            self.edited(case)
+            case.caller("stopAt", expected=-signal.SIGKILL, step="playlists-replaced", action="kill")
+            data, = case.data.glob("go-back-*")
+            away = case.root.parent / "away"
+            data.rename(away)
+            before = tree(case.root)
+            self.assertIn(str(data), case.refusal())
+            self.assertEqual(tree(case.root), before)
+            self.assertEqual(self.opens(case), "newer")
+            away.rename(data)
+            case.go_back()
+            self.finished(case)
+
+    def test_adoption_that_never_settled(self):
+        with installation() as case:
+            self.edited(case)
+            (case.data / "generations/.legacy-settled.json").unlink()
+            (case.folder / "bridge-runtime/state/.legacy-scrobble-settings.cache").unlink()
+            before = tree(case.root)
+            for options in ((), ("--preview",)):
+                self.assertIn("Start Muzaiten once", case.refusal(*options))
+            self.assertEqual(tree(case.root), before)
+            self.assertEqual(self.opens(case), "newer")
+            case.go_back()
+            self.finished(case)
+
+    def test_record_that_cannot_be_completed(self):
+        with installation() as case:
+            self.edited(case)
+            gate = case.root / "gate"
+            env = dict(case.unset, MUZAITEN_RETURN_STEP="switched", MUZAITEN_RETURN_ACTION="wait", MUZAITEN_RETURN_GATE=str(gate))
+            run = subprocess.Popen([str(CALLER), "stopAt"], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            try:
+                delivery.wait_for(lambda: gate.with_suffix(".reached").exists())
+                data, = case.data.glob("go-back-*")
+                state, = case.state.glob("go-back-*")
+                (data / "legacy-return.json").mkdir()
+                gate.touch()
+                output, _ = run.communicate(timeout=60)
+            finally:
+                if run.poll() is None:
+                    run.kill()
+                    run.wait()
+            self.assertEqual(run.returncode, 0, output)
+            for part in ("The older library is in use", str(data / "originals"), str(state / "originals"), "go-back again"):
+                self.assertIn(part, output)
+            (data / "legacy-return.json").rmdir()
+            self.assertEqual(self.opens(case), "older")
+            shown = case.fixture.run_cli(prep.CTL, "legacy-bridge", "go-back", env=case.unset).stdout
+            for folder in (data, state):
+                self.assertIn(str(folder / "originals"), shown)
+            self.finished(case)
 
     def test_second_run_waits_for_the_first(self):
         with installation() as case:
@@ -965,11 +1073,17 @@ class LegacyReturnExchange(unittest.TestCase):
             self.assertEqual(tree(case.root), before)
             (case.root.parent / "kept.sqlite").rename(original)
             case.caller("stopAt", expected=-signal.SIGKILL, step="switched", action="kill")
+            name, = (path.name for path in case.state.glob("go-back-*"))
+            foreign = other / "muzaiten" / name / "updated/marker"
+            foreign.parent.mkdir(parents=True, mode=0o700)
+            foreign.write_text("kept")
             before = tree(case.root)
-            reply = case.fixture.run_cli(prep.CTL, "--json", "legacy-bridge", "go-back",
-                                         env=dict(case.unset, XDG_STATE_HOME=str(other)), expected=2)
-            self.assertIn(str(case.state), json.loads(reply.stdout)["issues"][0]["error"])
-            self.assertEqual(tree(case.root), before)
+            for command in (("go-back",), ("prepare", case.fixture.workspace, "elsewhere", "0" * 64)):
+                reply = case.fixture.run_cli(prep.CTL, "--json", "legacy-bridge", *command,
+                                             env=dict(case.unset, XDG_STATE_HOME=str(other)), expected=2)
+                self.assertIn(str(case.state), json.loads(reply.stdout)["issues"][0]["error"])
+                self.assertEqual(foreign.read_text(), "kept")
+                self.assertEqual(tree(case.root), before)
             case.go_back()
             self.finished(case)
 

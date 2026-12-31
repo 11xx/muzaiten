@@ -6,6 +6,7 @@
 #include "app/StartupStorage.h"
 #include "app/StorePathChecks.h"
 #include "core/ConsoleWriter.h"
+#include "core/FileIdentity.h"
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
 #include "db/SettingsStore.h"
@@ -116,6 +117,8 @@ struct Layout {
     fs::path data, note, generations, archive;
     std::array<Place, 4> places;
     fs::path retired() const { return archive / "generations"; }
+    fs::path stateArchive() const { return places.back().archive; }
+    std::string originals() const { return (archive / "originals").string() + " and " + (stateArchive() / "originals").string(); }
 
     Layout(const AppPaths::Profile &profile, const std::string &name)
         : data(profile.data), note(data / noteName), generations(data / "generations"), archive(data / name),
@@ -144,11 +147,57 @@ bool pending(const std::optional<Json> &note)
     return note && !nj::getBool(*note, "complete", false);
 }
 
-// Whether the exchange behind a record happened. Only its own archive can tell,
-// because a later upgrade creates a new directory of generations.
-bool switched(const AppPaths::Profile &profile, const Json &note)
+struct stat inspected(const fs::path &path)
 {
-    return present(Layout(profile, nj::getString(note, "archive")).retired());
+    struct stat info{};
+    if (::lstat(path.c_str(), &info) != 0) refuseErrno(path, "Cannot inspect the installation");
+    return info;
+}
+
+// Tells an untouched copy from one a player has written to.
+std::string stamp(const fs::path &path)
+{
+    const auto info = inspected(path);
+    return std::format("{}:{}:{}:{}", info.st_ino, info.st_size, info.st_mtim.tv_sec, info.st_mtim.tv_nsec);
+}
+
+// What a later run compares before it touches anything.
+Json newNote(const Layout &layout, const std::string &selected)
+{
+    const auto live = inspected(layout.generations);
+    Json copies = Json::array();
+    for (const auto &place : layout.places) copies.push_back(stamp(place.updated()));
+    return {{"schema", noteSchema}, {"complete", false}, {"archive", layout.archive.filename().string()},
+        {"state_archive", layout.stateArchive().string()}, {"generations", layout.retired().string()},
+        {"selected", selected}, {"device", std::to_string(live.st_dev)}, {"inode", std::to_string(live.st_ino)},
+        {"copies", std::move(copies)}};
+}
+
+// Whether the exchange behind a pending record happened. It did when the archive
+// holds the newer library. It did not when the newer library is still the very
+// directory the record was written for. Every other state is refused: moved
+// folders, other directories and a later upgrade all look alike from here.
+bool switched(const Layout &layout, const Json &note)
+{
+    for (const auto &[key, place] : {std::pair{"generations", layout.retired()}, {"state_archive", layout.stateArchive()}})
+        if (const auto needed = nj::getString(note, key); fs::path(needed).lexically_normal() != place.lexically_normal())
+            refuse(layout.note, "An earlier return was interrupted with other directories. Run go-back again with the "
+                "ones that hold " + fs::path(needed).parent_path().string());
+    const auto holds = [&](const fs::path &generations) {
+        return present(generations / selectorName) && present(generations / nj::getString(note, "selected"));
+    };
+    bool untouched = holds(layout.generations);
+    if (untouched) {
+        const auto live = inspected(layout.generations);
+        untouched = nj::getString(note, "inode") == std::to_string(live.st_ino)
+            && muzaiten::fs_identity::deviceStringsMatchPersisted(nj::getString(note, "device"), std::to_string(live.st_dev));
+    }
+    const bool retired = holds(layout.retired());
+    if (retired == untouched || !present(layout.archive) || !present(layout.stateArchive()))
+        refuse(layout.note, "An earlier return was interrupted, and its folders are not where it left them. Nothing was "
+            "changed. Put them back and run go-back again: " + layout.retired().string() + " and "
+            + layout.stateArchive().string());
+    return retired;
 }
 
 void writeNote(const Layout &layout, const Json &note)
@@ -174,16 +223,25 @@ void removeStaging(const Layout &layout)
     }
 }
 
-// Puts every original back. Safe to repeat after any interruption, because an
-// original in the archive always outranks what stands in its place. After the
-// switch the databases in place are the ones in use, and nothing is put back.
-void undo(const Layout &layout)
+// Puts every original back, once switched() has denied the switch. Safe to repeat
+// after any interruption, because an original in the archive always outranks the
+// untouched copy that stands in its place.
+void undo(const Layout &layout, const Json &note)
 {
-    if (present(layout.retired())) refuse(layout.archive, "This return to the older library already happened");
-    for (const auto &place : layout.places)
-        if (!present(place.original()) && !present(place.live))
-            refuse(place.live, "An older database is missing here and in " + place.original().string());
     const auto file = [](const fs::path &main, std::string_view suffix) { return fs::path(main.string() + std::string(suffix)); };
+    const auto copies = nj::getArrayOrEmpty(note, "copies");
+    for (std::size_t i = 0; i < layout.places.size(); ++i) {
+        const auto &place = layout.places[i];
+        const bool original = present(place.original()), live = present(place.live);
+        if (!original && !live)
+            refuse(place.live, "An older database is missing here and in " + place.original().string());
+        const auto log = file(place.live, "-wal");
+        if (original && live && (i >= copies.size() || copies[i] != Json(stamp(place.live))
+                || (present(log) && inspected(log).st_size > 0)))
+            refuse(place.live, "This database changed after the interrupted return put it here. Put "
+                + layout.retired().string() + " back if you moved it. Otherwise move this file out of the way and run "
+                "go-back again.");
+    }
     for (const auto &place : layout.places) {
         if (!present(place.original())) continue;
         // An updated copy goes with its companions, the main file last. Without
@@ -209,15 +267,23 @@ Json finish(const Layout &layout, Json note)
         fs::remove_all(place.archive / "updated", ignored);
     }
     note["complete"] = true;
-    require(layout.archive, nj::atomicWriteFile(layout.archive / noteName, nj::dumpJson(note, 2), 0600));
-    writeNote(layout, note);
+    try {
+        require(layout.archive, nj::atomicWriteFile(layout.archive / noteName, nj::dumpJson(note, 2), 0600));
+        writeNote(layout, note);
+    } catch (const StartupStorage::Failure &failure) {
+        refuse(layout.note, std::string(present(layout.generations / selectorName) ? "An earlier return happened"
+            : "The older library is in use again") + ". Only its record could not be completed: "
+            + failure.report.issues.front().error + ". Run go-back again to complete it. The older databases as they were "
+            "at the upgrade are in " + layout.originals());
+    }
     step("finished");
     const auto raw = nj::readFileText(layout.archive / reportName, 4 * 1024 * 1024);
     return nj::parseJsonObject(raw.value_or(std::string())).value_or(Json{
-        {"schema", reportSchema}, {"ok", true}, {"preview", false}, {"archive", layout.archive.string()}});
+        {"schema", reportSchema}, {"ok", true}, {"preview", false}, {"archive", layout.archive.string()},
+        {"state_archive", layout.stateArchive().string()}});
 }
 
-void exchange(const Layout &layout, Json &note)
+void exchange(const Layout &layout, const Json &note)
 {
     try {
         writeNote(layout, note);
@@ -234,7 +300,7 @@ void exchange(const Layout &layout, Json &note)
         }
         retireNewerLibrary(layout);
     } catch (const std::exception &) {
-        if (!present(layout.retired())) undo(layout);
+        if (!switched(layout, note)) undo(layout, note);
         throw;
     }
     step("switched");
@@ -430,15 +496,11 @@ Json goBackChecked(const StoreGeneration &generation, bool preview, const std::f
         const DirectoryLock owner(profile.state);
         if (const auto note = readNote(root.note); pending(note)) {
             const Layout layout(profile, nj::getString(*note, "archive"));
-            for (const auto &[key, place] : {std::pair{"generations", layout.retired()}, {"state_archive", layout.places.back().archive}})
-                if (const auto needed = nj::getString(*note, key); fs::path(needed).lexically_normal() != place.lexically_normal())
-                    refuse(layout.note, "An earlier return was interrupted with other directories. Run go-back again with "
-                        "the ones that hold " + fs::path(needed).parent_path().string());
-            const bool done = present(layout.retired()), upgraded = present(root.generations / selectorName);
+            const bool done = switched(layout, *note), upgraded = present(root.generations / selectorName);
             if (preview && !(done && upgraded))
                 refuse(layout.note, done ? "The older library is back. Run go-back without --preview to finish."
                                          : "An earlier return was interrupted. Run go-back without --preview to repeat it.");
-            if (!done) undo(layout);
+            if (!done) undo(layout, *note);
             else if (!preview)
                 if (auto result = finish(layout, *note); !upgraded) return result;
         }
@@ -449,34 +511,33 @@ Json goBackChecked(const StoreGeneration &generation, bool preview, const std::f
             : "The older library is already in use. The newer one is kept in "
                 + (root.data / nj::getString(*note, "archive")).string());
     }
+    if (StoreGeneration::legacyAdoption(profile) == StoreGeneration::LegacyAdoption::Active)
+        refuse(root.data, "The upgraded library still needs the older databases. Start Muzaiten once with the upgraded "
+            "library, quit it and run go-back again.");
 
     const Layout layout(profile, archiveName(profile));
     auto opened = prepare(generation, layout, stopped);
     auto result = report(opened.changes, preview);
     opened.source->recheck();
-    if (const auto note = readNote(root.note); pending(note) && !switched(profile, *note))
+    if (const auto note = readNote(root.note); pending(note) && !switched(Layout(profile, nj::getString(*note, "archive")), *note))
         refuse(root.note, "Another return to the older library was interrupted. Run go-back again to repeat it.");
     if (preview) return result;
 
     const DirectoryLock generations(layout.generations);
     result["archive"] = layout.archive.string();
-    Json note{
-        {"schema", noteSchema},
-        {"complete", false},
-        {"archive", layout.archive.filename().string()},
-        {"state_archive", layout.places.back().archive.string()},
-        {"generations", layout.retired().string()},
-    };
+    result["state_archive"] = layout.stateArchive().string();
+    Json note;
     try {
         step("prepared");
         stage(layout, opened, result);
         step("staged");
         opened.source->recheck();
         // The newer library stays in use while the older databases move away, which only a settled adoption allows.
-        LegacySource::settleAdoption(generation);
         if (StoreGeneration::legacyAdoption(profile) != StoreGeneration::LegacyAdoption::Settled)
             refuse(layout.data, "The upgraded library still needs the older databases");
         if (stopped && stopped()) refuse(layout.data, "Going back was cancelled");
+        const auto selected = muzaiten::domain::HistoryPath::readSelectedGeneration(profile);
+        note = newNote(layout, muzaiten::domain::detail::checkedResult(selected).generation.text());
     } catch (const std::exception &) {
         removeStaging(layout);
         throw;
@@ -492,34 +553,34 @@ StepHook setStepHookForTesting(StepHook hook)
     return std::exchange(stepHook, std::move(hook));
 }
 
+// The selector leaves only with the switch, so a record without one means the listener chose.
 bool keepsOlderLibrary(const AppPaths::Profile &profile)
 {
     const Layout layout(profile, "go-back");
-    if (present(layout.generations / selectorName)) return false;
-    try {
-        const auto note = readNote(layout.note);
-        return note && (!pending(note) || switched(profile, *note));
-    } catch (const StartupStorage::Failure &) {
-        return true; // A record nobody can read still means the listener chose.
-    }
+    return present(layout.note) && !present(layout.generations / selectorName);
 }
 
 bool interrupted(const AppPaths::Profile &profile)
 {
-    const Layout layout(profile, "go-back");
-    const auto note = readNote(layout.note);
-    return pending(note) && !switched(profile, *note);
+    const auto note = readNote(Layout(profile, "go-back").note);
+    if (!pending(note)) return false;
+    try {
+        return !switched(Layout(profile, nj::getString(*note, "archive")), *note);
+    } catch (const StartupStorage::Failure &) {
+        return false;
+    }
 }
 
 void completeRecord(const AppPaths::Profile &profile)
 {
-    const auto unfinished = [&] {
-        const auto note = readNote(Layout(profile, "go-back").note);
-        return pending(note) && switched(profile, *note) ? note : std::nullopt;
-    };
-    if (!unfinished()) return;
+    const auto path = Layout(profile, "go-back").note;
+    if (!pending(readNote(path))) return;
     const DirectoryLock owner(profile.state);
-    if (const auto note = unfinished()) (void)finish(Layout(profile, nj::getString(*note, "archive")), *note);
+    const auto note = readNote(path);
+    if (!pending(note)) return;
+    const Layout layout(profile, nj::getString(*note, "archive"));
+    if (!switched(layout, *note)) refuse(path, "An earlier return was interrupted. Run go-back again first.");
+    (void)finish(layout, *note);
 }
 
 Json goBack(const StoreGeneration &generation, bool preview, const std::function<bool()> &stopped)
@@ -554,8 +615,12 @@ int runGoBack(const std::vector<std::string> &arguments, bool json, const StoreG
     }
     out << text;
     if (preview) out << "Nothing was written. Run the command without --preview to go back.\n";
-    else out << "The older library is in use again. The newer one and the older databases as they were at the upgrade are in "
-             << nj::getString(result, "archive") << '\n';
+    else {
+        const auto archive = nj::getString(result, "archive");
+        out << "The older library is in use again. The newer one is in " << archive << "/generations. The older databases as "
+            "they were at the upgrade are in " << archive << "/originals and " << nj::getString(result, "state_archive")
+            << "/originals.\n";
+    }
     return 0;
 }
 

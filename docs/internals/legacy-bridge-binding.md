@@ -545,7 +545,8 @@ work on private copies and stops before the exchange.
 
 It requires a selected pair that descends from the adoption, and original
 databases whose content digest equals `input.source_digest` of the adoption
-receipt.
+receipt. The adoption must be settled. Preview and return refuse an unsettled one
+and never settle it themselves: the next start of the adopted library does.
 
 A change is recognized as follows:
 
@@ -579,33 +580,54 @@ the older form in `user_track_ratings`, with a pending tag write unless the file
 already holds it, and one rating event with source `go-back`.
 
 The exchange keeps its journal in `legacy-return.json` in the data directory
-(schema `muzaiten-legacy-return/1`). It names the directories of the return and
-holds no report, so its size does not depend on the library:
+(schema `muzaiten-legacy-return/1`). It holds the directories of the return, the
+device, inode and selected generation of the live `generations`, and the inode,
+size and modification time of each updated copy. It holds no report, so its size
+does not depend on the library:
 
 1. The checked copies are saved and synced in `go-back-DATE/updated`, and the
    report in `go-back-DATE/report.json`.
-2. The adoption is settled, so the pair opens without the originals in place. A
-   refusal to settle ends the return here. Then the journal is written with
-   `complete: false`.
+2. The adoption is checked to be settled, so the pair opens without the originals
+   in place. Then the journal is written with `complete: false`.
 3. Each original moves to `go-back-DATE/originals` with its SQLite companions,
    and its copy takes its place. `state.sqlite` uses a folder of the same name
    in the state directory.
 4. `generations` moves into `go-back-DATE`. This rename is the switch. The
-   selected pair stays in use until then. Only `go-back-DATE/generations` tells
-   whether it happened, because another upgrade creates a new `generations`.
+   selected pair stays in use until then.
 5. The journal is marked complete and copied into `go-back-DATE`.
 
 A failure before the switch puts every original back. After a kill, the next
 `go-back` does the same and starts over, or completes the journal when the
 switch had happened. It takes the lock of the state directory before it reads the
-journal. Originals are never put back after the switch, with other directories
-than the ones in the journal, or while one of the four databases is nowhere to be
-found. Other `legacy-bridge` commands refuse before the switch and complete the
-journal after it.
+journal.
 
-`LegacyReturn::keepsOlderLibrary` tells whether a profile went back and has no
-newer selection. Such a profile uses the older databases by choice, so only a
-request may upgrade it again. That upgrade converts the updated databases anew.
+One check decides what a pending journal means, for every reader. The profile
+must have the directories the journal names, and both `go-back-DATE` folders must
+be there. Then:
+
+- The switch happened when `go-back-DATE/generations` holds a selector and the
+  recorded generation.
+- The switch did not happen when the live `generations` has the recorded device
+  and inode, a selector and the recorded generation. Device numbers of anonymous
+  filesystems can change at a mount, so two of those count as equal.
+- Neither or both prove nothing. The command refuses, changes nothing, keeps the
+  journal and names the folders to put back.
+
+Originals go back only when the switch did not happen. They also stay in the
+archive while one of the four databases is nowhere to be found, or when a copy in
+their place is not the untouched one: a `generations` folder moved back by hand
+after the switch passes the check, and the databases in place are in use.
+
+`inspect` and the commands that take a workspace refuse before the switch. Those
+that take a workspace also refuse a journal that proves nothing, and complete it
+after the switch, once the profile has passed its adoption check. `facts`,
+`relink-preview`, `relink-confirm` and `reconcile-identities` do not read the
+journal.
+
+`LegacyReturn::keepsOlderLibrary` tells whether a profile has a journal and no
+newer selection. The selector leaves only with the switch, so such a profile uses
+the older databases by choice, and only a request may upgrade it again. That
+upgrade converts the updated databases anew.
 
 ### Review migrated local playback bindings
 

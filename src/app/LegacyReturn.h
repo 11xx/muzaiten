@@ -21,12 +21,15 @@ muzaiten::native::Json goBack(const StoreGeneration &generation, bool preview,
 // automatic upgrade must leave such a profile alone.
 bool keepsOlderLibrary(const AppPaths::Profile &profile);
 
-// Whether an exchange stopped halfway. Core stays selected, the older databases
-// are not usable, and going back again repairs both.
+// Whether an exchange provably stopped before its switch. Core stays selected,
+// the older databases are not usable, and going back again repairs both. A record
+// whose folders were moved proves nothing, so this is false, keepsOlderLibrary
+// still answers and completeRecord refuses.
 bool interrupted(const AppPaths::Profile &profile);
 
 // Marks a return complete that stopped after its switch, before the profile is
-// upgraded again.
+// upgraded again. Throws StartupStorage::Failure, with nothing changed, for a
+// pending record whose switch is not proven.
 void completeRecord(const AppPaths::Profile &profile);
 
 int runGoBack(const std::vector<std::string> &arguments, bool json, const StoreGeneration &generation,
