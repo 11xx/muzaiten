@@ -629,6 +629,23 @@ ParsedLockRecord parseLockRecord(std::string_view record) noexcept
     return out;
 }
 
+// Locks a lock file this process has just created. A rival that found the file
+// may hold it for the moment it takes to read the owner record, so a busy file
+// is retried for up to a second before giving up.
+bool flockCreatedFile(int fd) noexcept
+{
+    for (int attempt = 0; attempt < 1000; ++attempt) {
+        if (::flock(fd, LOCK_EX | LOCK_NB) == 0) {
+            return true;
+        }
+        if (errno != EWOULDBLOCK && errno != EINTR) {
+            return false;
+        }
+        ::usleep(1000);
+    }
+    return false;
+}
+
 bool sameFileNode(const std::filesystem::path &path, const struct stat &expected) noexcept
 {
     struct stat current{};
@@ -859,7 +876,7 @@ bool LockFile::tryLock(std::string_view role)
             ::close(fd);
             return false;
         }
-        if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        if (!flockCreatedFile(fd)) {
             if (sameFileNode(path_, st)) {
                 (void)::unlink(path_.c_str());
             }
