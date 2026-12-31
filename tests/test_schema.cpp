@@ -54,6 +54,7 @@ public:
         NT_CASE(linkRootRoundTrips)
         NT_CASE(sourceRootRoundTrips)
         NT_CASE(sourceRootVisibilityFiltersLocalLibrary)
+        NT_CASE(excludedFoldersStayOutOfPicksAndCounts)
         NT_CASE(mpdTracksRoundTrip)
         NT_CASE(searchCacheRoundTrips)
         NT_CASE(searchCacheSignatureDetectsChange)
@@ -97,6 +98,7 @@ public:
     void linkRootRoundTrips();
     void sourceRootRoundTrips();
     void sourceRootVisibilityFiltersLocalLibrary();
+    void excludedFoldersStayOutOfPicksAndCounts();
     void mpdTracksRoundTrip();
     void searchCacheRoundTrips();
     void searchCacheSignatureDetectsChange();
@@ -1021,6 +1023,67 @@ void SchemaTest::sourceRootVisibilityFiltersLocalLibrary()
     NT_COMPARE(topDirs.at(0), cleanPath(temp.filePath("music")));
     const auto subDirs = database.localLibraryDirectories(temp.filePathString("music"));
     NT_COMPARE(subDirs.at(0), cleanPath(temp.filePath("music/Artist")));
+}
+
+void SchemaTest::excludedFoldersStayOutOfPicksAndCounts()
+{
+    nt::TempDir temp;
+    NT_VERIFY(temp.isValid());
+    NT_VERIFY(mkpath(temp.filePath("music/keep")));
+    NT_VERIFY(mkpath(temp.filePath("music/skip")));
+
+    Database database(uniqueConn("schema-excluded-picks-test-"));
+    NT_VERIFY2(database.open(temp.filePathString("library.sqlite")), database.lastError());
+    ScanRoot root;
+    root.path = temp.filePathString("music");
+    NT_VERIFY2(database.saveScanRoot(root), database.lastError());
+
+    MetadataBlob::FullMetadata meta;
+    meta.tags["GENRE"] = {"Ambient"};
+    const MetadataBlob::Encoded encoded = MetadataBlob::encode(meta);
+    const auto insert = [&](const std::string &folder, const std::string &filename, const std::string &artist) {
+        Track track = makeTrack(temp, filename, -1);
+        track.parentDir = temp.filePathString("music/" + folder);
+        track.path = track.parentDir + "/" + filename;
+        track.artistName = artist;
+        track.fullMetadataBlob = encoded.data;
+        track.fullMetadataRawSize = encoded.rawSize;
+        NT_VERIFY2(database.upsertTrack(track), database.lastError());
+        return track.path;
+    };
+    const std::string kept = insert("keep", "01.flac", "Kept Artist");
+    const std::string skipped = insert("skip", "02.flac", "Skipped Artist");
+
+    const std::string genre = GenreTags::folded("Ambient");
+    const auto expectCount = [&](std::size_t expected) {
+        int tagged = 0;
+        std::vector<RadioCandidateRow> rows;
+        NT_COMPARE(database.randomTracks(10).size(), expected);
+        NT_COMPARE(database.radioCandidates({genre}).size(), expected);
+        NT_COMPARE(database.radioFallbackCandidates().size(), expected);
+        NT_COMPARE(database.radioCandidatesForPaths({kept, skipped}).size(), expected);
+        NT_VERIFY(database.libraryRadioRows(&rows, nullptr));
+        NT_COMPARE(rows.size(), expected);
+        NT_COMPARE(database.genreTrackCounts(&tagged)[genre], static_cast<int>(expected));
+        NT_COMPARE(tagged, static_cast<int>(expected));
+        NT_COMPARE(database.genreCountsForArtist("Album Artist").at(0).second, static_cast<int>(expected));
+        NT_COMPARE(database.sampleArtistsForGenre(genre).size(), expected);
+        NT_COMPARE(database.searchTracksLike("Artist").size(), expected);
+    };
+    expectCount(2);
+    NT_VERIFY(database.setSetting("scan.excludedDirectories", "[\"skip\"]"));
+    expectCount(1);
+    NT_COMPARE(database.randomTracks(10).front().path, kept);
+    // The listener can still queue the song itself.
+    NT_COMPARE(database.trackForPath(skipped).path, skipped);
+    NT_COMPARE(database.tracksForPaths({skipped}).front().path, skipped);
+    NT_COMPARE(database.trackMatchRows().size(), std::size_t{2});
+
+    NT_VERIFY(database.setSetting("scan.excludedDirectories", "[]"));
+    expectCount(2);
+    NT_COMPARE(database.markTracksMissing({skipped}), 1);
+    NT_COMPARE(database.genreTrackCounts()[genre], 1);
+    NT_COMPARE(database.sampleArtistsForGenre(genre).size(), std::size_t{1});
 }
 
 void SchemaTest::mpdTracksRoundTrip()

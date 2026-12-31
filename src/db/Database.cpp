@@ -2053,16 +2053,23 @@ std::unordered_map<std::string, int> Database::genreTrackCounts(int *taggedTrack
 {
     MUZAITEN_ASSERT_NOT_GUI("Database::genreTrackCounts");
     std::unordered_map<std::string, int> counts;
+    std::string sql = "FROM track_genres g JOIN tracks t ON t.id = g.track_id WHERE t.missing = 0";
+    if (hasScanRoots(m_db)) {
+        sql += " AND " + enabledLibraryRootPredicate("t", enabledLibraryRoots());
+    }
+    if (prepareExclusionFilter()) {
+        sql += " AND mzt_path_excluded(t.path) = 0";
+    }
     // track_genres' primary key is (track_id, genre_folded), so COUNT(*) per
     // genre_folded is already a distinct-track count.
-    if (auto query = SqlUtil::prepare(m_db, "SELECT genre_folded, COUNT(*) FROM track_genres GROUP BY genre_folded;")) {
+    if (auto query = SqlUtil::prepare(m_db, "SELECT g.genre_folded, COUNT(*) " + sql + " GROUP BY g.genre_folded")) {
         while (SqlUtil::step(*query)) {
             counts[SqlUtil::columnString(*query, 0)] = query->columnInt(1);
         }
     }
     if (taggedTrackTotal != nullptr) {
         *taggedTrackTotal = 0;
-        if (auto totalQuery = SqlUtil::prepare(m_db, "SELECT COUNT(DISTINCT track_id) FROM track_genres;");
+        if (auto totalQuery = SqlUtil::prepare(m_db, "SELECT COUNT(DISTINCT g.track_id) " + sql);
             totalQuery && SqlUtil::step(*totalQuery)) {
             *taggedTrackTotal = totalQuery->columnInt(0);
         }
@@ -2086,6 +2093,9 @@ std::vector<std::pair<std::string, int>> Database::genreCountsForArtist(const st
     if (hasScanRoots(m_db)) {
         sql += " AND " + enabledLibraryRootPredicate("t", enabledLibraryRoots());
     }
+    if (prepareExclusionFilter()) {
+        sql += " AND mzt_path_excluded(t.path) = 0";
+    }
     sql += " GROUP BY g.genre_folded ORDER BY COUNT(*) DESC, g.genre_folded";
 
     auto query = SqlUtil::prepare(m_db, sql);
@@ -2105,13 +2115,18 @@ std::vector<std::string> Database::sampleArtistsForGenre(const std::string &fold
         return artists;
     }
 
-    auto query = SqlUtil::prepare(
-        m_db,
+    std::string sql =
         "SELECT DISTINCT t.artist_name "
         "FROM track_genres g JOIN tracks t ON t.id = g.track_id "
-        "WHERE g.genre_folded = ? AND t.artist_name IS NOT NULL AND t.artist_name <> '' "
-        "ORDER BY t.artist_name COLLATE NOCASE, t.artist_name "
-        "LIMIT ?;");
+        "WHERE g.genre_folded = ? AND t.artist_name IS NOT NULL AND t.artist_name <> '' AND t.missing = 0";
+    if (hasScanRoots(m_db)) {
+        sql += " AND " + enabledLibraryRootPredicate("t", enabledLibraryRoots());
+    }
+    if (prepareExclusionFilter()) {
+        sql += " AND mzt_path_excluded(t.path) = 0";
+    }
+    sql += " ORDER BY t.artist_name COLLATE NOCASE, t.artist_name LIMIT ?";
+    auto query = SqlUtil::prepare(m_db, sql);
     if (!query) return artists;
     SqlUtil::bindText(*query, 1, folded);
     query->bind(2, limit);
@@ -2478,13 +2493,15 @@ std::vector<Track> Database::searchTracksLike(const std::string &text, int limit
         return tracks;
     }
 
-    auto query = SqlUtil::prepare(
-        m_db,
-        trackSelectPrefix() +
-            "WHERE t.missing = 0 AND (t.title LIKE ? ESCAPE '\\' OR t.artist_name LIKE ? ESCAPE '\\' "
-            "OR t.album_artist_name LIKE ? ESCAPE '\\' OR t.album_title LIKE ? ESCAPE '\\' OR t.filename LIKE ? ESCAPE '\\') "
-            "ORDER BY lower(t.album_artist_name), lower(t.album_title), t.disc_number, t.track_number, lower(t.title) "
-            "LIMIT ?");
+    std::string sql = trackSelectPrefix()
+        + "WHERE t.missing = 0 AND (t.title LIKE ? ESCAPE '\\' OR t.artist_name LIKE ? ESCAPE '\\' "
+          "OR t.album_artist_name LIKE ? ESCAPE '\\' OR t.album_title LIKE ? ESCAPE '\\' OR t.filename LIKE ? ESCAPE '\\')";
+    if (prepareExclusionFilter()) {
+        sql += " AND mzt_path_excluded(t.path) = 0";
+    }
+    sql += " ORDER BY lower(t.album_artist_name), lower(t.album_title), t.disc_number, t.track_number, lower(t.title) "
+           "LIMIT ?";
+    auto query = SqlUtil::prepare(m_db, sql);
     if (!query) return tracks;
     const std::string pattern = "%" + SqlUtil::likeEscaped(needle) + "%";
     for (int i = 1; i <= 5; ++i) {
@@ -3271,6 +3288,9 @@ std::vector<Track> Database::randomTracks(int count, const std::unordered_set<st
     if (hasScanRoots(m_db)) {
         sql += " AND " + enabledLibraryRootPredicate("t", enabledLibraryRoots());
     }
+    if (prepareExclusionFilter()) {
+        sql += " AND mzt_path_excluded(t.path) = 0";
+    }
     sql += " ORDER BY RANDOM() LIMIT ?";
     auto query = SqlUtil::prepare(m_db, sql);
     if (!query) return tracks;
@@ -3314,6 +3334,9 @@ std::vector<RadioCandidateRow> Database::radioCandidates(const std::vector<std::
     if (hasScanRoots(m_db)) {
         sql += " AND " + enabledLibraryRootPredicate("t", enabledLibraryRoots());
     }
+    if (prepareExclusionFilter()) {
+        sql += " AND mzt_path_excluded(t.path) = 0";
+    }
     sql += " GROUP BY t.id LIMIT ?";
 
     auto query = SqlUtil::prepare(m_db, sql);
@@ -3349,6 +3372,9 @@ std::vector<RadioCandidateRow> Database::radioFallbackCandidates(int limit) cons
         "WHERE t.missing = 0 AND t.metadata_scanned = 1 AND " + playablePredicate("t");
     if (hasScanRoots(m_db)) {
         sql += " AND " + enabledLibraryRootPredicate("t", enabledLibraryRoots());
+    }
+    if (prepareExclusionFilter()) {
+        sql += " AND mzt_path_excluded(t.path) = 0";
     }
     sql += " GROUP BY t.id ORDER BY RANDOM() LIMIT ?";
 
@@ -3399,6 +3425,9 @@ std::vector<RadioCandidateRow> Database::radioCandidatesForPaths(const std::vect
         if (hasScanRoots(m_db)) {
             sql += " AND " + enabledLibraryRootPredicate("t", enabledLibraryRoots());
         }
+        if (prepareExclusionFilter()) {
+            sql += " AND mzt_path_excluded(t.path) = 0";
+        }
         sql += " GROUP BY t.id";
 
         auto query = SqlUtil::prepare(m_db, sql);
@@ -3430,6 +3459,9 @@ bool Database::libraryRadioRows(std::vector<RadioCandidateRow> *rows, std::strin
         "WHERE t.missing = 0 AND t.metadata_scanned = 1 AND " + playablePredicate("t");
     if (hasScanRoots(m_db)) {
         sql += " AND " + enabledLibraryRootPredicate("t", enabledLibraryRoots());
+    }
+    if (prepareExclusionFilter()) {
+        sql += " AND mzt_path_excluded(t.path) = 0";
     }
     sql += " GROUP BY t.id ORDER BY t.path";
 
