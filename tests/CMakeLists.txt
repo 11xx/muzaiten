@@ -869,6 +869,14 @@ muzaiten_add_native_helper(
     LIBS testlib::runtime testlib::domain testlib::scanner testlib::db testlib::core
 )
 
+muzaiten_add_native_test(
+    TARGET test_long_queue_saves
+    SOURCES test_long_queue_saves.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    TIMEOUT 60
+    ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+
 muzaiten_add_native_helper(
     TARGET features_cancel_fixture
     SOURCES features_cancel_fixture.cpp ../src/indexer/FeaturesPack.cpp
