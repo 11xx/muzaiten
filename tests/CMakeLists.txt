@@ -2051,6 +2051,12 @@ add_test(NAME test_make_rebuild
     COMMAND ${Python3_EXECUTABLE} -IB ${CMAKE_CURRENT_SOURCE_DIR}/test_make_rebuild.py)
 
 muzaiten_add_native_test(
+    TARGET test_library_rating_order
+    SOURCES test_library_rating_order.cpp
+    LIBS testlib::catalogue_search testlib::runtime testlib::domain
+)
+
+muzaiten_add_native_test(
     TARGET test_catalogue_projection
     SOURCES test_catalogue_projection.cpp
     LIBS testlib::catalogue_search
