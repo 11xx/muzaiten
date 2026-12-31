@@ -88,7 +88,7 @@ void applyField(MpdTrack *track, std::string_view key, std::string_view value)
     }
 }
 
-std::string quoted(std::string_view argument)
+std::string quotedArgument(std::string_view argument)
 {
     std::string out = "\"";
     for (const char ch : argument) {
@@ -153,7 +153,7 @@ bool MpdClient::authenticate(std::string_view password, int timeoutMs, std::stri
         || password.find('\0') != std::string_view::npos) {
         return fail();
     }
-    const std::string request = "password " + quoted(password) + "\n";
+    const std::string request = "password " + quotedArgument(password) + "\n";
     m_sentCommands.push_back("password");
     if (!m_socket.writeAll(request, timeoutMs)) {
         return fail();
@@ -211,7 +211,7 @@ bool MpdClient::streamFolders(const std::function<bool(MpdTrack)> &receive, std:
         const std::string folder = std::move(folders.back());
         folders.pop_back();
         m_sentCommands.push_back("lsinfo");
-        if (!m_socket.writeAll("lsinfo " + quoted(folder) + '\n', 3000)) {
+        if (!m_socket.writeAll("lsinfo " + quotedArgument(folder) + '\n', 3000)) {
             if (error) *error = m_socket.lastErrorString();
             return false;
         }
