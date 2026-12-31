@@ -511,8 +511,7 @@ selected Core generation for local browsing. The sidebar follows accepted
 artist aliases for album credits. Edition rows retain the original held
 release and slot IDs. A single-file scanner observation can share a display
 album with compatible observations from the same directory. The display
-album does not supply a shared release, same-as assertion or album rating
-target. Independent memberships and held editions keep their own rows. The source projection supplies the accepted
+album does not supply a shared release or a same-as assertion. Independent memberships and held editions keep their own rows. The source projection supplies the accepted
 file-to-slot and slot-to-recording evidence. A file with no unambiguous
 slot stays selectable through its own observation and can appear in a display
 album based on the captured album credit. The displayed title,
@@ -556,9 +555,11 @@ mirroring.
 The catalogue dispatches exact files to the active player. Durable queue and
 playlist identity, release rating edits, preference writes and radio depend
 on their Core services. Track stars can display the rating observed in the
-selected file and the active listener rating on its recording. Core panels
-decline release-wide rating actions until a release rating service can
-authorize the edit. MPD, the legacy library and the separate Library Explorer keep their own read routes.
+selected file and the active listener rating on its recording. An album
+rating writes the same act to the release of every song that the display
+album holds, in one command. It claims no shared release. The newest act
+among those releases is the rating of the album, so it stays with the songs
+when their tags or the grouping change. MPD, the legacy library and the separate Library Explorer keep their own read routes.
 
 ## Completed file tag observations
 

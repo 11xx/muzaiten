@@ -121,6 +121,9 @@ public:
     void splitRecording(std::string link, std::function<void(std::string, std::string)> reply);
     void resolve(const muzaiten::domain::RatingReviewRow &row, bool apply, std::function<void(std::string)> reply);
     void applyTrackRating(const Track &track, int rating0To100, const std::string &sourceSurface);
+    // Rates an album through the releases of its songs, all in one edit.
+    void rateReleases(std::vector<std::string> releases, int rating,
+        std::function<void(std::string id, std::string error)> reply);
     void applyAlbumRating(const std::string &artist, const std::string &album, int rating0To100);
     void start(std::vector<Track> tracks, RatingTagSyncRequest::Scope scope);
     void syncCurrentTrack();

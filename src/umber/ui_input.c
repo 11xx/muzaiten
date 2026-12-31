@@ -6670,7 +6670,9 @@ static bool exec_ctx_item(mzt_ui *ui, const mzt_ctx_item *item_ptr, mzt_ipc *ipc
         mzt_album_mark_clear(ui);
         return true;
     case CTX_ALBUM_CLEAR_RATING:
-        if (ipc != NULL && t_album[0] != '\0') mzt_ipc_rate_album(ipc, t_artist, t_album, 0, true);
+        if (ipc != NULL && t_album[0] != '\0') {
+            mzt_ipc_rate_album(ipc, t_artist, t_album, ui->ctx_menu.target_library_key, 0, true);
+        }
         return true;
 
     case CTX_TRACK_PLAY:
@@ -14474,7 +14476,7 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                     int half_step = (int)floorf((mx - star_x0) / 8.0f) + 1;
                     if (half_step >= 1 && half_step <= 10) {
                         ui->catalog.albums[aidx].avg_rating = half_step * 10;
-                        mzt_ipc_rate_album(ipc, al->artist, al->album, half_step * 10, false);
+                        mzt_ipc_rate_album(ipc, al->artist, al->album, al->selection_key, half_step * 10, false);
                         return true;
                     }
                 }
