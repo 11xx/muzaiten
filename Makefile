@@ -107,7 +107,7 @@ help:
 		'  MUZAITEN_FAST_DEV=ON|OFF     (RelWithDebInfo -O1 -g1 dev preset; default ON for RelWithDebInfo)' \
 		'  RELEASE_BUILD_DIR=build-release  (separate build directory for make build-release)' \
 		'  ASAN_BUILD_DIR=build-asan    (separate build directory for make test-asan)' \
-		'  TEST_JOBS=3                  (CTest parallelism for make test-all, beside one serial session)' \
+		'  TEST_JOBS=4                  (CTest parallelism for make test-all)' \
 		'  ASAN_JOBS=2                  (CTest parallelism for make test-asan)' \
 		'  CTEST_REGEX=...              (optional test filter regex for make test-asan)' \
 		'  MUZAITEN_LASTFM_API_KEY=...     (set in .env or environment; passed via env, not CMake cache)' \
@@ -185,18 +185,11 @@ test-release:
 	@$(MAKE) --no-print-directory build BUILD_TESTING=ON
 	tools/test-session "$(BUILD_DIR)" $(CTEST) --test-dir "$(BUILD_DIR)" -L '^publication$$' -j1 --no-tests=error --output-on-failure
 
-# Checks labelled "serial" mostly wait for real time to pass. They run one by
-# one in a private session of their own while the others share the processors.
+# Checks marked RUN_SERIAL measure real time or claim a shared name. CTest runs
+# them alone, after the others.
 test-all:
 	@$(MAKE) --no-print-directory build BUILD_TESTING=ON
-	@tools/test-session "$(BUILD_DIR)" $(CTEST) --test-dir "$(BUILD_DIR)" \
-		-L '^serial$$' -j1 --no-tests=error --output-on-failure \
-		> "$(BUILD_DIR)/serial-tests.log" 2>&1 & serial=$$!; status=0; \
-	tools/test-session "$(BUILD_DIR)" $(CTEST) --test-dir "$(BUILD_DIR)" \
-		-LE '^serial$$' -j"$(TEST_JOBS)" --no-tests=error --output-on-failure || status=$$?; \
-	wait $$serial || status=$$?; \
-	cat "$(BUILD_DIR)/serial-tests.log"; \
-	exit $$status
+	tools/test-session "$(BUILD_DIR)" $(CTEST) --test-dir "$(BUILD_DIR)" -j"$(TEST_JOBS)" --no-tests=error --output-on-failure
 
 test-asan:
 	@$(MAKE) --no-print-directory build \
