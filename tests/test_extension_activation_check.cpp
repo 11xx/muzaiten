@@ -238,6 +238,8 @@ public:
     NT_CASE(runnerProtocolAndIsolation)
     NT_CASE(siblingTamperDetection)
     NT_CASE(hostLifecycleAndManualRollback)
+    NT_CASE(declinedOptionalCapabilityIsNotNewAgain)
+    NT_CASE(unseenCapabilityStillNeedsReview)
     NT_END_SUITE()
 
     void manifestValidation()
@@ -728,6 +730,80 @@ public:
     NT_VERIFY(st4.has_value());
     NT_COMPARE(st4->version, std::string("3"));
     NT_COMPARE(st4->approvedVersion, std::string("3"));
+}
+
+// Claim: a release that asks for the same optional capability the user declined
+// activates without another review. A capability never shown still needs one.
+    void declinedOptionalCapabilityIsNotNewAgain()
+{
+    HostFixture fx;
+    fx.timing.launchProbationMs = 100;
+    const std::string ext = "example.solver";
+    const auto manifestFor = [&](const std::string &version, const std::string &executable, const nj::Json &optional) {
+        return nj::Json{
+            {"manifest_version", 1}, {"id", ext}, {"name", "Solver Fixture"}, {"version", version},
+            {"executable", executable}, {"args", nj::Json::array({version})},
+            {"protocol_versions", nj::Json::array({1})}, {"capabilities", nj::Json::array()},
+            {"optional_capabilities", optional},
+        };
+    };
+    const fs::path local = fs::path(fx.paths.manifestDirs.front()) / (ext + ".extension.json");
+    const fs::path helper = fx.temp.filePath("bin/helper");
+    NT_VERIFY(writeFile(helper, shellHelperScript(), true));
+    NT_VERIFY(writeFile(local, manifestFor("1", helper.string(), nj::Json::array({"lease"})).dump()));
+    NT_VERIFY(fx.start());
+    NT_VERIFY2(fx.host->setEnabled(ext, true, false, {}), fx.host->lastError());
+    NT_COMPARE(fx.status(ext)->granted.size(), std::size_t{0});
+    NT_VERIFY(fx.close());
+    std::error_code ec;
+    NT_VERIFY(fs::remove(local, ec) && !ec);
+
+    const auto release = [&](const std::string &version, const nj::Json &optional) {
+        return writeUnsignedRelease(fx.temp.filePath("archives"), ext, version, {
+            {ext + ".extension.json", manifestFor(version, "helper", optional).dump()},
+            {"helper", shellHelperScript()},
+        }).archivePath;
+    };
+    NT_VERIFY(fx.start());
+    const auto adopted = fx.installLocal(release("2", nj::Json::array({"lease"})), nj::Json{{"adopt_local", true}});
+    NT_VERIFY2(nj::getBool(adopted, "ok") && !nj::getBool(adopted, "review_required"), adopted.dump());
+    const auto st = fx.status(ext);
+    NT_VERIFY(st.has_value());
+    NT_COMPARE(st->approvedVersion, std::string("2"));
+    NT_COMPARE(st->granted.size(), std::size_t{0});
+}
+
+    void unseenCapabilityStillNeedsReview()
+{
+    HostFixture fx;
+    fx.timing.launchProbationMs = 100;
+    const std::string ext = "example.solver";
+    const fs::path local = fs::path(fx.paths.manifestDirs.front()) / (ext + ".extension.json");
+    const fs::path helper = fx.temp.filePath("bin/helper");
+    NT_VERIFY(writeFile(helper, shellHelperScript(), true));
+    nj::Json manifest{
+        {"manifest_version", 1}, {"id", ext}, {"name", "Solver Fixture"}, {"version", "1"},
+        {"executable", helper.string()}, {"args", nj::Json::array({"1"})},
+        {"protocol_versions", nj::Json::array({1})}, {"capabilities", nj::Json::array()},
+        {"optional_capabilities", nj::Json::array({"lease"})},
+    };
+    NT_VERIFY(writeFile(local, manifest.dump()));
+    NT_VERIFY(fx.start());
+    NT_VERIFY2(fx.host->setEnabled(ext, true, false, {}), fx.host->lastError());
+    NT_VERIFY(fx.close());
+    std::error_code ec;
+    NT_VERIFY(fs::remove(local, ec) && !ec);
+
+    manifest["version"] = "2";
+    manifest["executable"] = "helper";
+    manifest["optional_capabilities"] = nj::Json::array({"lease", "work.status"});
+    NT_VERIFY(fx.start());
+    const auto adopted = fx.installLocal(writeUnsignedRelease(fx.temp.filePath("archives"), ext, "2", {
+        {ext + ".extension.json", manifest.dump()},
+        {"helper", shellHelperScript()},
+    }).archivePath, nj::Json{{"adopt_local", true}});
+    NT_VERIFY2(nj::getBool(adopted, "review_required"), adopted.dump());
+    NT_COMPARE(nj::getArrayOrEmpty(adopted, "added_capabilities").dump(), std::string("[\"work.status\"]"));
 }
 
 };
