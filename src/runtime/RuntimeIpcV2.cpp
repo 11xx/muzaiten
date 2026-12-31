@@ -3479,6 +3479,7 @@ Json RuntimeIpcV2::handleLibraryLinkRootsList()
             Json rootsArr = Json::array();
             const std::vector<LinkRoot> roots = stores.library.linkRoots();
             for (const LinkRoot &lr : roots) {
+                const auto affected = stores.library.trackFingerprints(cleanDirPath(lr.sourcePrefix));
                 rootsArr.push_back(Json{
                     {"id", lr.id},
                     {"name", lr.name},
@@ -3491,6 +3492,7 @@ Json RuntimeIpcV2::handleLibraryLinkRootsList()
                     {"writable", lr.writable},
                     {"enabled", lr.enabled},
                     {"target_exists", pathIsDir(lr.targetPrefix)},
+                    {"affected_tracks", affected ? affected->size() : 0U},
                 });
             }
             std::unordered_set<std::string> unlinkedSet;
