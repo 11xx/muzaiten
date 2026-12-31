@@ -540,11 +540,15 @@ void ExtensionReleaseStore::prepare(muzaiten::native::AliveToken owner, std::str
     const bool hasOwner = !owner.isEmpty();
     auto *ownerLoop = &muzaiten::native::EventLoop::requireCurrent();
 
+    // A full-size archive needs ten minutes at about 1 Mbit/s. The worker itself ends a stalled read after 12 seconds.
+    const bool download = operation == "download";
+    const std::chrono::milliseconds timeout = download ? std::chrono::minutes(10) : std::chrono::minutes(1);
+
     std::string stdinStr = muzaiten::native::dumpJson(req);
     std::string scriptStr(reinterpret_cast<const char *>(embedded.data()), embedded.size());
 
     muzaiten::native::ThreadPool::global().submitDetached(
-        [ownerLoop, owner = std::move(owner), hasOwner, cancelFlag, stdinStr = std::move(stdinStr),
+        [ownerLoop, owner = std::move(owner), hasOwner, cancelFlag, download, timeout, stdinStr = std::move(stdinStr),
          scriptStr = std::move(scriptStr), done = std::move(done)]() mutable {
             muzaiten::native::ProcessSpec spec;
             spec.executable = "/usr/bin/python3";
@@ -556,7 +560,7 @@ void ExtensionReleaseStore::prepare(muzaiten::native::AliveToken owner, std::str
 
             const auto res = muzaiten::native::runSync(
                 spec,
-                std::chrono::milliseconds(60000),
+                timeout,
                 stdinStr,
                 16 * 1024 * 1024,
                 [cancelFlag, hasOwner, owner]() {
@@ -566,6 +570,8 @@ void ExtensionReleaseStore::prepare(muzaiten::native::AliveToken owner, std::str
             Json reply;
             if (!res.error.empty()) {
                 reply = Json{{"error", "Cannot start the isolated release verifier"}};
+            } else if (res.timedOut && download) {
+                reply = Json{{"error", "The extension download did not finish within ten minutes"}};
             } else {
                 const auto parsed = muzaiten::native::parseJson(res.stdoutData);
                 if (!res.ok() || !parsed || !parsed->is_object() || parsed->empty()) {
