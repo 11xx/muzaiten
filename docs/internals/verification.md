@@ -187,6 +187,52 @@ start the clock at launcher invocation, wait for visible Library rows through
 the [agent protocol](diagnostics.md#accessibility-and-local-automation) and confirm
 that a row accepts focus. Record new and attached runtimes separately.
 
+### Library scan timing
+
+`tools/scan-benchmark/library.py` writes a synthetic library and
+`tools/scan-benchmark/run.py` scans it with one or more builds. The seed and
+the number of files decide every path, byte and modification time. All names
+are invented. The library has a few artists with thousands of songs and many
+with a few, names in ten scripts, long titles, sort names, several artists
+and genres per song, multi-disc albums, copied albums, embedded pictures and
+about 0.5% broken files. Songs are FLAC, MP3, Opus and WAV files of one to two
+seconds. `manifest.jsonl` lists each file, its tags and whether it is broken.
+
+100,000 files need 2 GB, and each measured build up to 2 GB more for its
+profile. Keep both directories out of the checkout, on the disk you want to
+measure, and use them for nothing else.
+
+```sh
+make build BUILD_TESTING=ON
+python3 tools/scan-benchmark/library.py create /path/to/library --files 100000 --seed 1
+python3 tools/scan-benchmark/run.py --library /path/to/library --work /path/to/results \
+  --helper build/tests/bench_scan \
+  --build before=/path/to/base/build/muzaiten-runtime \
+  --build after=/path/to/change/build/muzaiten-runtime
+```
+
+Configure both builds alike. Pass `CMAKE_BUILD_TYPE=Release
+MUZAITEN_FAST_DEV=OFF` to `make build` for the speed of a shipped build. Run
+the benchmark from one checkout for both builds, so a change can branch from
+`master` without it.
+
+Every build gets a new private profile, session bus and state root. The run
+times a first scan, a scan with nothing changed, an added album, ten edited
+songs and a moved folder, then puts the library back. It reports the time to
+the first visible song, the time until all metadata is read, and how long the
+player takes to answer while it scans. After a restart it times startup, the
+first page and searches. `result.json` holds all numbers. `--storage legacy`
+measures the older storage. `--cold` drops cached file contents before the
+first scan.
+
+`floor` in the results is the time to stat every file, and to read all tags,
+without a database. A scan cannot be faster than that. After each step the run
+reads the library back and compares it with the manifest. It fails when two
+builds hold different songs, so skipped work cannot pass as speed. Broken
+files are listed under names taken from their paths and count as `extra`.
+
+`test_scan_library` checks the generated contents.
+
 For a large catalogue without audio-file scan setup, the optional Core
 benchmark seeds 98,831 captures plus additional placements, scanner slots,
 edition metadata and recording evidence. Choose an empty working directory
