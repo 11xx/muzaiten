@@ -6589,10 +6589,9 @@ static bool exec_ctx_item(mzt_ui *ui, const mzt_ctx_item *item_ptr, mzt_ipc *ipc
         ui->layout.artist_sidebar_width = 197.0f;
         ui->layout.artists_row_height = 18;
         ui->layout.artists_show_counts = true;
-        cat_copy(ui->layout.artists_group_by, sizeof(ui->layout.artists_group_by), "album_artist");
-        ui->sidebar_tab = MZT_SIDEBAR_ARTISTS;
-        ui->live_lib_init_requested = false;
-        mzt_ui_persist_workspace_runtime(ui);
+        /* A selected genre or year does not name an album artist. */
+        if (strcmp(mzt_effective_group_mode(ui), "album_artist") != 0) apply_library_group_mode(ui, "album_artist");
+        else mzt_ui_persist_workspace_runtime(ui);
         return true;
 
     case CTX_ALBUM_PLAY:
