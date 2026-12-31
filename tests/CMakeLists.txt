@@ -1363,6 +1363,13 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_core_cross_folder_move
+    SOURCES test_core_cross_folder_move.cpp
+    LIBS testlib::runtime testlib::domain PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET}
+    TIMEOUT 120
+)
+
+muzaiten_add_native_test(
     TARGET test_core_exact_content_identity
     SOURCES test_core_exact_content_identity.cpp
     LIBS testlib::runtime testlib::domain PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET}

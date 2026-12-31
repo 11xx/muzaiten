@@ -772,6 +772,24 @@ bool retireScannerMembership(const Database &db, RowId file, const LinkKey &key,
     return false;
 }
 
+// A new copy can be scanned before the folder it left. Content matching decides
+// about copies that a scan saw side by side, so a move takes over an earlier
+// copy only where no such decision exists.
+bool comparedCopies(const Database &db, const std::string &former, RowId candidate, GraphBudget &budget)
+{
+    Query capture(db, "SELECT recording FROM ops_file_capture WHERE file_rid=?1", candidate);
+    if (!capture.next() || !hasTable(db, "ops_binding_content_work")) return true;
+    const std::string recording(capture.text(0));
+    if (recording == former) return true;
+    const LinkKey link{std::min(former, recording), "same-as", EntityTarget{std::max(former, recording)}};
+    if (exactLinkKey(db, link)) return true;
+    const auto key = currentContentKey(db, candidate);
+    return !key || Query(db, R"(SELECT 1 FROM ops_binding_content_work WHERE content_key=?1
+            AND reason IN ('conflicting-metadata','standing-negative','silence'))", *key).next()
+        || std::ranges::contains(
+            readCanonical(db, AliasRelation::SameAs, former, GraphTrust{}, budget).members, recording);
+}
+
 std::string_view planMove(const Database &db, RowId former, const ApplyFileBindings &command, RootCoverage &coverage, GraphBudget &budget,
     std::vector<Action> &actions, std::vector<VerifiedSource> &sources)
 {
@@ -830,7 +848,10 @@ std::string_view planMove(const Database &db, RowId former, const ApplyFileBindi
             if (candidates.null(13) || candidates.null(16)
                 || !muzaiten::fs_identity::deviceStringsMatchPersisted(candidates.text(14), candidates.text(16))
                 || !coverage.complete(candidates.integer(13))
-                || !currentRoot(candidates.text(5), candidates.text(14), candidates.text(15)) || candidates.integer(1) < old.integer(2) || !corroborates(old.bytes(7), candidates.bytes(3), exact)
+                || !currentRoot(candidates.text(5), candidates.text(14), candidates.text(15))
+                || (candidates.integer(1) < old.integer(2)
+                    && (!command.localContentMatch || comparedCopies(db, std::string(old.text(10)), file, budget)))
+                || !corroborates(old.bytes(7), candidates.bytes(3), exact)
                 || std::max(old.integer(8), duration) - std::min(old.integer(8), duration)
                     > std::max<RowId>(3000, std::min(old.integer(8), duration) / 50)
                 || !unchanged(locator(candidates.text(5), candidates.text(6)), candidates.text(9), candidates.text(10),
