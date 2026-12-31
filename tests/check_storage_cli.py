@@ -1,4 +1,5 @@
 """Check the public storage diagnostic without a display or running services."""
+import fcntl
 import gzip
 import hashlib
 import json
@@ -45,6 +46,44 @@ class StorageCheck(unittest.TestCase):
         self.assertEqual(self.check("ready"), [])
         self.assertTrue((self.profile / "data").is_dir())
         self.assertFalse([p for p in self.profile.rglob("*") if not p.is_dir()])
+
+    def test_runtime_start_follows_the_start_that_won(self):
+        state = self.profile / "state"
+        sockets = self.home / "run"
+        for directory in (state, sockets):
+            directory.mkdir(mode=0o700, parents=True)
+        launched = self.home / "launched"
+        pause = threading.Event().wait
+        loser = self.home / "loser"
+        loser.write_text('#!/bin/sh\n: > "$HOME/launched"\n')
+        loser.chmod(0o700)
+        name = hashlib.sha1(str(state).encode()).hexdigest()[:8]
+        command = [CLI, "--json", "runtime", "start", "--timeout", "10000"]
+        env = self.env | {"XDG_RUNTIME_DIR": str(sockets), "MUZAITEN_RUNTIME_BINARY": str(loser)}
+        with (state / "muzaiten.lock").open("w") as lock, socket.socket(socket.AF_UNIX) as server:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            start = subprocess.Popen(command, cwd=self.home, env=env, stdout=subprocess.PIPE, text=True)
+            while start.poll() is None and not launched.exists():
+                pause(0.01)
+            pause(0.3)  # The other player opens its socket after the one started here is gone.
+            server.bind(str(sockets / f"muzaiten-{name}.sock"))
+            server.settimeout(5)
+            server.listen()
+            try:
+                with server.accept()[0] as peer, peer.makefile("rb") as stream:
+                    stream.readline()
+                    peer.sendall(json.dumps({"ok": True, "pid": 1, "headless": True, "generation": "",
+                                             "startup_complete": True}).encode() + b"\n")
+            except TimeoutError:
+                pass
+            output = start.communicate(timeout=15)[0]
+            reply = json.loads(output)
+            self.assertEqual((start.returncode, reply.get("started"), reply.get("already_running")),
+                             (0, False, True), output)
+        (sockets / f"muzaiten-{name}.sock").unlink()
+        alone = subprocess.run(command, cwd=self.home, env=env, capture_output=True, text=True, timeout=5)
+        self.assertEqual((alone.returncode, json.loads(alone.stdout)["error"]),
+                         (1, "muzaiten-runtime exited before becoming ready"))
 
     def test_optional_cache_failure(self):
         artwork = self.profile / "cache/artwork.sqlite"
