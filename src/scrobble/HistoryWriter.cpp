@@ -4,6 +4,8 @@
 #include "native/SqliteDb.h"
 #include "native/Utf8.h"
 
+#include <algorithm>
+#include <deque>
 #include <exception>
 #include <mutex>
 #include <pthread.h>
@@ -67,6 +69,20 @@ public:
     bool ready = false;
 };
 
+using Batch = std::function<std::int64_t(ListenHistoryStore &)>;
+using Deliver = std::function<void(Async::Status, Async::Error, std::int64_t)>;
+
+constexpr int firstRetryMs = 1000;
+constexpr int lastRetryMs = 60'000;
+
+struct Attempt {
+    Async::Status status = Async::Status::Ok;
+    Async::Error error;
+    std::int64_t value = 0;
+    // The store did not take a good write, so the same write can succeed later.
+    bool storageFailed = false;
+};
+
 } // namespace
 
 class HistoryWriter::Impl final {
@@ -79,6 +95,12 @@ public:
         , filePath(std::move(path))
         , bridgedPath(std::move(bridgedDeliveries))
     {
+        retryTimer.setLoop(&workerLoop);
+        retryTimer.setSingleShot(true);
+        retryTimer.onTimeout([this] {
+            saveWaitingListens();
+            retryLater();
+        });
         workerThread = std::jthread([this]() {
             ::pthread_setname_np(::pthread_self(), "mzt-history");
             workerLoop.run();
@@ -104,6 +126,57 @@ public:
         stores.reset();
     }
 
+    // The functions from here to retryLater run on the worker.
+    Attempt attempt(const Batch &batch)
+    {
+        try {
+            if (!stores) stores = std::make_unique<HistoryStores>(filePath, bridgedPath);
+            std::string error;
+            if (!stores->open(error)) {
+                stores.reset();
+                laneFailed = true;
+                return {Async::Status::Failed,
+                        Async::classifyStorageMessage(
+                            error.empty() ? std::string("Storage could not be opened") : error, "open_store"),
+                        0, true};
+            }
+            const std::int64_t value = stores->run(batch);
+            laneFailed = false;
+            return {Async::Status::Ok, {}, value};
+        } catch (const HistoryRejection &rejection) {
+            const Async::Error &err = rejection.error();
+            return {err.kind == Async::ErrorKind::Cancelled ? Async::Status::Canceled : Async::Status::Failed, err};
+        } catch (const std::exception &error) {
+            stores.reset();
+            laneFailed = true;
+            return {Async::Status::Failed, Async::classifyStorageMessage(error.what()), 0, true};
+        } catch (...) {
+            stores.reset();
+            laneFailed = true;
+            return {Async::Status::Failed, {"io_fault", "Storage operation failed", Async::ErrorKind::IoFault}, 0, true};
+        }
+    }
+
+    // Saves the listens in the order they were heard. The first one that still
+    // fails holds back the others.
+    void saveWaitingListens()
+    {
+        while (!waiting.empty()) {
+            Attempt result = attempt(waiting.front().batch);
+            if (result.storageFailed) return;
+            waiting.front().deliver(result.status, std::move(result.error), result.value);
+            waiting.pop_front();
+        }
+        retryMs = firstRetryMs;
+    }
+
+    void retryLater()
+    {
+        if (waiting.empty() || retryTimer.isActive()) return;
+        retryTimer.start(retryMs);
+        retryMs = std::min(retryMs * 2, lastRetryMs);
+    }
+
     void requestStop()
     {
         bool shouldPost = false;
@@ -116,6 +189,11 @@ public:
         }
         if (shouldPost) {
             workerLoop.post([this]() {
+                retryTimer.stop();
+                saveWaitingListens();
+                for (auto &listen : waiting)
+                    listen.deliver(Async::Status::Failed, {"store_stopped", "A listen could not be saved", Async::ErrorKind::IoFault}, 0);
+                waiting.clear();
                 stores.reset();
                 workerLoop.quit();
             });
@@ -131,6 +209,13 @@ public:
     muzaiten::native::EventLoop workerLoop;
     std::unique_ptr<HistoryStores> stores;
     bool laneFailed = false;
+    struct WaitingListen {
+        Batch batch;
+        Deliver deliver;
+    };
+    std::deque<WaitingListen> waiting;
+    muzaiten::native::NativeTimer retryTimer;
+    int retryMs = firstRetryMs;
 
     std::mutex mutex;
     bool stopping = false;
@@ -153,6 +238,11 @@ HistoryWriter::~HistoryWriter()
 }
 
 Async::RequestId HistoryWriter::write(std::function<std::int64_t(ListenHistoryStore &)> batch, Completion done)
+{
+    return enqueue(std::move(batch), std::move(done), /*keep=*/false);
+}
+
+Async::RequestId HistoryWriter::enqueue(std::function<std::int64_t(ListenHistoryStore &)> batch, Completion done, bool keep)
 {
     const Async::RequestId id = ++m_impl->lastRequest;
     const Async::Revision revision = ++m_impl->revision;
@@ -194,43 +284,24 @@ Async::RequestId HistoryWriter::write(std::function<std::int64_t(ListenHistorySt
     }
 
     auto *impl = m_impl.get();
-    m_impl->workerLoop.post([impl, batch = std::move(batch), deliver = std::move(deliver)]() mutable {
-        try {
-            if (!impl->stores) {
-                impl->stores = std::make_unique<HistoryStores>(impl->filePath, impl->bridgedPath);
-            }
-            std::string error;
-            if (!impl->stores->open(error)) {
-                impl->stores.reset();
-                impl->laneFailed = true;
-                deliver(Async::Status::Failed,
-                        Async::classifyStorageMessage(
-                            error.empty() ? std::string("Storage could not be opened") : error,
-                            "open_store"),
-                        0);
-                return;
-            }
-            const std::int64_t value = impl->stores->run(batch);
-            impl->laneFailed = false;
-            deliver(Async::Status::Ok, {}, value);
-        } catch (const HistoryRejection &rejection) {
-            const Async::Error &err = rejection.error();
-            const Async::Status status = err.kind == Async::ErrorKind::Cancelled
-                ? Async::Status::Canceled : Async::Status::Failed;
-            deliver(status, err, 0);
-        } catch (const std::exception &error) {
-            impl->stores.reset();
-            impl->laneFailed = true;
-            deliver(Async::Status::Failed,
-                    Async::classifyStorageMessage(error.what()),
-                    0);
-        } catch (...) {
-            impl->stores.reset();
-            impl->laneFailed = true;
-            deliver(Async::Status::Failed,
-                    {"io_fault", "Storage operation failed", Async::ErrorKind::IoFault},
-                    0);
+    auto notSaved = [this, ownerLoop, ownerAlive, id](std::string error) {
+        muzaiten::native::postGuarded(*ownerLoop, ownerAlive,
+                                      [this, id, error = std::move(error)] { writeFailed(id, error); });
+    };
+    m_impl->workerLoop.post([impl, keep, batch = std::move(batch), deliver = std::move(deliver),
+                             notSaved = std::move(notSaved)]() mutable {
+        impl->saveWaitingListens();
+        // A listen never overtakes one that still waits.
+        Attempt result;
+        if (keep && !impl->waiting.empty()) result.storageFailed = true;
+        else result = impl->attempt(batch);
+        if (keep && result.storageFailed) {
+            if (impl->waiting.empty()) notSaved(result.error.message);
+            impl->waiting.push_back({std::move(batch), std::move(deliver)});
+        } else {
+            deliver(result.status, std::move(result.error), result.value);
         }
+        impl->retryLater();
     });
     return id;
 }
@@ -238,7 +309,7 @@ Async::RequestId HistoryWriter::write(std::function<std::int64_t(ListenHistorySt
 Async::RequestId HistoryWriter::recordListen(Track track, std::int64_t at, std::vector<std::string> destinations,
                                              Completion done)
 {
-    return write([track = std::move(track), at, destinations = std::move(destinations)](ListenHistoryStore &store) {
+    return enqueue([track = std::move(track), at, destinations = std::move(destinations)](ListenHistoryStore &store) {
         const auto display = track.persistedDisplayFields(Track::Destination::Private);
         const std::string trimmedTitle = muzaiten::native::trimUnicode(display.title);
         const std::string title = trimmedTitle.empty() ? track.filename : trimmedTitle;
@@ -247,7 +318,7 @@ Async::RequestId HistoryWriter::recordListen(Track track, std::int64_t at, std::
         // A valid duplicate is an accepted no-op; scoped query failures still
         // fail the outer batch before its durable completion.
         return id < 0 ? std::int64_t(0) : id;
-    }, std::move(done));
+    }, std::move(done), /*keep=*/true);
 }
 
 Async::RequestId HistoryWriter::recordPlayEvent(ListenHistoryStore::PlayEvent event, Completion done)
@@ -293,7 +364,8 @@ void HistoryWriter::flush(muzaiten::native::AliveToken requester, std::function<
     }
     auto *impl = m_impl.get();
     m_impl->workerLoop.post([impl, ownerLoop, guard, done = std::move(done)]() mutable {
-        const bool ok = !impl->laneFailed;
+        impl->saveWaitingListens();
+        const bool ok = !impl->laneFailed && impl->waiting.empty();
         muzaiten::native::postGuarded(*ownerLoop, guard, [ok, done = std::move(done)]() mutable {
             done(ok);
         });

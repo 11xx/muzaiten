@@ -69,6 +69,8 @@ public:
     NT_SUITE(HistoryWriterTest)
         NT_CASE(rejectedInputLeavesFlushClean)
         NT_CASE(rejectedInputPreservesAnEarlierFailure)
+        NT_CASE(listensWaitForALockedHistory)
+        NT_CASE(waitingListensAreSavedAtTheStop)
         NT_CASE(bridgedWriterForgetsDestinationAtomicallyAndKeepsRecording)
         NT_CASE(unavailableBridgedLedgerPreservesLocalListensAndFailsForgetUntilRestored)
     NT_END_SUITE()
@@ -304,6 +306,67 @@ public:
         NT_VERIFY(inspect.isOpen());
         NT_COMPARE(inspect.totalCount(), 3);
         NT_COMPARE(inspect.pendingCount(target), 0);
+    }
+
+    static Track heard(const std::string &title)
+    {
+        Track track;
+        track.path = "/music/" + title + ".flac";
+        track.title = title;
+        return track;
+    }
+
+    // A history whose listens cannot be written until the block is lifted.
+    static void block(const std::string &path, bool blocked)
+    {
+        auto db = muzaiten::native::SqliteDb::open(path);
+        NT_VERIFY(db.has_value());
+        NT_VERIFY(db->exec(blocked ? "CREATE TRIGGER blocked BEFORE INSERT ON listens BEGIN SELECT RAISE(ABORT, 'blocked'); END"
+                                   : "DROP TRIGGER blocked").has_value());
+    }
+
+    void listensWaitForALockedHistory()
+    {
+        nt::TempDir dir;
+        const std::string path = dir.filePathString("history.sqlite");
+        { ListenHistoryStore seed(path); NT_VERIFY(seed.isOpen()); }
+        block(path, true);
+        WriterFixture fixture(path, {});
+        nt::SignalSpy failed(fixture.writer.writeFailed);
+        int saved = 0;
+        for (const char *title : {"One", "Two"})
+            fixture.writer.recordListen(heard(title), 1000 + saved, {"lastfm"},
+                [&saved](Async::Result<std::int64_t> result) { saved += result.ok() && *result.value > 0; });
+        bool clean = true;
+        bool flushed = false;
+        fixture.writer.flush([&](bool ok) { clean = ok; flushed = true; });
+        NT_TRY_VERIFY(flushed);
+        NT_VERIFY(!clean);
+        NT_COMPARE(saved, 0);
+        NT_COMPARE(failed.count(), std::size_t{1});
+
+        block(path, false);
+        NT_VERIFY(nt::waitFor([&] { return saved == 2; }, 20000));
+        ListenHistoryStore history(path);
+        NT_COMPARE(history.totalCount(), 2);
+        NT_COMPARE(history.pendingCount("lastfm"), 2);
+    }
+
+    void waitingListensAreSavedAtTheStop()
+    {
+        nt::TempDir dir;
+        const std::string path = dir.filePathString("history.sqlite");
+        { ListenHistoryStore seed(path); NT_VERIFY(seed.isOpen()); }
+        block(path, true);
+        {
+            WriterFixture fixture(path, {});
+            nt::SignalSpy failed(fixture.writer.writeFailed);
+            fixture.writer.recordListen(heard("One"), 1000, {});
+            NT_TRY_COMPARE(failed.count(), std::size_t{1});
+            block(path, false);
+        }
+        ListenHistoryStore history(path);
+        NT_COMPARE(history.totalCount(), 1);
     }
 };
 

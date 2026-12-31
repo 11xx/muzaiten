@@ -27,6 +27,9 @@ public:
     HistoryWriter &operator=(const HistoryWriter &) = delete;
 
     // A duplicate completed listen succeeds with value 0 and adds no obligation.
+    // A listen that the store cannot take is kept in memory and tried again with
+    // growing pauses, before later writes, at a flush and at the stop. writeFailed
+    // reports it once, and `done` runs when it is saved or given up at the stop.
     Async::RequestId recordListen(Track track, std::int64_t listenedAtSecs, std::vector<std::string> destinations,
                                   Completion done = {});
     Async::RequestId recordPlayEvent(ListenHistoryStore::PlayEvent event, Completion done = {});
@@ -46,6 +49,7 @@ public:
 
 private:
     class Impl;
+    Async::RequestId enqueue(std::function<std::int64_t(ListenHistoryStore &)> batch, Completion done, bool keep);
     muzaiten::native::AliveGuard m_alive;
     std::unique_ptr<Impl> m_impl;
 };
