@@ -13,6 +13,11 @@ compile at `-O1 -g1` (honoring `MUZAITEN_FULL_DEBUG_INFO=ON`), and reuse a
 shared C++26 test precompiled header (`muzaiten_test_pch`) when
 `MUZAITEN_PCH=ON`. Product desktop checks exercise Umber through the launcher.
 
+A compiler warning in the desktop stops an optimized test build. Other builds
+print it and go on, so that a newer compiler or different flags cannot keep
+anyone from building. `MUZAITEN_WARNINGS_AS_ERRORS=ON` or `OFF` decides for
+any CMake build.
+
 A machine without the build dependencies can use [the pinned toolchain](../../tools/cloud/README.md).
 
 Run `make test` from the source checkout. It builds the multicall launcher
