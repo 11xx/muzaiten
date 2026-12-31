@@ -23,8 +23,9 @@ def check(binary, base):
         image = base / "frame.png"
         image.unlink(missing_ok=True)
         run = subprocess.run(
+            # Search shows no playing song, whose marker moves between two captures.
             ["dbus-run-session", "--", binary, "--backend", "cpu", "--demo-fixture",
-             "--theme", theme, "--verbose", "--capture", image],
+             "--view", "search", "--theme", theme, "--verbose", "--capture", image],
             cwd=base, env=options, check=True, stderr=subprocess.PIPE, text=True, timeout=30)
         assert f"optics=(gamma={expected[0]:.2f},contrast={expected[1]:.2f})" in run.stderr, run.stderr
         return image.read_bytes()
