@@ -3210,9 +3210,9 @@ Json RuntimeIpcV2::handleLibraryTrackDetails(const Json &args)
                 if (res.ok() && res.value && *res.value) {
                     bundle.track = (*res.value)->first;
                     bundle.fullMeta = (*res.value)->second;
-                    if (const auto it = bundle.fullMeta.tags.find("GENRE"); it != bundle.fullMeta.tags.end()) {
-                        for (const auto &v : it->second) bundle.genres.push_back(v);
-                    }
+                    bundle.genres = GenreTags::fromMetadata(bundle.fullMeta);
+                    // The order in which the older storage lists them.
+                    std::ranges::sort(bundle.genres, {}, GenreTags::folded);
                 }
                 const std::string bundlePathQ = bundle.track.path;
                 bundle.neverRadio = m_core.trackFlag(bundlePathQ, "never_radio");

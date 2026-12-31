@@ -61,6 +61,8 @@ Initialization installs the schema, catalogue frontier and local identity
 in one SQLite transaction. WAL permits a writer to commit while a reader
 keeps its original snapshot. Each handle owns one thread-confined SQLite
 connection. The Core owner holds the pair’s generation lease.
+A handle keeps up to 128 compiled statements for reuse and drops them when
+it closes or is asked to release memory.
 
 The generation directory ID identifies this local store installation.
 The writer origin and active listener are separately minted portable

@@ -120,6 +120,9 @@
 
 ### Changed
 
+- Saving many songs, listens or ratings at once takes much less processor time
+  in a library that uses the new storage. Moving a library of about 100,000
+  songs to it needs less than half of what it did.
 - Search readings come from the bundled libfold 0.3.0. Some wrong readings are
   gone: 天空 is no longer read `sora`, and Thai words are divided correctly
   more often. A few spellings that used to match do not any more, such as

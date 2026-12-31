@@ -897,6 +897,12 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_domain_statement_reuse
+    SOURCES test_domain_statement_reuse.cpp
+    LIBS testlib::domain ${MUZAITEN_SQLITE_TARGET}
+)
+
+muzaiten_add_native_test(
     TARGET test_domain_portable_read_barrier
     SOURCES test_domain_portable_read_barrier.cpp
     LIBS testlib::domain
@@ -1224,6 +1230,15 @@ add_test(NAME test_extension_settings_ipc COMMAND test_runtime_ipc_v2 extensionS
 set_tests_properties(test_extension_settings_ipc PROPERTIES
     TIMEOUT 45
     ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_ARTWORK_SIGNER_BIN=$<TARGET_FILE:muzaiten-artwork-signer>;MUZAITEN_PREFERENCES_SAMPLE_MANIFEST=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_preferences_sample.extension.json;MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+
+muzaiten_add_native_test(
+    TARGET test_storage_genres
+    SOURCES test_storage_genres.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 60
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
 )
 add_test(NAME test_scrobble_threshold_ipc COMMAND test_runtime_ipc_v2 scrobbleThresholdIpcAndPersistence)
 set_tests_properties(test_scrobble_threshold_ipc PROPERTIES
