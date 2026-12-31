@@ -170,6 +170,7 @@ enum {
 
     /* 13. Legacy Adoption */
     DACT_LEGACY_RUN,
+    DACT_LIBRARY_OPEN_OLDER,
 
     /* 14. Link Roots */
     DACT_LINK_SELECT,
@@ -929,6 +930,7 @@ const char *mzt_dialog_title(mzt_dialog_id id) {
     case MZT_DLG_EXTENSION_WORKFLOW:return "Extension Management";
     case MZT_DLG_REMOTE_PUSH:        return "Review upstream changes";
     case MZT_DLG_OBSERVED_EDIT:      return "Edit playlist";
+    case MZT_DLG_LIBRARY_UPGRADE:    return "Library upgrade";
     default:                         return "";
     }
 }
@@ -1017,8 +1019,19 @@ static void radio_reset_live_state(mzt_dialog_state *d) {
     d->shuffle_notice_seq = 0U;
 }
 
+/* The card stays while the player works on the library or opens none. */
+static bool upgrade_can_close(const mzt_ipc_state *st) {
+    return strcmp(st->upgrade.state, "running") && strcmp(st->upgrade.state, "closed");
+}
+
+static bool upgrade_has_footer(const mzt_ipc_state *st) {
+    return upgrade_can_close(st) || st->upgrade.older_library;
+}
+
 void mzt_dialogs_close(mzt_ui *ui, SDL_Window *win) {
     if (ui == NULL) return;
+    if (ui->dlg.active == MZT_DLG_LIBRARY_UPGRADE && ui->dlg.workflow_ipc && upgrade_can_close(mzt_ipc_get_state(ui->dlg.workflow_ipc)))
+        mzt_ipc_dismiss_upgrade(ui->dlg.workflow_ipc);
     if (ui->dlg.active == MZT_DLG_RADIO_CUSTOM && ui->dlg.inputs[2].focused && ui->dlg.workflow_row >= 0) {
         (void)radio_commit_weight_input(ui, ui->dlg.workflow_ipc, win, false);
     }
@@ -1646,6 +1659,28 @@ void mzt_dialogs_open(mzt_ui *ui, mzt_dialog_id id, mzt_ipc *ipc, SDL_Window *wi
     bool active = id == MZT_DLG_TRACK_PROPERTIES && mzt_ipc_has_active_track(st);
     dialogs_open(ui, id, active ? st->current_path : NULL,
                  active ? st->current_ext_connection_id : NULL, ipc, win);
+}
+
+bool mzt_dialogs_follow_upgrade(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win) {
+    const mzt_library_upgrade *upgrade = &mzt_ipc_get_state(ipc)->upgrade;
+    if (!strcmp(upgrade->state, "upgraded")) {
+        /* Other messages of the start would replace it at once. */
+        static const char *const said = "Your library was upgraded. The old one is still there.";
+        const bool showing = !strcmp(ui->status_notice, said);
+        if (showing && mzt_now_ms() - ui->upgrade_said_ms > 4000.0) mzt_ipc_dismiss_upgrade(ipc);
+        if (showing || (ui->status_notice[0] && ui->status_notice_is_error)) return false;
+        ui->upgrade_said_ms = mzt_now_ms();
+        mzt_ui_set_notice_ex(ui, said, false, false, 8000);
+        return true;
+    }
+    const bool shown = ui->dlg.active == MZT_DLG_LIBRARY_UPGRADE;
+    if (shown == (upgrade->state[0] != '\0')) return false;
+    if (shown) mzt_dialogs_close(ui, win);
+    else {
+        mzt_ui_set_notice(ui, NULL);
+        mzt_dialogs_open(ui, MZT_DLG_LIBRARY_UPGRADE, ipc, win);
+    }
+    return true;
 }
 
 static void dlg_playlist_error(mzt_dialog_state *d, const char *message) {
@@ -3134,6 +3169,34 @@ static void dlg_emit_wrapped_2lines(mzt_ui *ui, uint32_t elem, float x, float y,
     }
 }
 
+/* All of a text, one line at a time. Without elem it only measures. */
+static float dlg_paragraph(mzt_ui *ui, uint32_t *elem, float x, float y, float w, const char *text,
+                           uint32_t style_id, uint32_t col, uint16_t clip) {
+    const float line_h = 18.0f;
+    for (size_t left = strlen(text); left > 0U;) {
+        size_t shown = left, next = left;
+        (void)mzt_wrap_two_lines(ui, text, left, w, style_id, &shown, &next);
+        /* A folder name longer than the line goes on in the next one. */
+        if (shown == 0U || mzt_measure_text_w_exact(ui, text, shown, style_id) > w) {
+            size_t fits = shown = shown ? shown : left;
+            while (fits > 1U && (((unsigned char)text[fits] & 0xC0U) == 0x80U ||
+                                 mzt_measure_text_w_exact(ui, text, fits, style_id) > w)) --fits;
+            for (shown = fits; shown > fits / 2U && text[shown - 1U] != '/';) --shown;
+            next = shown = shown > fits / 2U ? shown : fits;
+        }
+        if (elem != NULL) {
+            gishur_box line = {x, y, w, line_h, gishur_attach_idx_invalid(), 0U};
+            mzt_emit_text_raw(ui, (*elem)++, &line, text, (uint32_t)shown, style_id, col, clip);
+            (void)dlg_hits_push_clipped(&ui->dlg, MZT_DHIT_INFO, &line, DACT_NONE, (int)*elem, 0,
+                                        mzt_arena_printf(ui, "%.*s", (int)shown, text), false, false);
+        }
+        y += line_h;
+        text += next;
+        left -= next;
+    }
+    return y;
+}
+
 static void dlg_combo_ensure_visible(mzt_dlg_combo_popup *c, int idx) {
     if (c == NULL || c->count <= 0) {
         return;
@@ -4160,7 +4223,75 @@ static float dlg_props_emit_tags_card(mzt_ui *ui, const mzt_track_details *td, u
     return y + card_h + 10.0f;
 }
 
-static void dlg_desired_size(const mzt_ui *ui, const mzt_ipc_state *ipc, float *out_w, float *out_h) {
+static void rdlg_emit_progress_bar(mzt_ui *ui, uint32_t *elem, float x, float y, float w, float h,
+                                   float frac, uint16_t clip);
+
+/* What the card says about each phase and how far the phases before it reach. */
+static const struct {
+    const char *name, *label;
+    float from, to;
+} UPGRADE_PHASES[] = {
+    {"check", "Checking your library", 0.00f, 0.03f},
+    {"copy", "Copying your library", 0.03f, 0.20f},
+    {"migrate", "Preparing the copy", 0.20f, 0.28f},
+    {"convert", "Converting songs, ratings and history", 0.28f, 0.60f},
+    {"write", "Writing the new library", 0.60f, 0.85f},
+    {"verify", "Checking the new library", 0.85f, 0.96f},
+    {"switch", "Opening the new library", 0.96f, 0.99f},
+    {"clean", "Finishing", 0.99f, 1.00f},
+};
+
+const char *mzt_library_upgrade_title(const mzt_library_upgrade *u) {
+    return !u->state[0] ? mzt_dialog_title(MZT_DLG_LIBRARY_UPGRADE) : !strcmp(u->state, "running") ? "Upgrading your library"
+        : !strcmp(u->state, "closed") ? "Your library could not be opened" : "Your library was not upgraded";
+}
+
+static const char *upgrade_advice(const mzt_library_upgrade *u) {
+    if (!strcmp(u->state, "closed"))
+        return u->older_library
+            ? "You can open the older library for now. Muzaiten asks again at the next start. Nothing is deleted."
+            : "Nothing was deleted. Close this window to quit.";
+    if (!strcmp(u->state, "failed"))
+        return "Your older library is open and works as before. This version of Muzaiten does not try again by itself. "
+               "A newer version does.";
+    if (!strcmp(u->reason, "space") || !strcmp(u->reason, "disk-full"))
+        return "Your older library is open and works as before. Free some space on that disk and start Muzaiten again.";
+    if (!strcmp(u->reason, "busy"))
+        return "Your older library is open and works as before. Close other programs that use it and start Muzaiten again.";
+    return "Your older library is open and works as before. Muzaiten tries again at the next start.";
+}
+
+/* Without elem it only measures. Returns the end of the body. */
+static float upgrade_body(mzt_ui *ui, const mzt_library_upgrade *u, uint32_t *elem, float x, float y, float w,
+                          uint16_t clip) {
+    const mzt_theme *th = ui->theme;
+    if (strcmp(u->state, "running")) {
+        const char *what = strcmp(u->state, "failed") ? u->detail : mzt_arena_printf(ui, "What went wrong: %s", u->detail);
+        y = dlg_paragraph(ui, elem, x, y, w, what, STYLE_SMALL, th->text_primary, clip) + 10.0f;
+        return dlg_paragraph(ui, elem, x, y, w, upgrade_advice(u), STYLE_SMALL, th->text_secondary, clip);
+    }
+    size_t phase = 0U;
+    while (phase + 1U < sizeof(UPGRADE_PHASES) / sizeof(*UPGRADE_PHASES) && strcmp(UPGRADE_PHASES[phase].name, u->phase))
+        ++phase;
+    if (strcmp(UPGRADE_PHASES[phase].name, u->phase)) phase = 0U;
+    const float within = u->total > 0 ? (float)fmin(u->done / u->total, 1.0) : 0.0f;
+    const float whole = UPGRADE_PHASES[phase].from + within * (UPGRADE_PHASES[phase].to - UPGRADE_PHASES[phase].from);
+    if (elem != NULL) {
+        gishur_box line = {x, y, w, 20.0f, gishur_attach_idx_invalid(), 0U};
+        mzt_emit_text(ui, (*elem)++, &line, UPGRADE_PHASES[phase].label, STYLE_SMALL_BOLD, th->text_primary, false, false, clip);
+        mzt_emit_text(ui, (*elem)++, &line, mzt_arena_printf(ui, "%d%%", (int)(whole * 100.0f)), STYLE_SMALL,
+                      th->text_secondary, false, true, clip);
+        (void)dlg_hits_push_clipped(&ui->dlg, MZT_DHIT_INFO, &line, DACT_NONE, 0, 0, UPGRADE_PHASES[phase].label, false, false);
+        rdlg_emit_progress_bar(ui, elem, x, y + 28.0f, w, 6.0f, whole, clip);
+    }
+    y += 50.0f;
+    y = dlg_paragraph(ui, elem, x, y, w, "Playing waits until the library is ready. This happens once.",
+                      STYLE_SMALL, th->text_primary, clip) + 4.0f;
+    return dlg_paragraph(ui, elem, x, y, w, "Your old library stays as it is. You can close the window at any time. The upgrade then starts again next time.",
+                         STYLE_SMALL, th->text_secondary, clip);
+}
+
+static void dlg_desired_size(mzt_ui *ui, const mzt_ipc_state *ipc, float *out_w, float *out_h) {
     const mzt_dialog_state *d = &ui->dlg;
     float w = 600.0f;
     float h = 440.0f;
@@ -4224,6 +4355,8 @@ static void dlg_desired_size(const mzt_ui *ui, const mzt_ipc_state *ipc, float *
         w = 760.0f; h = 480.0f; break;
     case MZT_DLG_LEGACY_ADOPTION:
         w = 520.0f; h = 264.0f; break;
+    case MZT_DLG_LIBRARY_UPGRADE:
+        w = 500.0f; h = upgrade_body(ui, &ipc->upgrade, NULL, 0.0f, 0.0f, w - 40.0f, 0U) + (upgrade_has_footer(ipc) ? 118.0f : 74.0f); break;
     case MZT_DLG_PLAYLIST_IMPORT:
         w = 744.0f; h = 464.0f; break;
     case MZT_DLG_PLAYLIST_ADD:
@@ -7347,7 +7480,8 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
 
     /* Clean header (40px, title + circular close affordance; scroll hairline when scrolled) */
     const float hdr_h = 40.0f;
-    const float ftr_h = 44.0f;
+    const bool has_footer = d->active != MZT_DLG_LIBRARY_UPGRADE || upgrade_has_footer(ipc);
+    const float ftr_h = has_footer ? 44.0f : 0.0f;
     const float close_sz = 24.0f;
     gishur_box close_box = {
         cx + cw - 14.0f - close_sz,
@@ -7357,7 +7491,7 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         gishur_attach_idx_invalid(),
         0U,
     };
-    dlg_emit_header_close_btn(ui, &close_box);
+    if (d->active != MZT_DLG_LIBRARY_UPGRADE || upgrade_can_close(ipc)) dlg_emit_header_close_btn(ui, &close_box);
     const float title_w = (close_box.x - (cx + 16.0f) - 10.0f) > 24.0f
         ? (close_box.x - (cx + 16.0f) - 10.0f) : 24.0f;
     gishur_box title_box = {cx + 16.0f, cy + 6.0f, title_w, 28.0f, gishur_attach_idx_invalid(), 0U};
@@ -7371,6 +7505,8 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
     } else if (d->active == MZT_DLG_CONFIRM_ACTION &&
                (d->confirm_action == MZT_CONFIRM_DELETE_PLAYLIST || d->confirm_action == MZT_CONFIRM_DELETE_SELECTION)) {
         dialog_title = dlg_delete_confirm_title(d);
+    } else if (d->active == MZT_DLG_LIBRARY_UPGRADE) {
+        dialog_title = mzt_library_upgrade_title(&ipc->upgrade);
     }
     mzt_emit_text(ui, ID_DLG_HDR, &title_box, mzt_arena_ellipsize(ui, dialog_title, title_w, STYLE_HEADING),
                   STYLE_HEADING, pal.ink, false, false, 0U);
@@ -8008,6 +8144,9 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         break;
     }
 
+    case MZT_DLG_LIBRARY_UPGRADE:
+        y = upgrade_body(ui, &ipc->upgrade, &elem, bx + 6.0f, y + 4.0f, bw - 12.0f, bclip);
+        break;
     case MZT_DLG_LEGACY_ADOPTION: {
         allow_body_scroll = false;
         const mzt_legacy_adoption *la = ipc != NULL ? &ipc->legacy_adoption : NULL;
@@ -8502,9 +8641,11 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
     }
 
     /* Consistent Footer Bar (chrome fill, crisp top rule, outer card rim drawn last) */
-    mzt_emit_fill(ui, ID_DLG_FOOTER, &ftr_box, card_r, pal.chrome_bg, 0U);
-    mzt_emit_fill_xywh(ui, ID_DLG_FOOTER, ftr_box.x, ftr_box.y, ftr_box.width, card_r, 0.0f, pal.chrome_bg, 0U);
-    mzt_emit_fill_xywh(ui, ID_DLG_FOOTER, ftr_box.x + 1.0f, ftr_box.y, ftr_box.width - 2.0f, 1.0f, 0.0f, pal.line, 0U);
+    if (has_footer) {
+        mzt_emit_fill(ui, ID_DLG_FOOTER, &ftr_box, card_r, pal.chrome_bg, 0U);
+        mzt_emit_fill_xywh(ui, ID_DLG_FOOTER, ftr_box.x, ftr_box.y, ftr_box.width, card_r, 0.0f, pal.chrome_bg, 0U);
+        mzt_emit_fill_xywh(ui, ID_DLG_FOOTER, ftr_box.x + 1.0f, ftr_box.y, ftr_box.width - 2.0f, 1.0f, 0.0f, pal.line, 0U);
+    }
     mzt_emit_border(ui, ID_DLG_CARD, &d->card_rect, card_r, 1.0f, pal.sheet_border, 0U);
 
     gishur_box ftr_inner = {
@@ -8825,6 +8966,12 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         dlg_footer_emit_close_right(ui, &fb, &elem, "Close", DLG_BTN_SECONDARY);
         break;
     }
+    case MZT_DLG_LIBRARY_UPGRADE:
+        if (upgrade_can_close(ipc)) dlg_footer_emit_close_right(ui, &fb, &elem, "Close", DLG_BTN_PRIMARY);
+        else if (ipc->upgrade.older_library)
+            dlg_footer_emit_btn_right(ui, &fb, &elem, "Open the older library", 0.0f, DLG_BTN_PRIMARY, true,
+                                      DACT_LIBRARY_OPEN_OLDER, 0, 0);
+        break;
     case MZT_DLG_LEGACY_ADOPTION: {
         if (ipc != NULL && ipc->legacy_adoption.loaded && ipc->legacy_adoption.adopted &&
             ipc->legacy_adoption.legacy_bridge) {
@@ -11479,6 +11626,10 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         return true;
 
     /* 13. Legacy Adoption */
+    case DACT_LIBRARY_OPEN_OLDER:
+        if (!mzt_ipc_open_older_library(ipc))
+            mzt_ui_set_notice_ex(ui, "The player did not answer. Try again.", true, false, 5000);
+        return true;
     case DACT_LEGACY_RUN:
         if (ipc && st && st->legacy_adoption.loaded && st->legacy_adoption.adopted &&
             st->legacy_adoption.legacy_bridge && st->legacy_adoption.reconciliation_idle && !st->legacy_adoption.interrupted)
@@ -12577,6 +12728,11 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
         return true;
     }
 
+    if (d->active == MZT_DLG_LIBRARY_UPGRADE) {
+        if ((key == SDLK_ESCAPE || key == SDLK_RETURN || key == SDLK_KP_ENTER) && upgrade_can_close(mzt_ipc_get_state(ipc)))
+            mzt_dialogs_close(ui, win);
+        return true;
+    }
     if (key == SDLK_ESCAPE) {
         if (d->active == MZT_DLG_PLAYLIST_METADATA && d->inputs[0].focused) {
             (void)p6_text_input_set_text(&d->inputs[0], ui->layout.playlist_date_format);

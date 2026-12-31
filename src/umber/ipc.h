@@ -664,6 +664,14 @@ typedef struct mzt_recovery_status {
     char discovery_error[384];
 } mzt_recovery_status;
 
+/* An upgrade of the library at the start of the player, and how it ended. */
+typedef struct mzt_library_upgrade {
+    char state[12]; /* running, closed, upgraded, refused, failed or empty */
+    char phase[12], reason[32], detail[768];
+    double done, total;
+    bool older_library;
+} mzt_library_upgrade;
+
 typedef struct mzt_legacy_adoption {
     bool loaded;
     bool detected;
@@ -1552,6 +1560,7 @@ typedef struct mzt_ipc_state {
     char recovery_folder[PATH_MAX];
 
     mzt_legacy_adoption legacy_adoption;
+    mzt_library_upgrade upgrade;
 
     mzt_link_root *link_roots;
     size_t link_root_count;
@@ -1737,7 +1746,7 @@ typedef enum {
 /* Set what the link may do before the first connection. Both path arguments
  * must outlive the client. */
 void mzt_ipc_set_runtime(mzt_ipc *c, const mzt_paths *paths, const mzt_paths_cli *cli,
-                         const char *socket_path, bool may_start);
+                         const char *socket_path, bool may_start, bool no_upgrade);
 /* Collect a dead child, watch for a runtime and restart a crashed child. Call
  * on the UI thread, which owns the child, after every poll. Never blocks on
  * the runtime. */
@@ -1746,6 +1755,10 @@ mzt_link_state mzt_ipc_link(const mzt_ipc *c);
 /* Start a runtime on the user's request if none is linked. A child which is
  * still draining is replaced once it exits. */
 void mzt_ipc_revive_runtime(mzt_ipc *c);
+
+/* Answers to an upgrade that left no library open, or that opened one. */
+bool mzt_ipc_open_older_library(mzt_ipc *c);
+void mzt_ipc_dismiss_upgrade(mzt_ipc *c);
 
 bool mzt_ipc_connect(mzt_ipc *c, const char *socket_path);
 /* Takes ownership of a connected socket and starts the IPC handshake. */

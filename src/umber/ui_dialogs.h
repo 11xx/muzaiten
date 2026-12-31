@@ -51,6 +51,7 @@ typedef enum mzt_dialog_id {
     MZT_DLG_ANNOTATION_DETAILS,
     MZT_DLG_PLAYLIST_METADATA,
     MZT_DLG_OBSERVED_EDIT,
+    MZT_DLG_LIBRARY_UPGRADE,
     MZT_DLG_COUNT
 } mzt_dialog_id;
 
@@ -397,6 +398,8 @@ void mzt_dialogs_destroy(mzt_ui *ui);
 void mzt_dialogs_scrub_secret(mzt_ui *ui);
 bool mzt_dialogs_secret_is_zeroed(const mzt_ui *ui);
 
+/* Keeps the card of a library upgrade in step with the player. True when it changed. */
+bool mzt_dialogs_follow_upgrade(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win);
 void mzt_dialogs_open(mzt_ui *ui, mzt_dialog_id id, mzt_ipc *ipc, SDL_Window *win);
 void mzt_dialogs_confirm(mzt_ui *ui, mzt_confirm_action action, const mzt_playlist_info *playlist,
                          mzt_ipc *ipc, SDL_Window *win);
@@ -423,6 +426,7 @@ void mzt_dialogs_playlist_query_changed(mzt_ui *ui, mzt_ipc *ipc);
 bool mzt_dialogs_handle_drop(mzt_ui *ui, const SDL_Event *event, mzt_ipc *ipc, SDL_Window *win, bool workspace);
 
 const char *mzt_dialog_title(mzt_dialog_id id);
+const char *mzt_library_upgrade_title(const mzt_library_upgrade *u);
 bool mzt_dialog_from_name(const char *name, mzt_dialog_id *out);
 
 /* Frame emission (called from mzt_ui_build_frame over main workspace). */

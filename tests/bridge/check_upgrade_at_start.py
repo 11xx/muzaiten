@@ -6,11 +6,18 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+
+try:
+    from Xlib import X, XK, display, error, protocol
+    from Xlib.ext import xtest
+except ImportError:
+    display = None
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 # It takes the command and the player from the arguments.
@@ -410,6 +417,162 @@ class Interrupted(Profile):
             player.process.terminate()
             self.assertGreater(player.quits(1), 7)
         self.assertTrue(self.opens())
+
+
+@unittest.skipUnless(os.environ.get("DISPLAY") and display, "needs an X display and python-xlib")
+class Window(Profile):
+    """The desktop, which starts the player as its child. Only the class with a display runs it."""
+
+    def setUp(self):
+        super().setUp()
+        self.display = display.Display()
+        self.addCleanup(self.display.close)
+        self.env.pop("QT_QPA_PLATFORM", None)
+        self.env.update({name: os.environ[name] for name in ("DISPLAY", "XAUTHORITY") if name in os.environ},
+                        SDL_VIDEO_DRIVER="x11", SDL_AUDIO_DRIVER="dummy", LIBGL_ALWAYS_SOFTWARE="1")
+        digest = base.hashlib.sha256(str(self.root / "state").encode()).hexdigest()
+        self.control = Path(self.env["XDG_RUNTIME_DIR"]) / f"mzt-ctl-{digest[:24]}"
+
+    def shown(self):
+        for window in self.display.screen().root.query_tree().children:
+            try:
+                if window.get_attributes().map_state == X.IsViewable and window.get_wm_name() == "Muzaiten":
+                    return window
+            except error.BadWindow:
+                continue
+
+    @contextmanager
+    def desktop(self, *arguments, slow=0, **extra):
+        with (self.trial / "runtime.log").open("wb") as log:
+            process = subprocess.Popen([str(base.APP.with_name("muzaiten-umber")), "--backend", "cpu", "--no-tray", *arguments],
+                                       env=self.environment(slow=slow, **extra), stdout=log, stderr=log)
+        try:
+            until(self.shown, "the window")
+            yield Player(self, process)
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=12)
+
+    def card(self):
+        return self.ask("ui-state").get("overlay_active")
+
+    def ask(self, command):
+        """Asks the window itself."""
+        with socket.socket(socket.AF_UNIX) as peer:
+            peer.settimeout(5)
+            peer.connect(str(self.control))
+            peer.sendall(json.dumps({"command": command, "args": {"timeout_ms": 3000}}).encode() + b"\n")
+            return json.loads(peer.makefile("rb").readline())
+
+    def close(self, desktop):
+        atom = self.display.intern_atom
+        window = self.shown()
+        window.send_event(protocol.event.ClientMessage(window=window, client_type=atom("WM_PROTOCOLS"),
+                                                       data=(32, [atom("WM_DELETE_WINDOW"), X.CurrentTime, 0, 0, 0])))
+        self.display.sync()
+        return desktop.quits()
+
+    def key(self, name):
+        self.shown().set_input_focus(X.RevertToParent, X.CurrentTime)
+        code = self.display.keysym_to_keycode(XK.string_to_keysym(name))
+        for event in (X.KeyPress, X.KeyRelease):
+            xtest.fake_input(self.display, event, code)
+        self.display.sync()
+
+    def test_the_window_shows_the_upgrade_and_then_the_library(self):
+        self.seed()
+        with self.desktop(slow=2000) as desktop:
+            self.assertEqual(desktop.upgrade().get("state", "running"), "running")
+            desktop.reaches("copy")
+            until(self.card, "the card")
+            for name in ("Escape", "Return"):
+                self.key(name)
+            time.sleep(0.3)
+            self.assertTrue(self.card())
+            # Another launch finds this window.
+            self.assertTrue(self.ask("raise")["ok"])
+            self.assertEqual(desktop.upgrade()["state"], "running")
+            self.assertTrue(desktop.ready()["generation"])
+            until(lambda: not self.card(), "the end of the card")
+            # The line about it counts as read after some seconds, not before.
+            self.assertEqual(desktop.upgrade()["state"], "upgraded")
+            until(lambda: not desktop.upgrade(), "the line about the upgrade", 20)
+            self.close(desktop)
+        self.assertTrue(self.opens())
+
+    def test_closing_the_window_stops_the_upgrade(self):
+        self.seed()
+        for phase in ("copy", "convert", "switch"):
+            with self.subTest(phase), self.desktop(slow=1500) as desktop:
+                desktop.reaches(phase)
+                until(self.card, "the card")
+                self.assertLess(self.close(desktop), 9)
+        self.assertTrue(self.opens())
+        content(self.root)
+
+    def test_the_reason_is_shown_until_it_is_closed(self):
+        self.seed()
+        with self.desktop(UPGRADE_FAULT_FREE=str(1 << 20)) as desktop:
+            self.assertEqual(desktop.ready()["upgrade"]["reason"], "space")
+            until(self.card, "the reason")
+            time.sleep(1)
+            self.assertTrue(self.card())
+            self.key("Escape")
+            until(lambda: not self.card() and not desktop.upgrade(), "the end of the reason")
+            self.close(desktop)
+
+    def test_the_older_library_opens_with_the_button_only(self):
+        self.seed()
+        self.assertEqual(call(CALLER, self.root)["status"], "upgraded")
+        self.selected.unlink()
+        for receipt in (self.root / "data/generations").glob(".legacy-*"):
+            receipt.unlink()
+        with self.desktop() as desktop:
+            desktop.closed()
+            until(self.card, "the reason")
+            for name in ("Escape", "Return"):
+                self.key(name)
+            time.sleep(0.3)
+            self.assertEqual(desktop.closed()["state"], "closed")
+            # The button is at the lower right of the card, which is in the middle.
+            size = self.shown().get_geometry()
+            place = self.shown().translate_coords(self.display.screen().root, 0, 0)
+            left, top = -place.x + size.width // 2 + 170, -place.y + size.height // 2
+            for below in range(40, 180, 10):
+                xtest.fake_input(self.display, X.MotionNotify, x=left, y=top + below)
+                for event in (X.ButtonPress, X.ButtonRelease):
+                    xtest.fake_input(self.display, event, 1)
+                self.display.sync()
+                time.sleep(0.1)
+                if desktop.upgrade().get("state") != "closed":
+                    break
+            self.assertEqual(desktop.ready()["generation"], "")
+            until(lambda: not self.card(), "the end of the card")
+            self.close(desktop)
+        with self.desktop() as desktop:
+            desktop.closed()
+            self.close(desktop)
+
+    def test_a_window_joins_a_player_that_upgrades(self):
+        self.seed()
+        with self.player(slow=2500) as player:
+            player.reaches("copy")
+            with self.desktop() as desktop:
+                until(self.card, "the card")
+                self.assertTrue(self.ask("raise")["ok"])
+                self.assertTrue(player.ready()["generation"])
+                until(lambda: not self.card(), "the end of the card")
+                self.close(desktop)
+            self.assertIsNone(player.process.poll())
+
+    def test_a_measurement_does_not_upgrade(self):
+        self.seed()
+        result = subprocess.run([str(base.APP.with_name("muzaiten-umber")), "--backend", "cpu", "--startup-probe"],
+                                env=self.environment(), capture_output=True, text=True, timeout=40)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("needs an upgrade first", result.stderr)
+        self.assertFalse((self.root / "data/generations").exists() or (self.root / "data/legacy-upgrade").exists())
 
 
 if __name__ == "__main__":

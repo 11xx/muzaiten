@@ -425,7 +425,10 @@ struct mzt_ipc {
     struct stat runtime_exe;
     pthread_t starter;
     bool starting, available, start_failed, interactive_start;
-    atomic_bool cancel_start, start_done;
+    atomic_bool cancel_start, start_done, upgrade_changed;
+    pthread_mutex_t upgrade_mutex; /* The starter thread writes, the UI thread takes. */
+    mzt_library_upgrade upgrade_seen;
+    bool no_upgrade;
     const mzt_paths *paths;
     const mzt_paths_cli *paths_cli;
     char runtime_socket[512];
@@ -1016,7 +1019,22 @@ typedef enum runtime_probe_status {
     PROBE_READY,
 } runtime_probe_status;
 
-static runtime_probe_status probe_runtime_info(const char *sock_path, int timeout_ms) {
+static mzt_library_upgrade read_upgrade(const mzt_json *reply) {
+    const mzt_json *from = mzt_json_get(reply, "upgrade");
+    mzt_library_upgrade seen = {0};
+    copy_str(seen.state, sizeof(seen.state), mzt_json_str(mzt_json_get(from, "state"), ""));
+    copy_str(seen.phase, sizeof(seen.phase), mzt_json_str(mzt_json_get(from, "phase"), ""));
+    copy_str(seen.reason, sizeof(seen.reason), mzt_json_str(mzt_json_get(from, "reason"), ""));
+    copy_str(seen.detail, sizeof(seen.detail), mzt_json_str(mzt_json_get(from, "detail"), ""));
+    seen.done = mzt_json_num(mzt_json_get(from, "done"), 0);
+    seen.total = mzt_json_num(mzt_json_get(from, "total"), 0);
+    seen.older_library = mzt_json_bool(mzt_json_get(from, "older_library"), false);
+    return seen;
+}
+
+/* One question on a connection of its own. */
+static runtime_probe_status probe_runtime(const char *sock_path, int timeout_ms, const char *command,
+                                          mzt_library_upgrade *upgrade) {
     if (sock_path == NULL || sock_path[0] == '\0') return PROBE_DOWN;
 
     struct sockaddr_un addr;
@@ -1050,9 +1068,9 @@ static runtime_probe_status probe_runtime_info(const char *sock_path, int timeou
         }
     }
 
-    static const char req[] = "{\"command\":\"runtime-info\",\"args\":{}}\n";
+    char req[96];
     size_t sent = 0U;
-    size_t rlen = sizeof(req) - 1U;
+    size_t rlen = (size_t)snprintf(req, sizeof(req), "{\"command\":\"%s\",\"args\":{}}\n", command);
     double deadline = ipc_now_ms() + (double)timeout_ms;
     while (sent < rlen) {
         ssize_t n = send(fd, req + sent, rlen - sent, MSG_NOSIGNAL);
@@ -1077,7 +1095,7 @@ static runtime_probe_status probe_runtime_info(const char *sock_path, int timeou
         }
     }
 
-    char buf[4096];
+    char buf[8192];
     size_t got = 0U;
     for (;;) {
         char *nl = (char *)memchr(buf, '\n', got);
@@ -1088,6 +1106,7 @@ static runtime_probe_status probe_runtime_info(const char *sock_path, int timeou
             if (doc == NULL) return PROBE_DOWN;
             bool ok = mzt_json_bool(mzt_json_get(doc, "ok"), false);
             bool complete = mzt_json_bool(mzt_json_get(doc, "startup_complete"), false);
+            *upgrade = read_upgrade(doc);
             mzt_json_free(doc);
             if (ok && complete) return PROBE_READY;
             if (ok) return PROBE_STARTING;
@@ -1122,12 +1141,13 @@ static runtime_probe_status probe_runtime_info(const char *sock_path, int timeou
     }
 }
 
-static bool spawn_runtime(const char *bin_path, const mzt_paths_cli *cli,
+static bool spawn_runtime(const char *bin_path, const mzt_paths_cli *cli, bool no_upgrade,
                           pid_t *out_pid, char *err, size_t err_cap) {
     char *argv[20];
     int argc = 0;
     argv[argc++] = (char *)bin_path;
     argv[argc++] = "--desktop-child";
+    if (no_upgrade) argv[argc++] = "--no-upgrade";
     if (cli != NULL) {
         if (cli->state_root != NULL && cli->state_root[0] != '\0') {
             argv[argc++] = "--state-root";
@@ -1169,7 +1189,8 @@ static bool spawn_runtime(const char *bin_path, const mzt_paths_cli *cli,
         if (null_fd >= 0) {
             (void)dup2(null_fd, STDIN_FILENO);
             (void)dup2(null_fd, STDOUT_FILENO);
-            (void)dup2(null_fd, STDERR_FILENO);
+            /* A measurement tells why nothing opened. */
+            if (!no_upgrade) (void)dup2(null_fd, STDERR_FILENO);
             if (null_fd > STDERR_FILENO) close(null_fd);
         }
         execv(bin_path, argv);
@@ -1250,7 +1271,17 @@ static void *wait_for_runtime(void *arg) {
         sleep_ms(50);
     double deadline = ipc_now_ms() + 10000;
     while (!atomic_load(&c->cancel_start)) {
-        runtime_probe_status status = probe_runtime_info(c->runtime_socket, 250);
+        mzt_library_upgrade upgrade = {0};
+        runtime_probe_status status = probe_runtime(c->runtime_socket, 250, "runtime-info", &upgrade);
+        if (status == PROBE_STARTING && upgrade.state[0]) {
+            pthread_mutex_lock(&c->upgrade_mutex);
+            bool changed = memcmp(&c->upgrade_seen, &upgrade, sizeof(upgrade)) != 0;
+            c->upgrade_seen = upgrade;
+            pthread_mutex_unlock(&c->upgrade_mutex);
+            if (changed) atomic_store(&c->upgrade_changed, true);
+            /* The time limit is for the start of the player, not for a large library. */
+            if (c->interactive_start || !strcmp(upgrade.state, "running")) deadline = ipc_now_ms() + 10000;
+        }
         if (status == PROBE_READY) {
             c->available = true;
             break;
@@ -1264,8 +1295,9 @@ static void *wait_for_runtime(void *arg) {
             break;
         }
         bool slow = ipc_now_ms() >= deadline;
-        if (slow && !c->interactive_start) break;
-        sleep_ms(slow || c->watching ? 100 : 8);
+        const bool gone = status == PROBE_DOWN && c->spawned_runtime_pid <= 0 && !c->watching;
+        if (slow && (!c->interactive_start || gone)) break;
+        sleep_ms(slow || c->watching || upgrade.state[0] ? 100 : 8);
     }
     atomic_store(&c->start_done, true);
     return NULL;
@@ -1276,6 +1308,13 @@ static void prepare_wait(mzt_ipc *c, bool watching) {
     c->available = c->start_failed = false;
     atomic_init(&c->cancel_start, false);
     atomic_init(&c->start_done, false);
+    c->upgrade_seen = (mzt_library_upgrade){0};
+    atomic_init(&c->upgrade_changed, false);
+}
+
+static void set_upgrade(mzt_ipc *c, const mzt_library_upgrade *upgrade) {
+    c->st.upgrade = *upgrade;
+    c->st.state_version++;
 }
 
 static void cancel_wait(mzt_ipc *c) {
@@ -1285,8 +1324,16 @@ static void cancel_wait(mzt_ipc *c) {
     c->starting = c->watching = false;
 }
 
+bool mzt_ipc_open_older_library(mzt_ipc *c) {
+    mzt_library_upgrade answer = {0};
+    if (probe_runtime(c->runtime_socket, 1000, "library-open-older", &answer) == PROBE_DOWN) return false;
+    set_upgrade(c, &(mzt_library_upgrade){0});
+    return true;
+}
+
 void mzt_ipc_set_runtime(mzt_ipc *c, const mzt_paths *paths, const mzt_paths_cli *cli,
-                         const char *socket_path, bool may_start) {
+                         const char *socket_path, bool may_start, bool no_upgrade) {
+    c->no_upgrade = no_upgrade;
     c->paths = paths;
     c->paths_cli = cli;
     c->may_start = may_start;
@@ -1297,7 +1344,7 @@ bool mzt_ipc_start_runtime(mzt_ipc *c, const mzt_paths *paths, const mzt_paths_c
     if (!paths->runtime_socket[0]) return false;
     char bin_path[PATH_MAX], err[256] = "could not locate muzaiten-runtime executable";
     if (!mzt_paths_find_runtime_binary(bin_path, sizeof(bin_path)) || stat(bin_path, &c->runtime_exe) != 0 ||
-        !spawn_runtime(bin_path, cli, &c->spawned_runtime_pid, err, sizeof(err))) {
+        !spawn_runtime(bin_path, cli, c->no_upgrade, &c->spawned_runtime_pid, err, sizeof(err))) {
         fprintf(stderr, "muzaiten-umber: auto-spawn warning: %s\n", err);
         return false;
     }
@@ -1378,6 +1425,19 @@ static void child_exited(mzt_ipc *c, int status, double now) {
 
 static void disconnect_cleanup(mzt_ipc *c, mzt_conn_state state);
 
+/* A player that prepares its library answers nothing else. Follow it from the
+ * starter thread and connect when it is ready. */
+static void follow_upgrade(mzt_ipc *c, const mzt_json *msg) {
+    const mzt_library_upgrade upgrade = read_upgrade(msg);
+    disconnect_cleanup(c, MZT_CONN_CONNECTING);
+    prepare_wait(c, false);
+    set_upgrade(c, &upgrade);
+    c->interactive_start = true;
+    c->start_delay_ms = 100;
+    c->starting = pthread_create(&c->starter, NULL, wait_for_runtime, c) == 0;
+    if (!c->starting) c->st.conn = MZT_CONN_ERROR;
+}
+
 mzt_link_state mzt_ipc_tend_link(mzt_ipc *c) {
     if (c->st.conn == MZT_CONN_DEMO || c->shutting_down || c->starting) return c->link;
     double now = ipc_now_ms();
@@ -1452,6 +1512,7 @@ void mzt_ipc_revive_runtime(mzt_ipc *c) {
         c->revive_wanted = c->link != MZT_LINK_UP;
         return;
     }
+    if (c->starting && !c->watching) return; /* Another player prepares its library. */
     cancel_wait(c);
     c->restarts = 0;
     schedule_restart(c, 0.0);
@@ -10684,6 +10745,10 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
                      (unsigned long long)req_id, cmd_label, code[0] != '\0' ? code : "-",
                      reply_dur_ms, err);
         }
+        if (pr.kind == REQ_HELLO && !strncmp(code, "library-", 8)) {
+            follow_upgrade(c, msg);
+            return true;
+        }
         /* Disconnects discard pending writes. A rejected command needs fresh user intent. */
         const char *notice = strcmp(code, "expired") == 0
             ? "Command expired. Try the action again." : err;
@@ -11010,6 +11075,7 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         apply_scan_config(s, mzt_json_get(msg, "scan_config"));
         apply_queue_play_config(s, mzt_json_get(msg, "queue_play_config"));
         s->hello_done = true;
+        s->upgrade = read_upgrade(msg);
         const mzt_json *capabilities = mzt_json_get(msg, "v2_capabilities");
         s->history_requires_upgrade = capabilities && !json_array_has_str(capabilities, "history-local-scrobbles");
         s->scrobble_threshold_unsupported = capabilities && !json_array_has_str(capabilities, "scrobble-threshold");
@@ -11978,6 +12044,7 @@ mzt_ipc *mzt_ipc_create(void) {
     mzt_ipc *c = (mzt_ipc *)calloc(1U, sizeof(*c));
     if (c == NULL) return NULL;
     c->fd = -1;
+    pthread_mutex_init(&c->upgrade_mutex, NULL);
     c->telemetry_fd = -1;
     c->next_request_id = 1ULL;
     uint64_t entropy = 0;
@@ -12911,9 +12978,17 @@ void mzt_ipc_load_bench_fixture(mzt_ipc *c) {
 bool mzt_ipc_poll(mzt_ipc *c, int timeout_ms) {
     if (c == NULL) return false;
     if (c->starting) {
+        if (atomic_exchange(&c->upgrade_changed, false)) {
+            pthread_mutex_lock(&c->upgrade_mutex);
+            set_upgrade(c, &c->upgrade_seen);
+            pthread_mutex_unlock(&c->upgrade_mutex);
+            return true;
+        }
         if (!atomic_load(&c->start_done)) return false;
         pthread_join(c->starter, NULL);
         c->starting = false;
+        /* The player that opens a library repeats how an upgrade ended. */
+        if (c->st.upgrade.state[0]) set_upgrade(c, &(mzt_library_upgrade){0});
         if (c->watching) {
             c->watching = false;
             if (!c->available || !mzt_ipc_connect(c, c->runtime_socket)) c->st.conn = MZT_CONN_DISCONNECTED;
@@ -19833,6 +19908,13 @@ bool mzt_ipc_legacy_adoption_run(mzt_ipc *c, bool adopt_ratings, bool adopt_play
              "{\"command\":\"legacy-adoption-run\",\"args\":{\"adopt_ratings\":%s,\"adopt_playlists\":%s}}",
              adopt_ratings ? "true" : "false", adopt_playlists ? "true" : "false");
     return send_json_line(c, line, REQ_LEGACY_RUN, 0, 0);
+}
+
+void mzt_ipc_dismiss_upgrade(mzt_ipc *c) {
+    if (!c->st.upgrade.state[0]) return;
+    set_upgrade(c, &(mzt_library_upgrade){0});
+    if (c->st.conn == MZT_CONN_CONNECTED)
+        (void)send_json_line(c, "{\"command\":\"library-notice-dismiss\",\"args\":{}}", REQ_ACK, 0, 0);
 }
 
 bool mzt_ipc_library_link_roots_list(mzt_ipc *c) {

@@ -99,14 +99,20 @@ add_test(NAME test_legacy_upgrade
 set_tests_properties(test_legacy_upgrade PROPERTIES TIMEOUT 240 LABELS "publication;no-sanitizer")
 
 # Each part is a class of its own, so they run beside each other.
-foreach(part Listening Outcomes Interrupted)
+foreach(part Listening Outcomes Interrupted Window)
+    set(display)
+    if(part STREQUAL Window)
+        set(display xvfb-run -a -s "-screen 0 1440x900x24 -nolisten tcp -extension GLX")
+    endif()
     add_test(NAME test_legacy_upgrade_at_start_${part}
-        COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_upgrade_at_start.py"
+        COMMAND ${display} "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_upgrade_at_start.py"
             "$<TARGET_FILE:muzaiten>" "${MUZAITEN_RUNTIME_SYMLINK}" "$<TARGET_FILE:test_legacy_upgrade_caller>"
             "$<TARGET_FILE:test_legacy_upgrade_faults>" "$<TARGET_FILE:test_legacy_return_caller>" ${part})
     set_tests_properties(test_legacy_upgrade_at_start_${part} PROPERTIES TIMEOUT 240 LABELS "publication;no-sanitizer"
         ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1")
 endforeach()
+# Displays that start at the same moment can take the same number.
+set_tests_properties(test_legacy_upgrade_at_start_Window PROPERTIES RUN_SERIAL TRUE)
 
 # Each part spoils a third of the disk operations, about a minute of work.
 foreach(kind IN ITEMS kill error)
