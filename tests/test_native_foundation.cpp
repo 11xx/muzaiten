@@ -41,6 +41,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/epoll.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -1531,6 +1532,41 @@ void testUtf8()
     CHECK(foldForContains("Cafe\xCC\x81") == foldForContains("CAF\xC3\x89"));
 }
 
+// A program killed while it creates a lock leaves an empty or partial record.
+// It must not block the lock for good, whatever the setting for other computers.
+void testLockFileRecoversUnfinishedRecord()
+{
+    TempDir temp;
+    const auto path = temp.path / "unfinished.lock";
+    const auto leave = [&](std::string_view record, std::chrono::seconds age) {
+        CHECK(atomicWriteFile(path, record).has_value());
+        std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now() - age);
+    };
+    const auto acquires = [&]() {
+        LockFile lock(path);
+        lock.setStaleLockTimeMs(0);
+        return lock.tryLock();
+    };
+    for (const std::string_view record : {"", "4711\nmuzai"}) {
+        leave(record, std::chrono::seconds(5));
+        CHECK_MSG(!acquires(), "took a fresh record of " + std::to_string(record.size()) + " bytes");
+        leave(record, std::chrono::seconds(60));
+        CHECK_MSG(acquires(), "an old record of " + std::to_string(record.size()) + " bytes blocks the lock");
+    }
+
+    // A complete record of another computer stays protected at any age.
+    leave("4711\nmuzaiten\nother-computer\nother-machine\nother-boot\n", std::chrono::hours(24));
+    CHECK(!acquires());
+
+    // So does an unfinished record that its creator still holds.
+    leave("", std::chrono::seconds(60));
+    const int held = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
+    CHECK(held >= 0 && ::flock(held, LOCK_EX | LOCK_NB) == 0);
+    const bool stolen = acquires();
+    ::close(held);
+    CHECK(!stolen);
+}
+
 // ---------------------------------------------------------------------------
 // 8. Crypto tests
 // ---------------------------------------------------------------------------
@@ -2645,6 +2681,7 @@ int main()
         {"Process", &testProcess},
         {"Json", &testJson},
         {"Utf8", &testUtf8},
+        {"LockFile recovers an unfinished record", &testLockFileRecoversUnfinishedRecord},
         {"Crypto", &testCrypto},
         {"Fs", &testFs},
         {"NetAddr", &testNetAddr},
