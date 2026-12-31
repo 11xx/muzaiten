@@ -220,6 +220,8 @@
   unlocked.
 - Saving a new token together with another address or username changes all of
   them or none.
+- **Scrobbler Credentials** says when an address or username is too long to
+  save.
 - `Ctrl+V` pastes into the token and password fields of dialogs. A line break at
   the end of the copied text is left out.
 - **Scrobbler Credentials** keeps what you typed when the connection to the

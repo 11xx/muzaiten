@@ -345,6 +345,10 @@ static const mzt_dlg_hit *address_field(const fixture *fx) {
     return NULL;
 }
 
+#define HOME_SERVER "http://192.168.1.10:4110"
+#define NEEDS_CONSENT "\"ok\":false,\"code\":\"unencrypted-confirmation-required\",\"endpoint\":\"" HOME_SERVER "/1\"," \
+                      "\"error\":\"" HOME_SERVER "/1 is not encrypted. To use it anyway, set allow_unencrypted to true.\""
+
 /* A successful Add for the one destination that the player lists. */
 #define ADDED "\"ok\":true,\"id\":\"" KOITO "\",\"token_set\":true,\"storage_backend\":\"keyring\""
 
@@ -464,6 +468,74 @@ static void test_paste(fixture *fx) {
     CHECK(token->byte_len == strlen(TOKEN "-pasted"));
 }
 
+/* A refused save changes nothing, so going back to the old address leaves nothing to send. */
+static void test_back_to_the_old_address(fixture *fx) {
+    mzt_dialog_state *d = &fx->ui->dlg;
+    start_add(fx);
+    CHECK(p6_text_input_set_text(&d->inputs[1], "https://first.test"));
+    CHECK(p6_text_input_set_text(&d->inputs[2], "listener"));
+    press(fx, "Save credentials");
+    CHECK(p6_text_input_set_text(&d->inputs[1], "https://second.test"));
+    CHECK(p6_text_input_set_text(&d->inputs[2], "another"));
+    reply(fx, "scrobbler-add", ADDED);
+    static const char *const address[] = {"https://second.test", "https://first.test"};
+    static const char *const user[] = {"another", "listener"};
+    for (int back = 0; back < 2; ++back) {
+        CHECK(p6_text_input_set_text(&d->inputs[1], address[back]) && p6_text_input_set_text(&d->inputs[2], user[back]));
+        p6_password_clear(&d->scrob_token_pw);
+        type_token(fx);
+        forget(fx);
+        press(fx, "Save credentials");
+        mzt_json *sent = request(fx, "scrobbler-credentials-set");
+        CHECK(sent != NULL && strcmp(argument(sent, "token"), TOKEN) == 0);
+        CHECK(strcmp(argument(sent, "endpoint"), back ? "" : address[0]) == 0);
+        CHECK(strcmp(argument(sent, "username"), back ? "" : user[0]) == 0);
+        mzt_json_free(sent);
+        reply(fx, "scrobbler-credentials-set", back ? ADDED :
+              "\"ok\":false,\"error\":\"Not saved in Passphrase vault. Credential storage is locked.\"");
+    }
+    CHECK(address_field(fx) == NULL && shows(fx, "Saved in System keyring."));
+}
+
+/* Consent compares whole addresses, so one that does not fit is never sent. */
+static void test_long_text(fixture *fx) {
+    mzt_dialog_state *d = &fx->ui->dlg;
+    char text[301];
+    memset(text, 'a', sizeof(text) - 1U);
+    memcpy(text, HOME_SERVER "/", strlen(HOME_SERVER "/"));
+    text[300] = '\0';
+    start_add(fx);
+    CHECK(p6_text_input_set_text(&d->inputs[1], text));
+    press(fx, "Save credentials");
+    mzt_json *sent = request(fx, "scrobbler-add");
+    CHECK(sent == NULL);
+    CHECK(shows(fx, "The address is too long. Use at most 255 characters.") && d->scrob_token_pw.byte_len > 0U);
+    shot(fx, "address-too-long");
+
+    text[255] = '\0';
+    CHECK(p6_text_input_set_text(&d->inputs[1], text));
+    press(fx, "Save credentials");
+    sent = request(fx, "scrobbler-add");
+    CHECK(sent != NULL && strcmp(argument(sent, "endpoint"), text) == 0);
+    mzt_json_free(sent);
+    reply(fx, "scrobbler-add", NEEDS_CONSENT);
+    CHECK(control(fx, MZT_DHIT_BTN, "Use anyway") != NULL);
+    text[255] = 'a';
+    CHECK(p6_text_input_set_text(&d->inputs[1], text));
+    draw(fx);
+    CHECK(control(fx, MZT_DHIT_BTN, "Use anyway") == NULL);
+
+    CHECK(p6_text_input_set_text(&d->inputs[1], "https://koito.test"));
+    memset(text, 'u', 128U);
+    text[128] = '\0';
+    CHECK(p6_text_input_set_text(&d->inputs[2], text));
+    draw(fx);
+    forget(fx);
+    press(fx, "Save credentials");
+    sent = request(fx, "scrobbler-add");
+    CHECK(sent == NULL && shows(fx, "The username is too long. Use at most 127 characters."));
+}
+
 /* Without a connection the outcome is open and the draft stays. */
 static void test_lost_connection(fixture *fx) {
     p6_password_field *token = &fx->ui->dlg.scrob_token_pw;
@@ -480,6 +552,18 @@ static void test_lost_connection(fixture *fx) {
     CHECK(token->byte_len == strlen(TOKEN));
     press(fx, "Save credentials");
     CHECK(fx->ui->dlg.active == MZT_DLG_SCROBBLE_CREDS && token->byte_len == strlen(TOKEN));
+
+    /* The player may hold either address now, so the next save names it. */
+    int pair[2] = {-1, -1};
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0 && mzt_ipc_attach_socket(fx->ipc, pair[0]));
+    fx->peer = pair[1];
+    forget(fx);
+    reply(fx, "hello", "\"ok\":true,\"protocol_version\":2,\"multiplexed_requests\":true");
+    press(fx, "Save credentials");
+    mzt_json *sent = request(fx, "scrobbler-credentials-set");
+    CHECK(sent != NULL && argument(sent, "endpoint")[0] != '\0' && strcmp(argument(sent, "username"), "listener") == 0);
+    mzt_json_free(sent);
+    close(fx->peer);
 }
 
 static void test_lastfm(fixture *fx) {
@@ -509,10 +593,6 @@ static void test_lastfm(fixture *fx) {
     CHECK(sent != NULL && strcmp(argument(sent, "id"), "lastfm") == 0 && strcmp(argument(sent, "action"), "move") == 0);
     mzt_json_free(sent);
 }
-
-#define HOME_SERVER "http://192.168.1.10:4110"
-#define NEEDS_CONSENT "\"ok\":false,\"code\":\"unencrypted-confirmation-required\",\"endpoint\":\"" HOME_SERVER "/1\"," \
-                      "\"error\":\"" HOME_SERVER "/1 is not encrypted. To use it anyway, set allow_unencrypted to true.\""
 
 static bool consents(fixture *fx, const char *command) {
     mzt_json *sent = request(fx, command);
@@ -582,7 +662,7 @@ static void test_add_asks_before_a_plain_http_address(fixture *fx) {
     CHECK(shows(fx, "Saved in System keyring.") && !shows(fx, "not encrypted"));
 }
 
-static void edit_address(fixture *fx) {
+static void begin_edit(fixture *fx) {
     mzt_history_pane *pane = mzt_ui_active_history_pane(fx->ui);
     const mzt_ipc_state *st = mzt_ipc_get_state(fx->ipc);
     pane->inline_row = 0;
@@ -597,6 +677,10 @@ static void edit_address(fixture *fx) {
     forget(fx);
     mzt_ui_commit_scrob_inline(fx->ui, fx->ipc, NULL);
     CHECK(!consents(fx, "scrobbler-credentials-set"));
+}
+
+static void edit_address(fixture *fx) {
+    begin_edit(fx);
     reply(fx, "scrobbler-credentials-set", NEEDS_CONSENT);
     mzt_ui_sync_live_ipc(fx->ui, fx->ipc, 0.0);
     CHECK(fx->ui->dlg.active == MZT_DLG_CONFIRM_ACTION);
@@ -636,6 +720,17 @@ static void test_list_asks_and_marks_the_address(fixture *fx) {
     reply(fx, "scrobbler-credentials-set", "\"ok\":true,\"id\":\"" KOITO "\"");
     CHECK(fx->ui->dlg.active == MZT_DLG_NONE && pane->inline_row < 0);
 
+    /* The player's form of an address can be longer than the typed one. */
+    unencrypted_status(fx, "https://koito.test/1", false);
+    begin_edit(fx);
+    char body[512];
+    snprintf(body, sizeof(body), "\"ok\":false,\"code\":\"unencrypted-confirmation-required\","
+             "\"endpoint\":\"http://%0250d/1\",\"error\":\"\"", 0);
+    reply(fx, "scrobbler-credentials-set", body);
+    mzt_ui_sync_live_ipc(fx->ui, fx->ipc, 0.0);
+    CHECK(fx->ui->dlg.active == MZT_DLG_NONE);
+    CHECK(strcmp(mzt_ipc_get_state(fx->ipc)->notice_text, "The address is too long. Use a shorter one.") == 0);
+
     unencrypted_status(fx, HOME_SERVER "/1", true);
     CHECK(shows(fx, "Not encrypted"));
     shot(fx, "list-not-encrypted");
@@ -672,6 +767,8 @@ int main(void) {
     test_partial_add_sends_the_user_again(&fx);
     test_refused_text_is_no_edit(&fx);
     test_paste(&fx);
+    test_back_to_the_old_address(&fx);
+    test_long_text(&fx);
     test_lastfm(&fx);
     test_add_asks_before_a_plain_http_address(&fx);
     test_list_asks_and_marks_the_address(&fx);

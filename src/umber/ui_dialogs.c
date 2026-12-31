@@ -1642,7 +1642,7 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
         d->scrob_original_endpoint[0] = '\0';
         d->scrob_original_user[0] = '\0';
         d->scrob_address_open = false;
-        d->scrob_user_known = false;
+        d->scrob_original_known = false;
         d->scrob_kind_idx = 0;
         (void)p6_text_input_set_text(&d->inputs[1], SCROB_KIND_DEFAULTS[0]);
         dlg_focus_input(ui, 99, win);
@@ -2490,7 +2490,7 @@ void mzt_dialogs_open_scrobble_creds(mzt_ui *ui, const mzt_scrobbler_dest *edit_
         (void)p6_text_input_set_text(&d->inputs[2], edit_dest->username);
         cat_copy(d->scrob_original_endpoint, sizeof(d->scrob_original_endpoint), p6_text_input_text(&d->inputs[1]));
         cat_copy(d->scrob_original_user, sizeof(d->scrob_original_user), edit_dest->username);
-        d->scrob_user_known = true;
+        d->scrob_original_known = true;
         dlg_focus_input(ui, dlg_scrobble_is_lastfm(d) ? 1 : SCROB_TOKEN, win);
     }
 }
@@ -2565,7 +2565,7 @@ static void scrob_finish_request(mzt_ui *ui, const mzt_json *reply, bool ok) {
         }
         cat_copy(d->scrob_original_endpoint, sizeof(d->scrob_original_endpoint), d->scrob_sent_endpoint);
         cat_copy(d->scrob_original_user, sizeof(d->scrob_original_user), d->scrob_sent_user);
-        d->scrob_user_known = true;
+        d->scrob_original_known = true;
     }
     if (save && d->scrob_edit_mode) {
         d->scrob_address_open = strcmp(p6_text_input_text(&d->inputs[1]), d->scrob_original_endpoint) != 0;
@@ -2617,6 +2617,7 @@ bool mzt_dialogs_tick(mzt_ui *ui, double now_ms) {
                 (reply->pending && st->conn != MZT_CONN_CONNECTED))) {
             d->scrob_request = MZT_SCROB_REQUEST_NONE;
             d->workflow_serial = 0U;
+            d->scrob_original_known = false;
             cat_copy(d->notice, sizeof(d->notice),
                      "The player did not answer, so the change may or may not be saved. Check it before you try again.");
             d->notice_is_error = true;
@@ -9487,6 +9488,15 @@ static void dlg_submit_scrobble_creds(mzt_ui *ui, bool allow_unencrypted, mzt_ip
     const char *name = p6_text_input_text(&d->inputs[0]);
     const char *field = p6_text_input_text(&d->inputs[1]);
     const char *user = p6_text_input_text(&d->inputs[2]);
+    /* What is sent has to be remembered whole, because consent and later edits compare with it. */
+    const bool long_address = !lastfm && strlen(field) >= sizeof(d->scrob_sent_endpoint);
+    if (long_address || strlen(user) >= sizeof(d->scrob_sent_user)) {
+        snprintf(d->notice, sizeof(d->notice), "The %s is too long. Use at most %zu characters.",
+                 long_address ? "address" : "username",
+                 (long_address ? sizeof(d->scrob_sent_endpoint) : sizeof(d->scrob_sent_user)) - 1U);
+        d->notice_is_error = true;
+        return;
+    }
     const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
     const int storage = scrob_storage(d, st);
     const mzt_scrobbler_dest *saved = scrob_saved(d, st);
@@ -9514,8 +9524,8 @@ static void dlg_submit_scrobble_creds(mzt_ui *ui, bool allow_unencrypted, mzt_ip
         /* An inline URL edit can still be awaiting its reply when this dialog opens. */
         ok = mzt_ipc_scrobbler_save(ipc, &(mzt_scrobbler_save){
             .id = d->scrob_edit_id,
-            .username = !d->scrob_user_known || strcmp(user, d->scrob_original_user) ? user : NULL,
-            .endpoint = field[0] && strcmp(field, d->scrob_original_endpoint) ? field : NULL,
+            .username = !d->scrob_original_known || strcmp(user, d->scrob_original_user) ? user : NULL,
+            .endpoint = field[0] && (!d->scrob_original_known || strcmp(field, d->scrob_original_endpoint)) ? field : NULL,
             .token = secret[0] ? secret : NULL,
             .backend = SCROB_BACKENDS[storage],
             .allow_unencrypted = allow_unencrypted,

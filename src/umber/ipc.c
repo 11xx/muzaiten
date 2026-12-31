@@ -10691,9 +10691,14 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
                      (unsigned long long)req_id, cmd_label, code[0] != '\0' ? code : "-",
                      reply_dur_ms, err);
         }
-        if (pr.kind == REQ_SCROBBLER_MUTATE && strcmp(code, MZT_SCROBBLER_NEEDS_CONSENT) == 0) {
+        const char *address = mzt_json_str(mzt_json_get(msg, "endpoint"), "");
+        const bool consent = pr.kind == REQ_SCROBBLER_MUTATE && strcmp(code, MZT_SCROBBLER_NEEDS_CONSENT) == 0;
+        /* Consent is only asked for a whole address. */
+        if (consent && strlen(address) >= sizeof(s->scrobbler_address)) {
+            err = "The address is too long. Use a shorter one.";
+        } else if (consent) {
             copy_str(s->scrobbler_address_id, sizeof(s->scrobbler_address_id), pr.aux_key);
-            copy_str(s->scrobbler_address, sizeof(s->scrobbler_address), mzt_json_str(mzt_json_get(msg, "endpoint"), ""));
+            copy_str(s->scrobbler_address, sizeof(s->scrobbler_address), address);
             ++s->scrobbler_address_serial;
             ++s->state_version;
             return true;

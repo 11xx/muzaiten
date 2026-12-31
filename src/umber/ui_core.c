@@ -12952,7 +12952,7 @@ void mzt_ui_commit_scrob_inline(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win) {
         mzt_ui_set_notice_ex(ui, "A scrobbler name or URL cannot be blank.", true, false, 5000);
     } else if (len >= sizeof(pane->inline_original) ||
                p6_utf8_validate_single_line(start, len) != P6_OK) {
-        mzt_ui_set_notice_ex(ui, "Enter a valid single-line scrobbler name or URL.", true, false, 5000);
+        mzt_ui_set_notice_ex(ui, "Enter a single-line scrobbler name or URL of at most 255 characters.", true, false, 5000);
     } else {
         char trimmed[sizeof(pane->inline_original)];
         memcpy(trimmed, start, len);

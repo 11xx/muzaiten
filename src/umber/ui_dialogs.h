@@ -194,7 +194,7 @@ typedef struct mzt_dialog_state {
     int scrob_sent_storage;
     bool scrob_secret_edited;
     bool scrob_address_open; /* an added destination whose address was changed since */
-    bool scrob_user_known;   /* scrob_original_user is what the player holds */
+    bool scrob_original_known; /* the originals are what the player holds */
     int scrob_kind_idx; /* 0=ListenBrainz, 1=Last.fm, 2=Koito */
     uint32_t scrob_clipboard_blocked;
 
