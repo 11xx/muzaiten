@@ -7,8 +7,10 @@
 #include "native_test/NativeTest.h"
 #include "native_test/NativeTestSupport.h"
 #include "scrobble/LastFmScrobbler.h"
-#include "scrobble/ListenBrainzHub.h"
+#define private public
 #include "scrobble/ListenBrainzScrobbler.h"
+#undef private
+#include "scrobble/ListenBrainzHub.h"
 #include "scrobble/ListenBrainzUrl.h"
 #include "scrobble/ListenHistoryStore.h"
 #include "scrobble/ScrobbleDestination.h"
@@ -271,6 +273,7 @@ public:
         NT_CASE(lastFmDropsOnlyTheRefusedListenOfABatch)
         NT_CASE(oneRefusedListenDoesNotHoldUpOrDisableADestination)
         NT_CASE(aServerThatRefusesEveryListenIsNotFlooded)
+        NT_CASE(refusedListensTakeTurnsWhileNewOnesArrive)
         NT_CASE(anUntitledSongIsSentUnderItsFileName)
     NT_END_SUITE()
 
@@ -310,6 +313,7 @@ public:
     void lastFmDropsOnlyTheRefusedListenOfABatch();
     void oneRefusedListenDoesNotHoldUpOrDisableADestination();
     void aServerThatRefusesEveryListenIsNotFlooded();
+    void refusedListensTakeTurnsWhileNewOnesArrive();
     void anUntitledSongIsSentUnderItsFileName();
 };
 
@@ -3146,6 +3150,66 @@ void ListenBrainzMultiDestinationTest::aServerThatRefusesEveryListenIsNotFlooded
     NT_COMPARE(server.submitCount(), 8);
     NT_COMPARE(disabled.count(), 0u);
     NT_COMPARE(store.pendingCount(id), kListens);
+}
+
+void ListenBrainzMultiDestinationTest::refusedListensTakeTurnsWhileNewOnesArrive()
+{
+    nt::TempDir dir;
+    const std::string historyPath = dir.filePathString("history.sqlite");
+    FakeServer server(200);
+    server.refuseSubmissionsWith("Unwelcome");
+    NT_VERIFY(server.listen());
+    const std::string id = "c144daa3-617d-497d-82c4-f22d915aa354";
+    ListenHistoryStore store(historyPath);
+    NT_VERIFY(store.recordListen(makeTrack("Unwelcome one"), 1700001000, {id}) > 0);
+    NT_VERIFY(store.recordListen(makeTrack("Unwelcome two"), 1700001001, {id}) > 0);
+    ListenBrainzScrobbler scrobbler;
+    scrobbler.configure(id, "Strict", server.apiRoot(), true, true, "token", StoreFixtureFile::at(historyPath));
+    NT_TRY_COMPARE_WITH_TIMEOUT(scrobbler.m_refusedIds.size(), 2u, 10000);
+    NT_WAIT(100);
+
+    // Before its turn a refused listen is left alone.
+    const auto arrive = [&](const std::string &title, int at) {
+        NT_VERIFY(store.recordListen(makeTrack(title), at, {id}) > 0);
+        scrobbler.drainBacklog(/*retryRefused=*/false);
+        NT_TRY_COMPARE_WITH_TIMEOUT(server.timesAccepted(title), 1, 10000);
+        NT_WAIT(100);
+    };
+    int sent = server.submitCount();
+    arrive("New one", 1700002000);
+    NT_COMPARE(server.submitCount(), sent + 1);
+
+    // In its turn it goes first and alone. Refused again, it lets the new one through.
+    const auto first = scrobbler.m_refusedIds.front();
+    scrobbler.m_refusedRetryAt = muzaiten::native::Deadline(0);
+    sent = server.submitCount();
+    arrive("New two", 1700002001);
+    NT_COMPARE(server.submitCount(), sent + 2);
+    NT_COMPARE(scrobbler.m_refusedIds.size(), 2u);
+    NT_VERIFY(scrobbler.m_refusedIds.back() == first && !scrobbler.m_refusedRetryAt.hasExpired());
+
+    // Once the server takes one, the other follows at once.
+    server.refuseSubmissionsWith({});
+    scrobbler.m_refusedRetryAt = muzaiten::native::Deadline(0);
+    arrive("New three", 1700002002);
+    NT_COMPARE(store.pendingCount(id), 0);
+    NT_VERIFY(scrobbler.m_refusedIds.empty());
+    NT_COMPARE(server.timesAccepted("Unwelcome one"), 1);
+    NT_COMPARE(server.timesAccepted("Unwelcome two"), 1);
+
+    // A refusal beyond the bound is not held, so no read grows with the backlog.
+    server.refuseSubmissionsWith("Unwelcome");
+    for (int i = 0; i < 200; ++i) scrobbler.m_refusedIds.push_back("held " + std::to_string(i));
+    scrobbler.m_refusedRetryAt = muzaiten::native::Deadline(60'000);
+    NT_VERIFY(store.recordListen(makeTrack("Unwelcome three"), 1700002003, {id}) > 0);
+    sent = server.submitCount();
+    for (int round = 1; round <= 2; ++round) {
+        scrobbler.drainBacklog(/*retryRefused=*/false);
+        NT_TRY_COMPARE_WITH_TIMEOUT(server.submitCount(), sent + round, 10000);
+        NT_WAIT(100);
+        NT_COMPARE(scrobbler.m_refusedIds.size(), 200u);
+    }
+    NT_COMPARE(server.submitCount(), sent + 2);
 }
 
 void ListenBrainzMultiDestinationTest::anUntitledSongIsSentUnderItsFileName()
