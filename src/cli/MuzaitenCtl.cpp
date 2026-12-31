@@ -1318,6 +1318,24 @@ void printRadioLearnPlain(const WeightLearner::Result &learned,
     }
 }
 
+// A running app keeps its own copy of the radio profiles and writes all of
+// them at its next change, so a profile written beside it would be lost.
+bool holdClosedApp(const StoreGeneration &generation, std::optional<muzaiten::native::LockFile> &lock,
+                   std::string &error)
+{
+    const std::string stateDir = AppPaths::stateDir(generation.profile(), true);
+    if (!muzaiten::native::ensureDir(std::filesystem::path(stateDir))) {
+        error = "Could not prepare the muzaiten state directory";
+        return false;
+    }
+    lock.emplace(std::filesystem::path(IpcSocket::lockPath(stateDir)));
+    if (!lock->tryLock()) {
+        error = "Close the running muzaiten app before changing radio profiles";
+        return false;
+    }
+    return true;
+}
+
 int runRadioLearn(std::vector<std::string> arguments, bool json)
 {
     bool dryRun = false;
@@ -1345,6 +1363,11 @@ int runRadioLearn(std::vector<std::string> arguments, bool json)
         return fail(std::format("history database not found at {}", historyPath));
     }
 
+    std::optional<muzaiten::native::LockFile> closedApp;
+    std::string lockError;
+    if (!dryRun && !holdClosedApp(generation, closedApp, lockError)) {
+        return fail(lockError);
+    }
     RadioProfileStore profiles;
     if (!loadRadioProfiles(generation, &profiles)) {
         return fail("could not load radio profiles");
@@ -1552,15 +1575,9 @@ int runRadioProfileExchange(const std::string &verb, std::vector<std::string> ar
         return fail(error);
     }
     const auto generation = StoreGeneration::process();
-    const std::string stateDir = AppPaths::stateDir(generation.profile(), true);
-    muzaiten::native::LockFile instanceLock{std::filesystem::path(IpcSocket::lockPath(stateDir))};
-    if (!exporting && !dryRun) {
-        if (!muzaiten::native::ensureDir(std::filesystem::path(stateDir))) {
-            return fail("Could not prepare the muzaiten state directory");
-        }
-        if (!instanceLock.tryLock()) {
-            return fail("Close the running muzaiten app before importing a radio profile");
-        }
+    std::optional<muzaiten::native::LockFile> closedApp;
+    if (!exporting && !dryRun && !holdClosedApp(generation, closedApp, error)) {
+        return fail(error);
     }
     RadioProfileStore profiles;
     if (!loadRadioProfilesForExchange(generation, &profiles)) {
@@ -1648,6 +1665,11 @@ int runRadioWeights(std::vector<std::string> arguments, bool json)
         return fail("radio-weights set needs exactly one JSON object");
     }
     const auto generation = StoreGeneration::process();
+    std::optional<muzaiten::native::LockFile> closedApp;
+    std::string lockError;
+    if (verb != "get" && verb != "list" && !holdClosedApp(generation, closedApp, lockError)) {
+        return fail(lockError);
+    }
     RadioProfileStore profiles;
     if (!loadRadioProfiles(generation, &profiles)) {
         return fail("could not load radio profiles");
