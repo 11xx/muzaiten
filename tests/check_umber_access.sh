@@ -38,7 +38,7 @@ for fixture in test_umber_access test_umber_access_actions test_umber_artwork te
                test_umber_player_dialogs test_umber_audio_dialog test_umber_pins test_umber_radio_editors \
                test_umber_import_dialog test_umber_dialog_frame test_umber_classic_editors \
                test_umber_playlist_dialogs test_umber_scrobble_threshold_ipc test_umber_runtime_polish \
-               test_umber_drawer_menu test_umber_offline_edit; do
+               test_umber_drawer_menu test_umber_offline_edit test_umber_file_manager; do
     cc -std=c11 -D_XOPEN_SOURCE=700 "${features[@]}" -Wall -Wextra -Werror \
         -o "$scratch/$fixture" "../tests/$fixture.c" "${desktop[@]}" "${libs[@]}"
     env -i HOME="$scratch/home" PATH="$PATH" LANG=C.UTF-8 TMPDIR="$scratch" \
