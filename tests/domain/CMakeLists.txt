@@ -109,6 +109,15 @@ add_test(NAME test_domain_playlists COMMAND test_domain_playlists)
 add_test(NAME test_domain_queues COMMAND test_domain_playlists --queues)
 
 muzaiten_add_native_helper(
+    TARGET test_domain_queue_replacement
+    LINK_TEST_RUNNER
+    SOURCES queue_replacement_caller.cpp
+    INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}/.."
+    LIBS testlib::domain ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB
+)
+add_test(NAME test_domain_queue_replacement COMMAND test_domain_queue_replacement)
+
+muzaiten_add_native_helper(
     TARGET test_domain_checkpoint_caller
     SOURCES checkpoint_caller.cpp
     LIBS testlib::domain PkgConfig::GLIB

@@ -738,7 +738,10 @@ They use the same occurrence and order-history tables as playlists. Queue
 documents have separate IDs and are absent from playlist results. Each
 saved copy has its own occurrence IDs. Editing the current queue preserves
 the IDs of surviving rows, including repeated recordings. Removed rows become
-former occurrences.
+former occurrences. A replacement that keeps no song starts a new document
+and retires the last one, so a save costs as much as the queue it edits.
+Songs of an earlier current queue reopen that queue's document with their
+own IDs.
 
 `ops_queue_doc` holds the queue's role, lookup key, cursor, play-next boundary,
 source playlist and name, and ring order. At most one current document is
