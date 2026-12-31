@@ -184,6 +184,8 @@ bool fsyncFile(int fd)
     return rc == 0;
 }
 
+// Whether the name still leads to the song as it was opened. An editor can keep
+// the length and the modification time, but every edit moves the change time.
 bool sameFile(const std::string &path, const struct stat &source)
 {
     struct stat current {};
@@ -192,7 +194,12 @@ bool sameFile(const std::string &path, const struct stat &source)
         && current.st_ino == source.st_ino
         && current.st_size == source.st_size
         && current.st_mtim.tv_sec == source.st_mtim.tv_sec
-        && current.st_mtim.tv_nsec == source.st_mtim.tv_nsec;
+        && current.st_mtim.tv_nsec == source.st_mtim.tv_nsec
+        && current.st_ctim.tv_sec == source.st_ctim.tv_sec
+        && current.st_ctim.tv_nsec == source.st_ctim.tv_nsec
+        && current.st_uid == source.st_uid
+        && current.st_gid == source.st_gid
+        && current.st_mode == source.st_mode;
 }
 
 bool fsyncParentDir(const std::string &dirPath)
