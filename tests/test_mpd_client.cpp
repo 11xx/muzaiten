@@ -91,6 +91,7 @@ public:
         NT_CASE(keepsTagsEndingInOkAcrossReads)
         NT_CASE(keepsEveryArtistOfASong)
         NT_CASE(asksByFolderWhenTheWholeListIsTooLarge)
+        NT_CASE(aFolderThatListsItselfEndsTheWalk)
     NT_END_SUITE()
 
     void allowsOnlyReadOnlyCommands()
@@ -391,7 +392,48 @@ public:
         NT_COMPARE(tracks.size(), std::size_t{2});
         NT_COMPARE(tracks[0].title, std::string("Loose"));
         NT_COMPARE(tracks[1].title, std::string("Amber"));
-        NT_COMPARE(commands, (std::vector<std::string>{"password", "listallinfo", "password", "lsinfo", "lsinfo", "lsinfo"}));
+        NT_COMPARE(commands, (std::vector<std::string>{"password", "listallinfo", "password", "lsinfo"}));
+    }
+
+    void aFolderThatListsItselfEndsTheWalk()
+    {
+        std::uint16_t port = 0;
+        const int serverFd = makeLoopbackServer(&port);
+        if (loopbackBlockedBySandbox(serverFd)) {
+            NT_SKIP("loopback TCP sockets are blocked by this sandbox");
+        }
+        NT_VERIFY(serverFd >= 0);
+        const timeval patience{3, 0};
+        (void)::setsockopt(serverFd, SOL_SOCKET, SO_RCVTIMEO, &patience, sizeof(patience));
+
+        int listings = 0;
+        std::thread serverThread([serverFd, &listings]() {
+            for (int connection = 0; connection < 2; ++connection) {
+                const int clientFd = ::accept(serverFd, nullptr, nullptr);
+                if (clientFd < 0) return;
+                (void)::send(clientFd, "OK MPD 0.25.0\n", 14, MSG_NOSIGNAL);
+                std::string request;
+                for (char byte = 0; listings < 50 && ::recv(clientFd, &byte, 1, 0) == 1;) {
+                    if (byte != '\n') {
+                        request.push_back(byte);
+                        continue;
+                    }
+                    if (std::exchange(request, {}) == "listallinfo") break;
+                    ++listings;
+                    (void)::send(clientFd, "directory: Loop\nOK\n", 19, MSG_NOSIGNAL);
+                }
+                ::close(clientFd);
+            }
+        });
+
+        std::optional<MpdClient> client(std::in_place);
+        std::string error;
+        if (client->connectToServer("127.0.0.1", port, 3000, &error)) (void)client->listAllInfo(&error);
+        client.reset();
+        serverThread.join();
+        ::close(serverFd);
+        NT_COMPARE(error, std::string("MPD sent an invalid folder list"));
+        NT_COMPARE(listings, 2);
     }
 };
 
