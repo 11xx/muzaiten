@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
 from . import db
-from .embedder import Embedder
+from .embedder import AudioDecodeError, Embedder
 
 
 @dataclass(frozen=True)
@@ -15,6 +15,7 @@ class ScanResult:
     groups: int
     embedded: int
     skipped: int
+    failed: int
     timings: dict[str, dict[str, float | int]]
 
     def as_dict(self) -> dict[str, object]:
@@ -22,6 +23,7 @@ class ScanResult:
             "groups": self.groups,
             "embedded": self.embedded,
             "skipped": self.skipped,
+            "failed": self.failed,
             "timings": self.timings,
         }
 
@@ -73,6 +75,31 @@ def _split_audio_api(embedder: Embedder) -> tuple[Callable[..., object], Callabl
     return decode, infer
 
 
+def _decodable(
+    batch: Sequence[db.Representative],
+    decode: Callable[[Sequence[db.Representative]], Sequence[object]],
+) -> tuple[list[db.Representative], list[object]]:
+    """Decode a batch, leaving out the files that cannot be decoded.
+
+    A failure does not say which file it belongs to, so the files of a failed
+    batch are decoded one at a time.
+    """
+    try:
+        return list(batch), list(decode(batch))
+    except AudioDecodeError:
+        if len(batch) == 1:
+            return [], []
+    kept: list[db.Representative] = []
+    results: list[object] = []
+    for item in batch:
+        try:
+            results.extend(decode([item]))
+        except AudioDecodeError:
+            continue
+        kept.append(item)
+    return kept, results
+
+
 def scan(
     features_path: Path,
     embedder: Embedder,
@@ -109,6 +136,7 @@ def scan(
         existing = db.existing_embedding_groups(conn, generation_id)
         recorded = db.embedding_sources(conn, generation_id)
         embedded = 0
+        failed = 0
 
         def reusable(source: db.Representative) -> bool:
             if source.content_group_id not in existing:
@@ -119,7 +147,9 @@ def scan(
             if proof is None or not source.source_is_current():
                 return False
             path, version, key = proof
-            return (path == str(source.path) and version == source.source_version) or bool(key and key == source.source_key)
+            return (
+                path == str(source.path) and db.same_file_version(version, source.source_version)
+            ) or bool(key and key == source.source_key)
 
         pending = [representative for representative in representatives if not reusable(representative)]
         if progress is not None:
@@ -130,8 +160,13 @@ def scan(
         def current_sources(batch: Sequence[db.Representative]) -> set[int]:
             return {item.content_group_id for item in batch if item.source_is_current()}
 
-        def write_batch(batch: Sequence[db.Representative], vectors: Sequence[Sequence[float]], sources: set[int]) -> None:
-            nonlocal embedded
+        def write_batch(
+            batch: Sequence[db.Representative],
+            vectors: Sequence[Sequence[float]],
+            sources: set[int],
+            unreadable: int,
+        ) -> None:
+            nonlocal embedded, failed
             if len(vectors) != len(batch):
                 raise RuntimeError(
                     f"embedder returned {len(vectors)} vectors for {len(batch)} audio paths"
@@ -149,45 +184,55 @@ def scan(
             # Each batch is a durable resume point: a later decode/model failure
             # leaves completed work available for the next scan to skip.
             conn.commit()
+            # A file that cannot be decoded keeps whatever embedding its group
+            # already has, and the next scan tries it again.
+            failed += unreadable
             if progress is not None:
-                progress(embedded, len(pending))
+                progress(embedded + failed, len(pending))
 
         if split_api is None:
             for batch in batches:
                 if canceled is not None and canceled():
                     raise InterruptedError("semantic scan canceled")
                 sources = current_sources(batch)
-                write_batch(
+                kept, vectors = _decodable(
                     batch,
-                    embedder.embed_audio_paths(
-                        [item.path for item in batch],
-                        [item.duration_ms for item in batch],
+                    lambda items: embedder.embed_audio_paths(
+                        [item.path for item in items],
+                        [item.duration_ms for item in items],
                     ),
-                    sources,
                 )
+                write_batch(kept, vectors, sources, len(batch) - len(kept))  # type: ignore[arg-type]
         elif batches:
             decode, infer = split_api
             if canceled is not None and canceled():
                 raise InterruptedError("semantic scan canceled")
             def decode_batch(batch: Sequence[db.Representative]):
                 sources = current_sources(batch)
-                audio = decode([item.path for item in batch], [item.duration_ms for item in batch])
-                return audio, sources
+                kept, audio = _decodable(
+                    batch,
+                    lambda items: decode(  # type: ignore[arg-type,return-value]
+                        [item.path for item in items], [item.duration_ms for item in items]
+                    ),
+                )
+                return kept, audio, sources
 
             with ThreadPoolExecutor(max_workers=1) as lookahead:
                 decoded = lookahead.submit(decode_batch, batches[0])
                 for index, batch in enumerate(batches):
                     if canceled is not None and canceled():
                         raise InterruptedError("semantic scan canceled")
-                    waveforms, sources = decoded.result()
+                    kept, waveforms, sources = decoded.result()
                     if index + 1 < len(batches):
                         decoded = lookahead.submit(decode_batch, batches[index + 1])
-                    vectors = [db.normalize_vector(vector) for vector in infer(waveforms)]
-                    write_batch(batch, vectors, sources)
+                    vectors = (
+                        [db.normalize_vector(vector) for vector in infer(waveforms)] if kept else []
+                    )
+                    write_batch(kept, vectors, sources, len(batch) - len(kept))
         skipped = len(representatives) - len(pending)
         if limit is None and embedded + skipped == len(representatives):
             db.complete_generation(conn, generation_id)
-        return ScanResult(len(representatives), embedded, skipped, _scan_timings(embedder))
+        return ScanResult(len(representatives), embedded, skipped, failed, _scan_timings(embedder))
 
 
 def neighbors(

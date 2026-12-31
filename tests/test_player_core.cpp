@@ -61,7 +61,8 @@ public:
         m_source = (url);
         m_state = State::Playing;
         playedUrls.push_back(m_source);
-        firstAudioRendered(std::exchange(m_timingAttempt, 0));
+        const auto attempt = std::exchange(m_timingAttempt, 0);
+        if (!startsWithoutSound) firstAudioRendered(attempt);
     }
     void loadPaused(const std::string &url) override
     {
@@ -142,6 +143,15 @@ public:
     std::int64_t position() const override { return positionMs; }
     std::int64_t duration() const override { return durationMs; }
     void fail() { m_state = State::Error; }
+    bool startsWithoutSound = false;
+    void failWith(const std::string &code, OutputFailure output = OutputFailure::None)
+    {
+        errorCode = code;
+        m_state = State::Error;
+        errorOccurred("Stream failed", output);
+    }
+    std::string lastErrorCode() const override { return errorCode; }
+    std::string errorCode;
     void waitForOutput() { m_state = State::Buffering; }
     void onGaplessTrackAdvanced() override
     {
@@ -275,6 +285,7 @@ public:
         NT_CASE(queueMutationStabilizesAudibleSuccessorBeforeReordering)
         NT_CASE(removingCurrentAdvancesPlayback)
         NT_CASE(removingCurrentWhilePausedStaysPausedOnNext)
+        NT_CASE(playNextComesBeforeShufflePicks)
         NT_CASE(removingLastTrackClearsPlayback)
         NT_CASE(removalFiltersInvalidRowsAndMarksSuccessorAutomatic)
         NT_CASE(removingOtherRowDoesNotRepresentCurrentTrack)
@@ -284,17 +295,21 @@ public:
         NT_CASE(nextAtEndDoesNotRestartCurrent)
         NT_CASE(playControlsRestartCurrentAfterBackendError)
         NT_CASE(toggleWhileWaitingForOutputPauses)
+        NT_CASE(playPauseWhileSongIsFetched)
         NT_CASE(gaplessAdvanceMovesIndexWithoutReveal)
         NT_CASE(finishedAtEndOfQueueStops)
+        NT_CASE(stopAfterAlbumFollowsTheQueue)
         NT_CASE(trackFinishedEmittedOnBackendFinish)
         NT_CASE(trackFinishedEmittedOnGaplessAdvance)
         NT_CASE(backendFinishMarksNonGaplessAdvanceAutomatic)
         NT_CASE(explicitJumpCollapsesPlayNext)
+        NT_CASE(largeQueueEditsStayQuick)
         NT_CASE(clearKeepingCurrentKeepsOnlyCurrent)
         NT_CASE(metadataPatchUpdatesRowsWithoutQueueReset)
         NT_CASE(missingPatchUpdatesRowsWithoutQueueReset)
         NT_CASE(repeatAllWrapsAtEndOfQueue)
         NT_CASE(repeatAllGaplesslyPreparesFirstTrack)
+        NT_CASE(removingLoadingSongKeepsTransportIntent)
         NT_CASE(repeatOneReplaysCurrentTrack)
         NT_CASE(shuffleVisitsEveryTrackOnceThenStops)
         NT_CASE(shufflePreviousRetracesHistory)
@@ -305,6 +320,7 @@ public:
         NT_CASE(linearPreviousDoesNotBadgeDepartedRowAsPlayNext)
         NT_CASE(previousAndDirectJumpEmitNavigationSignal)
         NT_CASE(libraryShuffleInjectsLibraryTrack)
+        NT_CASE(removingOnlySongEndsItsSession)
         NT_CASE(radioShuffleAtPercent100InjectsRadioProviderTrack)
         NT_CASE(radioShuffleAtPercent0UsesQueueShuffle)
         NT_CASE(explicitRadioActiveTakesPrecedenceOverRadioShuffleRoll)
@@ -315,6 +331,7 @@ public:
         NT_CASE(radioJitPlaysPreparedPickWithOneProviderCallPerStep)
         NT_CASE(radioJitCommitsOnlyPlayedPicks)
         NT_CASE(radioJitDeclinedPickIsReplacedByFreshPick)
+        NT_CASE(previousPassesMissingFiles)
         NT_CASE(radioProviderReplacementDropsPreparedPick)
         NT_CASE(radioEmptyProviderFallsBackToEndOfQueue)
         NT_CASE(radioInactiveLeavesShuffleUntouched)
@@ -325,16 +342,19 @@ public:
         NT_CASE(preparedPullYieldsToReplacedQueue)
         NT_CASE(preparedPullYieldsToLoweredPercent)
         NT_CASE(raisedShufflePercentReplacesGaplessPreload)
+        NT_CASE(undoShowsTheRestoredCurrentSong)
         NT_CASE(preparedPullYieldsToShuffleModeChange)
         NT_CASE(preparedPullYieldsToMissingTrack)
         NT_CASE(providerInstalledAfterPreparingIsConsulted)
         NT_CASE(dsdTakeoverDefersThenStartsNatively)
         NT_CASE(deferredDsdTakeoverRestoresSavedPosition)
+        NT_CASE(deferredDsdTakeoverSeeksWhenTheDeviceHasOpened)
         NT_CASE(deferredDsdTakeoverWithoutAutoSeekLeavesTransportToCaller)
         NT_CASE(declinedDsdSkipsContiguousBlockUntilPlaybackStarts)
         NT_CASE(stopAfterStartsUnarmed)
         NT_CASE(stopAfterDeadlineExpiresAfterShortDuration)
         NT_CASE(stopAfterDeadlineArmsWhilePlaying)
+        NT_CASE(stopAfterSongGivesTheNextItsOwnPlayInstance)
         NT_CASE(stopAfterDeadlineArmsWhilePaused)
         NT_CASE(stopAfterDeadlineDisarmsAtQueueExhaustion)
         NT_CASE(stopAfterPauseDoesNotDisarm)
@@ -345,6 +365,7 @@ public:
         NT_CASE(stopAfterBackendFinishConsumesOnce)
         NT_CASE(stopAfterGaplessAdvanceConsumesOnce)
         NT_CASE(stopAfterFinalGaplessAdvancePausesActualRow)
+        NT_CASE(nextStartsAQueueWithoutCurrentSong)
         NT_CASE(stagedStartResumesStoppedSourceViaToggle)
         NT_CASE(pausedSilentStartDoesNotNotifyOnPlay)
         NT_CASE(stagedStartSurvivesQueuePreservingMutations)
@@ -391,6 +412,11 @@ public:
         NT_CASE(artworkConfidenceChangeDropsOldBytes)
         NT_CASE(artworkCompletionMatchesOnlyProvenAccountAndRequestedRef)
         NT_CASE(insertContinuationTracksPreservesPlaybackPlayNextAndUndo)
+        NT_CASE(brokenLocalSongIsPassedOver)
+        NT_CASE(brokenSongsThatSoundedDoNotAddUp)
+        NT_CASE(brokenShortQueueStopsAfterOneRound)
+        NT_CASE(brokenSongsInARowStopOnTheError)
+        NT_CASE(failuresThatAreNotTheSongStayOnTheError)
         NT_CASE(appendAndPlayHonorsExplicitInsertRow)
         NT_CASE(stopAfterStageDefersDurableStartUntilPlay)
         NT_CASE(pausedRowRemovalDefersDurableStartUntilPlay)
@@ -409,6 +435,7 @@ public:
     void queueMutationStabilizesAudibleSuccessorBeforeReordering();
     void removingCurrentAdvancesPlayback();
     void removingCurrentWhilePausedStaysPausedOnNext();
+    void playNextComesBeforeShufflePicks();
     void removingLastTrackClearsPlayback();
     void removalFiltersInvalidRowsAndMarksSuccessorAutomatic();
     void removingOtherRowDoesNotRepresentCurrentTrack();
@@ -418,17 +445,21 @@ public:
     void nextAtEndDoesNotRestartCurrent();
     void playControlsRestartCurrentAfterBackendError();
     void toggleWhileWaitingForOutputPauses();
+    void playPauseWhileSongIsFetched();
     void gaplessAdvanceMovesIndexWithoutReveal();
     void finishedAtEndOfQueueStops();
+    void stopAfterAlbumFollowsTheQueue();
     void trackFinishedEmittedOnBackendFinish();
     void trackFinishedEmittedOnGaplessAdvance();
     void backendFinishMarksNonGaplessAdvanceAutomatic();
     void explicitJumpCollapsesPlayNext();
+    void largeQueueEditsStayQuick();
     void clearKeepingCurrentKeepsOnlyCurrent();
     void metadataPatchUpdatesRowsWithoutQueueReset();
     void missingPatchUpdatesRowsWithoutQueueReset();
     void repeatAllWrapsAtEndOfQueue();
     void repeatAllGaplesslyPreparesFirstTrack();
+    void removingLoadingSongKeepsTransportIntent();
     void repeatOneReplaysCurrentTrack();
     void shuffleVisitsEveryTrackOnceThenStops();
     void shufflePreviousRetracesHistory();
@@ -439,6 +470,7 @@ public:
     void linearPreviousDoesNotBadgeDepartedRowAsPlayNext();
     void previousAndDirectJumpEmitNavigationSignal();
     void libraryShuffleInjectsLibraryTrack();
+    void removingOnlySongEndsItsSession();
     void radioShuffleAtPercent100InjectsRadioProviderTrack();
     void radioShuffleAtPercent0UsesQueueShuffle();
     void explicitRadioActiveTakesPrecedenceOverRadioShuffleRoll();
@@ -449,6 +481,7 @@ public:
     void radioJitPlaysPreparedPickWithOneProviderCallPerStep();
     void radioJitCommitsOnlyPlayedPicks();
     void radioJitDeclinedPickIsReplacedByFreshPick();
+    void previousPassesMissingFiles();
     void radioProviderReplacementDropsPreparedPick();
     void radioEmptyProviderFallsBackToEndOfQueue();
     void radioInactiveLeavesShuffleUntouched();
@@ -459,16 +492,19 @@ public:
     void preparedPullYieldsToReplacedQueue();
     void preparedPullYieldsToLoweredPercent();
     void raisedShufflePercentReplacesGaplessPreload();
+    void undoShowsTheRestoredCurrentSong();
     void preparedPullYieldsToShuffleModeChange();
     void preparedPullYieldsToMissingTrack();
     void providerInstalledAfterPreparingIsConsulted();
     void dsdTakeoverDefersThenStartsNatively();
     void deferredDsdTakeoverRestoresSavedPosition();
+    void deferredDsdTakeoverSeeksWhenTheDeviceHasOpened();
     void deferredDsdTakeoverWithoutAutoSeekLeavesTransportToCaller();
     void declinedDsdSkipsContiguousBlockUntilPlaybackStarts();
     void stopAfterStartsUnarmed();
     void stopAfterDeadlineExpiresAfterShortDuration();
     void stopAfterDeadlineArmsWhilePlaying();
+    void stopAfterSongGivesTheNextItsOwnPlayInstance();
     void stopAfterDeadlineArmsWhilePaused();
     void stopAfterDeadlineDisarmsAtQueueExhaustion();
     void stopAfterPauseDoesNotDisarm();
@@ -479,6 +515,7 @@ public:
     void stopAfterBackendFinishConsumesOnce();
     void stopAfterGaplessAdvanceConsumesOnce();
     void stopAfterFinalGaplessAdvancePausesActualRow();
+    void nextStartsAQueueWithoutCurrentSong();
     void stagedStartResumesStoppedSourceViaToggle();
     void pausedSilentStartDoesNotNotifyOnPlay();
     void stagedStartSurvivesQueuePreservingMutations();
@@ -525,6 +562,11 @@ public:
     void artworkConfidenceChangeDropsOldBytes();
     void artworkCompletionMatchesOnlyProvenAccountAndRequestedRef();
     void insertContinuationTracksPreservesPlaybackPlayNextAndUndo();
+    void brokenLocalSongIsPassedOver();
+    void brokenSongsThatSoundedDoNotAddUp();
+    void brokenShortQueueStopsAfterOneRound();
+    void brokenSongsInARowStopOnTheError();
+    void failuresThatAreNotTheSongStayOnTheError();
     void appendAndPlayHonorsExplicitInsertRow();
     void stopAfterStageDefersDurableStartUntilPlay();
     void pausedRowRemovalDefersDurableStartUntilPlay();
@@ -647,6 +689,49 @@ void PlayerCoreTest::removingCurrentAdvancesPlayback()
     NT_COMPARE(m_backend->playedUrls.back(), fileUrl("/c"));
     NT_COMPARE(std::get<0>(changed.last()).path, std::string("/c"));
     NT_COMPARE(std::get<1>(changed.last()), true);  // new track playing → scrobbler notified
+}
+
+void PlayerCoreTest::playNextComesBeforeShufflePicks()
+{
+    const auto asked = [this](bool byGaplessChange) {
+        if (byGaplessChange) {
+            NT_COMPARE(m_backend->preparedUrls.back(), fileUrl("/first"));
+            m_backend->preparedTrackStarted();
+            NT_COMPARE(m_core->currentTrack().path, std::string("/first"));
+        } else {
+            m_core->next();
+            NT_COMPARE(m_backend->playedUrls.back(), fileUrl("/first"));
+        }
+        // The second song still belongs to the region, and nothing else does.
+        NT_COMPARE(m_core->playNextInsertIndex(), m_core->queueIndex() + 2);
+        m_backend->finished();
+        NT_COMPARE(m_core->currentTrack().path, std::string("/second"));
+        NT_COMPARE(m_core->playNextInsertIndex(), m_core->queueIndex() + 1);
+    };
+    m_core->setRandomTrackProvider([](int, const std::unordered_set<std::string> &) {
+        return makeTracks({"/pulled"});
+    });
+    m_core->setLibraryShufflePercent(100);
+    for (const ShuffleMode mode : {ShuffleMode::Queue, ShuffleMode::Library}) {
+        for (const unsigned seed : {1u, 2u, 3u, 4u, 5u, 6u}) {
+            m_core->setShuffleMode(mode);
+            m_core->seedRandom(seed);
+            m_core->resetQueue(makeTracks({"/a", "/b", "/c", "/d", "/e", "/f"}));
+            m_core->playAt(0);
+            m_core->playTracksNext(makeTracks({"/first", "/second"}));
+            asked(seed % 2 == 0);
+        }
+    }
+
+    // Going back leaves a trail of songs already heard. The request still wins.
+    m_core->setShuffleMode(ShuffleMode::Queue);
+    m_core->resetQueue(makeTracks({"/a", "/b", "/c", "/d", "/e", "/f"}));
+    m_core->playAt(0);
+    m_core->next();
+    m_core->next();
+    m_core->previous();
+    m_core->playTracksNext(makeTracks({"/first", "/second"}));
+    asked(false);
 }
 
 void PlayerCoreTest::removingCurrentWhilePausedStaysPausedOnNext()
@@ -793,6 +878,87 @@ void PlayerCoreTest::toggleWhileWaitingForOutputPauses()
     NT_COMPARE(m_backend->playedUrls.size(), 1);
 }
 
+void PlayerCoreTest::playPauseWhileSongIsFetched()
+{
+    class Resolver final : public MediaResolver {
+    public:
+        std::vector<Done> pending;
+        bool loading = false;
+        std::optional<ServiceRouteResult> trackRoute(
+            const Track &track, ServiceRoutingTable::TrackUse = ServiceRoutingTable::TrackUse::Playback) const override
+        {
+            return ServiceRouteResult{loading ? ServiceRouteResult::Status::ConnectionsLoading
+                                              : ServiceRouteResult::Status::Routed,
+                                      "ext.demo", {}, "svc", track.path, {}, {}};
+        }
+        std::string playbackWaitReason(const Track &, const ServiceRouteResult &) const override
+        {
+            return loading ? "Waiting for accounts to load" : std::string();
+        }
+        Async::RequestId resolve(const Track &, ResolvePurpose, Done done) override
+        {
+            pending.push_back(std::move(done));
+            return pending.size();
+        }
+        void cancel(Async::RequestId) override {}
+        void finish()
+        {
+            Async::Result<PlayableSource> result;
+            result.status = Async::Status::Ok;
+            PlayableSource source;
+            source.url = "https://example.invalid/stream";
+            source.extensionId = "ext.demo";
+            result.value = std::move(source);
+            auto done = std::move(pending.back());
+            pending.pop_back();
+            done(std::move(result));
+        }
+    } resolver;
+    m_core->setMediaResolver(&resolver);
+    const auto clearResolver = nt::makeScopeGuard([this] { m_core->setMediaResolver(nullptr); });
+    const Track local = makeTrack("/before");
+    const Track service = makeTrack(MediaRef{"ext.demo", "fetched"}.toUri());
+
+    // A queued song that is being fetched.
+    m_core->resetQueue({service});
+    m_core->playAt(0);
+    m_core->togglePlayPause();
+    resolver.finish();
+    NT_COMPARE(m_backend->state(), PlaybackBackend::State::Paused);
+    m_core->playAt(0);
+    m_core->togglePlayPause();
+    m_core->togglePlayPause();
+    resolver.finish();
+    NT_COMPARE(m_backend->state(), PlaybackBackend::State::Playing);
+
+    // A chosen song that waits for its accounts. The song before it stays out of the way.
+    m_core->resetQueue({local, service}, 0, 1);
+    m_core->playAt(0);
+    const auto played = m_backend->playedUrls.size();
+    resolver.loading = true;
+    m_core->playAt(1, true, false, /*explicitJump=*/true);
+    m_core->togglePlayPause();
+    m_core->play();
+    NT_COMPARE(m_backend->playedUrls.size(), played);
+    m_core->togglePlayPause();
+    resolver.loading = false;
+    m_core->serviceRoutingChanged();
+    resolver.finish();
+    NT_COMPARE(m_core->queueIndex(), 1);
+    NT_COMPARE(m_backend->state(), PlaybackBackend::State::Paused);
+
+    // A Radio pick that is not in the queue yet.
+    m_core->setRadioProvider([&](int, const std::unordered_set<std::string> &) { return std::vector<Track>{service}; });
+    m_core->setRadioActive(true);
+    m_core->resetQueue({local}, 0, 1);
+    m_core->playAt(0);
+    m_core->next();
+    m_core->togglePlayPause();
+    resolver.finish();
+    NT_COMPARE(m_core->queueIndex(), 1);
+    NT_COMPARE(m_backend->state(), PlaybackBackend::State::Paused);
+}
+
 void PlayerCoreTest::gaplessAdvanceMovesIndexWithoutReveal()
 {
     m_core->resetQueue(makeTracks({"/a", "/b"}));
@@ -810,6 +976,89 @@ void PlayerCoreTest::gaplessAdvanceMovesIndexWithoutReveal()
     NT_COMPARE(std::get<1>(started.last()), true);  // scrobbler notified
     // End of queue: prepared next cleared.
     NT_COMPARE(m_backend->preparedUrls.back(), std::string());
+}
+
+void PlayerCoreTest::stopAfterAlbumFollowsTheQueue()
+{
+    using State = PlaybackBackend::State;
+    const auto songs = [](const std::string &album, int count) {
+        std::vector<Track> tracks;
+        for (int i = 1; i <= count; ++i) {
+            tracks.push_back(makeTrack("/" + album + std::to_string(i)));
+            tracks.back().albumTitle = album;
+        }
+        return tracks;
+    };
+    const auto start = [&] {
+        std::vector<Track> queue = songs("one", 4);
+        std::ranges::copy(songs("two", 2), std::back_inserter(queue));
+        m_core->resetQueue(queue);
+        m_core->playAt(0);
+    };
+    const auto remaining = [this] { return m_core->stopAfterStatus().remainingCompletions; };
+    // Plays on by itself and returns the songs that were heard to their end.
+    const auto playOut = [this] {
+        std::vector<std::string> heard;
+        while (m_backend->state() == State::Playing && heard.size() < 20) {
+            heard.push_back(m_core->currentTrack().path);
+            if (heard.size() % 2 && !m_backend->preparedUrls.back().empty()) m_backend->preparedTrackStarted();
+            else m_backend->finished();
+        }
+        return heard;
+    };
+
+    // A skipped song does not carry the stop into the next album.
+    start();
+    m_core->armStopAfterAlbum();
+    NT_COMPARE(remaining(), 4);
+    m_core->next();
+    NT_COMPARE(remaining(), 3);
+    NT_COMPARE(playOut(), (std::vector<std::string>{"/one2", "/one3", "/one4"}));
+    NT_COMPARE(m_core->stopAfterStatus().mode, PlayerCore::StopAfterMode::None);
+
+    // Songs added to play next are heard before the rest of the album.
+    start();
+    m_core->armStopAfterAlbum();
+    m_core->playTracksNext(songs("extra", 2));
+    NT_COMPARE(remaining(), 6);
+    m_core->removeRows({3});
+    NT_COMPARE(playOut(), (std::vector<std::string>{"/one1", "/extra1", "/extra2", "/one3", "/one4"}));
+
+    // Songs without an album title are not an album.
+    m_core->resetQueue(makeTracks({"/a", "/b"}));
+    m_core->playAt(0);
+    m_core->armStopAfterAlbum();
+    NT_COMPARE(remaining(), 1);
+
+    // Leaving the album gives up the stop.
+    start();
+    m_core->armStopAfterAlbum();
+    m_core->playAt(4, true, false, /*explicitJump=*/true);
+    NT_COMPARE(m_core->stopAfterStatus().mode, PlayerCore::StopAfterMode::None);
+
+    // The end is the end of the queue as it is then, without the player's own additions.
+    start();
+    m_core->setRepeatMode(RepeatMode::All);
+    m_core->armStopAfterQueueEnd();
+    NT_COMPARE(remaining(), 6);
+    m_core->playAt(4, true, false, /*explicitJump=*/true);
+    NT_COMPARE(remaining(), 2);
+    m_core->appendTracks(makeTracks({"/added"}));
+    m_core->injectTracks(makeTracks({"/autoplay"}));
+    NT_COMPARE(remaining(), 3);
+    NT_COMPARE(playOut(), (std::vector<std::string>{"/two1", "/two2", "/added"}));
+
+    // Shuffle stops once every song of the album was heard.
+    for (const unsigned seed : {1u, 2u, 3u, 4u}) {
+        m_core->setShuffleMode(ShuffleMode::Queue);
+        m_core->seedRandom(seed);
+        start();
+        m_core->armStopAfterAlbum();
+        const auto heard = playOut();
+        const std::unordered_set<std::string> all(heard.begin(), heard.end());
+        for (const char *path : {"/one1", "/one2", "/one3", "/one4"}) NT_VERIFY(all.contains(path));
+        NT_VERIFY(heard.back().starts_with("/one"));
+    }
 }
 
 void PlayerCoreTest::finishedAtEndOfQueueStops()
@@ -883,6 +1132,54 @@ void PlayerCoreTest::backendFinishMarksNonGaplessAdvanceAutomatic()
     NT_COMPARE(indexChanged.count(), 1);
     NT_COMPARE(std::get<0>(indexChanged.first()), 1);
     NT_COMPARE(std::get<1>(indexChanged.first()), true);
+}
+
+void PlayerCoreTest::largeQueueEditsStayQuick()
+{
+    constexpr int kRows = 8000;
+    std::vector<std::string> paths;
+    for (int i = 0; i < kRows; ++i) paths.push_back("/" + std::to_string(i));
+    const auto order = [this] {
+        std::vector<std::string> ids;
+        for (const Track &track : m_core->queue()) ids.push_back(track.queueOccurrenceId);
+        return ids;
+    };
+    m_core->resetQueue(makeTracks(paths), 0, 1);
+    std::vector<int> all;
+    std::vector<int> scattered;
+    for (int row = 1; row < kRows; ++row) {
+        all.push_back(row);
+        if (row % 3 != 0) scattered.push_back(row);
+    }
+
+    // Each edit and its undo and redo take milliseconds. The limit leaves room
+    // for a busy computer, and work that grows with the square of the queue
+    // length exceeds it many times over.
+    const std::vector<std::function<void()>> edits{
+        [&] { m_core->insertTracksAt(1, makeTracks(paths)); },
+        [&] { m_core->playTracksNext(makeTracks(paths)); },
+        [&] { m_core->appendTracks(makeTracks(paths)); },
+        [&] { m_core->moveRows(all, 0); },
+        [&] { m_core->moveRows(scattered, kRows); },
+        [&] { m_core->removeRows(all); },
+        [&] { m_core->removeRows(scattered); },
+    };
+    for (const auto &edit : edits) {
+        const auto before = order();
+        ElapsedTimer elapsed;
+        elapsed.start();
+        edit();
+        const auto after = order();
+        NT_VERIFY(after != before);
+        NT_COMPARE(std::unordered_set<std::string>(after.begin(), after.end()).size(), after.size());
+        NT_VERIFY(m_core->undoQueueEdit());
+        NT_VERIFY(order() == before);
+        NT_VERIFY(m_core->redoQueueEdit());
+        NT_VERIFY(order() == after);
+        NT_VERIFY(m_core->undoQueueEdit());
+        NT_VERIFY(order() == before);
+        NT_VERIFY(elapsed.elapsed() < 2000);
+    }
 }
 
 void PlayerCoreTest::explicitJumpCollapsesPlayNext()
@@ -973,6 +1270,34 @@ void PlayerCoreTest::repeatAllWrapsAtEndOfQueue()
     m_core->playAt(1);
     m_core->next();
     NT_COMPARE(m_core->queueIndex(), 0);
+}
+
+void PlayerCoreTest::removingLoadingSongKeepsTransportIntent()
+{
+    // The song waits for its sound device or fills its buffer.
+    m_core->resetQueue(makeTracks({"/a", "/b"}));
+    m_core->playAt(0);
+    m_backend->waitForOutput();
+    m_core->removeRows({0});
+    NT_COMPARE(m_backend->playedUrls, (std::vector<std::string>{fileUrl("/a"), fileUrl("/b")}));
+    NT_VERIFY(m_backend->loadedPausedUrls.empty());
+
+    // The song is being fetched from its service.
+    DeferredMediaResolver resolver;
+    m_core->setMediaResolver(&resolver);
+    const auto clearResolver = nt::makeScopeGuard([this] { m_core->setMediaResolver(nullptr); });
+    for (const bool paused : {false, true}) {
+        m_core->resetQueue({makeTrack(MediaRef{"ext.demo", "song"}.toUri()), makeTrack("/next")});
+        m_core->playAt(0);
+        NT_VERIFY(m_core->hasPendingServiceResolution());
+        if (paused) m_core->pause();
+        m_backend->playedUrls.clear();
+        m_core->removeRows({0});
+        NT_COMPARE(m_core->currentTrack().path, std::string("/next"));
+        const std::vector<std::string> next{fileUrl("/next")};
+        NT_COMPARE(paused ? m_backend->loadedPausedUrls : m_backend->playedUrls, next);
+        NT_VERIFY((paused ? m_backend->playedUrls : m_backend->loadedPausedUrls).empty());
+    }
 }
 
 void PlayerCoreTest::repeatAllGaplesslyPreparesFirstTrack()
@@ -1166,6 +1491,43 @@ void PlayerCoreTest::previousAndDirectJumpEmitNavigationSignal()
     NT_COMPARE(navigation.count(), 2);
 }
 
+void PlayerCoreTest::removingOnlySongEndsItsSession()
+{
+    std::vector<PlaybackSessionEvent> events;
+    const auto connection = m_core->playbackSessionEvent.connect([&events](const PlaybackSessionEvent &event) {
+        events.push_back(event);
+    });
+    std::int64_t now = 1000;
+    m_core->setSessionClock([&now] { return now; });
+    m_core->resetQueue(makeTracks({"/a", "/b"}));
+    m_core->playAt(0);
+    m_backend->stateChanged(PlaybackBackend::State::Playing);
+    for (const std::int64_t position : {0, 500, 1000, 1500}) {
+        m_backend->positionChanged(position);
+        now += 500;
+    }
+    NT_VERIFY(!m_core->currentPlaybackSessionId().empty());
+
+    m_core->removeRows({0, 1});
+    NT_VERIFY(m_core->currentPlaybackSessionId().empty());
+    NT_COMPARE(static_cast<int>(events.back().kind), static_cast<int>(PlaybackSessionEvent::Kind::Ended));
+    NT_COMPARE(static_cast<int>(events.back().endReason),
+               static_cast<int>(PlaybackSessionEvent::EndReason::Stopped));
+    NT_VERIFY(events.back().audibleMs > 0);
+
+    // The next song opens a session of its own and ends nothing twice.
+    const auto ended = [&events] {
+        return std::ranges::count_if(events, [](const PlaybackSessionEvent &event) {
+            return event.kind == PlaybackSessionEvent::Kind::Ended;
+        });
+    };
+    m_core->resetQueue(makeTracks({"/c"}));
+    m_core->playAt(0);
+    m_backend->stateChanged(PlaybackBackend::State::Playing);
+    m_backend->positionChanged(0);
+    NT_COMPARE(ended(), std::ptrdiff_t{1});
+}
+
 void PlayerCoreTest::libraryShuffleInjectsLibraryTrack()
 {
     m_core->resetQueue(makeTracks({"/a", "/b"}));
@@ -1313,6 +1675,55 @@ void PlayerCoreTest::deferredDsdTakeoverRestoresSavedPosition()
     NT_VERIFY(!m_core->pendingDsdTakeoverRequest().has_value());
 }
 
+void PlayerCoreTest::deferredDsdTakeoverSeeksWhenTheDeviceHasOpened()
+{
+    Track dsd = makeTrack("/music/slow-device.dsf");
+    dsd.codec = "dsf";
+    m_core->setPlaybackStartPlanner([](const Track &) {
+        PlayerCore::PlaybackStartPlan plan;
+        plan.action = PlayerCore::PlaybackStartPlan::Action::DeferForDsdTakeover;
+        plan.device = "hw:999";
+        return plan;
+    });
+    m_backend->loadPausedLeavesStopped = true;
+    const auto acceptAt = [&](std::int64_t positionMs) {
+        m_core->resetQueue({dsd, dsd});
+        m_core->playAt(0, false, true, false);
+        NT_VERIFY(m_core->setPendingDsdResumePosition(positionMs));
+        m_backend->lastSeekMs = -1;
+        m_core->resolveDsdTakeover(true);
+    };
+    const auto open = [&] {
+        m_backend->pause();
+        m_backend->stateChanged(PlaybackBackend::State::Paused);
+    };
+
+    // The device takes longer to open than any fixed delay would allow.
+    acceptAt(42000);
+    NT_WAIT(400);
+    NT_COMPARE(m_backend->lastSeekMs, std::int64_t{-1});
+    open();
+    NT_TRY_COMPARE_WITH_TIMEOUT(m_backend->lastSeekMs, std::int64_t{42000}, 1000);
+
+    // The saved position is applied once.
+    m_backend->lastSeekMs = -1;
+    open();
+    NT_WAIT(20);
+    NT_COMPARE(m_backend->lastSeekMs, std::int64_t{-1});
+
+    // A seek or a stop in the meantime wins.
+    acceptAt(42000);
+    m_core->seekTo(7000);
+    open();
+    NT_WAIT(20);
+    NT_COMPARE(m_backend->lastSeekMs, std::int64_t{7000});
+    acceptAt(42000);
+    m_core->stop();
+    open();
+    NT_WAIT(20);
+    NT_COMPARE(m_backend->lastSeekMs, std::int64_t{-1});
+}
+
 void PlayerCoreTest::deferredDsdTakeoverWithoutAutoSeekLeavesTransportToCaller()
 {
     Track dsd = makeTrack(std::string("/music/restore-external.dsf"));
@@ -1426,6 +1837,35 @@ void PlayerCoreTest::stopAfterDeadlineExpiresAfterShortDuration()
     NT_COMPARE(m_backend->state(), PlaybackBackend::State::Paused);
     NT_VERIFY(m_backend->hasSource());
     NT_COMPARE(m_backend->position(), 321);
+}
+
+void PlayerCoreTest::stopAfterSongGivesTheNextItsOwnPlayInstance()
+{
+    std::vector<std::pair<std::string, muzaiten::PlayInstanceState>> states;
+    const auto connection = m_core->playInstanceChanged.connect(
+        [&states](const muzaiten::PlayInstanceId &id, muzaiten::PlayInstanceState state, const std::string &) {
+            states.emplace_back(id, state);
+        });
+    m_core->resetQueue(makeTracks({"/a", "/b"}));
+    m_core->playAt(0);
+    m_backend->firstAudioRendered(0);
+    m_backend->stateChanged(PlaybackBackend::State::Playing);
+    const auto finished = m_core->playInstanceId();
+    m_core->armStopAfterCompletions(1);
+    m_backend->finished();
+
+    // The next song waits, paused, with a play instance of its own.
+    NT_COMPARE(m_core->queueIndex(), 1);
+    const auto waiting = m_core->playInstanceId();
+    NT_VERIFY(waiting != finished);
+    NT_COMPARE(m_core->playInstanceOccurrenceId(), m_core->currentOccurrenceId());
+    m_backend->stateChanged(PlaybackBackend::State::Paused);
+    states.clear();
+    m_core->play();
+    m_backend->stateChanged(PlaybackBackend::State::Playing);
+    NT_COMPARE(states.size(), std::size_t{1});
+    NT_COMPARE(states.front().first, waiting);
+    NT_COMPARE(static_cast<int>(states.front().second), static_cast<int>(muzaiten::PlayInstanceState::Audible));
 }
 
 void PlayerCoreTest::stopAfterDeadlineArmsWhilePlaying()
@@ -1573,6 +2013,40 @@ void PlayerCoreTest::stopAfterGaplessAdvanceConsumesOnce()
     NT_COMPARE(m_core->stopAfterStatus().remainingCompletions, 1);
     NT_COMPARE(m_core->queueIndex(), 1);
     NT_VERIFY(m_backend->gaplessStopPending);
+}
+
+void PlayerCoreTest::nextStartsAQueueWithoutCurrentSong()
+{
+    const auto next = [this](const std::vector<std::string> &paths) {
+        m_core->clearAll();
+        m_core->appendTracks(makeTracks(paths));
+        NT_COMPARE(m_core->queueIndex(), -1);
+        m_backend->playedUrls.clear();
+        m_core->next();
+        NT_COMPARE(m_backend->playedUrls.size(), std::size_t{1});
+        NT_COMPARE(fileUrl(m_core->currentTrack().path), m_backend->playedUrls.back());
+    };
+    next({"/a", "/b"});
+    NT_COMPARE(m_core->queueIndex(), 0);
+
+    m_core->setRepeatMode(RepeatMode::All);
+    next({"/a", "/b"});
+    NT_COMPARE(m_core->queueIndex(), 0);
+
+    for (const RepeatMode repeat : {RepeatMode::Off, RepeatMode::All}) {
+        m_core->setRepeatMode(repeat);
+        for (const ShuffleMode mode : {ShuffleMode::Queue, ShuffleMode::Library, ShuffleMode::Radio}) {
+            m_core->setShuffleMode(mode);
+            next({"/a", "/b"});
+            next({"/only"});
+        }
+    }
+
+    // At the end of a queue Next still does nothing.
+    m_core->setRepeatMode(RepeatMode::Off);
+    m_backend->playedUrls.clear();
+    m_core->next();
+    NT_VERIFY(m_backend->playedUrls.empty());
 }
 
 void PlayerCoreTest::stopAfterFinalGaplessAdvancePausesActualRow()
@@ -1941,8 +2415,11 @@ void PlayerCoreTest::supersededPlayRejectsLateResolve()
     m_core->playAt(0);
     m_core->removeRows({0});
     NT_VERIFY(resolver.cancelled.contains(1));
+    // The song behind the removed one plays, and the late reply changes nothing.
+    NT_COMPARE(m_backend->playedUrls, std::vector<std::string>{fileUrl("/local")});
     resolver.complete(0);
-    NT_VERIFY(m_backend->playedUrls.empty());
+    NT_COMPARE(m_backend->playedUrls, std::vector<std::string>{fileUrl("/local")});
+    m_backend->playedUrls.clear();
 
     m_core->playAt(1);
     const int pending = resolver.requests.size() - 1;
@@ -2420,6 +2897,46 @@ void PlayerCoreTest::radioJitCommitsOnlyPlayedPicks()
     NT_COMPARE(committed, std::vector<std::string>{"/radio-2"});
 }
 
+void PlayerCoreTest::previousPassesMissingFiles()
+{
+    std::unordered_set<std::string> missing;
+    m_core->setPathResolver([&missing](const Track &track) {
+        return missing.contains(track.path) ? std::string() : track.path;
+    });
+    m_core->resetQueue(makeTracks({"/a", "/b", "/c", "/d"}));
+    m_core->playAt(3);
+    missing = {"/b", "/c"};
+    m_core->previous();
+    NT_COMPARE(m_core->currentTrack().path, std::string("/a"));
+    NT_COMPARE(m_backend->playedUrls.back(), fileUrl("/a"));
+
+    // With shuffle on, Previous walks back through the songs that were heard.
+    missing.clear();
+    m_core->setShuffleMode(ShuffleMode::Queue);
+    m_core->resetQueue(makeTracks({"/a", "/b", "/c", "/d"}));
+    m_core->playAt(0);
+    std::vector<std::string> heard{m_core->currentTrack().path};
+    for (int i = 0; i < 3; ++i) {
+        m_core->next();
+        heard.push_back(m_core->currentTrack().path);
+    }
+    missing = {heard.at(1), heard.at(2)};
+    m_core->previous();
+    NT_COMPARE(m_core->currentTrack().path, heard.at(0));
+
+    // Next returns to the song that Previous left.
+    m_core->next();
+    NT_COMPARE(m_core->currentTrack().path, heard.at(3));
+
+    // With nothing playable before it, the current song starts again.
+    m_core->setShuffleMode(ShuffleMode::Off);
+    m_core->resetQueue(makeTracks({"/x", "/y"}));
+    m_core->playAt(1);
+    missing = {"/x"};
+    m_core->previous();
+    NT_COMPARE(m_core->currentTrack().path, std::string("/y"));
+}
+
 void PlayerCoreTest::radioJitDeclinedPickIsReplacedByFreshPick()
 {
     // Caller-visible claim: when the owner declines the prepared pick (its
@@ -2689,6 +3206,56 @@ void PlayerCoreTest::preparedPullYieldsToLoweredPercent()
 
     NT_COMPARE(m_core->currentTrack().path, std::string("/b"));
     NT_COMPARE(m_core->queue().size(), std::size_t(2));
+}
+
+void PlayerCoreTest::undoShowsTheRestoredCurrentSong()
+{
+    int cleared = 0;
+    const auto connection = m_core->playbackCleared.connect([&cleared] { ++cleared; });
+    const auto start = [this] {
+        m_core->resetQueue(makeTracks({"/a", "/b"}));
+        m_core->playAt(1);
+    };
+    const std::vector<std::function<void()>> edits{
+        [&] { m_core->removeRows({0, 1}); },
+        [&] { m_core->clearAll(); },
+    };
+    for (const auto &edit : edits) {
+        start();
+        edit();
+        NT_VERIFY(m_core->currentTrack().path.empty());
+        NT_VERIFY(m_core->undoQueueEdit());
+        NT_COMPARE(m_core->queueIndex(), 1);
+        NT_COMPARE(m_core->currentTrack().path, std::string("/b"));
+        NT_COMPARE(m_core->currentTrack().queueOccurrenceId, m_core->currentOccurrenceId());
+        // Showing the song does not start it.
+        NT_COMPARE(static_cast<int>(m_backend->state()), static_cast<int>(PlaybackBackend::State::Stopped));
+
+        cleared = 0;
+        NT_VERIFY(m_core->redoQueueEdit());
+        NT_VERIFY(m_core->currentTrack().path.empty());
+        NT_COMPARE(cleared, 1);
+    }
+
+    // A replaced queue comes back with the song that was current in it.
+    m_core->resetQueue(makeTracks({"/a", "/b"}), 0, 1);
+    m_core->presentTrack(m_core->queue().at(0));
+    m_core->resetQueue(makeTracks({"/x"}), 0, 1, PlayerCore::QueueResetIntent::IntentionalReplace, {}, true);
+    m_core->presentTrack(m_core->queue().at(0));
+    NT_VERIFY(m_core->undoQueueEdit());
+    NT_COMPARE(m_core->currentTrack().path, std::string("/a"));
+    NT_VERIFY(m_core->redoQueueEdit());
+    NT_COMPARE(m_core->currentTrack().path, std::string("/x"));
+
+    // A song that plays stays on display and is not interrupted.
+    start();
+    m_core->removeRows({0});
+    const auto played = m_backend->playedUrls.size();
+    nt::SignalSpy changed(m_core->currentTrackChanged);
+    NT_VERIFY(m_core->undoQueueEdit());
+    NT_COMPARE(m_core->currentTrack().path, std::string("/b"));
+    NT_COMPARE(changed.size(), 0);
+    NT_COMPARE(m_backend->playedUrls.size(), played);
 }
 
 void PlayerCoreTest::raisedShufflePercentReplacesGaplessPreload()
@@ -4718,7 +5285,7 @@ void PlayerCoreTest::serviceDeferralCancellationAndNoEarlyMutation()
     const ServiceRouteResult blockedRoute{ServiceRouteResult::Status::AccountNotSignedIn, "ext.demo",
                                           {}, "svc", {}, {}, "Sign in required."};
 
-    // (a) Non-current removeRows and undo cancel m_routeWait so later routing never hijacks playback.
+    // (a) Removing the deferred row cancels m_routeWait and undo does not revive it, so later routing never hijacks playback.
     {
         const Track t0 = makeTrack(std::string("/local-0"));
         const Track t1 = makeExt(std::string("loading-1"));
@@ -4736,27 +5303,54 @@ void PlayerCoreTest::serviceDeferralCancellationAndNoEarlyMutation()
         NT_COMPARE(m_core->queueIndex(), 0);
     }
 
-    // (b) Queue mutations that move the deferred row (insert before it, move it, clearKeepingCurrent) cancel m_routeWait.
+    // (b) A deferred row keeps its wait when an edit moves it, and starts from where it landed.
     {
         const Track t0 = makeTrack(std::string("/local-a"));
         const Track t1 = makeExt(std::string("loading-move"));
-        resolver.routesByPath[(t1.path)] = loadingRoute;
-        m_core->resetQueue({t0, t1}, 0, 1);
-        m_core->playAt(1, true, false, true);
-        NT_VERIFY(m_core->hasPendingServiceResolution());
+        const auto defer = [&](const std::vector<Track> &tracks, int row) {
+            resolver.routesByPath[(t1.path)] = loadingRoute;
+            m_core->resetQueue(tracks, 0, 1);
+            m_core->playAt(row, true, false, true);
+            NT_VERIFY(m_core->hasPendingServiceResolution());
+            return m_core->queue().at(row).queueOccurrenceId;
+        };
+        const auto arrive = [&] {
+            resolver.routesByPath.erase(t1.path);
+            m_core->serviceRoutingChanged();
+        };
+
+        auto waiting = defer({t0, t1}, 1);
         m_core->insertTracksAt(0, {makeTrack(std::string("/inserted"))});
-        NT_VERIFY(!m_core->hasPendingServiceResolution());
-
-        m_core->resetQueue({t0, t1}, 0, 1);
-        m_core->playAt(1, true, false, true);
         NT_VERIFY(m_core->hasPendingServiceResolution());
+        arrive();
+        NT_COMPARE(m_core->queueIndex(), 2);
+        NT_COMPARE(m_core->currentOccurrenceId(), waiting);
+        NT_COMPARE(m_backend->state(), PlaybackBackend::State::Playing);
+
+        waiting = defer({t0, t1}, 1);
         m_core->moveRows({1}, 0);
-        NT_VERIFY(!m_core->hasPendingServiceResolution());
+        NT_VERIFY(m_core->undoQueueEdit());
+        m_core->moveRows({0}, 2);
+        arrive();
+        NT_COMPARE(m_core->queueIndex(), 0);
+        NT_COMPARE(m_core->currentOccurrenceId(), waiting);
 
-        m_core->resetQueue({t0, t1}, 0, 1);
-        m_core->playAt(1, true, false, true);
-        NT_VERIFY(m_core->hasPendingServiceResolution());
+        // The same song twice: the wait stays with the occurrence that was asked for.
+        waiting = defer({t0, t1, t1}, 2);
+        m_core->removeRows({1});
+        arrive();
+        NT_COMPARE(m_core->queueIndex(), 1);
+        NT_COMPARE(m_core->currentOccurrenceId(), waiting);
+
+        // Removing or replacing the deferred row ends the wait.
+        defer({t0, t1, t1}, 2);
+        m_core->removeRows({2});
+        NT_VERIFY(!m_core->hasPendingServiceResolution());
+        defer({t0, t1}, 1);
         m_core->clearKeepingCurrent();
+        NT_VERIFY(!m_core->hasPendingServiceResolution());
+        defer({t0, t1}, 1);
+        m_core->resetQueue({t0, t1}, 0, 1);
         NT_VERIFY(!m_core->hasPendingServiceResolution());
         resolver.routesByPath.erase(t1.path);
     }
@@ -4815,6 +5409,41 @@ void PlayerCoreTest::serviceDeferralCancellationAndNoEarlyMutation()
         NT_COMPARE(m_backend->state(), PlaybackBackend::State::Playing);
         m_core->previous();
         NT_COMPARE(m_core->queueIndex(), 0);
+        m_core->setShuffleMode(ShuffleMode::Off);
+    }
+
+    // (e2) Next, Previous and shuffled navigation that had to wait keep a pause given meanwhile.
+    {
+        const Track local = makeTrack(std::string("/pause-local"));
+        const Track ext = makeExt(std::string("pause-wait"));
+        const auto expectPausedStart = [&](const std::vector<Track> &tracks, int from, int target, auto navigate) {
+            resolver.routesByPath.erase(ext.path);
+            m_core->resetQueue(tracks, from, from + 1);
+            m_core->playAt(from, true, false, false);
+            resolver.routesByPath[(ext.path)] = loadingRoute;
+            navigate();
+            NT_VERIFY(m_core->hasPendingServiceResolution());
+            m_core->pause();
+            const auto played = m_backend->playedUrls.size();
+            const auto loaded = m_backend->loadedPausedUrls.size();
+            resolver.routesByPath.erase(ext.path);
+            m_core->serviceRoutingChanged();
+            NT_COMPARE(m_core->queueIndex(), target);
+            NT_COMPARE(m_backend->playedUrls.size(), played);
+            NT_COMPARE(m_backend->loadedPausedUrls.size(), loaded + 1);
+            NT_COMPARE(m_backend->state(), PlaybackBackend::State::Paused);
+        };
+        expectPausedStart({local, ext}, 0, 1, [this] { m_core->next(); });
+        expectPausedStart({ext, local}, 1, 0, [this] { m_core->previous(); });
+        m_core->setRepeatMode(RepeatMode::All);
+        expectPausedStart({local, ext}, 0, 1, [this] { m_core->next(); });
+        m_core->setRepeatMode(RepeatMode::Off);
+        m_core->setShuffleMode(ShuffleMode::Queue);
+        expectPausedStart({local, ext}, 0, 1, [this] { m_core->next(); });
+        expectPausedStart({ext, local}, 0, 0, [&] {
+            m_core->playAt(1, true, false, true);
+            m_core->previous();
+        });
         m_core->setShuffleMode(ShuffleMode::Off);
     }
 
@@ -5283,6 +5912,114 @@ void PlayerCoreTest::insertContinuationTracksPreservesPlaybackPlayNextAndUndo()
     NT_COMPARE(m_core->queue().at(6).path, std::string("/after-x"));
     NT_COMPARE(idxSpy.count(), 0);
     NT_COMPARE(trackSpy.count(), 0);
+}
+
+void PlayerCoreTest::brokenLocalSongIsPassedOver()
+{
+    m_core->resetQueue(makeTracks({"/a", "/b", "/c"}));
+    // A broken song is not repeated either.
+    m_core->setRepeatMode(RepeatMode::One);
+    nt::SignalSpy skipped(m_core->trackStartSkipped);
+    m_core->playAt(0);
+    m_backend->failWith("decode_error");
+    // Observers of the failure see it before anything else starts.
+    NT_COMPARE(m_core->queueIndex(), 0);
+    NT_COMPARE(m_core->playbackErrorCode(), std::string("decode_error"));
+    NT_TRY_COMPARE_WITH_TIMEOUT(m_core->currentTrack().path, std::string("/b"), 1000);
+    NT_COMPARE(skipped.count(), std::size_t(1));
+    NT_COMPARE(m_backend->state(), PlaybackBackend::State::Playing);
+    NT_COMPARE(m_core->playbackErrorCode(), std::string());
+
+    // The last song has nothing after it, so playback ends.
+    m_core->playAt(2);
+    m_backend->failWith("source_open_failed");
+    NT_TRY_COMPARE_WITH_TIMEOUT(m_backend->state(), PlaybackBackend::State::Stopped, 1000);
+    NT_COMPARE(skipped.count(), std::size_t(2));
+
+    // A newer choice by the listener wins over the pending skip.
+    m_core->setRepeatMode(RepeatMode::Off);
+    m_core->playAt(0);
+    m_backend->failWith("decode_error");
+    m_core->playAt(2);
+    nt::wait(30);
+    NT_COMPARE(m_core->queueIndex(), 2);
+    NT_COMPARE(skipped.count(), std::size_t(2));
+}
+
+void PlayerCoreTest::brokenSongsThatSoundedDoNotAddUp()
+{
+    m_core->resetQueue(makeTracks({"/a", "/b", "/c", "/d", "/e", "/f", "/g", "/h", "/i", "/j"}));
+    m_core->playAt(0);
+    // Each song is heard and then breaks off, so the folder can be read.
+    for (int row = 0; row < 9; ++row) {
+        m_backend->failWith("decode_error");
+        NT_TRY_COMPARE_WITH_TIMEOUT(m_core->queueIndex(), row + 1, 1000);
+    }
+}
+
+void PlayerCoreTest::brokenShortQueueStopsAfterOneRound()
+{
+    m_backend->startsWithoutSound = true;
+    m_core->setRepeatMode(RepeatMode::All);
+    m_core->resetQueue(makeTracks({"/a", "/b", "/c"}));
+    m_core->playAt(0);
+    const std::size_t before = m_backend->playedUrls.size();
+    for (int row = 0; row < 2; ++row) {
+        m_backend->failWith("decode_error");
+        NT_TRY_COMPARE_WITH_TIMEOUT(m_core->queueIndex(), row + 1, 1000);
+    }
+    m_backend->failWith("decode_error");
+    nt::wait(30);
+    NT_COMPARE(m_core->queueIndex(), 2);
+    NT_COMPARE(m_backend->playedUrls.size(), before + 2);
+    NT_COMPARE(m_backend->state(), PlaybackBackend::State::Error);
+}
+
+void PlayerCoreTest::brokenSongsInARowStopOnTheError()
+{
+    m_backend->startsWithoutSound = true;
+    m_core->resetQueue(makeTracks({"/a", "/b", "/c", "/d", "/e", "/f", "/g", "/h", "/i", "/j"}));
+    m_core->playAt(0);
+    for (int row = 0; row < 3; ++row) {
+        m_backend->failWith("decode_error");
+        NT_TRY_COMPARE_WITH_TIMEOUT(m_core->queueIndex(), row + 1, 1000);
+    }
+    // One song that plays to its end starts the count again.
+    m_backend->finished();
+    NT_COMPARE(m_core->queueIndex(), 4);
+    for (int row = 4; row < 9; ++row) {
+        m_backend->failWith("decode_error");
+        NT_TRY_COMPARE_WITH_TIMEOUT(m_core->queueIndex(), row + 1, 1000);
+    }
+    m_core->setRepeatMode(RepeatMode::All);
+    m_backend->failWith("decode_error");
+    nt::wait(30);
+    NT_COMPARE(m_core->queueIndex(), 9);
+    NT_COMPARE(m_backend->state(), PlaybackBackend::State::Error);
+    NT_COMPARE(m_core->playbackErrorCode(), std::string("decode_error"));
+}
+
+void PlayerCoreTest::failuresThatAreNotTheSongStayOnTheError()
+{
+    m_core->resetQueue(makeTracks({"/a", "/b"}));
+    const auto staysPut = [&] {
+        nt::wait(30);
+        return m_core->queueIndex() == 0 && m_backend->state() == PlaybackBackend::State::Error;
+    };
+    m_core->playAt(0);
+    m_backend->failWith("decode_error", PlaybackBackend::OutputFailure::Busy);
+    NT_VERIFY(staysPut());
+    m_core->playAt(0);
+    m_backend->failWith("playback_error");
+    NT_VERIFY(staysPut());
+    // A song restored silently, or paused by the listener, starts nothing.
+    m_core->playAt(0, true, /*startPaused=*/true);
+    m_backend->failWith("decode_error");
+    NT_VERIFY(staysPut());
+    m_core->playAt(0);
+    m_core->pause();
+    m_backend->failWith("decode_error");
+    NT_VERIFY(staysPut());
 }
 
 void PlayerCoreTest::appendAndPlayHonorsExplicitInsertRow()

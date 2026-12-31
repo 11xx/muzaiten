@@ -218,7 +218,7 @@ typedef struct mzt_dialog_state {
     int radio_exploration;
     int radio_batch_size;
     int radio_refill_threshold;
-    int radio_anchor_idx; /* 0=seed, 1=artist, 2=taste, 3=queue */
+    int radio_anchor_idx; /* 0=pinned, 1=drift */
     bool radio_adventurous;
     bool radio_tuning_pending;
     bool radio_tuning_saw_stale;
@@ -289,6 +289,7 @@ typedef struct mzt_dialog_state {
     size_t confirm_count;
     bool snapshot_delete;
     bool radio_delete_pending;
+    bool genre_reset_pending;
     bool resume_unlimited[2];
     int resume_limits[2];
     int analysis_power;
@@ -298,9 +299,11 @@ typedef struct mzt_dialog_state {
     uint64_t analysis_semantic_seen_serial;
     char analysis_provider_path[512];
     uint64_t pref_open_notice_rev;
+    uint64_t open_notice_rev; /* Messages up to this one belong to an earlier dialog. */
     uint64_t analysis_seen_rev;
     uint64_t semantic_seen_rev;
     uint64_t mpd_seen_rev;
+    bool mpd_fields_loaded; /* The saved source fills the fields once per opening. */
     int library_shuffle_percent;
     int radio_shuffle_percent;
     bool shuffle_write_pending;
@@ -367,6 +370,7 @@ typedef struct mzt_dialog_state {
     int ti_field_size[6];
     int ckpt_selected_idx;
     bool ckpt_accept_prefix;
+    bool ckpt_folder_loaded; /* The saved folder fills the field once per opening. */
     char ckpt_drawn_id[128];
     bool link_add_open;
     int link_selected_idx;

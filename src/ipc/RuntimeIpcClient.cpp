@@ -777,9 +777,18 @@ void RuntimeIpcClient::onSocketReadyRead(std::uint64_t epoch)
 
         const auto parsed = muzaiten::native::parseJson(line);
         if (!parsed || !parsed->is_object()) {
-            const std::string err = !parsed ? parsed.error() : std::string("expected JSON object");
-            protocolError("Malformed JSON message from muzaiten runtime: " + err);
-            continue;
+            // Replies are matched by order. A line that cannot be read may have
+            // been one, so every later reply could reach the wrong request.
+            const std::string msg = "Malformed JSON message from muzaiten runtime: "
+                + (!parsed ? parsed.error() : std::string("expected JSON object"));
+            teardownSocket("protocol-error", msg, /*emitDisconnectedSignal=*/false);
+            if (guard) {
+                protocolError(msg);
+            }
+            if (guard) {
+                disconnected();
+            }
+            return;
         }
         handleMessage(epoch, *parsed);
     }

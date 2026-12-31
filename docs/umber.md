@@ -11,6 +11,12 @@ to your library. After adding music on disk, choose **Library > Scan
 enabled source directories**. For a slower scan that reads tags again
 even on unchanged files, use **Library > Force full rescan**.
 
+DSDIFF songs (`.dff` and `.dsdiff`) are listed in the library but do not
+play. When one comes up in the queue, a notice gives the reason and the
+next song starts.
+**Library > Show guessed metadata while scanning** lists songs before
+their tags are read, with names taken from their folders.
+
 If your music is on an MPD server, **Library > MPD source...** imports
 its catalogue. Set the host, port and music directory so muzaiten can
 find the files locally.
@@ -32,6 +38,11 @@ Right-click a folder and choose **Play folder**, **Play folder next** or
 **Add folder to queue**. These use the songs directly inside that folder.
 Choose **Pin folder** to keep it handy. Browsing and playing files here
 leaves them in place and requires no library scan.
+
+**Import directory into library** in the same menu scans one folder. The
+folder must be in an enabled source directory, since the library shows no
+songs from elsewhere. Add another folder under **Library > Source
+directories...** first.
 
 The three buttons at the right of the toolbar change the view.
 
@@ -78,7 +89,9 @@ comes first. Changes to this threshold apply from the next song.
 Select past listens and choose **Scrobble selected** to send them too.
 **History > Offline mode (buffer listens locally)** holds new submissions
 until you go back online. **Retry pending** tries again. **Clear backlog**
-discards pending deliveries and keeps local history.
+discards pending deliveries and keeps local history. Last.fm limits how many
+scrobbles it takes in a day. The rest stay pending and are sent later. A listen
+that a ListenBrainz server refuses stays pending, and the others are still sent.
 
 To bring history in, first check the service on the **Scrobblers** tab.
 **History > Backfill listening history** can start immediately. ListenBrainz
@@ -105,6 +118,7 @@ Playlists and Global show their shortcuts for reference.
 | Library / Search | `F5` | Scan enabled sources in Library or refresh the index in Search |
 | Files (Vim) | `j`, `k`, `h`, `l` | Down, up, parent, open folder |
 | Files (Vim) | `Space`, `q`, `p` | Play, queue, play next |
+| Files path | `Ctrl+L`, `Ctrl+A` | Edit the current path or start over, select all of it |
 | Queue | `Enter`, `m`, `a` | Play selection, put it after the playing song, add to playlist |
 | Queue or playlist tracks | `Shift+N`, `Shift+P`, `<`, `>` | Move selection down, up, to the top or to the bottom |
 | Queue or editable playlist | `Ctrl+Z`, `Ctrl+Shift+Z` | Undo or redo an edit |
@@ -126,7 +140,8 @@ To save an image of a view, see [PNG and JPEG XL capture](internals/diagnostics.
 
 With a working tray and a connected player, closing the window hides it
 and the music keeps playing. Click the tray icon or run `muzaiten gui`
-to return. Without a tray, closing exits the desktop.
+to return. Without a tray, or with one that gives no answer for two seconds,
+closing exits the desktop.
 
 **Help > Quit** and **Quit** in the tray stop the player too. **Ctrl+Q**
 and closing without a tray leave a [separately started player](cli.md#start-and-stop-the-player)

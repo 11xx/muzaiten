@@ -10013,6 +10013,19 @@ static void close_unused_track_route(mzt_ipc *c, const char *rid) {
     (void)send_json_line(c, command, REQ_ACK, 0, 0);
 }
 
+/* Changes published while the desktop could not hear them are never sent again.
+ * Every page that follows pushed changes has to read its content once more. */
+static void refetch_followed_pages(mzt_ipc *c) {
+    mzt_ipc_state *s = &c->st;
+    s->library_push_rev++;
+    s->extensions_push_rev++;
+    s->radio_push_rev++;
+    s->analysis_push_rev++;
+    s->semantic_model_rev++;
+    s->mpd_import_rev++;
+    files_cache_mark_stale(c);
+}
+
 static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line, size_t raw_len) {
     if (msg == NULL || msg->type != MZT_JSON_OBJECT) return false;
     mzt_ipc_state *s = &c->st;
@@ -10882,15 +10895,17 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
             s->state_version++;
             return true;
         }
-        if (pr.kind == REQ_REPEAT) {
-            s->repeat_ipc_unsupported = true;
-            snprintf(s->last_event, sizeof(s->last_event), "repeat: local fallback (%s)", err);
-            s->state_version++;
-            return true;
-        }
-        if (pr.kind == REQ_SHUFFLE) {
-            s->shuffle_ipc_unsupported = true;
-            snprintf(s->last_event, sizeof(s->last_event), "shuffle: local fallback (%s)", err);
+        if (pr.kind == REQ_REPEAT || pr.kind == REQ_SHUFFLE) {
+            const bool repeat = pr.kind == REQ_REPEAT;
+            if (strcmp(code, "unknown-command") == 0 || strncasecmp(err, "unknown command", 15U) == 0) {
+                if (repeat) s->repeat_ipc_unsupported = true;
+                else s->shuffle_ipc_unsupported = true;
+                snprintf(s->last_event, sizeof(s->last_event), "%s: local fallback (%s)",
+                         repeat ? "repeat" : "shuffle", err);
+            } else {
+                /* The mode was shown before the player agreed to it. */
+                (void)mzt_ipc_fetch_status(c);
+            }
             s->state_version++;
             return true;
         }
@@ -11063,6 +11078,13 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         apply_queue_reply(c, msg);
         apply_dsd_prompt(s, mzt_json_get(msg, "active_prompt"));
         s->acked_watermark = s->effect_watermark;
+        refetch_followed_pages(c);
+        mzt_ipc_mark_playlist_tracks_stale(c);
+        s->playlists_push_rev++;
+        s->scrobble_push_rev++;
+        ++c->scrobblers_authority;
+        if (s->scrobblers_read == MZT_READ_LOADING) schedule_scrobblers_refresh(c);
+        s->search_ranking_rev++;
         break;
     case REQ_SEARCH_APPEND:
     case REQ_SEARCH_PLAY:
@@ -11637,8 +11659,8 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         s->scrobbler_notice_is_error = false;
         break;
     case REQ_SCROBBLER_TEST: {
-        bool ok_test = mzt_json_bool(mzt_json_get(msg, "ok"),
-                                     mzt_json_bool(mzt_json_get(msg, "connected"), true));
+        /* "ok" acknowledges the command. The result of the test is a separate field. */
+        bool ok_test = mzt_json_bool(mzt_json_get(msg, "passed"), true);
         const char *mtxt = mzt_json_str(mzt_json_get(msg, "message"),
                                         ok_test ? "Connection test succeeded." : "Connection test failed.");
         const char *did = mzt_json_str(mzt_json_get(msg, "id"), pr.aux_key);
@@ -12278,6 +12300,8 @@ bool mzt_ipc_attach_socket(mzt_ipc *c, int fd) {
     c->st.subscribed = false;
     c->st.startup_reply_invalid = false;
     c->st.initial_status_done = false;
+    /* Every runtime numbers its notices from one. */
+    c->st.last_runtime_notice_id = 0ULL;
     if (c->spawned_runtime_pid > 0) {
         /* A concurrent profile owner may have won the socket. */
         struct ucred peer;
@@ -12292,6 +12316,8 @@ bool mzt_ipc_attach_socket(mzt_ipc *c, int fd) {
     c->st.portable_pending = false;
     clear_reader_queue(c);
     clear_pending_requests(c);
+    /* The answer to a song search went away with the old connection. */
+    c->st.playlist_search_pending = false;
     c->st.play_next_boundary_known = false;
     c->st.dsd_prompt_id = 0ULL;
     c->st.dsd_deadline_ms = 0;
@@ -12367,6 +12393,7 @@ bool mzt_ipc_attach_socket(mzt_ipc *c, int fd) {
     mzt_ipc_fetch_status(c);
     mzt_ipc_fetch_queue(c, 0, 512, true);
     mzt_ipc_fetch_diagnostics(c);
+    refetch_followed_pages(c);
     c->st.state_version++;
     return true;
 }
@@ -12908,6 +12935,21 @@ void mzt_ipc_load_bench_fixture(mzt_ipc *c) {
     s->state_version++;
 }
 
+/* Closes a request without an answer the same way as a refused one, so that no
+ * page keeps loading and no control stays blocked. */
+static bool refuse_unanswered(mzt_ipc *c, uint64_t req_id) {
+    char line[160];
+    int n = snprintf(line, sizeof(line), "{\"request_id\":%llu,\"ok\":false,\"code\":\"no-answer\","
+                     "\"error\":\"The player did not answer in time. Check the result before trying again.\"}",
+                     (unsigned long long)req_id);
+    if (n <= 0 || (size_t)n >= sizeof(line)) return false;
+    mzt_json *msg = mzt_json_parse(line, (size_t)n);
+    if (msg == NULL) return false;
+    bool changed = handle_message(c, msg, line, (size_t)n);
+    mzt_json_free(msg);
+    return changed;
+}
+
 bool mzt_ipc_poll(mzt_ipc *c, int timeout_ms) {
     if (c == NULL) return false;
     if (c->starting) {
@@ -13033,6 +13075,8 @@ bool mzt_ipc_poll(mzt_ipc *c, int timeout_ms) {
         double now_ms = ipc_now_ms() + c->smoke_expiry_ms;
         size_t w = 0U;
         bool folder_expired = false;
+        uint64_t *unanswered = NULL;
+        size_t unanswered_count = 0U;
         for (size_t i = 0U; i < c->pending_count; ++i) {
             pending_req *req = &c->pending[i];
             bool is_art = (req->kind == REQ_ARTWORK_LOCAL || req->kind == REQ_ARTWORK_CURRENT ||
@@ -13042,6 +13086,17 @@ bool mzt_ipc_poll(mzt_ipc *c, int timeout_ms) {
                 if (req->kind == REQ_ARTWORK_CURRENT && c->art_current_inflight > 0) c->art_current_inflight--;
                 else if ((req->kind == REQ_ARTWORK_LOCAL || req->kind == REQ_ARTWORK_EXT) && c->art_inflight > 0) {
                     c->art_inflight--;
+                }
+                /* Whoever waits for the answer has to hear that none came. */
+                if (!is_art && req->kind != REQ_FILES_FOLDER && req->kind != REQ_ACK &&
+                    req->kind != REQ_REPEAT && req->kind != REQ_SHUFFLE && req->req_id != 0ULL) {
+                    if (unanswered == NULL) unanswered = malloc(c->pending_count * sizeof(*unanswered));
+                    if (unanswered != NULL) {
+                        unanswered[unanswered_count++] = req->req_id;
+                        if (w != i) c->pending[w] = *req;
+                        w++;
+                        continue;
+                    }
                 }
                 if (req->kind == REQ_QUEUE) c->queue_slice_inflight = false;
                 if (is_reader_req(req->kind)) c->reader_inflight = false;
@@ -13066,6 +13121,11 @@ bool mzt_ipc_poll(mzt_ipc *c, int timeout_ms) {
         }
         c->pending_count = w;
         if (folder_expired) files_fetch_pump(c);
+        for (size_t i = 0U; i < unanswered_count && c->fd >= 0; ++i) {
+            if (refuse_unanswered(c, unanswered[i])) changed = true;
+        }
+        free(unanswered);
+        if (c->fd < 0) return true;
     }
 
     pump_reader_queue(c);
@@ -13720,8 +13780,17 @@ bool mzt_ipc_volume(mzt_ipc *c, double percent) {
     return send_simple_action(c, "volume", args, REQ_ACTION);
 }
 
+/* Only the demo keeps changes in the client. Without a player nothing would be
+ * saved, so the change is refused and said so instead of being shown as done. */
+static bool refuse_offline(mzt_ipc *c) {
+    if (c->st.conn == MZT_CONN_CONNECTED || c->st.conn == MZT_CONN_DEMO) return false;
+    mzt_ipc_push_notice(c, "connection", "The player is not connected. Nothing was changed.", NULL, true, false, 5000);
+    return true;
+}
+
 bool mzt_ipc_repeat(mzt_ipc *c, const char *mode) {
     if (c == NULL || mode == NULL || mode[0] == '\0') return false;
+    if (refuse_offline(c)) return false;
     copy_str(c->st.repeat_mode, sizeof(c->st.repeat_mode), mode);
     if (c->st.conn == MZT_CONN_DEMO) {
         c->st.effect_watermark++;
@@ -13738,6 +13807,7 @@ bool mzt_ipc_repeat(mzt_ipc *c, const char *mode) {
 
 bool mzt_ipc_shuffle(mzt_ipc *c, const char *mode) {
     if (c == NULL || mode == NULL || mode[0] == '\0') return false;
+    if (refuse_offline(c)) return false;
     copy_str(c->st.shuffle_mode, sizeof(c->st.shuffle_mode), mode);
     if (c->st.conn == MZT_CONN_DEMO) {
         c->st.effect_watermark++;
@@ -14151,8 +14221,9 @@ bool mzt_ipc_shuffle_percent(mzt_ipc *c, int library_percent, int radio_percent)
 
 bool mzt_ipc_fetch_queue_playlist_diff(mzt_ipc *c, bool include_ephemeral) {
     if (c == NULL) return false;
+    if (c->st.conn != MZT_CONN_CONNECTED && c->st.conn != MZT_CONN_DEMO) return false;
     c->st.diff_loading = true;
-    if (c->st.conn != MZT_CONN_CONNECTED) {
+    if (c->st.conn == MZT_CONN_DEMO) {
         mzt_ipc_state *s = &c->st;
         s->diff_loading = false;
         s->diff_loaded = true;
@@ -14221,7 +14292,8 @@ bool mzt_ipc_queue_diff_edit(mzt_ipc *c, const char *action, const char *token, 
 
 bool mzt_ipc_queue_playlist_sync(mzt_ipc *c, const char *direction) {
     if (c == NULL || direction == NULL || direction[0] == '\0') return false;
-    if (c->st.conn != MZT_CONN_CONNECTED) {
+    if (refuse_offline(c)) return false;
+    if (c->st.conn == MZT_CONN_DEMO) {
         c->st.diff_entry_count = 0U;
         c->st.diff_added_count = 0;
         c->st.diff_removed_count = 0;
@@ -14239,6 +14311,7 @@ bool mzt_ipc_queue_playlist_sync(mzt_ipc *c, const char *direction) {
 
 bool mzt_ipc_queue_play_config_set(mzt_ipc *c, const char *items_mode, const char *collections_mode) {
     if (c == NULL) return false;
+    if (refuse_offline(c)) return false;
     const char *items = normalize_queue_play_mode(
         items_mode != NULL && items_mode[0] != '\0' ? items_mode : c->st.queue_play_items, "append");
     const char *colls = normalize_queue_play_mode(
@@ -14247,7 +14320,7 @@ bool mzt_ipc_queue_play_config_set(mzt_ipc *c, const char *items_mode, const cha
     copy_str(c->st.queue_play_collections, sizeof(c->st.queue_play_collections), colls);
     c->st.queue_play_config_rev++;
     c->st.state_version++;
-    if (c->st.conn != MZT_CONN_CONNECTED) return true;
+    if (c->st.conn == MZT_CONN_DEMO) return true;
     char args[128];
     snprintf(args, sizeof(args), "{\"items\":\"%s\",\"collections\":\"%s\"}", items, colls);
     return mzt_ipc_workflow_request(c, MZT_WORKFLOW_QUEUE_PLAY_CONFIG, "queue-play-config", args);
@@ -14275,10 +14348,11 @@ bool mzt_ipc_play_file(mzt_ipc *c, const char *path) {
 
 bool mzt_ipc_set_autoplay(mzt_ipc *c, bool enabled) {
     if (c == NULL) return false;
+    if (refuse_offline(c)) return false;
     c->st.queue_autoplay = enabled;
     c->st.queue_autoplay_known = true;
     c->st.state_version++;
-    if (c->st.conn != MZT_CONN_CONNECTED) return true;
+    if (c->st.conn == MZT_CONN_DEMO) return true;
     char args[64];
     snprintf(args, sizeof(args), "{\"enabled\":%s}", enabled ? "true" : "false");
     return send_simple_action(c, "queue-set-autoplay", args, REQ_ACTION);
@@ -14286,13 +14360,14 @@ bool mzt_ipc_set_autoplay(mzt_ipc *c, bool enabled) {
 
 bool mzt_ipc_set_autoplay_source(mzt_ipc *c, const char *source) {
     if (c == NULL) return false;
+    if (refuse_offline(c)) return false;
     const char *norm = (source != NULL && source[0] != '\0') ? source : "auto";
     copy_str(c->st.queue_autoplay_preference, sizeof(c->st.queue_autoplay_preference), norm);
     for (size_t i = 0U; i < c->st.queue_autoplay_source_count; ++i) {
         c->st.queue_autoplay_sources[i].selected = (strcmp(c->st.queue_autoplay_sources[i].id, norm) == 0);
     }
     c->st.state_version++;
-    if (c->st.conn != MZT_CONN_CONNECTED) return true;
+    if (c->st.conn == MZT_CONN_DEMO) return true;
     char qsrc[192];
     if (mzt_json_quote(norm, qsrc, sizeof(qsrc)) == 0U) return false;
     char args[256];
@@ -14302,9 +14377,10 @@ bool mzt_ipc_set_autoplay_source(mzt_ipc *c, const char *source) {
 
 bool mzt_ipc_set_live_mirror(mzt_ipc *c, bool enabled) {
     if (c == NULL) return false;
+    if (refuse_offline(c)) return false;
     c->st.queue_live_mirror = enabled;
     c->st.state_version++;
-    if (c->st.conn != MZT_CONN_CONNECTED) return true;
+    if (c->st.conn == MZT_CONN_DEMO) return true;
     char args[64];
     snprintf(args, sizeof(args), "{\"enabled\":%s}", enabled ? "true" : "false");
     return send_simple_action(c, "queue-set-live-mirror", args, REQ_ACTION);
@@ -15480,7 +15556,8 @@ static size_t append_playlist_add_items_json(mzt_jbuf *jb, const mzt_playlist_ad
 bool mzt_ipc_playlist_create_with_items(mzt_ipc *c, const char *name, const char *comment,
                                         const mzt_playlist_add_item *items, size_t item_count) {
     if (c == NULL || name == NULL || name[0] == '\0') return false;
-    if (c->st.conn != MZT_CONN_CONNECTED) {
+    if (refuse_offline(c)) return false;
+    if (c->st.conn == MZT_CONN_DEMO) {
         mzt_ipc_state *s = &c->st;
         if (s->playlist_count >= s->playlist_cap) {
             size_t ncap = s->playlist_cap == 0U ? 16U : s->playlist_cap * 2U;
@@ -15518,7 +15595,8 @@ bool mzt_ipc_playlist_create_with_items(mzt_ipc *c, const char *name, const char
 bool mzt_ipc_playlist_create_with_paths(mzt_ipc *c, const char *name, const char *comment,
                                         const char *const *paths, size_t path_count) {
     if (c == NULL || name == NULL || name[0] == '\0') return false;
-    if (c->st.conn != MZT_CONN_CONNECTED) {
+    if (refuse_offline(c)) return false;
+    if (c->st.conn == MZT_CONN_DEMO) {
         mzt_ipc_state *s = &c->st;
         if (s->playlist_count >= s->playlist_cap) {
             size_t ncap = s->playlist_cap == 0U ? 16U : s->playlist_cap * 2U;
@@ -15567,7 +15645,8 @@ bool mzt_ipc_playlist_create(mzt_ipc *c, const char *name, const char *comment) 
 
 bool mzt_ipc_playlist_rename(mzt_ipc *c, int64_t id, const char *core_id, const char *new_name) {
     if (c == NULL || new_name == NULL || new_name[0] == '\0') return false;
-    if (c->st.conn != MZT_CONN_CONNECTED) {
+    if (refuse_offline(c)) return false;
+    if (c->st.conn == MZT_CONN_DEMO) {
         mzt_ipc_state *s = &c->st;
         for (size_t i = 0U; i < s->playlist_count; ++i) {
             bool match = (core_id != NULL && core_id[0] != '\0' && strcmp(s->playlists[i].core_id, core_id) == 0) ||
@@ -15640,7 +15719,8 @@ bool mzt_ipc_fetch_snapshot_tracks(mzt_ipc *c, const char *key, int offset, int 
 
 bool mzt_ipc_snapshot_save_as(mzt_ipc *c, const char *name) {
     if (c == NULL || name == NULL || name[0] == '\0') return false;
-    if (c->st.conn != MZT_CONN_CONNECTED) {
+    if (refuse_offline(c)) return false;
+    if (c->st.conn == MZT_CONN_DEMO) {
         mzt_ipc_state *s = &c->st;
         if (s->snapshot_count >= s->snapshot_cap) {
             size_t ncap = s->snapshot_cap == 0U ? 16U : s->snapshot_cap * 2U;
@@ -16082,6 +16162,7 @@ bool mzt_ipc_ingest_json_line(mzt_ipc *c, const char *json_line) {
 bool mzt_ipc_rate_track_ex(mzt_ipc *c, const char *path, const char *conn_id,
                            int rating0to100, bool clear) {
     if (c == NULL) return false;
+    if (refuse_offline(c)) return false;
     if (rating0to100 < 0) rating0to100 = 0;
     if (rating0to100 > 100) rating0to100 = 100;
     const char *target_path = (path != NULL && path[0] != '\0') ? path : c->st.current_path;
@@ -16095,7 +16176,7 @@ bool mzt_ipc_rate_track_ex(mzt_ipc *c, const char *path, const char *conn_id,
     apply_track_rating_everywhere(&c->st, target_path, NULL, NULL,
                                   target_conn[0] != '\0' ? target_conn : NULL,
                                   clear ? -1 : rating0to100);
-    if (c->st.conn != MZT_CONN_CONNECTED) return true;
+    if (c->st.conn == MZT_CONN_DEMO) return true;
 
     uint64_t cid = next_command_id(c);
     mzt_jbuf jb;
@@ -16142,13 +16223,14 @@ bool mzt_ipc_rate_track(mzt_ipc *c, const char *path, int rating0to100, bool cle
 static bool prefer_track(mzt_ipc *c, const char *path, const char *conn_id,
                          const char *preference, int64_t properties_serial) {
     if (c == NULL || preference == NULL || preference[0] == '\0') return false;
+    if (refuse_offline(c)) return false;
     if (conn_id_matches(c->st.current_ext_connection_id, conn_id) &&
         (path == NULL || path[0] == '\0' || strcmp(path, c->st.current_path) == 0)) {
         copy_str(c->st.current_preference, sizeof(c->st.current_preference),
                  strcmp(preference, "clear") == 0 ? "" : preference);
         c->st.state_version++;
     }
-    if (c->st.conn != MZT_CONN_CONNECTED) return true;
+    if (c->st.conn == MZT_CONN_DEMO) return true;
 
     mzt_jbuf jb;
     memset(&jb, 0, sizeof(jb));
@@ -16193,22 +16275,25 @@ bool mzt_ipc_prefer_track(mzt_ipc *c, const char *path, const char *preference) 
     return mzt_ipc_prefer_track_ex(c, path, NULL, preference);
 }
 
-bool mzt_ipc_rate_album(mzt_ipc *c, const char *album_artist, const char *album_title,
+bool mzt_ipc_rate_album(mzt_ipc *c, const char *album_artist, const char *album_title, const char *album_key,
                         int rating0to100, bool clear) {
     if (c == NULL || album_artist == NULL || album_title == NULL) return false;
+    if (refuse_offline(c)) return false;
     if (rating0to100 < 0) rating0to100 = 0;
     if (rating0to100 > 100) rating0to100 = 100;
-    if (c->st.conn != MZT_CONN_CONNECTED) return true;
+    if (c->st.conn == MZT_CONN_DEMO) return true;
 
-    char qaa[512], qat[512];
+    char qaa[512], qat[512], qkey[512];
     if (mzt_json_quote(album_artist, qaa, sizeof(qaa)) == 0U) return false;
     if (mzt_json_quote(album_title, qat, sizeof(qat)) == 0U) return false;
-    char args[1200];
+    if (mzt_json_quote(album_key != NULL ? album_key : "", qkey, sizeof(qkey)) == 0U) return false;
+    char args[1700];
     if (clear) {
-        snprintf(args, sizeof(args), "{\"album_artist\":%s,\"album_title\":%s,\"clear\":true}", qaa, qat);
+        snprintf(args, sizeof(args), "{\"album_artist\":%s,\"album_title\":%s,\"release\":%s,\"clear\":true}",
+                 qaa, qat, qkey);
     } else {
-        snprintf(args, sizeof(args), "{\"album_artist\":%s,\"album_title\":%s,\"rating\":%d}",
-                 qaa, qat, rating0to100);
+        snprintf(args, sizeof(args), "{\"album_artist\":%s,\"album_title\":%s,\"release\":%s,\"rating\":%d}",
+                 qaa, qat, qkey, rating0to100);
     }
     return send_simple_action(c, "rate-album", args, REQ_ACTION);
 }
@@ -16220,7 +16305,8 @@ bool mzt_ipc_radio_status(mzt_ipc *c) {
 
 bool mzt_ipc_radio_toggle(mzt_ipc *c, const char *artist, const char *seed_path) {
     if (c == NULL) return false;
-    if (c->st.conn != MZT_CONN_CONNECTED) {
+    if (refuse_offline(c)) return false;
+    if (c->st.conn == MZT_CONN_DEMO) {
         c->st.radio_active = !c->st.radio_active;
         c->st.state_version++;
         return true;
@@ -16242,7 +16328,8 @@ bool mzt_ipc_radio_toggle(mzt_ipc *c, const char *artist, const char *seed_path)
 
 bool mzt_ipc_start_radio(mzt_ipc *c, const char *path) {
     if (c == NULL) return false;
-    if (c->st.conn != MZT_CONN_CONNECTED) {
+    if (refuse_offline(c)) return false;
+    if (c->st.conn == MZT_CONN_DEMO) {
         c->st.radio_active = true;
         c->st.state_version++;
         return true;
@@ -16271,7 +16358,8 @@ bool mzt_ipc_start_taste_radio(mzt_ipc *c, const char *seed) {
 
 bool mzt_ipc_start_artist_radio(mzt_ipc *c, const char *artist) {
     if (c == NULL || artist == NULL || artist[0] == '\0') return false;
-    if (c->st.conn != MZT_CONN_CONNECTED) {
+    if (refuse_offline(c)) return false;
+    if (c->st.conn == MZT_CONN_DEMO) {
         c->st.radio_active = true;
         c->st.state_version++;
         return true;
@@ -16285,7 +16373,8 @@ bool mzt_ipc_start_artist_radio(mzt_ipc *c, const char *artist) {
 
 bool mzt_ipc_stop_radio(mzt_ipc *c) {
     if (c == NULL) return false;
-    if (c->st.conn != MZT_CONN_CONNECTED) {
+    if (refuse_offline(c)) return false;
+    if (c->st.conn == MZT_CONN_DEMO) {
         c->st.radio_active = false;
         c->st.state_version++;
         return true;
@@ -16295,7 +16384,8 @@ bool mzt_ipc_stop_radio(mzt_ipc *c) {
 
 bool mzt_ipc_stop(mzt_ipc *c) {
     if (c == NULL) return false;
-    if (c->st.conn != MZT_CONN_CONNECTED) {
+    if (refuse_offline(c)) return false;
+    if (c->st.conn == MZT_CONN_DEMO) {
         c->st.is_playing = false;
         clear_active_details(c);
         c->st.current_track_gen++;
@@ -16550,7 +16640,8 @@ void mzt_ipc_properties_flag_set(mzt_ipc *c, const char *flag, bool on) {
 bool mzt_ipc_playlist_add_items(mzt_ipc *c, int64_t id, const char *core_id,
                                 const char *const *paths, size_t count) {
     if (c == NULL || paths == NULL || count == 0U) return false;
-    if (c->st.conn != MZT_CONN_CONNECTED) {
+    if (refuse_offline(c)) return false;
+    if (c->st.conn == MZT_CONN_DEMO) {
         if (c->st.conn == MZT_CONN_DEMO) {
             if (id == c->st.loaded_playlist_id && count <= INT_MAX &&
                 c->st.playlist_track_count <= (size_t)INT_MAX - count) {
@@ -16618,7 +16709,8 @@ bool mzt_ipc_playlist_add_items(mzt_ipc *c, int64_t id, const char *core_id,
 bool mzt_ipc_playlist_add_track_items(mzt_ipc *c, int64_t id, const char *core_id,
                                       const mzt_playlist_add_item *items, size_t count) {
     if (c == NULL || items == NULL || count == 0U) return false;
-    if (c->st.conn != MZT_CONN_CONNECTED) {
+    if (refuse_offline(c)) return false;
+    if (c->st.conn == MZT_CONN_DEMO) {
         const char **ptrs = (const char **)calloc(count, sizeof(*ptrs));
         if (ptrs == NULL) return false;
         size_t n = 0U;
@@ -16649,7 +16741,8 @@ bool mzt_ipc_observed_add_items(mzt_ipc *c, const char *observed_id,
     if (c == NULL || observed_id == NULL || observed_id[0] == '\0' || items == NULL || count == 0U) {
         return false;
     }
-    if (c->st.conn != MZT_CONN_CONNECTED) {
+    if (refuse_offline(c)) return false;
+    if (c->st.conn == MZT_CONN_DEMO) {
         c->st.observed_saved_rev++;
         c->st.state_version++;
         return true;
@@ -16675,7 +16768,8 @@ bool mzt_ipc_playlist_remove_items(mzt_ipc *c, int64_t id, const char *core_id,
                                    const int64_t *item_ids, const char *const *occurrence_ids,
                                    size_t count) {
     if (c == NULL || count == 0U) return false;
-    if (c->st.conn != MZT_CONN_CONNECTED) {
+    if (refuse_offline(c)) return false;
+    if (c->st.conn == MZT_CONN_DEMO) {
         mzt_ipc_state *s = &c->st;
         if (s->playlist_track_count > 0U) {
             size_t w = 0U;
@@ -16761,7 +16855,8 @@ bool mzt_ipc_playlist_remove_items(mzt_ipc *c, int64_t id, const char *core_id,
 
 bool mzt_ipc_start_mix(mzt_ipc *c, const char *mode) {
     if (c == NULL || mode == NULL || mode[0] == '\0') return false;
-    if (c->st.conn != MZT_CONN_CONNECTED) {
+    if (refuse_offline(c)) return false;
+    if (c->st.conn == MZT_CONN_DEMO) {
         c->st.radio_active = true;
         copy_str(c->st.radio_kind, sizeof(c->st.radio_kind), mode);
         c->st.state_version++;
@@ -16776,7 +16871,8 @@ bool mzt_ipc_start_mix(mzt_ipc *c, const char *mode) {
 
 bool mzt_ipc_radio_set_adventurous(mzt_ipc *c, bool adventurous) {
     if (c == NULL) return false;
-    if (c->st.conn != MZT_CONN_CONNECTED) {
+    if (refuse_offline(c)) return false;
+    if (c->st.conn == MZT_CONN_DEMO) {
         c->st.state_version++;
         return true;
     }
@@ -18977,6 +19073,7 @@ bool mzt_ipc_audio_profile_set(mzt_ipc *c, const char *device_id, bool exclusive
                                bool gapless, const char *replaygain_mode, double preamp_db,
                                int buffer_ms, int crossfade_ms, int resample_rate) {
     if (c == NULL) return false;
+    if (refuse_offline(c)) return false;
     copy_str(c->st.audio_profile.device_id, sizeof(c->st.audio_profile.device_id), device_id != NULL ? device_id : "");
     c->st.audio_profile.exclusive_mode = exclusive_mode;
     c->st.audio_profile.gapless = gapless;
@@ -18991,7 +19088,7 @@ bool mzt_ipc_audio_profile_set(mzt_ipc *c, const char *device_id, bool exclusive
             (device_id != NULL && strcmp(c->st.audio_profile.devices[i].id, device_id) == 0);
     }
     c->st.state_version++;
-    if (c->st.conn != MZT_CONN_CONNECTED) {
+    if (c->st.conn == MZT_CONN_DEMO) {
         copy_str(c->st.dialog_notice, sizeof(c->st.dialog_notice), "Playback profile applied.");
         c->st.dialog_notice_is_error = false;
         return true;
@@ -19113,7 +19210,8 @@ bool mzt_ipc_audio_profile_set_full(mzt_ipc *c, bool bit_perfect,
 
 bool mzt_ipc_audio_device_takeover(mzt_ipc *c, const char *device_id) {
     if (c == NULL || device_id == NULL || device_id[0] == '\0') return false;
-    if (c->st.conn != MZT_CONN_CONNECTED) {
+    if (refuse_offline(c)) return false;
+    if (c->st.conn == MZT_CONN_DEMO) {
         for (size_t i = 0U; i < c->st.audio_profile.device_count; ++i) {
             if (strcmp(c->st.audio_profile.devices[i].id, device_id) == 0 ||
                 strcmp(c->st.audio_profile.devices[i].hw_path, device_id) == 0) {
@@ -19140,7 +19238,8 @@ bool mzt_ipc_audio_device_takeover(mzt_ipc *c, const char *device_id) {
 
 bool mzt_ipc_audio_device_release(mzt_ipc *c, const char *device_id) {
     if (c == NULL) return false;
-    if (c->st.conn != MZT_CONN_CONNECTED) {
+    if (refuse_offline(c)) return false;
+    if (c->st.conn == MZT_CONN_DEMO) {
         for (size_t i = 0U; i < c->st.audio_profile.device_count; ++i) {
             if (device_id == NULL || device_id[0] == '\0' ||
                 strcmp(c->st.audio_profile.devices[i].id, device_id) == 0 ||
@@ -19344,6 +19443,7 @@ bool mzt_ipc_radio_profile_select(mzt_ipc *c, const char *name_or_id) {
 bool mzt_ipc_radio_config_set(mzt_ipc *c, int exploration, int batch_size, int refill_threshold,
                               const char *anchor_mode, bool adventurous) {
     if (c == NULL) return false;
+    if (refuse_offline(c)) return false;
     if (exploration < 0) exploration = 0;
     if (exploration > 100) exploration = 100;
     if (batch_size < 1) batch_size = 1;
@@ -19355,7 +19455,7 @@ bool mzt_ipc_radio_config_set(mzt_ipc *c, int exploration, int batch_size, int r
              (anchor_mode != NULL && anchor_mode[0] != '\0') ? anchor_mode : "seed");
     c->st.radio_cfg.adventurous = adventurous;
     c->st.state_version++;
-    if (c->st.conn != MZT_CONN_CONNECTED) {
+    if (c->st.conn == MZT_CONN_DEMO) {
         copy_str(c->st.dialog_notice, sizeof(c->st.dialog_notice), "Radio settings saved.");
         c->st.dialog_notice_is_error = false;
         return true;
@@ -19751,9 +19851,10 @@ bool mzt_ipc_checkpoints_list(mzt_ipc *c) {
 
 bool mzt_ipc_recovery_folder_set(mzt_ipc *c, const char *path) {
     if (c == NULL || path == NULL || path[0] == '\0') return false;
+    if (refuse_offline(c)) return false;
     copy_str(c->st.recovery_folder, sizeof(c->st.recovery_folder), path);
     c->st.state_version++;
-    if (c->st.conn != MZT_CONN_CONNECTED) {
+    if (c->st.conn == MZT_CONN_DEMO) {
         copy_str(c->st.dialog_notice, sizeof(c->st.dialog_notice), "Recovery folder updated.");
         c->st.dialog_notice_is_error = false;
         return true;

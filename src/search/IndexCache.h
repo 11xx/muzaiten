@@ -40,7 +40,7 @@ struct CacheSignature {
 
 namespace IndexCache {
 
-inline constexpr std::uint32_t kFormatVersion = 8;
+inline constexpr std::uint32_t kFormatVersion = 9;
 
 std::string defaultPath();
 

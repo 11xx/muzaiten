@@ -84,6 +84,15 @@ class PendingSwitch:
 
 
 @dataclass
+class ConnectionState:
+    active_scope: tuple[str, int] | None
+    retired_scopes: set[tuple[str, int]]
+    accounts: dict[str, str]
+    generations: dict[str, int]
+    switch_replacements: dict[str, tuple[str, int] | None]
+
+
+@dataclass
 class DirectionState:
     last_id: int = 0
     pending: dict[int, PendingCall] = field(default_factory=dict)
@@ -572,6 +581,27 @@ class WireSession:
         while len(state.tombstones) >= max_entries:
             state.tombstones.popitem(last=False)
         state.tombstones[wire_id] = reason
+
+    def connection_state(self) -> ConnectionState:
+        """Capture what a connections.open reply changes, so that an undelivered reply can be undone."""
+        return ConnectionState(
+            active_scope=self.active_scope,
+            retired_scopes=set(self.retired_scopes),
+            accounts=dict(self.connection_accounts),
+            generations=dict(self.connection_generations),
+            switch_replacements={sid: psw.replacement_scope for sid, psw in self.pending_switches.items()},
+        )
+
+    def restore_connection_state(self, state: ConnectionState) -> None:
+        """Return to a captured connection state after the reply that changed it was not delivered."""
+        self.active_scope = state.active_scope
+        self.retired_scopes = set(state.retired_scopes)
+        self.connection_accounts = dict(state.accounts)
+        self.connection_generations = dict(state.generations)
+        for switch_id, replacement in state.switch_replacements.items():
+            pending = self.pending_switches.get(switch_id)
+            if pending is not None:
+                pending.replacement_scope = replacement
 
     def feed_raw_line(self, direction: str, raw: bytes) -> dict[str, Any]:
         """Validate strict UTF-8, LF framing, byte limits, and protocol semantics on one raw JSONL frame."""

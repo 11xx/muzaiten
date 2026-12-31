@@ -16,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -159,9 +160,72 @@ bool getStrvProp(sd_bus *bus, const char *service, const char *iface, const char
 class MprisServiceTest final {
 public:
     NT_SUITE(MprisServiceTest)
+        NT_CASE(fileNameInAnotherEncodingIsShown)
         NT_CASE(missingSessionBusFailsGracefully)
+        NT_CASE(shuffleOnKeepsTheChosenKind)
         NT_CASE(fullMpris2ContractOverSdBus)
+        NT_CASE(seekedFollowsEveryJump)
     NT_END_SUITE()
+
+    void fileNameInAnotherEncodingIsShown()
+    {
+        // An untagged file with a Latin-1 name shows its file name as the title.
+        MprisService service(true);
+        NT_VERIFY(service.isRegistered());
+        Track song;
+        song.path = "/music/caf\xe9.flac";
+        song.filename = "caf\xe9.flac";
+        song.durationMs = 1000;
+        ScopedBus client;
+        NT_COMPARE(sd_bus_open_user(&client.bus), 0);
+        const std::string name = service.serviceName();
+        int changed = 0;
+        sd_bus_slot *slot = nullptr;
+        const auto release = muzaiten::native::makeScopeGuard([&] { sd_bus_slot_unref(slot); });
+        NT_VERIFY(sd_bus_match_signal(
+                      client.bus, &slot, name.c_str(), kPath, kPropsIface, "PropertiesChanged",
+                      [](sd_bus_message *m, void *userdata, sd_bus_error *) -> int {
+                          const char *iface = nullptr;
+                          if (sd_bus_message_read(m, "s", &iface) >= 0 && std::string_view(iface) == kPlayerIface)
+                              ++*static_cast<int *>(userdata);
+                          return 0;
+                      },
+                      &changed) >= 0);
+        service.setTrack(song);
+        auto &loop = muzaiten::native::EventLoop::requireCurrent();
+        for (int i = 0; i < 20; ++i) {
+            loop.runOnce(5);
+            while (sd_bus_process(client.bus, nullptr) > 0) {}
+        }
+        NT_COMPARE(changed, 1);
+
+        std::string title;
+        NT_VERIFY(callWhilePumping([&] {
+            ScopedMessage reply;
+            ScopedError err;
+            if (sd_bus_get_property(client.bus, name.c_str(), kPath, kPlayerIface, "Metadata",
+                                    &err.err, &reply.msg, "a{sv}") < 0) return false;
+            if (sd_bus_message_enter_container(reply.msg, 'a', "{sv}") < 0) return false;
+            while (sd_bus_message_enter_container(reply.msg, 'e', "sv") > 0) {
+                const char *key = nullptr;
+                if (sd_bus_message_read(reply.msg, "s", &key) < 0) return false;
+                const char *value = nullptr;
+                if (std::string_view(key) == "xesam:title") {
+                    if (sd_bus_message_read(reply.msg, "v", "s", &value) < 0) return false;
+                    title = value;
+                } else {
+                    sd_bus_message_skip(reply.msg, "v");
+                }
+                sd_bus_message_exit_container(reply.msg);
+            }
+            return true;
+        }));
+        NT_COMPARE(title, std::string("caf\xef\xbf\xbd.flac"));
+
+        std::string json;
+        NT_VERIFY(getStringProp(client.bus, name.c_str(), kMuzaitenIface, "CurrentTrackJson", json));
+        NT_VERIFY(muzaiten::native::parseJson(json).has_value());
+    }
 
     void missingSessionBusFailsGracefully()
     {
@@ -172,6 +236,96 @@ public:
         service.setPlaybackState(PlaybackBackend::State::Playing);
         service.unregisterService();
         NT_VERIFY(!service.isRegistered());
+    }
+
+    void seekedFollowsEveryJump()
+    {
+        MprisService service(true);
+        NT_VERIFY(service.isRegistered());
+        ScopedBus client;
+        NT_COMPARE(sd_bus_open_user(&client.bus), 0);
+        const std::string name = service.serviceName();
+        std::vector<int64_t> seeked;
+        sd_bus_slot *slot = nullptr;
+        const auto release = muzaiten::native::makeScopeGuard([&] { sd_bus_slot_unref(slot); });
+        NT_VERIFY(sd_bus_match_signal(
+                      client.bus, &slot, name.c_str(), kPath, kPlayerIface, "Seeked",
+                      [](sd_bus_message *m, void *userdata, sd_bus_error *) -> int {
+                          int64_t position = 0;
+                          if (sd_bus_message_read(m, "x", &position) >= 0)
+                              static_cast<std::vector<int64_t> *>(userdata)->push_back(position);
+                          return 0;
+                      },
+                      &seeked) >= 0);
+        auto &loop = muzaiten::native::EventLoop::requireCurrent();
+        const auto take = [&] {
+            for (int i = 0; i < 20; ++i) {
+                loop.runOnce(5);
+                while (sd_bus_process(client.bus, nullptr) > 0) {}
+            }
+            return std::exchange(seeked, {});
+        };
+        const std::vector<int64_t> none;
+        const auto track = [](const std::string &occurrence) {
+            Track song;
+            song.path = "/music/song.flac";
+            song.queueOccurrenceId = occurrence;
+            song.durationMs = 200000;
+            return song;
+        };
+
+        service.setTrack(track("first"));
+        service.setPositionMs(0);
+        service.setPlaybackState(PlaybackBackend::State::Playing);
+        service.setPositionMs(100);
+        service.setPositionMs(300);
+        NT_COMPARE(take(), none);
+
+        // A seek inside the application, forward, backward and while paused.
+        service.setPositionMs(60000);
+        NT_COMPARE(take(), std::vector<int64_t>{60000000});
+        service.setPositionMs(60100);
+        NT_COMPARE(take(), none);
+        service.setPositionMs(20000);
+        NT_COMPARE(take(), std::vector<int64_t>{20000000});
+        service.setPlaybackState(PlaybackBackend::State::Paused);
+        service.setPositionMs(30000);
+        NT_COMPARE(take(), std::vector<int64_t>{30000000});
+
+        // Repeat one starts the same track over. A new track needs no signal.
+        service.setPlaybackState(PlaybackBackend::State::Playing);
+        service.setTrack(track("first"));
+        service.setPositionMs(0);
+        NT_COMPARE(take(), std::vector<int64_t>{0});
+        service.setPositionMs(50000);
+        NT_COMPARE(take(), std::vector<int64_t>{50000000});
+        service.setTrack(track("second"));
+        service.setPositionMs(0);
+        NT_COMPARE(take(), none);
+
+        // The position stands still while the buffer fills.
+        service.setPositionMs(10000);
+        NT_COMPARE(take(), std::vector<int64_t>{10000000});
+        service.setPlaybackState(PlaybackBackend::State::Buffering);
+        NT_WAIT(1200);
+        service.setPositionMs(10000);
+        NT_COMPARE(take(), none);
+        service.setPlaybackState(PlaybackBackend::State::Playing);
+        service.setPositionMs(10000);
+        NT_COMPARE(take(), std::vector<int64_t>{10000000});
+
+        // A client seeks to the end, and the player moves on.
+        const auto connection = service.seekRequested.connect([&](std::int64_t) {
+            service.setTrack(track("third"));
+            service.setPositionMs(0);
+        });
+        const std::string current = service.currentTrackObjectPath();
+        NT_VERIFY(callWhilePumping([&] {
+            ScopedError err;
+            return sd_bus_call_method(client.bus, name.c_str(), kPath, kPlayerIface, "SetPosition",
+                                      &err.err, nullptr, "ox", current.c_str(), int64_t{200000000}) >= 0;
+        }));
+        NT_COMPARE(take(), none);
     }
 
     void fullMpris2ContractOverSdBus()
@@ -332,6 +486,11 @@ public:
         NT_COMPARE(bval, true);
         NT_VERIFY(getBoolProp(client.bus, svcName.c_str(), kPlayerIface, "CanPause", bval));
         NT_COMPARE(bval, true);
+        // The flag covers PlayPause, too, so it stays true while the song is paused.
+        service.setPlaybackState(PlaybackBackend::State::Paused);
+        NT_VERIFY(getBoolProp(client.bus, svcName.c_str(), kPlayerIface, "CanPause", bval));
+        NT_COMPARE(bval, true);
+        service.setPlaybackState(PlaybackBackend::State::Playing);
         NT_VERIFY(getBoolProp(client.bus, svcName.c_str(), kPlayerIface, "CanSeek", bval));
         NT_COMPARE(bval, true);
         NT_VERIFY(getBoolProp(client.bus, svcName.c_str(), kPlayerIface, "CanControl", bval));
@@ -432,6 +591,9 @@ public:
         NT_COMPARE(volumeSpy.arg(0), 1.0);
 
         // 5. Transport methods, Seek, SetPosition, and Seeked signal.
+        // The position set above was a jump of its own.
+        drainClientSignals();
+        capture.seekedPositions.clear();
         nt::SignalSpy nextSpy(service.nextRequested);
         nt::SignalSpy prevSpy(service.previousRequested);
         nt::SignalSpy pauseSpy(service.pauseRequested);
@@ -517,6 +679,35 @@ public:
 
         service.unregisterService();
         NT_VERIFY(!service.isRegistered());
+    }
+
+    void shuffleOnKeepsTheChosenKind()
+    {
+        MprisService service(true);
+        NT_VERIFY(service.isRegistered());
+        ScopedBus client;
+        NT_COMPARE(sd_bus_open_user(&client.bus), 0);
+        const std::string name = service.serviceName();
+        nt::SignalSpy requested(service.shuffleModeRequested);
+        const auto set = [&](int on) {
+            return callWhilePumping([&] {
+                ScopedError err;
+                return sd_bus_set_property(client.bus, name.c_str(), kPath, kPlayerIface, "Shuffle",
+                                           &err.err, "b", on) >= 0;
+            });
+        };
+        for (const ShuffleMode mode : {ShuffleMode::Queue, ShuffleMode::Library, ShuffleMode::Radio}) {
+            service.setShuffleMode(mode);
+            NT_VERIFY(set(1));
+            NT_COMPARE(requested.count(), 0);
+        }
+        NT_VERIFY(set(0));
+        NT_COMPARE(requested.count(), 1);
+        NT_COMPARE(requested.arg(0), ShuffleMode::Off);
+        service.setShuffleMode(ShuffleMode::Off);
+        NT_VERIFY(set(1));
+        NT_COMPARE(requested.count(), 2);
+        NT_COMPARE(requested.arg(1), ShuffleMode::Queue);
     }
 };
 

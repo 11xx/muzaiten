@@ -151,14 +151,15 @@ void remapHistoryPlaces(RecordKind kind, Value &body, const std::vector<std::siz
 }
 
 void saveFullOrderChange(const Database &db, RowId row, Value &header, const Order &order,
-    const Order &previous, const Order &oldPlaces, bool undo, const std::function<bool()> &cancelled)
+    const Order &previous, const Order &oldPlaces, const std::set<std::string> &all, bool retire, bool undo,
+    const std::function<bool()> &cancelled)
 {
     const auto checkStop = [&] {
         if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Playlist command cancelled");
     };
     std::map<std::string, std::size_t> places;
-    for (std::size_t i = 0; i < order.size(); ++i) places.emplace(order[i], i);
-    for (std::size_t i = order.size(); i < oldPlaces.size(); ++i) places.emplace(oldPlaces[i], i);
+    for (const auto &id : order) places.emplace(id, places.size());
+    for (const auto &id : all) places.emplace(id, places.size());
     std::vector<std::size_t> positions;
     positions.reserve(oldPlaces.size());
     for (const auto &id : oldPlaces) positions.push_back(places.at(id));
@@ -169,7 +170,7 @@ void saveFullOrderChange(const Database &db, RowId row, Value &header, const Ord
         Bytes body;
     };
     std::vector<SavedControl> beforeNewRev;
-    std::vector<std::pair<std::uint64_t, Bytes>> traces;
+    std::map<std::uint64_t, Value> traces;
     std::vector<SavedControl> afterTraces;
     std::size_t revisionCount = 0;
     std::optional<std::size_t> restored;
@@ -189,15 +190,15 @@ void saveFullOrderChange(const Database &db, RowId row, Value &header, const Ord
                 ++revisionCount;
             }
             remapHistoryPlaces(kind, body, positions);
-            auto encoded = encodeRecord(body);
             if (kind < RecordKind::Trace) {
-                beforeNewRev.push_back({kind, recId, std::move(encoded)});
+                beforeNewRev.push_back({kind, recId, encodeRecord(body)});
             } else if (kind == RecordKind::Trace) {
                 const auto *occIdx = get<std::uint64_t>(member(body, "occurrence"));
                 if (!occIdx) fail(CoreErrorCode::Storage, "Invalid saved playlist trace occurrence index");
-                traces.emplace_back(*occIdx, std::move(encoded));
+                const auto place = *occIdx;
+                traces.emplace(place, std::move(body));
             } else {
-                afterTraces.push_back({kind, recId, std::move(encoded)});
+                afterTraces.push_back({kind, recId, encodeRecord(body)});
             }
         }
     }
@@ -221,7 +222,37 @@ void saveFullOrderChange(const Database &db, RowId row, Value &header, const Ord
     checkRecordShape(RecordKind::Revision, body, Carrier::Mzt, ValueProfile::Muzaiten);
     const auto newRevBytes = encodeRecord(body);
 
-    std::ranges::sort(traces, {}, &std::pair<std::uint64_t, Bytes>::first);
+    // A trace lists the episodes a song spent in the playlist. A song that
+    // leaves closes its open episode and a song that joins opens a new one.
+    const std::set<std::string> before(previous.begin(), previous.end()), after(order.begin(), order.end());
+    for (const auto &id : previous) {
+        if (after.contains(id)) continue;
+        const auto trace = traces.find(places.at(id));
+        auto *episodes = trace == traces.end() ? nullptr : editMember(trace->second, "episodes");
+        auto *spent = episodes ? std::get_if<Value::Array>(&episodes->data) : nullptr;
+        if (!spent || spent->empty() || member(spent->back(), "closed"))
+            fail(CoreErrorCode::Storage, "Invalid saved playlist trace");
+        setMember(spent->back(), "closed", number(revisionCount));
+    }
+    for (const auto &id : order) {
+        if (before.contains(id)) continue;
+        auto episode = object();
+        setMember(episode, "id", stringValue(TypeId::mint("episode").format()));
+        setMember(episode, "revision", number(revisionCount));
+        const auto place = places.at(id);
+        auto trace = traces.find(place);
+        if (trace == traces.end()) {
+            auto opened = object();
+            setMember(opened, "occurrence", number(place));
+            setMember(opened, "episodes", Value{Value::Array{}});
+            trace = traces.emplace(place, std::move(opened)).first;
+        }
+        auto *episodes = editMember(trace->second, "episodes");
+        auto *spent = episodes ? std::get_if<Value::Array>(&episodes->data) : nullptr;
+        if (!spent) fail(CoreErrorCode::Storage, "Invalid saved playlist trace");
+        spent->push_back(std::move(episode));
+    }
+
     write(db, "DELETE FROM playlist_history WHERE playlist_rid=?1", row);
     RowId seq = 0;
     for (const auto &entry : beforeNewRev) {
@@ -229,19 +260,22 @@ void saveFullOrderChange(const Database &db, RowId row, Value &header, const Ord
             entry.recordId ? std::optional<std::string_view>(*entry.recordId) : std::nullopt, ByteView(entry.body));
     }
     write(db, "INSERT INTO playlist_history VALUES(?1,?2,'revision',?3,?4)", row, seq++, revision, ByteView(newRevBytes));
-    for (const auto &[occIdx, raw] : traces) {
-        (void)occIdx;
+    for (const auto &[place, trace] : traces) {
+        checkRecordShape(RecordKind::Trace, trace, Carrier::Mzt, ValueProfile::Muzaiten);
+        const auto raw = encodeRecord(trace);
         write(db, "INSERT INTO playlist_history VALUES(?1,?2,'trace',NULL,?3)", row, seq++, ByteView(raw));
     }
     for (const auto &entry : afterTraces) {
         write(db, "INSERT INTO playlist_history VALUES(?1,?2,?3,?4,?5)", row, seq++, recordName(entry.kind),
             entry.recordId ? std::optional<std::string_view>(*entry.recordId) : std::nullopt, ByteView(entry.body));
     }
-    publishRevision(db, row, header, revision, "full", now, false);
+    publishRevision(db, row, header, revision, "full", now, retire);
     validatePlaylistCoordinates(db, row, header, checkStop);
 }
 
-void saveRevision(const Database &db, RowId row, Value &header, Order order, const Order &oldPlaces,
+// The held order is what the playlist contained before this command. A new
+// document and a queue have none.
+void saveRevision(const Database &db, RowId row, Value &header, Order order, const Order *held, const Order &oldPlaces,
     const std::set<std::string> &all, bool retire, bool undo, const std::function<bool()> &cancelled)
 {
     const auto checkCancellation = [&] {
@@ -259,6 +293,16 @@ void saveRevision(const Database &db, RowId row, Value &header, Order order, con
         auto body = decodeRecord(rows.bytes(2));
         auto saved = decodeOrder(body, revisions.empty() ? empty : revisions.back().order, oldPlaces);
         revisions.push_back({std::move(body), std::move(saved)});
+    }
+
+    if (revisions.empty() && held && *held != order) {
+        // A document imported without history has no entry for its order.
+        // Undo can only return to an order that has one.
+        auto opening = object();
+        setMember(opening, "id", stringValue(TypeId::mint("revision").format()));
+        setMember(opening, "at", number(now));
+        setMember(opening, "cause", stringValue("snapshot"));
+        revisions.push_back({std::move(opening), *held});
     }
 
     auto body = object();
@@ -288,6 +332,15 @@ void saveRevision(const Database &db, RowId row, Value &header, Order order, con
         checkCancellation();
         auto &saved = revisions[seq];
         setMember(saved.body, "order", encodeOrder(saved.order, *previous, places));
+        // An imported entry can also name the song it moved, restored or removed.
+        for (const auto field : {"occurrence", "below"}) {
+            auto *place = editMember(saved.body, field);
+            if (!place) continue;
+            const auto index = uintValue(*place);
+            if (index >= oldPlaces.size())
+                fail(CoreErrorCode::Storage, "Invalid saved playlist occurrence index");
+            *place = number(places.at(oldPlaces[index]));
+        }
         checkRecordShape(RecordKind::Revision, saved.body, Carrier::Mzt, ValueProfile::Muzaiten);
         const auto bytes = encodeRecord(saved.body);
         write(db, R"(INSERT INTO playlist_history VALUES(?1,?2,'revision',?3,?4)
@@ -4195,7 +4248,7 @@ CoreCommandOutcome writePlaylist(const Database &db, const PlaylistCommand &comm
         for (std::size_t place = 0; place < outcome.occurrenceIds.size(); ++place)
             write(db, "UPDATE occurrence SET current=1,place=?2 WHERE occurrence_rid=?1",
                 *identityRow(db, outcome.occurrenceIds[place]), static_cast<RowId>(place));
-        saveRevision(db, row, header, outcome.occurrenceIds, {},
+        saveRevision(db, row, header, outcome.occurrenceIds, nullptr, {},
             {outcome.occurrenceIds.begin(), outcome.occurrenceIds.end()}, false, false, cancelled);
         outcome.playlistId = id;
     } else {
@@ -4250,8 +4303,6 @@ CoreCommandOutcome writePlaylist(const Database &db, const PlaylistCommand &comm
                 if (edit.occurrences.empty()) fail(CoreErrorCode::Rejected, "No playlist occurrences supplied");
                 auto insertion = order.end();
                 if (edit.afterOccurrence) {
-                    if (fullHistory)
-                        fail(CoreErrorCode::Rejected, "Cannot insert tracks into a playlist with full imported history");
                     if (!edit.afterOccurrence->empty() || !order.empty()) {
                         insertion = std::ranges::find(order, *edit.afterOccurrence);
                         if (insertion == order.end()) fail(CoreErrorCode::Rejected, "Playlist anchor is unavailable");
@@ -4279,7 +4330,7 @@ CoreCommandOutcome writePlaylist(const Database &db, const PlaylistCommand &comm
                     fail(CoreErrorCode::Rejected, "Invalid playlist occurrence removal");
             },
             [&](const ReorderPlaylistOccurrences &edit) { checkOrder(edit.order, true); order = edit.order; },
-            [&](const RestorePlaylistOccurrences &edit) { checkOrder(edit.order, fullHistory); order = edit.order; },
+            [&](const RestorePlaylistOccurrences &edit) { checkOrder(edit.order, false); order = edit.order; },
         }, command.body);
         if (order != original) {
             write(db, "UPDATE occurrence SET current=0,place=NULL WHERE playlist_rid=?1 AND current=1", row);
@@ -4287,10 +4338,10 @@ CoreCommandOutcome writePlaylist(const Database &db, const PlaylistCommand &comm
                 write(db, "UPDATE occurrence SET current=1,place=?2 WHERE occurrence_rid=?1",
                     *identityRow(db, order[place]), static_cast<RowId>(place));
         }
-        if (fullHistory && (undo || std::holds_alternative<ReorderPlaylistOccurrences>(command.body)))
-            saveFullOrderChange(db, row, header, order, original, oldPlaces, undo, cancelled);
+        if (fullHistory)
+            saveFullOrderChange(db, row, header, order, original, oldPlaces, all, retire, undo, cancelled);
         else
-            saveRevision(db, row, header, std::move(order), oldPlaces, all, retire, undo, cancelled);
+            saveRevision(db, row, header, std::move(order), &original, oldPlaces, all, retire, undo, cancelled);
         if (retire) preserveRetiredInertContext(db, row, id, header, cancelled);
         outcome.playlistId = std::string(id);
     }
@@ -4568,7 +4619,7 @@ void storeQueue(const Database &db, std::string_view role, const QueueMetadata &
     for (std::size_t place = 0; place < order.size(); ++place)
         write(db, "UPDATE occurrence SET current=1,place=?2 WHERE occurrence_rid=?1",
             *identityRow(db, order[place]), static_cast<RowId>(place));
-    saveRevision(db, row, header, order, oldPlaces, all, false, false, cancelled);
+    saveRevision(db, row, header, order, nullptr, oldPlaces, all, false, false, cancelled);
 
     const auto key = metadata.key.empty() ? id : metadata.key;
     const auto source = metadata.sourcePlaylist.empty() ? std::nullopt : std::optional(metadata.sourcePlaylist);
@@ -4712,7 +4763,7 @@ void appendCurrentQueue(const Database &db, const AppendQueueOccurrences &edit, 
     for (std::size_t place = 0; place < order.size(); ++place)
         write(db, "UPDATE occurrence SET current=1,place=?2 WHERE occurrence_rid=?1",
             *identityRow(db, order[place]), static_cast<RowId>(place));
-    saveRevision(db, row, header, order, oldPlaces, all, false, false, cancelled);
+    saveRevision(db, row, header, order, nullptr, oldPlaces, all, false, false, cancelled);
 
     const auto key = metadata.key.empty() ? id : metadata.key;
     const auto source = metadata.sourcePlaylist.empty() ? std::nullopt : std::optional(metadata.sourcePlaylist);

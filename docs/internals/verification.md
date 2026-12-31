@@ -58,6 +58,14 @@ multi-format file-publication matrix.
 The `test_local_catalogue_browse_scale` specialist check reads artists and
 albums from synthetic Core placements without audio-file scan setup.
 
+`tests/check_random_sessions.py` lets a made-up listener queue, edit, save,
+rate, undo and restart in a random order, on the older storage or with `--core`
+on Core. After each step it compares the queue, the saved queues, the playlists
+and the ratings with a plain model. The test runs a short session on each
+storage. To look for new faults, run it with other values of `--seed`, a longer
+`--seconds` and `--keep-going`, which counts every kind of problem. A seed
+repeats its session.
+
 Checks that run in one `tools/test-session` share its private bus, runtime
 directory and default profile, and CTest may run them concurrently. A check
 that launches a desktop gives it a private profile root, and one that reads
@@ -93,11 +101,11 @@ inside `tools/test-session` with:
   contend)
 
 Only tests whose mechanics conflict with sanitizer instrumentation carry the
-`no-sanitizer` CTest label (14 tests):
+`no-sanitizer` CTest label (15 tests):
 
 | Reason | Excluded tests |
 | --- | --- |
-| `LD_PRELOAD` interposition conflicts with ASan requiring `libasan` first in the initial library list | `test_startup_long_queue`, `test_extension_switch_exclusive`, `test_extension_switch_quit-during-retirement`, `test_extension_switch_stall`, `test_extension_service_gapless_core`, and `test_extension_service_gapless_leases` |
+| `LD_PRELOAD` interposition conflicts with ASan requiring `libasan` first in the initial library list | `test_startup_long_queue`, `test_extension_switch_exclusive`, `test_extension_switch_quit-during-retirement`, `test_extension_switch_stall`, `test_extension_service_gapless_core`, `test_extension_service_gapless_leases`, and `test_rating_without_inode_flags` |
 | `RLIMIT_AS` address-space cap prevents ASan virtual shadow memory reservation | `test_musicdata_structure`, `test_musicdata_reader` |
 | `/proc/self/io` `wchar == 0` accounting trips on libsanitizer `IsAccessibleMemoryRange` `pipe2`/`write` probes | `test_file_rating_mirrors` |
 | Strict wall-clock latency or RSS/quarantine budgets incompatible with ASan overhead | `test_features_projection`, `test_p4_scale_witness`, `test_p4_ipc_boundary`, `test_p4_ipc_multiclient`, `test_domain_checkpoint` |
@@ -140,8 +148,7 @@ The following checks use synthetic data and silent playback.
 
 ```sh
 tools/test-session build ctest --test-dir build --no-tests=error --output-on-failure \
-  -R '^(test_playback_analysis|test_gstreamer_playback|test_runtime_ipc_v2)$'
-bash tests/check_umber_access.sh
+  -R '^(test_playback_analysis|test_gstreamer_playback|test_runtime_ipc_v2|test_umber_fixtures)$'
 ```
 
 The extension service seek test also verifies that spectrum frames advance
@@ -155,7 +162,7 @@ Use a test-enabled build for the launcher, storage, desktop control and startup 
 
 ```sh
 make build BUILD_TESTING=ON
-tools/test-session build ctest --test-dir build --no-tests=error -R '^test_(gui_launcher|storage_cli|umber_control|umber_boot)$' --output-on-failure
+tools/test-session build ctest --test-dir build --no-tests=error -R '^test_(gui_launcher|storage_cli|umber_(control|boot|activation|desktop|text_optics))$' --output-on-failure
 ```
 
 The [startup probe](diagnostics.md#time-a-desktop-launch) reports runtime readiness
@@ -188,6 +195,52 @@ startup. Neither measures desktop input latency. To measure that separately,
 start the clock at launcher invocation, wait for visible Library rows through
 the [agent protocol](diagnostics.md#accessibility-and-local-automation) and confirm
 that a row accepts focus. Record new and attached runtimes separately.
+
+### Library scan timing
+
+`tools/scan-benchmark/library.py` writes a synthetic library and
+`tools/scan-benchmark/run.py` scans it with one or more builds. The seed and
+the number of files decide every path, byte and modification time. All names
+are invented. The library has a few artists with thousands of songs and many
+with a few, names in ten scripts, long titles, sort names, several artists
+and genres per song, multi-disc albums, copied albums, embedded pictures and
+about 0.5% broken files. Songs are FLAC, MP3, Opus and WAV files of one to two
+seconds. `manifest.jsonl` lists each file, its tags and whether it is broken.
+
+100,000 files need 2 GB, and each measured build up to 2 GB more for its
+profile. Keep both directories out of the checkout, on the disk you want to
+measure, and use them for nothing else.
+
+```sh
+make build BUILD_TESTING=ON
+python3 tools/scan-benchmark/library.py create /path/to/library --files 100000 --seed 1
+python3 tools/scan-benchmark/run.py --library /path/to/library --work /path/to/results \
+  --helper build/tests/bench_scan \
+  --build before=/path/to/base/build/muzaiten-runtime \
+  --build after=/path/to/change/build/muzaiten-runtime
+```
+
+Configure both builds alike. Pass `CMAKE_BUILD_TYPE=Release
+MUZAITEN_FAST_DEV=OFF` to `make build` for the speed of a shipped build. Run
+the benchmark from one checkout for both builds, so a change can branch from
+`master` without it.
+
+Every build gets a new private profile, session bus and state root. The run
+times a first scan, a scan with nothing changed, an added album, ten edited
+songs and a moved folder, then puts the library back. It reports the time to
+the first visible song, the time until all metadata is read, and how long the
+player takes to answer while it scans. After a restart it times startup, the
+first page and searches. `result.json` holds all numbers. `--storage legacy`
+measures the older storage. `--cold` drops cached file contents before the
+first scan.
+
+`floor` in the results is the time to stat every file, and to read all tags,
+without a database. A scan cannot be faster than that. After each step the run
+reads the library back and compares it with the manifest. It fails when two
+builds hold different songs, so skipped work cannot pass as speed. Broken
+files are listed under names taken from their paths and count as `extra`.
+
+`test_scan_library` checks the generated contents.
 
 For a large catalogue without audio-file scan setup, the optional Core
 benchmark seeds 98,831 captures plus additional placements, scanner slots,

@@ -227,6 +227,8 @@ points can appear when their verified cuts cannot be ordered.
 To identify a point explicitly, pass its lineage and `tip` values to
 `muzaiten checkpoint inspect /absolute/private-directory INSTALLATION CORE_ORIGIN HISTORY_ORIGIN GENERATION SHA256`.
 Inspection verifies the requested generation and lowercase digest again.
+Reading works on a copy whose files other users can read, but not on one
+that they can change. Writing a checkpoint needs owner-only modes.
 Discovery and inspection only read the recovery folder. They exit with
 status 3 on a resource limit, 4 if publication changed the folder during
 the read, and 130 on cancellation. Inspection exits with status 1 if the
@@ -254,6 +256,7 @@ Restore verifies the selected chain against the checkpoint budgets, including
 512 MiB of serialized input, 2 GiB of decoded input and a 1,280 MiB verifier
 memory budget. It stages the entire chain in a temporary SQLite database
 with a shared 2 GiB limit for records, identity witnesses and indexes.
+The stage takes each record the checkpoint reader takes, up to a 4 MiB frame.
 Writable admission uses records of up to 1 MiB and requires additional
 space for the staged Core and History pair. A verified point can still
 exceed a restore stage or writable admission limit.
@@ -325,6 +328,8 @@ generation returned by the used-installation preview. The new generation
 keeps the local delivery ledger and the prior generation keeps its edits.
 The successor has its own recovery-folder choice. Legacy rollback and
 resume require their original selector and refuse to replace a successor.
+Listens that the prior generation recorded itself stay locally recorded with
+their track snapshots. Listens from the checkpoint are listed as imported.
 An exact retry with the same pinned arguments and `OPERATION_ID` replays the
 published activation receipt. Open the activated generation in an isolated
 process by setting `MUZAITEN_STATE_ROOT` to the profile and

@@ -45,7 +45,7 @@ ActiveRating selectRating(const AnnotationView &view, const ActiveRatingPolicy &
         return std::nullopt;
     };
     const auto selected = [&](const AnnotationHead *head, RatingReason reason) {
-        return ActiveRating{head->state, score(head), head->id, reason};
+        return ActiveRating{head->state, score(head), head->id, reason, head->at.nonnegative ? head->at.order : 0};
     };
     const auto latest = [&] {
         return *std::ranges::max_element(choices, [](const auto *a, const auto *b) { return later(*b, *a); });

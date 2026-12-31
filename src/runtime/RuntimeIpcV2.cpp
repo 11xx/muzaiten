@@ -1,5 +1,6 @@
 #include "runtime/RuntimeIpcV2Internal.h"
 #include "runtime/FilesListing.h"
+#include "runtime/LocalCatalogue.h"
 #include "runtime/StorageWorker.h"
 #include <cassert>
 #include <charconv>
@@ -8,10 +9,12 @@
 #include <format>
 #include <map>
 #include <set>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include "db/AsyncStoreWorker.h"
 #include "native/Crypto.h"
 #include "native/Utf8.h"
 #include "native/Json.h"
@@ -2190,6 +2193,23 @@ std::optional<Json> RuntimeIpcV2::dispatch(const std::string &command, const Jso
 // 1. Library
 // ============================================================================
 
+namespace {
+
+// Lets one read list songs whose tags are not read yet, by the names guessed
+// from their path. The connection is shared, so the choice ends with the read.
+class GuessedSongs final {
+public:
+    GuessedSongs(Database &library, bool visible) : m_library(library) { m_library.setGuessedPlaceholdersVisible(visible); }
+    ~GuessedSongs() { m_library.setGuessedPlaceholdersVisible(false); }
+    GuessedSongs(const GuessedSongs &) = delete;
+    GuessedSongs &operator=(const GuessedSongs &) = delete;
+
+private:
+    Database &m_library;
+};
+
+} // namespace
+
 Json RuntimeIpcV2::handleLibraryArtists(const Json &args)
 {
     auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
@@ -2202,11 +2222,13 @@ Json RuntimeIpcV2::handleLibraryArtists(const Json &args)
     const std::string filter = muzaiten::native::trimUnicode(nj::getString(args, "filter"));
     const std::string sortKey = muzaiten::native::toLowerAscii(muzaiten::native::trimUnicode(nj::getString(args, "sort")));
     const bool descending = parseSortDescending(args);
+    const bool showPlaceholders = nj::getBool(args, "show_placeholders",
+        m_core.m_state->setting("scan.guessedPlaceholders", "0") == "1");
     const int offset = parseClampedInt(args, "offset", 0, 0, kMaxCollectionLimit);
     const int limit = parseClampedInt(args, "limit", kDefaultListLimit, 0, kMaxCollectionLimit);
 
     auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
-    auto finish = [this, sharedReply, filter, sortKey, descending, offset, limit](std::vector<Artist> artists) mutable {
+    auto finish = [revision = m_libraryRevision, sharedReply, filter, sortKey, descending, offset, limit](std::vector<Artist> artists) mutable {
         if (!filter.empty()) {
             std::vector<Artist> matched;
             matched.reserve(artists.size());
@@ -2246,7 +2268,7 @@ Json RuntimeIpcV2::handleLibraryArtists(const Json &args)
         }
         if (*sharedReply) {
             (*sharedReply)(Json{
-                {"revision", static_cast<std::int64_t>(m_libraryRevision)},
+                {"revision", static_cast<std::int64_t>(revision)},
                 {"total_count", total},
                 {"offset", start},
                 {"limit", limit},
@@ -2262,8 +2284,7 @@ Json RuntimeIpcV2::handleLibraryArtists(const Json &args)
         LibraryReader::CatalogueQuery query;
         query.page = LibraryReader::CatalogueQuery::Page::Artists;
         query.groupMode = mode;
-        query.showPlaceholders = nj::getBool(args, "show_placeholders",
-            m_core.m_state->setting("scan.guessedPlaceholders", "0") == "1");
+        query.showPlaceholders = showPlaceholders;
         reader->localCatalogue(ctx, readRevision, std::move(query),
             [finish = std::move(finish), sharedReply](Async::Result<LibraryReader::CatalogueRows> res) mutable {
                 if (res.status == Async::Status::Superseded) {
@@ -2280,7 +2301,8 @@ Json RuntimeIpcV2::handleLibraryArtists(const Json &args)
     }
 
     reader->read(ctx, readRevision,
-        [mode](LibraryReader::Stores &stores) -> std::vector<Artist> {
+        [mode, showPlaceholders](LibraryReader::Stores &stores) -> std::vector<Artist> {
+            const GuessedSongs guessed(stores.library, showPlaceholders);
             if (mode == BrowseGroupMode::AlbumArtist || mode == BrowseGroupMode::AlbumArtistCombined) {
                 const auto v = stores.library.albumArtists();
                 return std::vector<Artist>(v.begin(), v.end());
@@ -2337,6 +2359,8 @@ Json RuntimeIpcV2::handleLibraryAlbums(const Json &args)
     const std::string sortKey = muzaiten::native::toLowerAscii(muzaiten::native::trimUnicode(nj::getString(args, "sort")));
     const bool descending = parseSortDescending(args);
     const bool reverseGroups = nj::getBool(args, "reverse_groups", false);
+    const bool showPlaceholders = nj::getBool(args, "show_placeholders",
+        m_core.m_state->setting("scan.guessedPlaceholders", "0") == "1");
     const int offset = parseClampedInt(args, "offset", 0, 0, kMaxCollectionLimit);
     const int limit = parseClampedInt(args, "limit", kDefaultListLimit, 0, kMaxCollectionLimit);
 
@@ -2395,8 +2419,7 @@ Json RuntimeIpcV2::handleLibraryAlbums(const Json &args)
         query.page = LibraryReader::CatalogueQuery::Page::Albums;
         query.artist = artist;
         query.groupMode = mode;
-        query.showPlaceholders = nj::getBool(args, "show_placeholders",
-            m_core.m_state->setting("scan.guessedPlaceholders", "0") == "1");
+        query.showPlaceholders = showPlaceholders;
         query.allArtists = artist.empty();
         query.applySlice = true;
         query.sliceOffset = offset;
@@ -2453,7 +2476,8 @@ Json RuntimeIpcV2::handleLibraryAlbums(const Json &args)
     }
 
     reader->read(ctx, readRevision,
-        [artist, mode](LibraryReader::Stores &stores) -> std::vector<AlbumRow> {
+        [artist, mode, showPlaceholders](LibraryReader::Stores &stores) -> std::vector<AlbumRow> {
+            const GuessedSongs guessed(stores.library, showPlaceholders);
             std::vector<AlbumRow> rows;
             if (artist.empty()) {
                 const std::vector<Database::AlbumWithPath> all = stores.library.allAlbumsWithRepresentativePath();
@@ -2553,6 +2577,8 @@ Json RuntimeIpcV2::handleLibraryTracks(const Json &args)
     const std::string filter = muzaiten::native::trimUnicode(nj::getString(args, "filter"));
     const std::string sortKey = muzaiten::native::toLowerAscii(muzaiten::native::trimUnicode(nj::getString(args, "sort")));
     const bool descending = parseSortDescending(args);
+    const bool showPlaceholders = nj::getBool(args, "show_placeholders",
+        m_core.m_state->setting("scan.guessedPlaceholders", "0") == "1");
     const int offset = parseClampedInt(args, "offset", 0, 0, kMaxCollectionLimit);
     const int limit = parseClampedInt(args, "limit", kDefaultListLimit, 0, kMaxCollectionLimit);
 
@@ -2572,7 +2598,10 @@ Json RuntimeIpcV2::handleLibraryTracks(const Json &args)
     };
 
     auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
-    auto finish = [this, sharedReply, filter, field, descending, offset, limit](TrackPage page) mutable {
+    // The rows belong to the library as it is asked for, not as it is when the
+    // reply leaves. A client compares revisions to join pages.
+    const auto revision = m_libraryRevision;
+    auto finish = [this, revision, sharedReply, filter, field, descending, offset, limit](TrackPage page) mutable {
         auto &tracks = page.tracks;
         if (!filter.empty()) {
             std::vector<Track> matched;
@@ -2606,7 +2635,7 @@ Json RuntimeIpcV2::handleLibraryTracks(const Json &args)
         }
         if (*sharedReply) {
             (*sharedReply)(Json{
-                {"revision", static_cast<std::int64_t>(m_libraryRevision)},
+                {"revision", static_cast<std::int64_t>(revision)},
                 {"total_count", total},
                 {"offset", start},
                 {"limit", limit},
@@ -2627,8 +2656,7 @@ Json RuntimeIpcV2::handleLibraryTracks(const Json &args)
         query.artist = artist;
         query.albums = albums;
         query.groupMode = mode;
-        query.showPlaceholders = nj::getBool(args, "show_placeholders",
-            m_core.m_state->setting("scan.guessedPlaceholders", "0") == "1");
+        query.showPlaceholders = showPlaceholders;
         query.allArtists = artist.empty();
         query.applySlice = true;
         query.sliceOffset = offset;
@@ -2637,7 +2665,7 @@ Json RuntimeIpcV2::handleLibraryTracks(const Json &args)
         query.sortField = field;
         query.sortDescending = descending;
         reader->localCatalogue(reqCtx, readRevision, std::move(query),
-            [this, finish = std::move(finish), sharedReply, offset, limit](Async::Result<LibraryReader::CatalogueRows> res) mutable {
+            [this, revision, finish = std::move(finish), sharedReply, offset, limit](Async::Result<LibraryReader::CatalogueRows> res) mutable {
                 if (res.status == Async::Status::Superseded) {
                     if (*sharedReply) (*sharedReply)(makeError("Request superseded by a newer library query", "superseded"));
                     return;
@@ -2658,7 +2686,7 @@ Json RuntimeIpcV2::handleLibraryTracks(const Json &args)
                     }
                     if (*sharedReply) {
                         (*sharedReply)(Json{
-                            {"revision", static_cast<std::int64_t>(m_libraryRevision)},
+                            {"revision", static_cast<std::int64_t>(revision)},
                             {"total_count", total},
                             {"offset", start},
                             {"limit", limit},
@@ -2676,7 +2704,8 @@ Json RuntimeIpcV2::handleLibraryTracks(const Json &args)
     }
 
     reader->read(reqCtx, readRevision,
-        [artist, albums, mode](LibraryReader::Stores &stores) -> TrackPage {
+        [artist, albums, mode, showPlaceholders](LibraryReader::Stores &stores) -> TrackPage {
+            const GuessedSongs guessed(stores.library, showPlaceholders);
             TrackPage page;
             const std::vector<std::string> albumsStd = albums;
             if (artist.empty()) {
@@ -2892,7 +2921,23 @@ Json RuntimeIpcV2::handleLibraryTrackDetails(const Json &args)
         return std::nullopt;
     };
 
-    const auto buildExtensionReply = [this, &buildBundleJson](const Track &extTrack) -> Json {
+    // The play history is read on the library reader's worker, because its table
+    // can need rebuilding after a play. Details are sent without it if it fails.
+    const auto sendWithPlays = [this, buildBundleJson](std::shared_ptr<muzaiten::native::AliveGuard> ctx,
+                                   Track track, DetailBundle bundle, std::function<void(Json)> send) {
+        ensureLibraryReader()->read(ctx->token(), 1,
+            [track = std::move(track)](LibraryReader::Stores &stores) { return stores.trackPlays(track); },
+            [ctx, buildBundleJson, bundle = std::move(bundle), send = std::move(send)](
+                Async::Result<LibraryReader::Stores::TrackPlays> res) mutable {
+                if (res.ok() && res.value) {
+                    bundle.listenCount = res.value->count;
+                    bundle.lastPlayedSecs = res.value->lastPlayedAtSecs;
+                }
+                send(buildBundleJson(bundle));
+            });
+    };
+
+    const auto buildExtensionReply = [this, &sendWithPlays](const Track &extTrack) -> Json {
         DetailBundle bundle;
         bundle.origin = "extension";
         bundle.track = extTrack;
@@ -2941,14 +2986,16 @@ Json RuntimeIpcV2::handleLibraryTrackDetails(const Json &args)
         const std::string bundlePathQ = bundle.track.path;
         bundle.neverRadio = m_core.trackFlag(bundlePathQ, "never_radio");
         bundle.noLearn = m_core.trackFlag(bundlePathQ, "no_learn");
-        if (m_core.m_listenHistory != nullptr) {
-            const auto affinities = m_core.m_listenHistory->trackAffinities();
-            if (const auto it = affinities.find(bundle.track.path); it != affinities.end()) {
-                bundle.listenCount = std::max(it->second.listenCount, it->second.playEvents);
-                bundle.lastPlayedSecs = it->second.lastPlayedAtSecs;
-            }
+        auto deferred = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+        if (!deferred) {
+            if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return Json::object();
+            return makeError("Deferred IPC reply is unavailable");
         }
-        return buildBundleJson(bundle);
+        auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(deferred));
+        sendWithPlays(std::make_shared<muzaiten::native::AliveGuard>(), extTrack, std::move(bundle), [sharedReply](Json json) {
+            if (*sharedReply) (*sharedReply)(std::move(json));
+        });
+        return Json::object();
     };
 
     Track resolved;
@@ -3162,10 +3209,17 @@ Json RuntimeIpcV2::handleLibraryTrackDetails(const Json &args)
                         outcome.bundle.track.path, Database::TrackFlag::NeverRadio);
                     outcome.bundle.noLearn = stores.library.trackFlag(
                         outcome.bundle.track.path, Database::TrackFlag::NoLearn);
-                    const auto affinities = stores.history.trackAffinities();
-                    if (const auto it = affinities.find(outcome.bundle.track.path); it != affinities.end()) {
-                        outcome.bundle.listenCount = std::max(it->second.listenCount, it->second.playEvents);
-                        outcome.bundle.lastPlayedSecs = it->second.lastPlayedAtSecs;
+                    Track played = outcome.bundle.track;
+                    if (queued) {
+                        played.localFile = queued->localFile;
+                        played.localCatalogue = queued->localCatalogue;
+                    }
+                    try {
+                        const auto plays = stores.trackPlays(played);
+                        outcome.bundle.listenCount = plays.count;
+                        outcome.bundle.lastPlayedSecs = plays.lastPlayedAtSecs;
+                    } catch (const AsyncStoreRejection &) {
+                        // The file's own details stand without the history.
                     }
                     return outcome;
                 },
@@ -3211,28 +3265,23 @@ Json RuntimeIpcV2::handleLibraryTrackDetails(const Json &args)
     auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
     if (reader->readsLocalCatalogue() && resolved.localFile) {
         reader->localFileDetails(ctx->token(), resolved,
-            [this, ctx, resolved, sendBundle = std::move(sendBundle)](Async::Result<LibraryReader::LocalFileDetails> res) mutable {
+            [this, ctx, resolved, sharedReply, sendWithPlays](Async::Result<LibraryReader::LocalFileDetails> res) {
                 DetailBundle bundle;
                 bundle.origin = "library";
                 bundle.track = resolved;
                 if (res.ok() && res.value && *res.value) {
                     bundle.track = (*res.value)->first;
                     bundle.fullMeta = (*res.value)->second;
-                    if (const auto it = bundle.fullMeta.tags.find("GENRE"); it != bundle.fullMeta.tags.end()) {
-                        for (const auto &v : it->second) bundle.genres.push_back(v);
-                    }
+                    bundle.genres = GenreTags::fromMetadata(bundle.fullMeta);
+                    // The order in which the older storage lists them.
+                    std::ranges::sort(bundle.genres, {}, GenreTags::folded);
                 }
                 const std::string bundlePathQ = bundle.track.path;
                 bundle.neverRadio = m_core.trackFlag(bundlePathQ, "never_radio");
                 bundle.noLearn = m_core.trackFlag(bundlePathQ, "no_learn");
-                if (m_core.m_listenHistory != nullptr) {
-                    const auto affinities = m_core.m_listenHistory->trackAffinities();
-                    if (const auto it = affinities.find(bundle.track.path); it != affinities.end()) {
-                        bundle.listenCount = std::max(it->second.listenCount, it->second.playEvents);
-                        bundle.lastPlayedSecs = it->second.lastPlayedAtSecs;
-                    }
-                }
-                sendBundle(std::move(bundle));
+                sendWithPlays(ctx, resolved, std::move(bundle), [sharedReply](Json json) {
+                    if (*sharedReply) (*sharedReply)(std::move(json));
+                });
             });
         return Json::object();
     }
@@ -3253,11 +3302,9 @@ Json RuntimeIpcV2::handleLibraryTrackDetails(const Json &args)
             }
             bundle.neverRadio = stores.library.trackFlag(bundle.track.path, Database::TrackFlag::NeverRadio);
             bundle.noLearn = stores.library.trackFlag(bundle.track.path, Database::TrackFlag::NoLearn);
-            const auto affinities = stores.history.trackAffinities();
-            if (const auto it = affinities.find(bundle.track.path); it != affinities.end()) {
-                bundle.listenCount = std::max(it->second.listenCount, it->second.playEvents);
-                bundle.lastPlayedSecs = it->second.lastPlayedAtSecs;
-            }
+            const auto plays = stores.trackPlays(bundle.track);
+            bundle.listenCount = plays.count;
+            bundle.lastPlayedSecs = plays.lastPlayedAtSecs;
             return bundle;
         },
         [ctx, sendBundle = std::move(sendBundle), sharedReply](Async::Result<DetailBundle> res) mutable {
@@ -3269,6 +3316,20 @@ Json RuntimeIpcV2::handleLibraryTrackDetails(const Json &args)
         });
     return Json::object();
 }
+
+namespace {
+
+// The library stores this time as SQLite's UTC text. Every other time in the
+// protocol is a number of seconds, and 0 means never.
+std::int64_t epochOfStoredTime(const std::string &text)
+{
+    std::istringstream in(text);
+    std::chrono::sys_seconds time;
+    in >> std::chrono::parse("%F %T", time);
+    return in.fail() ? 0 : static_cast<std::int64_t>(time.time_since_epoch().count());
+}
+
+} // namespace
 
 void RuntimeIpcV2::replyWithLibraryRoots(IpcServer::Reply reply)
 {
@@ -3292,7 +3353,7 @@ void RuntimeIpcV2::replyWithLibraryRoots(IpcServer::Reply reply)
                     {"track_count", trackCount},
                     {"scan_enabled", r.scanEnabled},
                     {"library_enabled", r.libraryEnabled},
-                    {"last_scanned_at", r.lastScannedAt},
+                    {"last_scanned_at", epochOfStoredTime(r.lastScannedAt)},
                     {"last_error", r.lastError},
                 });
             }
@@ -3487,6 +3548,7 @@ Json RuntimeIpcV2::handleLibraryLinkRootsList()
             Json rootsArr = Json::array();
             const std::vector<LinkRoot> roots = stores.library.linkRoots();
             for (const LinkRoot &lr : roots) {
+                const auto affected = stores.library.trackFingerprints(cleanDirPath(lr.sourcePrefix));
                 rootsArr.push_back(Json{
                     {"id", lr.id},
                     {"name", lr.name},
@@ -3499,6 +3561,7 @@ Json RuntimeIpcV2::handleLibraryLinkRootsList()
                     {"writable", lr.writable},
                     {"enabled", lr.enabled},
                     {"target_exists", pathIsDir(lr.targetPrefix)},
+                    {"affected_tracks", affected ? affected->size() : 0U},
                 });
             }
             std::unordered_set<std::string> unlinkedSet;
@@ -3623,9 +3686,10 @@ Json RuntimeIpcV2::handleLibraryLinkRootsApply(const Json &args)
     } else if (!found) {
         target.priority = 100 + static_cast<int>(existing.size()) * 10;
     }
-    target.readable = nj::getBool(args, "readable", true);
-    target.writable = nj::getBool(args, "writable", false);
-    target.enabled = nj::getBool(args, "enabled", true);
+    // A new link starts as LinkRoot declares it. An existing link keeps what the request leaves out.
+    target.readable = nj::getBool(args, "readable", target.readable);
+    target.writable = nj::getBool(args, "writable", target.writable);
+    target.enabled = nj::getBool(args, "enabled", target.enabled);
 
     if (!m_core.m_database->saveLinkRoot(target)) {
         return makeError(m_core.m_database->lastError());
@@ -3718,7 +3782,7 @@ Json RuntimeIpcV2::handleRemoveMissing()
         }
         if (!rows.empty()) m_core.m_player->removeRows(rows);
         publishDomainEvent("library", {"missing_tracks"});
-        publishDomainEvent("playlists", {"items"});
+        notifyPlaylistsChanged();
     }
     return Json{{"removed", static_cast<int>(removed->size())}};
 }
@@ -3759,6 +3823,8 @@ Json RuntimeIpcV2::handleLibraryScanConfig(const Json &args)
     const std::string guessedKey = "scan.guessedPlaceholders";
     const bool doResetExcluded = resetExcluded != nullptr && resetExcluded->get<bool>();
     const bool exclusionsUpdated = doResetExcluded || excludedDirs != nullptr;
+    const bool guessedChanged = placeholders != nullptr
+        && placeholders->get<bool>() != (m_core.m_state->setting(guessedKey, "0") == "1");
     if (profile != nullptr) m_core.m_state->setSetting(profileKey, nj::getStringOr(*profile));
     if (placeholders != nullptr) m_core.m_state->setSetting(guessedKey, placeholders->get<bool>() ? "1" : "0");
     if (doResetExcluded) {
@@ -3775,7 +3841,7 @@ Json RuntimeIpcV2::handleLibraryScanConfig(const Json &args)
         publishDomainEvent("library", {"scan_config"},
                            Json{{"scan_config", config}});
     }
-    if (exclusionsUpdated) {
+    if (exclusionsUpdated || guessedChanged) {
         flushLibraryChanged();
     }
     return config;
@@ -4506,11 +4572,27 @@ Json RuntimeIpcV2::handleFilesImportDirectory(const Json &args)
     if (m_core.m_scanService == nullptr) {
         return makeError("Scan service is unavailable");
     }
-    m_core.m_scanService->startScan(cleaned, 0);
+    bool started = false;
+    std::string message;
+    const auto scope = m_core.m_database != nullptr
+        ? m_core.m_database->localExplorerScope(cleaned) : std::optional<std::vector<std::string>>{};
+    if (m_core.m_scanService->scanning()) {
+        message = "A scan is already running.";
+    } else if (scope && scope->empty()) {
+        // The library shows only songs under an enabled source directory.
+        message = "This folder is not in an enabled source directory. "
+                  "Add it under Library > Source directories...";
+    } else {
+        m_core.m_scanService->startScan(cleaned, 0);
+        started = m_core.m_scanService->scanning();
+        message = started ? std::format("Started scan of {}.", cleaned)
+                          : std::format("Could not start scan of {}.", cleaned);
+    }
     return Json{
-        {"started", true},
+        {"started", started},
         {"directory", cleaned},
         {"running", m_core.m_scanService->running()},
+        {"message", std::move(message)},
     };
 }
 
@@ -4637,6 +4719,24 @@ Json RuntimeIpcV2::handleAnalysisSemanticConfig(const Json &args)
     };
 }
 
+// Reads the whole library, so the analysis replies keep the number for one library revision.
+static std::int64_t countLibraryTracks(LibraryReader::Stores &stores)
+{
+    if (stores.selectedCatalogue == nullptr) {
+        return static_cast<std::int64_t>(stores.library.allTracks().size());
+    }
+    const auto core = muzaiten::domain::CoreStore::open(*stores.selectedCatalogue);
+    if (!core) return 0;
+    const auto files = SelectedRadioLibrary::read(*core, stores.library);
+    return files ? static_cast<std::int64_t>(files->size()) : 0;
+}
+
+std::optional<std::int64_t> RuntimeIpcV2::countedLibraryTracks() const
+{
+    if (!m_countedLibrary || m_countedLibrary->first != m_libraryRevision) return std::nullopt;
+    return m_countedLibrary->second;
+}
+
 Json RuntimeIpcV2::handleAnalysisStatus()
 {
     auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
@@ -4655,25 +4755,16 @@ Json RuntimeIpcV2::handleAnalysisStatus()
     auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
     ensureLibraryReader()->read(
         ctx->token(), 1,
-        [](LibraryReader::Stores &stores) -> AnalysisSnapshot {
+        [counted = countedLibraryTracks()](LibraryReader::Stores &stores) -> AnalysisSnapshot {
             AnalysisSnapshot snap;
             snap.storeOpen = stores.features.isOpen();
             if (snap.storeOpen) {
                 snap.fs = stores.features.status();
             }
-            if (stores.selectedCatalogue != nullptr) {
-                const auto core = muzaiten::domain::CoreStore::open(*stores.selectedCatalogue);
-                if (core) {
-                    if (const auto files = SelectedRadioLibrary::read(*core, stores.library)) {
-                        snap.totalTracks = static_cast<std::int64_t>(files->size());
-                    }
-                }
-            } else {
-                snap.totalTracks = static_cast<std::int64_t>(stores.library.allTracks().size());
-            }
+            snap.totalTracks = counted ? *counted : countLibraryTracks(stores);
             return snap;
         },
-        [this, ctx, sharedReply](Async::Result<AnalysisSnapshot> res) mutable {
+        [this, ctx, sharedReply, revision = m_libraryRevision](Async::Result<AnalysisSnapshot> res) mutable {
             if (!*sharedReply) return;
             if (!res.ok() || !res.value) {
                 (*sharedReply)(makeError(res.error.message.empty() ? "Analysis status read failed"
@@ -4681,6 +4772,7 @@ Json RuntimeIpcV2::handleAnalysisStatus()
                 return;
             }
             const AnalysisSnapshot &snap = *res.value;
+            if (snap.totalTracks > 0) m_countedLibrary.emplace(revision, snap.totalTracks);
             const AnalysisStatus svc = m_core.m_analysisService != nullptr
                 ? m_core.m_analysisService->status()
                 : AnalysisStatus{};
@@ -4768,7 +4860,7 @@ Json RuntimeIpcV2::handleAnalysisStart(const Json &args)
     }
     const int power = std::clamp(nj::getInt(args, "power", 0), 0, 2);
     const bool force = nj::getBool(args, "force", false);
-    m_core.m_analysisService->start(binary, power);
+    m_core.m_analysisService->start(binary, power, force);
     publishDomainEvent("library", {"analysis"});
     return Json{
         {"running", m_core.m_analysisService->running()},
@@ -4816,26 +4908,17 @@ Json RuntimeIpcV2::handleSemanticSearchStatus()
     auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
     ensureLibraryReader()->read(
         ctx->token(), 1,
-        [](LibraryReader::Stores &stores) -> SemanticSnap {
+        [counted = countedLibraryTracks()](LibraryReader::Stores &stores) -> SemanticSnap {
             SemanticSnap snap;
             snap.storeOpen = stores.features.isOpen();
             if (snap.storeOpen) {
                 snap.fs = stores.features.status();
                 snap.gen = stores.features.activeSemanticGeneration();
             }
-            if (stores.selectedCatalogue != nullptr) {
-                const auto core = muzaiten::domain::CoreStore::open(*stores.selectedCatalogue);
-                if (core) {
-                    if (const auto files = SelectedRadioLibrary::read(*core, stores.library)) {
-                        snap.totalTracks = static_cast<std::int64_t>(files->size());
-                    }
-                }
-            } else {
-                snap.totalTracks = static_cast<std::int64_t>(stores.library.allTracks().size());
-            }
+            snap.totalTracks = counted ? *counted : countLibraryTracks(stores);
             return snap;
         },
-        [this, ctx, sharedReply](Async::Result<SemanticSnap> res) mutable {
+        [this, ctx, sharedReply, revision = m_libraryRevision](Async::Result<SemanticSnap> res) mutable {
             if (!*sharedReply) return;
             if (!res.ok() || !res.value) {
                 (*sharedReply)(makeError(res.error.message.empty() ? "Semantic search status read failed"
@@ -4843,6 +4926,7 @@ Json RuntimeIpcV2::handleSemanticSearchStatus()
                 return;
             }
             const SemanticSnap &snap = *res.value;
+            if (snap.totalTracks > 0) m_countedLibrary.emplace(revision, snap.totalTracks);
             const bool binaryAvailable = !AppCore::featuresBinary().empty();
             const std::string providerPath = m_core.m_state != nullptr
                 ? muzaiten::native::trimUnicode(m_core.m_state->setting("analysis.semantic.providerPath"))
@@ -5001,8 +5085,10 @@ Json RuntimeIpcV2::handleSemanticSearchQuery(const Json &args)
                         ensureLibraryReader()->read(
                             rankCtx->token(), 1,
                             [queryVec = std::move(queryVec), rankLimit](LibraryReader::Stores &stores) -> std::vector<RankedTrack> {
+                                // The analysis store keeps songs that left the library, so the
+                                // limit counts resolved results and not ranked groups.
                                 std::vector<FeatureStore::SemanticRankMatch> matches =
-                                    stores.features.rankSemantic(queryVec, rankLimit);
+                                    stores.features.rankSemantic(queryVec, kMaxCollectionLimit);
                                 if (matches.empty()) {
                                     // Fallback brute-force cosine similarity across all embedded groups.
                                     const std::vector<std::int64_t> groupIds = stores.features.contentGroupIds(1);
@@ -5015,9 +5101,6 @@ Json RuntimeIpcV2::handleSemanticSearchQuery(const Json &args)
                                     }
                                     std::sort(matches.begin(), matches.end(),
                                               [](const auto &a, const auto &b) { return a.score > b.score; });
-                                    if (static_cast<int>(matches.size()) > rankLimit) {
-                                        matches.resize(static_cast<std::size_t>(rankLimit));
-                                    }
                                 }
 
                                 std::unordered_map<std::string, Track> coreTracksByPath;
@@ -5032,9 +5115,17 @@ Json RuntimeIpcV2::handleSemanticSearchQuery(const Json &args)
                                     }
                                 }
 
+                                const auto roots = LocalCatalogue::configuredLocalRoots(stores.library, {});
+                                const auto shown = [&roots](const Track &track) {
+                                    return !track.path.empty() && !track.missing
+                                        && (!roots || std::ranges::any_of(*roots, [&track](const std::string &root) {
+                                            return track.path.starts_with(root == "/" ? root : root + '/');
+                                        }));
+                                };
+
                                 std::vector<RankedTrack> results;
-                                results.reserve(static_cast<std::ptrdiff_t>(matches.size()));
                                 for (const auto &m : matches) {
+                                    if (results.size() >= static_cast<std::size_t>(rankLimit)) break;
                                     const std::vector<std::string> paths = stores.features.pathsInGroup(m.groupId);
                                     if (paths.empty()) continue;
                                     Track resolved;
@@ -5049,7 +5140,7 @@ Json RuntimeIpcV2::handleSemanticSearchQuery(const Json &args)
                                     } else {
                                         const std::vector<Track> candidates = stores.library.tracksForPaths(paths);
                                         for (const Track &t : candidates) {
-                                            if (!t.path.empty()) {
+                                            if (shown(t)) {
                                                 resolved = t;
                                                 break;
                                             }
@@ -5408,6 +5499,7 @@ Json RuntimeIpcV2::handleLegacyAdoptionStatus()
 
     struct AdoptionCounts {
         int trackCount = 0;
+        int ratingCount = 0;
         int playlistCount = 0;
     };
 
@@ -5417,7 +5509,9 @@ Json RuntimeIpcV2::handleLegacyAdoptionStatus()
         ctx->token(), 1,
         [](LibraryReader::Stores &stores) -> AdoptionCounts {
             AdoptionCounts c;
-            c.trackCount = static_cast<int>(stores.library.allTracks().size());
+            const std::vector<Track> tracks = stores.library.allTracks();
+            c.trackCount = static_cast<int>(tracks.size());
+            c.ratingCount = static_cast<int>(std::ranges::count_if(tracks, &Track::hasUserRating));
             c.playlistCount = static_cast<int>(stores.playlists.playlists().size());
             return c;
         },
@@ -5425,6 +5519,7 @@ Json RuntimeIpcV2::handleLegacyAdoptionStatus()
             Async::Result<AdoptionCounts> res) mutable {
             if (!*sharedReply) return;
             const int tracks = (res.ok() && res.value) ? res.value->trackCount : 0;
+            const int ratings = (res.ok() && res.value) ? res.value->ratingCount : 0;
             const int playlists = (res.ok() && res.value) ? res.value->playlistCount : 0;
 
             std::string message;
@@ -5450,6 +5545,7 @@ Json RuntimeIpcV2::handleLegacyAdoptionStatus()
                 {"interrupted", interrupted},
                 {"reconciliation_idle", reconcileIdle},
                 {"track_count", tracks},
+                {"rating_count", ratings},
                 {"playlist_count", playlists},
                 {"message", message},
             });

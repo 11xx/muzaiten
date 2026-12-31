@@ -28,20 +28,24 @@
 #include <cassert>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <future>
 #include <limits>
+#include <thread>
 #include <utility>
 
 #include <fcntl.h>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 namespace {
 
-constexpr int kRetirementWorkers = 2;
+constexpr std::size_t kMaxClosingGraphs = 2;
+constexpr int kRetirementTimeoutMs = 5000;
 constexpr int kTransitionTimeoutMs = 15000;
 
 void initializeGStreamer()
@@ -258,7 +262,12 @@ bool seekPipeline(GstElement *pipeline, std::int64_t positionMs)
 
 void resetPlaybinForReload(GstElement *playbin, bool waitForResume)
 {
-    if (gst_element_set_state(playbin, GST_STATE_READY) != GST_STATE_CHANGE_SUCCESS) return;
+    // playbin can refuse to stop while it sets up the successor, and goes on
+    // playing then. The way to NULL always completes.
+    if (gst_element_set_state(playbin, GST_STATE_READY) != GST_STATE_CHANGE_SUCCESS) {
+        gst_element_set_state(playbin, GST_STATE_NULL);
+        if (gst_element_set_state(playbin, GST_STATE_READY) != GST_STATE_CHANGE_SUCCESS) return;
+    }
     // A queued PLAYING or ASYNC_DONE from the old load can trigger the new
     // seek before preroll finishes. Unlinking a successor can also post a
     // stream error. Discard the old load's messages until the next open.
@@ -417,6 +426,15 @@ void GStreamerPlaybackBackend::GraphCallbacks::observeBuffer(const Ref &graph, G
     });
 }
 
+// Outlives the backend while a hung graph still holds its thread.
+struct GStreamerPlaybackBackend::Retirements {
+    std::mutex mutex;
+    std::condition_variable idle;
+    int running = 0;
+    // Cleared by the backend's destructor. The loop may be gone after it.
+    muzaiten::native::EventLoop *loop = nullptr;
+};
+
 GStreamerPlaybackBackend::GStreamerPlaybackBackend(InitPolicy initPolicy, muzaiten::native::EventLoop *loop)
     : m_loop(loop != nullptr ? loop : &muzaiten::native::EventLoop::requireCurrent())
     , m_ownerThreadId(std::this_thread::get_id())
@@ -425,10 +443,13 @@ GStreamerPlaybackBackend::GStreamerPlaybackBackend(InitPolicy initPolicy, muzait
     , m_routeCheckTimer(*m_loop)
     , m_externalMoveTimer(*m_loop)
     , m_transitionTimer(*m_loop)
+    , m_retirementTimer(*m_loop)
     , m_seekWatchdog(*m_loop)
 {
     assertRuntimeEntry();
     StartupTiming::mark("audio_backend_start");
+    m_retirements = std::make_shared<Retirements>();
+    m_retirements->loop = m_loop;
     m_profile.backend = std::string("gstreamer");
     m_profile.sink = std::string("auto");
     if (initPolicy == InitPolicy::Eager) {
@@ -475,6 +496,10 @@ GStreamerPlaybackBackend::GStreamerPlaybackBackend(InitPolicy initPolicy, muzait
         }
         if (!m_hostSession && !m_preparedSession && !m_specSession) m_openingTimer.stop();
     });
+    m_retirementTimer.setSingleShot(true);
+    m_retirementTimer.onTimeout([this, alive]() {
+        if (alive) handleRetirementTimeout();
+    });
     m_transitionTimer.setSingleShot(true);
     m_transitionTimer.onTimeout([this, alive]() {
         if (alive) handleTargetTransitionTimeout();
@@ -512,6 +537,7 @@ GStreamerPlaybackBackend::~GStreamerPlaybackBackend()
     m_pollTimer.stop();
     m_openingTimer.stop();
     m_transitionTimer.stop();
+    m_retirementTimer.stop();
     m_seekWatchdog.stop();
     m_routeCheckTimer.stop();
     m_externalMoveTimer.stop();
@@ -526,7 +552,12 @@ GStreamerPlaybackBackend::~GStreamerPlaybackBackend()
     m_timing.reset();
     removeAudioSinkProbe();
     retirePipeline();
-    m_retirements.waitForIdle();
+    {
+        std::unique_lock lock(m_retirements->mutex);
+        m_retirements->idle.wait_for(lock, std::chrono::milliseconds(kRetirementTimeoutMs),
+                                     [this] { return m_retirements->running == 0; });
+        m_retirements->loop = nullptr;
+    }
     stopReadAhead();
     m_hostFetcher.reset();
     m_endpoints.reset();
@@ -649,6 +680,8 @@ bool GStreamerPlaybackBackend::outputConfigDiffers(const PlaybackProfile &a,
         || a.device != b.device
         || a.softwareVolume != b.softwareVolume
         || a.replayGain != b.replayGain
+        || (b.replayGain
+            && (a.replayGainMode != b.replayGainMode || a.replayGainPreampDb != b.replayGainPreampDb))
         || a.allowResample != b.allowResample
         || a.releaseSinkOnPause != b.releaseSinkOnPause
         || (a.mode == std::string("shared")
@@ -751,7 +784,7 @@ void GStreamerPlaybackBackend::openPlaybin(const std::string &url, State target,
     gst_element_set_state(m_playbin, GST_STATE_READY);
     resetTimeline();
     if (!loadUri(uriForUrl(url), target, positionMs, preparedNextUri)) return;
-    m_pollTimer.start();
+    if (!m_softPaused) m_pollTimer.start();
     if (m_serviceSource) stopReadAhead();
     else startReadAhead(url);
 }
@@ -760,6 +793,7 @@ bool GStreamerPlaybackBackend::waitForRetirement(const std::string &url, State t
 {
     if (canOpenAfterRetirement(native)) return false;
     m_waitingStart = WaitingStart{url, target, native};
+    m_retirementTimer.start(kRetirementTimeoutMs);
     finishTargetTransition();
     updateState(target == State::Playing ? State::Buffering : State::Paused);
     return true;
@@ -767,15 +801,43 @@ bool GStreamerPlaybackBackend::waitForRetirement(const std::string &url, State t
 
 bool GStreamerPlaybackBackend::canOpenAfterRetirement(bool native) const
 {
-    if (m_closingExclusive || native || m_graphExclusive) return m_closingGraphs == 0;
-    return m_closingGraphs < kRetirementWorkers;
+    const bool closingExclusive = std::ranges::any_of(m_closingGraphs, &ClosingGraph::exclusive);
+    if (closingExclusive || native || m_graphExclusive) return m_closingGraphs.empty();
+    return m_closingGraphs.size() < kMaxClosingGraphs;
 }
 
-void GStreamerPlaybackBackend::retirementFinished(bool exclusive)
+void GStreamerPlaybackBackend::retirementFinished(std::uint64_t id)
 {
-    --m_closingGraphs;
-    if (exclusive) --m_closingExclusive;
+    std::erase_if(m_closingGraphs, [id](const ClosingGraph &graph) { return graph.id == id; });
     resumeWaitingStart();
+}
+
+void GStreamerPlaybackBackend::handleRetirementTimeout()
+{
+    if (!m_waitingStart || m_waitingForInit) return;
+    // A shared output that hangs while closing holds nothing the next song
+    // needs. An exclusive device must be free before it is opened again.
+    const auto overdue = std::chrono::steady_clock::now() - std::chrono::milliseconds(kRetirementTimeoutMs);
+    std::erase_if(m_closingGraphs, [overdue](const ClosingGraph &graph) {
+        return !graph.exclusive && graph.since <= overdue;
+    });
+    if (canOpenAfterRetirement(m_waitingStart->native)) {
+        resumeWaitingStart();
+        return;
+    }
+    if (std::ranges::none_of(m_closingGraphs, [overdue](const ClosingGraph &graph) {
+            return graph.exclusive && graph.since <= overdue;
+        })) {
+        m_retirementTimer.start(kRetirementTimeoutMs);
+        return;
+    }
+    m_waitingStart.reset();
+    failPendingTimingOpen();
+    recordFailureState("playback_error", std::string("The audio device is still held by an earlier song"));
+    m_targetState = State::Error;
+    finishTargetTransition();
+    updateState(State::Error);
+    errorOccurred(m_lastErrorMessage, OutputFailure::None);
 }
 
 void GStreamerPlaybackBackend::resumeWaitingStart()
@@ -999,6 +1061,7 @@ bool GStreamerPlaybackBackend::loadUri(const std::string &uri, State targetState
                                        const std::string &preparedNextUri)
 {
     if (m_outputFailureRevision) clearFailureState();
+    m_prerollReported = false;
     m_serviceProgress.invalidate();
     clearNativePositionRestore();
     clearSeekInFlight();
@@ -1277,7 +1340,7 @@ bool GStreamerPlaybackBackend::preparedServiceOpeningUsable(const std::string &u
     const auto state = m_preparedSession->continuationState();
     return m_preparedSession->stats().storedBytes > 0
         && state != StreamContinuationState::Failed && state != StreamContinuationState::Rejected
-        && (m_preparedSession->readerOpen()
+        && (m_preparedSession->readerOpen() || m_preparedSession->restReceived()
             || (m_preparedSessionInfo.representation.mode == StreamRepresentation::Mode::Ranged
                 && state == StreamContinuationState::Completed));
 }
@@ -1342,6 +1405,12 @@ void GStreamerPlaybackBackend::sampleOpening(const std::shared_ptr<HostStreamSes
         ? info.representation.contentLength : static_cast<std::int64_t>(stats.bytesPerSecond * 10.0);
     const std::int64_t bytes = std::clamp<std::int64_t>(desired,
                                            16 * 1024, m_openings.budgetBytes());
+    // This runs ten times a second for as long as a stream is open. Copy only
+    // while the opening still grows.
+    if (m_openings.holds(info.openingKey, std::min(bytes, stats.windowEnd), info.leaseId)) {
+        m_openings.promote(info.openingKey, priority);
+        return;
+    }
     auto opening = session->snapshotOpening(bytes);
     if (!opening.empty()) {
         m_openings.put(info.openingKey, std::move(opening), info.extensionId,
@@ -2109,10 +2178,11 @@ void GStreamerPlaybackBackend::pauseInternal(bool release)
         m_softPaused = true;
         m_serviceProgress.invalidate();
         // READY releases the audio device but keeps the element graph intact
-        // so re-preroll on resume is fast.  State messages from the
-        // PLAYING→PAUSED→READY transitions are suppressed in handleMessage
-        // while m_softPaused is true.
-        gst_element_set_state(m_playbin, GST_STATE_READY);
+        // so re-preroll on resume is fast. playbin closes its sink on the way,
+        // while alsasink in the native DSD graph stays open until NULL. State
+        // messages from the way down are suppressed in handleMessage while
+        // m_softPaused is true.
+        gst_element_set_state(m_playbin, m_dsdActive ? GST_STATE_NULL : GST_STATE_READY);
         if (m_callbacks) m_callbacks->holdLocalPrepared.store(false, std::memory_order_release);
         m_pendingSeekMs = -1;
         clearSeekInFlight();
@@ -2136,7 +2206,12 @@ void GStreamerPlaybackBackend::resume()
     if (!m_deferredDsdUri.empty()) {
         // playDsd() checks the device again and defers once more if absent.
         const std::string uri = std::exchange(m_deferredDsdUri, std::string());
+        const std::int64_t resumeAt = m_positionMs;
         playDsd(uri, State::Playing);
+        if (resumeAt <= 0) return;
+        if (m_waitingStart) m_waitingStart->seekMs = resumeAt;
+        else if (!m_deferredDsdUri.empty()) resetTimeline(resumeAt);
+        else if (m_dsdActive) queuePositionRestore(resumeAt);
         return;
     }
     if (m_playbin == nullptr || !hasSource()) {
@@ -2216,6 +2291,7 @@ void GStreamerPlaybackBackend::resume()
         }
         beginTargetTransition(State::Playing);
         // Preroll asynchronously; bus messages drive the held-position seek.
+        m_prerollReported = false;
         applyStreamTarget();
         queuePositionRestore(m_resumePositionMs);
         return;
@@ -2248,6 +2324,13 @@ void GStreamerPlaybackBackend::disarmFingerprintCapture()
     m_fpFormat = PcmSampleFormat::Unsupported;
     m_fpSampleRate = 0;
     m_fpChannels = 0;
+}
+
+bool GStreamerPlaybackBackend::fingerprintHasAudio()
+{
+    if (!m_fpArmed.load(std::memory_order_acquire)) return false;
+    const std::scoped_lock locker(m_fpMutex);
+    return m_fp.active() && m_fp.capturedSeconds() > 0.0;
 }
 
 void GStreamerPlaybackBackend::handleSinkCapsForFingerprint(GstEvent *capsEvent)
@@ -2492,10 +2575,15 @@ void GStreamerPlaybackBackend::seek(std::int64_t positionMs)
     serviceHandoffInterrupted("seek");
     assertRuntimeEntry();
     if (m_callbacks) m_callbacks->analysis.suspend();
-    if (positionMs > 0) disarmFingerprintCapture();
+    if (positionMs > 0 || fingerprintHasAudio()) disarmFingerprintCapture();
     noteTransportRequest();
     if (m_waitingStart) {
         m_waitingStart->seekMs = std::max<std::int64_t>(0, positionMs);
+        return;
+    }
+    if (!m_deferredDsdUri.empty()) {
+        // Nothing is open while the device is missing. resume() starts here.
+        resetTimeline(positionMs, m_durationMs);
         return;
     }
     if (m_playbin == nullptr) {
@@ -2588,8 +2676,10 @@ void GStreamerPlaybackBackend::seek(std::int64_t positionMs)
         return;
     }
 
-    // A newly authorized service source must preroll before it can seek.
-    if (m_serviceSource && m_waitingForTargetState && !m_serviceProgress.isValid() && positionMs > 0) {
+    // A newly authorized service source must preroll before it can seek. Once
+    // that is reported nothing would come to run a held seek.
+    if (m_serviceSource && m_waitingForTargetState && !m_prerollReported && !m_serviceProgress.isValid()
+        && positionMs > 0) {
         std::shared_ptr<HostStreamSession> session;
         {
             std::scoped_lock locker(m_mutex);
@@ -2600,6 +2690,21 @@ void GStreamerPlaybackBackend::seek(std::int64_t positionMs)
         }
         queuePositionRestore(positionMs);
         return;
+    }
+
+    // A pipeline that has not prerolled refuses a seek outright, and the song
+    // would play from its beginning. Hold the position like a resumed one.
+    if (!m_serviceSource && m_waitingForTargetState && !m_seekInFlight && positionMs > 0) {
+        GstState current = GST_STATE_NULL;
+        gst_element_get_state(m_playbin, &current, nullptr, 0);
+        if (current < GST_STATE_PAUSED) {
+            queuePositionRestore(positionMs);
+            if (m_positionMs != positionMs) {
+                m_positionMs = positionMs;
+                positionChanged(m_positionMs);
+            }
+            return;
+        }
     }
 
     // A pre-armed preroll audio skip already targets this position on the open stream.
@@ -2799,9 +2904,11 @@ bool GStreamerPlaybackBackend::tryRecoverFromStreamError()
         return false;
     }
     std::string uri;
+    bool handoffPending = false;
     {
         std::scoped_lock locker(m_mutex);
         uri = m_playingUri.empty() ? m_currentUri : m_playingUri;
+        handoffPending = m_gaplessAdvancePending;
     }
     if (uri.empty()) {
         return false;
@@ -2815,7 +2922,14 @@ bool GStreamerPlaybackBackend::tryRecoverFromStreamError()
     }
     m_lastRecoveryUri = uri;
     m_lastRecoveryPositionMs = positionMs;
-    reloadCurrentAtPosition(positionMs, target);
+    // A successor that failed to open still has a thread that reports the end of
+    // its stream. Only NULL waits for that thread, and its late error would
+    // otherwise count against the audible song.
+    if (handoffPending) gst_element_set_state(m_playbin, GST_STATE_NULL);
+    // While a handoff is pending the failure is most likely the successor's.
+    // Let the audible song end by itself without preloading the same successor
+    // again: opening it afterwards then fails under its own name.
+    reloadCurrentAtPosition(positionMs, target, /*preservePreparedNext=*/!handoffPending);
     return true;
 }
 
@@ -2975,6 +3089,13 @@ void GStreamerPlaybackBackend::aboutToFinishCallback(GstElement *playbin, void *
     auto *self = GraphCallbacks::backend(userData);
     if (!self) return;
     const auto &graph = *static_cast<GraphCallbacks::Ref *>(userData);
+    // playbin never ends the outgoing song once it holds a successor whose
+    // source cannot start. Without one the song drains to an ordinary EOS.
+    if (const auto prepared = graph->route.load();
+        prepared && graph->boundary.load() == prepared->generation) {
+        const auto state = prepared->session->continuationState();
+        if (state == StreamContinuationState::Failed || state == StreamContinuationState::Rejected) return;
+    }
     const auto generation = graph->boundary.exchange(GraphCallbacks::closed);
     if (generation != 0 && generation != GraphCallbacks::closed) {
         const auto handoff = graph->route.load();
@@ -3044,27 +3165,31 @@ void GStreamerPlaybackBackend::retirePipeline()
     const std::uint64_t attempt = std::exchange(m_currentTimingAttempt, 0);
     const bool activated = std::exchange(m_graphActivated, false);
     const bool exclusive = std::exchange(m_graphExclusive, false);
-    if (activated) {
-        ++m_closingGraphs;
-        if (exclusive) ++m_closingExclusive;
-    }
+    const std::uint64_t id = ++m_nextRetirement;
+    if (activated) m_closingGraphs.push_back({id, exclusive, std::chrono::steady_clock::now()});
     releaseAudioSink();
     m_nativeNodeName.clear();
-    auto *loop = m_loop;
     const auto alive = aliveToken();
-    m_retirements.submitDetached([this, loop, alive, previous, attempt, activated, exclusive, drained = std::move(callbacksDrained)] {
+    {
+        std::scoped_lock lock(m_retirements->mutex);
+        ++m_retirements->running;
+    }
+    std::thread([this, alive, previous, attempt, activated, id, shared = m_retirements,
+                 drained = std::move(callbacksDrained)] {
+        ::pthread_setname_np(::pthread_self(), "mzt-gst-retire");
         const auto started = std::chrono::steady_clock::now();
         gst_element_set_state(previous, GST_STATE_NULL);
         gst_object_unref(previous);
         if (drained.valid()) drained.wait();
         if (std::chrono::steady_clock::now() - started >= std::chrono::milliseconds(100))
             PlaybackTiming::mark(attempt, "previous-source-retired");
-        if (activated && loop != nullptr) {
-            muzaiten::native::postGuarded(*loop, alive, [this, exclusive] {
-                retirementFinished(exclusive);
-            });
+        std::scoped_lock lock(shared->mutex);
+        --shared->running;
+        if (activated && shared->loop != nullptr) {
+            muzaiten::native::postGuarded(*shared->loop, alive, [this, id] { retirementFinished(id); });
         }
-    });
+        shared->idle.notify_all();
+    }).detach();
 }
 
 void GStreamerPlaybackBackend::rebuildPipeline(bool resetPosition)
@@ -3136,6 +3261,8 @@ void GStreamerPlaybackBackend::rebuildPipeline(bool resetPosition)
         && factoryExists("rgvolume")) {
         if (GstElement *rg = gst_element_factory_make("rgvolume", "muzaiten-rgvolume")) {
             gst_object_ref_sink(rg);
+            g_object_set(G_OBJECT(rg), "album-mode", m_profile.replayGainMode != "track" ? TRUE : FALSE,
+                         "pre-amp", m_profile.replayGainPreampDb, nullptr);
             g_object_set(G_OBJECT(m_playbin), "audio-filter", rg, nullptr);
             gst_object_unref(rg);
         }
@@ -3180,7 +3307,10 @@ bool GStreamerPlaybackBackend::configureSink()
         // Drive into Error (matching the playbin-missing and bus-error paths)
         // rather than letting playbin silently auto-plug its default sink — a
         // bit-perfect/explicit-device profile must not fall through to shared
-        // output without the user knowing.
+        // output without the user knowing. The unconfigured playbin goes first,
+        // since a later start opens whatever pipeline it finds.
+        m_callbacks.reset();
+        gst_object_unref(std::exchange(m_playbin, nullptr));
         recordFailureState("playback_error", std::string("No usable GStreamer audio sink is available"));
         m_targetState = State::Error;
         finishTargetTransition();
@@ -3769,8 +3899,8 @@ void GStreamerPlaybackBackend::waitForPreferredEndpoint()
     if (m_waitingForOutput || m_playbin == nullptr || !hasSource()) {
         return;
     }
-    if (softPausedInError()) {
-        // A failed restore waits for an explicit play or resume, not for the output.
+    if (m_state == State::Error) {
+        // A failure waits for an explicit play or resume, not for the output.
         return;
     }
     if (m_softPaused) {
@@ -4059,15 +4189,14 @@ void GStreamerPlaybackBackend::commitGaplessAdvance(std::uint64_t generation, st
     }
 
     // Duration was held while the handoff was pending. Publish the successor's
-    // length in the same event-loop turn as the queue advance.
-    gint64 duration = GST_CLOCK_TIME_NONE;
-    if (m_playbin != nullptr
-        && gst_element_query_duration(m_playbin, GST_FORMAT_TIME, &duration)) {
-        const std::int64_t durationMs = clockTimeToMs(duration);
-        if (durationMs != m_durationMs) {
-            m_durationMs = durationMs;
-            durationChanged(m_durationMs);
-        }
+    // length in the same event-loop turn as the queue advance. While nothing
+    // knows it, the outgoing length must not stand in for it.
+    gint64 duration = 0;
+    if (m_playbin == nullptr || !gst_element_query_duration(m_playbin, GST_FORMAT_TIME, &duration)) duration = 0;
+    const std::int64_t durationMs = clockTimeToMs(duration);
+    if (durationMs != m_durationMs) {
+        m_durationMs = durationMs;
+        durationChanged(m_durationMs);
     }
 }
 
@@ -4200,7 +4329,10 @@ void GStreamerPlaybackBackend::pollPosition()
         m_positionMs = *queriedPositionMs;
         positionChanged(m_positionMs);
     }
-    if (!handoffPending && gst_element_query_duration(m_playbin, GST_FORMAT_TIME, &duration)) {
+    // A short song is read to its end before it is heard, so the next handoff can
+    // be pending through all of it. There is no length to hold until one is known.
+    const bool lengthUnknown = m_durationMs <= 0 && !m_serviceSource;
+    if ((!handoffPending || lengthUnknown) && gst_element_query_duration(m_playbin, GST_FORMAT_TIME, &duration)) {
         const std::int64_t durationMs = clockTimeToMs(duration);
         if (durationMs != m_durationMs) {
             m_durationMs = durationMs;
@@ -4511,6 +4643,7 @@ void GStreamerPlaybackBackend::handleMessage(GstMessage *message)
         break;
     }
     case GST_MESSAGE_ASYNC_DONE:
+        if (GST_MESSAGE_SRC(message) == GST_OBJECT(m_playbin)) m_prerollReported = true;
         // Native PipeWire needs its PLAYING buffer pool before FLUSH_START.
         // Other sinks restore position directly from the PAUSED preroll.
         if (m_pendingSeekMs >= 0 && GST_MESSAGE_SRC(message) == GST_OBJECT(m_playbin)) {
@@ -4701,7 +4834,9 @@ void GStreamerPlaybackBackend::updateState(State state)
     if (m_callbacks && state != State::Playing) m_callbacks->analysis.suspend();
     m_state = state;
     const bool watchingDelivery = m_serviceSource && m_serviceProgress.isValid() && m_targetState == State::Playing;
-    if (m_state == State::Error || (m_state == State::Paused && !hasSource())
+    // A released pipeline has no position and posts nothing worth reading. The
+    // next start or resume begins polling again.
+    if (m_state == State::Error || m_softPaused || (m_state == State::Paused && !hasSource())
         || (m_state == State::Stopped && !watchingDelivery)) {
         m_pollTimer.stop();
     } else {

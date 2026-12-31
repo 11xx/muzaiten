@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <ctime>
 #include <fcntl.h>
 #include <map>
 #include <set>
@@ -26,6 +27,10 @@ using namespace musicdata;
 using enum RecordKind;
 using Clock = std::chrono::steady_clock;
 using Check = std::function<void()>;
+
+// A restore refuses a record above CatalogueBatch::maxRecordBytes, so the hints
+// of a long queue are written as several records. One hint is at most 64 KiB.
+constexpr std::size_t maxQueueHintPartBytes = CatalogueBatch::maxRecordBytes / 2;
 
 constexpr RowId rank(RecordKind kind) { return static_cast<RowId>(kind); }
 Value number(std::uint64_t n) { return {n}; }
@@ -272,10 +277,28 @@ RowId factBlobHash(ByteView raw)
     return static_cast<RowId>(hash);
 }
 
-Database openCheckpointScratch(std::filesystem::path &outPath)
+// Older versions kept the name of a scratch file while it was in use, so a
+// process that was killed left the file behind.
+void removeAbandonedScratch(const std::filesystem::path &directory)
 {
     namespace fs = std::filesystem;
-    outPath.clear();
+    // A file this young may still be between its creation and its first use.
+    const auto now = std::time(nullptr);
+    std::error_code ec;
+    for (auto entry = fs::directory_iterator(directory, ec); !ec && entry != fs::directory_iterator();
+        entry.increment(ec)) {
+        struct stat st{};
+        if (entry->path().filename().native().starts_with("scratch-")
+            && ::lstat(entry->path().c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_mtim.tv_sec < now - 60)
+            ::unlink(entry->path().c_str());
+    }
+}
+
+// The file has no name while it is in use, so its space is returned however
+// the process ends.
+Database openCheckpointScratch()
+{
+    namespace fs = std::filesystem;
     fs::path cacheBase;
     if (const char *xdg = std::getenv("XDG_CACHE_HOME"); xdg && xdg[0] == '/') {
         cacheBase = fs::path(xdg);
@@ -292,15 +315,15 @@ Database openCheckpointScratch(std::filesystem::path &outPath)
             struct stat st{};
             if (::lstat(scratchDir.c_str(), &st) == 0 && S_ISDIR(st.st_mode)
                 && st.st_uid == ::geteuid() && !(st.st_mode & 077)) {
+                removeAbandonedScratch(scratchDir);
                 std::string tmpl = (scratchDir / "scratch-XXXXXX").string();
                 const int fd = ::mkostemp(tmpl.data(), O_CLOEXEC);
                 if (fd >= 0) {
                     (void)::fchmod(fd, 0600);
                     ::close(fd);
                     try {
-                        fs::path candidate(tmpl);
-                        Database opened(candidate, true, false, CacheProfile::TransientReader);
-                        outPath = std::move(candidate);
+                        Database opened(tmpl, true, false, CacheProfile::TransientReader);
+                        ::unlink(tmpl.c_str());
                         return opened;
                     } catch (...) {
                         ::unlink(tmpl.c_str());
@@ -791,7 +814,7 @@ std::vector<ProtectedHistoricalSection> collectProtectedHistoricalSections(const
 }
 
 CheckpointInventory::CheckpointInventory(std::uint64_t budget)
-    : db(openCheckpointScratch(scratchFile))
+    : db(openCheckpointScratch())
 {
     if (budget < 64 * 1024) fail(CoreErrorCode::ResourceRefused, "Checkpoint scratch limit is too small");
     const auto cacheKiB = std::clamp<std::uint64_t>(budget / 4096, 2048, 65536);
@@ -815,6 +838,8 @@ CheckpointInventory::CheckpointInventory(std::uint64_t budget)
             UNIQUE(side,playlist,snapshot,record_kind,seq,body));
         CREATE TABLE emit_archive_ext(ext TEXT NOT NULL, raw BLOB NOT NULL,
             PRIMARY KEY(ext,raw)) WITHOUT ROWID;
+        CREATE TABLE queue_hint(side INTEGER NOT NULL, playlist TEXT NOT NULL, occurrence TEXT NOT NULL,
+            segment INTEGER NOT NULL, hints BLOB NOT NULL, PRIMARY KEY(side,playlist,occurrence)) WITHOUT ROWID;
         CREATE TABLE changed(id TEXT PRIMARY KEY) WITHOUT ROWID;
         CREATE TABLE inventory(grouping TEXT, id TEXT, PRIMARY KEY(grouping,id)) WITHOUT ROWID;
         CREATE TABLE held_place(id TEXT PRIMARY KEY) WITHOUT ROWID;
@@ -908,12 +933,6 @@ CheckpointInventory::~CheckpointInventory()
     stmtFindFactBlob.reset();
     if (db.get()) sqlite3_exec(db.get(), "PRAGMA shrink_memory", nullptr, nullptr, nullptr);
     db.close();
-    if (!scratchFile.empty()) {
-        ::unlink(scratchFile.c_str());
-        ::unlink((scratchFile.native() + "-journal").c_str());
-        ::unlink((scratchFile.native() + "-wal").c_str());
-        ::unlink((scratchFile.native() + "-shm").c_str());
-    }
 }
 
 RowId CheckpointInventory::internFactBlob(ByteView raw)
@@ -999,7 +1018,9 @@ void CheckpointInventory::shared(Side side, RecordKind kind, const Value &body, 
     upsertFact(side, kind, key, extension, raw, policy);
 }
 
-void CheckpointInventory::archivePortable(std::string_view name, std::string_view owner, Value payload)
+namespace {
+
+Value privateExtension(std::string_view name, std::string_view owner, Value payload)
 {
     auto archive = object();
     setMember(archive, "kind", stringValue(name));
@@ -1008,6 +1029,14 @@ void CheckpointInventory::archivePortable(std::string_view name, std::string_vie
     about.push_back(stringValue(owner));
     setMember(archive, "about", Value{std::move(about)});
     setMember(archive, "value", std::move(payload));
+    return archive;
+}
+
+} // namespace
+
+void CheckpointInventory::archivePortable(std::string_view name, std::string_view owner, Value payload)
+{
+    auto archive = privateExtension(name, owner, std::move(payload));
     const auto raw = encodeNamed(Ext, archive);
     shared(Held, Ext, archive, raw);
 }
@@ -1450,7 +1479,6 @@ void CheckpointInventory::collectSections(const Database &core, const Check &che
         addQueueMetadata(header, sections);
         section(Held, id, Section, 0, {}, encodeNamed(Section, header));
         if (hasQueueHints && !sections.null(4)) {
-            auto hints = object();
             Query hintRows(core, R"(SELECT i.public_id,h.body FROM occurrence o
                 JOIN ops_queue_occurrence_hint h ON h.occurrence_rid=o.occurrence_rid
                 JOIN identity i ON i.rid=o.occurrence_rid
@@ -1473,10 +1501,9 @@ void CheckpointInventory::collectSections(const Database &core, const Check &che
                 eraseMember(decoded, "account_display_account");
                 if (get<Value::Map>(&decoded)->empty()) continue;
                 const auto encoded = encodeRecord(decoded);
-                setMember(hints, hintRows.text(0), Value{Bytes(encoded.begin(), encoded.end())});
+                write(db, "INSERT INTO queue_hint VALUES(?1,?2,?3,0,?4)",
+                    Held, id, hintRows.text(0), ByteView(encoded));
             }
-            if (!get<Value::Map>(&hints)->empty())
-                archivePortable("org.muzaiten.recovery-queue-hints/1", id, std::move(hints));
         }
 
         std::vector<ArchiveSnapshotRow> archiveRows;
@@ -1788,7 +1815,8 @@ void CheckpointInventory::resetPrevious()
     Transaction tx(db);
     db.exec(R"(DELETE FROM fact WHERE side=1; DELETE FROM section WHERE side=1;
         DELETE FROM archive_state WHERE side=1; DELETE FROM archive_row WHERE side=1;
-        DELETE FROM changed; DELETE FROM prev_place; DELETE FROM prev_section_target;
+        DELETE FROM queue_hint WHERE side=1; DELETE FROM changed;
+        DELETE FROM prev_place; DELETE FROM prev_section_target;
         DELETE FROM prev_segment_digest; DELETE FROM prev_section_state;
         DELETE FROM prev_ancestor_section; DELETE FROM prev_ancestor_row;
         DELETE FROM prev_historical_ext; DELETE FROM rollover_historical_ext;
@@ -1798,6 +1826,7 @@ void CheckpointInventory::resetPrevious()
     previousSection.clear();
     previousSectionKinds.clear();
     previousSegmentArchiveManifests.clear();
+    previousHintsOversized = false;
     previousSeq = 0;
     previousSegment = 0;
     previousSectionId = 0;
@@ -1935,6 +1964,10 @@ void CheckpointInventory::record(Carrier, RecordKind kind, const Value &body, By
                 }
                 return;
             }
+            if (extKind == checkpointQueueHintsKind) {
+                recordQueueHints(body, raw);
+                return;
+            }
             if (extKind == checkpointHistoricalSectionKind) {
                 const auto &about = items(member(body, "about"));
                 const auto *payload = member(body, "value");
@@ -1970,6 +2003,66 @@ void CheckpointInventory::record(Carrier, RecordKind kind, const Value &body, By
             }
         }
         shared(Previous, kind, body, raw);
+    }
+}
+
+void CheckpointInventory::recordQueueHints(const Value &body, ByteView raw)
+{
+    if (raw.size() > CatalogueBatch::maxRecordBytes) previousHintsOversized = true;
+    const auto &about = items(member(body, "about"));
+    const auto *payload = member(body, "value");
+    const auto *entries = payload ? get<Value::Map>(payload) : nullptr;
+    if (about.size() != 1 || !entries)
+        fail(CoreErrorCode::RecoveryRequired, "Invalid recovery queue hints");
+    // The records of one segment are parts of one set, which replaces the set
+    // of every earlier segment.
+    const auto playlist = asText(about[0]);
+    write(db, "DELETE FROM queue_hint WHERE side=?1 AND playlist=?2 AND segment<>?3",
+        Previous, playlist, previousSegment);
+    for (const auto &[key, value] : *entries) {
+        const auto *occurrence = get<std::string>(&key);
+        const auto *hints = get<Bytes>(&value);
+        if (!occurrence || !hints)
+            fail(CoreErrorCode::RecoveryRequired, "Invalid recovery queue hint entry");
+        write(db, "INSERT OR REPLACE INTO queue_hint VALUES(?1,?2,?3,?4,?5)",
+            Previous, playlist, *occurrence, previousSegment, ByteView(*hints));
+    }
+}
+
+void CheckpointInventory::emitQueueHints(Side side, bool delta, const Check &check)
+{
+    const auto emit = [&](std::string_view playlist, Value entries) {
+        auto archive = privateExtension(checkpointQueueHintsKind, playlist, std::move(entries));
+        const auto raw = encodeNamed(Ext, archive);
+        write(db, "INSERT OR IGNORE INTO emit_archive_ext VALUES(?1,?2)", checkpointQueueHintsKind, ByteView(raw));
+    };
+    Query playlists(db, R"(SELECT DISTINCT playlist FROM queue_hint
+        WHERE side=?1 OR (?2 AND side=1) ORDER BY playlist)", side, RowId(delta));
+    while (playlists.next()) {
+        check();
+        const auto playlist = std::string(playlists.text(0));
+        if (delta && !Query(db, R"(
+                SELECT 1 FROM queue_hint a WHERE a.side IN (0,1) AND a.playlist=?1 AND NOT EXISTS(
+                    SELECT 1 FROM queue_hint b WHERE b.side=1-a.side AND b.playlist=a.playlist
+                        AND b.occurrence=a.occurrence AND b.hints=a.hints) LIMIT 1)", playlist).next())
+            continue;
+        auto entries = object();
+        std::size_t size = 0;
+        Query rows(db, "SELECT occurrence,hints FROM queue_hint WHERE side=?1 AND playlist=?2 ORDER BY occurrence",
+            side, playlist);
+        while (rows.next()) {
+            check();
+            const auto hints = rows.bytes(1);
+            const auto added = rows.text(0).size() + hints.size() + 16;
+            if (size > 0 && size + added > maxQueueHintPartBytes) {
+                emit(playlist, std::exchange(entries, object()));
+                size = 0;
+            }
+            setMember(entries, rows.text(0), Value{Bytes(hints.begin(), hints.end())});
+            size += added;
+        }
+        // An empty set still replaces the hints that an earlier segment holds.
+        emit(playlist, std::move(entries));
     }
 }
 
@@ -2503,8 +2596,7 @@ bool CheckpointInventory::compareAdvance(const std::function<bool()> &cancelled)
     if (Query(db, R"(SELECT 1 FROM fact old WHERE old.side=1
         AND old.ext<>'org.muzaiten.recovery-retired-section-row/1'
         AND old.ext<>'org.muzaiten.recovery-section-archive/1'
-        AND old.ext<>'org.muzaiten.recovery-historical-section/1'
-        AND old.ext<>'org.muzaiten.recovery-queue-hints/1' AND NOT EXISTS
+        AND old.ext<>'org.muzaiten.recovery-historical-section/1' AND NOT EXISTS
         (SELECT 1 FROM fact cur WHERE cur.side=0 AND cur.kind=old.kind AND cur.key=old.key) LIMIT 1)").next() ||
         Query(db, R"(SELECT 1 FROM section old WHERE old.side=1 AND old.kind=19 AND NOT EXISTS
         (SELECT 1 FROM section cur WHERE cur.side=0 AND cur.id=old.id AND cur.kind=19) LIMIT 1)").next())
@@ -2623,6 +2715,7 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
     db.exec("DELETE FROM inventory; DELETE FROM emit_archive_ext;");
     {
         Transaction tx(db);
+        emitQueueHints(side, delta, [&] { cancel(cancelled); });
         const auto emitSnapshotRows = [&](Side rowSide, std::string_view playlist, std::string_view snapshot, bool deduplicate) {
             Query snapRows(db, R"(SELECT cur.raw FROM archive_row cur
                 WHERE cur.side=?1 AND cur.playlist=?2 AND cur.snapshot=?3

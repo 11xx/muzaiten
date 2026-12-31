@@ -157,6 +157,7 @@ void ScanService::scanSourceRoots(std::vector<ScanRoot> roots, bool force)
     m_force = force;
     if (m_pendingRoots.empty()) { notice("No scan-enabled source directories", 5000); return; }
     m_pauseFill = false;
+    m_completedRoot = false;
     setFillPausedPersisted(false);
     startNext();
 }
@@ -173,6 +174,7 @@ void ScanService::startScan(const std::string &root, int rootId)
 {
     if (!m_stopping && !m_scanActive) {
         m_pauseFill = false;
+        m_completedRoot = false;
         setFillPausedPersisted(false);
     }
     scanDirectory(root, rootId);
@@ -251,6 +253,7 @@ void ScanService::scanDirectory(const std::string &root, int rootId)
                 }
                 m_store->whenCommitted([this, run, enumerated, indexed, skipped, wasStopped] {
                     if (wasStopped) m_pauseFill = true;
+                    else if (m_incomplete.empty()) m_completedRoot = true;
                     m_store->settleBindings(run.id, !wasStopped && scanError().empty() && m_incomplete.empty(),
                         [this, run, enumerated, indexed, skipped, wasStopped] {
                             const auto committed = m_store->ownsFilePlacements() ? m_store->committedCaptures(run.id) : indexed;
@@ -262,7 +265,14 @@ void ScanService::scanDirectory(const std::string &root, int rootId)
                             busyChanged(false);
                             if (m_stopping || !m_scanError.empty() || !m_fingerprintError.empty()) endSessionIfIdle();
                             else if (!m_pendingRoots.empty()) startNext();
-                            else { m_force = false; pumpMetadataFill(); }
+                            else {
+                                m_force = false;
+                                // An unavailable folder does not hold back the others. Core settles
+                                // a song it cannot open, so there the songs of a missing drive wait.
+                                if (m_completedRoot && !wasStopped && !m_store->ownsFilePlacements())
+                                    m_pauseFill = false;
+                                pumpMetadataFill();
+                            }
                         });
                 });
             });

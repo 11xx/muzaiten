@@ -200,6 +200,7 @@ public:
         NT_CASE(mpdLoopbackFixtureSmoke)
         NT_CASE(fingerprintCursorAndSqlHelpersSmoke)
         NT_CASE(runtimeFixtureAndPrivateAudioGraphSmoke)
+        NT_CASE(audioGraphUsesTheConfigurationOfItsTools)
         NT_CASE(cliListAndVerbosityFlags)
         NT_CASE(cliSingleCaseAndDataRowSelectors)
         NT_CASE(cliMultipleSelectorsAndRowWithSpace)
@@ -760,6 +761,37 @@ public:
         int ticks = 0;
         NT_VERIFY(nt::PrivateAudioGraph::waitFor([&] { return ++ticks >= 2; }, 1000));
         NT_COMPARE(audioGraph.streamIndex(), -1);
+    }
+
+    // PipeWire can be installed outside /usr. Its configuration is found beside
+    // the program that will read it.
+    void audioGraphUsesTheConfigurationOfItsTools()
+    {
+        nt::TempDir prefix("nt-audio-prefix-");
+        NT_VERIFY(prefix.isValid());
+        NT_VERIFY(prefix.mkpath("bin") && prefix.mkpath("share/pipewire") && prefix.mkpath("share/wireplumber"));
+        const auto put = [&](const std::string &relative, const std::string &text) {
+            std::ofstream(prefix.filePath(relative)) << text;
+        };
+        for (const char *name : {"pipewire.conf", "pipewire-pulse.conf", "client.conf"})
+            put(std::string("share/pipewire/") + name, "from the tool's own prefix");
+        put("share/wireplumber/wireplumber.conf", "from the tool's own prefix");
+        // The server only records the configuration it was given.
+        const auto seen = prefix.filePath("seen");
+        for (const char *tool : {"pipewire", "pipewire-pulse", "wireplumber", "pactl", "parec", "pw-dump", "pw-metadata"}) {
+            const std::string file = std::string("bin/") + tool;
+            put(file, "#!/bin/sh\n[ \"${0##*/}\" = pipewire ] && read -r line < \"$PIPEWIRE_CONFIG_DIR/pipewire.conf\"; "
+                      "[ -n \"$line\" ] && echo \"$line\" > '" + seen.string() + "'\n");
+            std::filesystem::permissions(prefix.filePath(file), std::filesystem::perms::owner_all);
+        }
+        const nt::ScopedEnv path("PATH", prefix.filePath("bin").string());
+        nt::PrivateAudioGraph graph;
+        std::string reason;
+        NT_VERIFY(!graph.start(&reason));
+        std::ifstream recorded(seen);
+        std::string line;
+        std::getline(recorded, line);
+        NT_COMPARE(line, std::string("from the tool's own prefix"));
     }
 
     void cliListAndVerbosityFlags()

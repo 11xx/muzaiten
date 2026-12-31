@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -49,6 +50,13 @@ bool localSocketBindBlocked(const std::string &path)
     ::close(fd);
     ::unlink(path.c_str());
     return blocked;
+}
+
+std::int64_t threadCpuMs()
+{
+    timespec used{};
+    ::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &used);
+    return static_cast<std::int64_t>(used.tv_sec) * 1000 + used.tv_nsec / 1'000'000;
 }
 
 std::size_t countChar(std::string_view sv, char c)
@@ -173,13 +181,16 @@ public:
         NT_CASE(wrapsHandlerErrors)
         NT_CASE(rejectsMalformedRequests)
         NT_CASE(handlesMultipleRequestsPerConnection)
+        NT_CASE(waitsForFileDescriptorsWithoutSpinning)
         NT_CASE(secondServerCannotStealLiveSocket)
         NT_CASE(recoversFreshDeadPidLockFile)
         NT_CASE(refusesLockFileOwnedByLiveProcess)
+        NT_CASE(refusesConnectionsBeyondClientLimit)
         NT_CASE(recoversAgedIncompleteLockFile)
         NT_CASE(rejectsOversizedCompleteRequest)
         NT_CASE(deferredReplyKeepsRequestOrder)
         NT_CASE(deferredReplyNotifiesOnClientDisconnect)
+        NT_CASE(deferredReplyReachesClientThatClosedItsSendingSide)
         NT_CASE(multiplexedRequestsBypassHeadOfLineBlockingAndPreserveFifo)
         NT_CASE(headOfLineLargeReplySucceedsWhileOutOfOrderAndBackloggedEvict)
         NT_CASE(refusedDeferReplyReturnsEmptyCallable)
@@ -198,13 +209,16 @@ public:
     void wrapsHandlerErrors();
     void rejectsMalformedRequests();
     void handlesMultipleRequestsPerConnection();
+    void waitsForFileDescriptorsWithoutSpinning();
     void secondServerCannotStealLiveSocket();
     void recoversFreshDeadPidLockFile();
     void refusesLockFileOwnedByLiveProcess();
+    void refusesConnectionsBeyondClientLimit();
     void recoversAgedIncompleteLockFile();
     void rejectsOversizedCompleteRequest();
     void deferredReplyKeepsRequestOrder();
     void deferredReplyNotifiesOnClientDisconnect();
+    void deferredReplyReachesClientThatClosedItsSendingSide();
     void multiplexedRequestsBypassHeadOfLineBlockingAndPreserveFifo();
     void headOfLineLargeReplySucceedsWhileOutOfOrderAndBackloggedEvict();
     void refusedDeferReplyReturnsEmptyCallable();
@@ -322,6 +336,29 @@ void IpcServerTest::handlesMultipleRequestsPerConnection()
     NT_COMPARE(muzaiten::native::getInt(muzaiten::native::getObjectOrEmpty(parseObj(lines[1]), "echoed"), "n"), 2);
 }
 
+void IpcServerTest::waitsForFileDescriptorsWithoutSpinning()
+{
+    nt::TestSocket waiting;
+    waiting.connectToServer(m_path);
+    waiting.write(R"({"command":"echo","args":{"n":7}})" "\n");
+
+    // Nothing can be opened from here on, so the pending connection stays queued.
+    rlimit before{};
+    NT_COMPARE(::getrlimit(RLIMIT_NOFILE, &before), 0);
+    rlimit exhausted = before;
+    exhausted.rlim_cur = 0;
+    NT_COMPARE(::setrlimit(RLIMIT_NOFILE, &exhausted), 0);
+    const std::int64_t cpuBefore = threadCpuMs();
+    (void)nt::waitFor([] { return false; }, 600);
+    const std::int64_t cpuUsed = threadCpuMs() - cpuBefore;
+    NT_COMPARE(::setrlimit(RLIMIT_NOFILE, &before), 0);
+    NT_COMPARE(m_server->connectedClientCount(), 0);
+    NT_VERIFY2(cpuUsed < 200, "used " + std::to_string(cpuUsed) + " ms of processor time in 600 ms");
+
+    NT_VERIFY(nt::waitFor([&] { return waiting.canReadLine(); }, 2000));
+    NT_VERIFY(muzaiten::native::getBool(parseObj(waiting.readLine()), "ok"));
+}
+
 void IpcServerTest::secondServerCannotStealLiveSocket()
 {
     IpcServer second;
@@ -402,6 +439,37 @@ void IpcServerTest::refusesLockFileOwnedByLiveProcess()
     IpcServer contender;
     NT_VERIFY(!contender.listen(path));
     NT_VERIFY(contender.lastError().contains(lockPath));
+}
+
+void IpcServerTest::refusesConnectionsBeyondClientLimit()
+{
+    IpcServer::ClientLimits limits = m_server->limits();
+    limits.maxClients = 2;
+    m_server->setLimits(limits);
+
+    nt::TestSocket first;
+    first.connectToServer(m_path);
+    NT_VERIFY(nt::waitFor([&] { return m_server->connectedClientCount() == 1; }, 2000));
+    {
+        nt::TestSocket second;
+        second.connectToServer(m_path);
+        NT_VERIFY(nt::waitFor([&] { return m_server->connectedClientCount() == 2; }, 2000));
+
+        nt::TestSocket refused;
+        refused.connectToServer(m_path);
+        NT_VERIFY(nt::waitFor([&] { return refused.canReadLine(); }, 2000));
+        const Json reply = parseObj(refused.readLine());
+        NT_VERIFY(!muzaiten::native::getBool(reply, "ok"));
+        NT_COMPARE(muzaiten::native::getString(reply, "code"), std::string("too-many-clients"));
+        NT_VERIFY(nt::waitFor([&] { return !refused.isConnected(); }, 2000));
+        NT_COMPARE(m_server->connectedClientCount(), 2);
+        second.abort();
+    }
+
+    // A connection that ends makes room for the next one.
+    NT_VERIFY(nt::waitFor([&] { return m_server->connectedClientCount() == 1; }, 2000));
+    const Json reply = roundTrip(R"({"command":"echo","args":{"n":1}})");
+    NT_VERIFY(muzaiten::native::getBool(reply, "ok"));
 }
 
 void IpcServerTest::recoversAgedIncompleteLockFile()
@@ -503,6 +571,38 @@ void IpcServerTest::deferredReplyNotifiesOnClientDisconnect()
         NT_WAIT(50);
         NT_COMPARE(disconnects, 0);
     }
+}
+
+void IpcServerTest::deferredReplyReachesClientThatClosedItsSendingSide()
+{
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    NT_VERIFY(fd >= 0);
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    NT_VERIFY(m_path.size() < sizeof(address.sun_path));
+    std::memcpy(address.sun_path, m_path.c_str(), m_path.size() + 1);
+    NT_COMPARE(::connect(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)), 0);
+    nt::TestSocket socket;
+    socket.adoptFd(fd);
+
+    // What `printf ... | socat - UNIX-CONNECT:...` does.
+    socket.write(R"({"command":"later"})" "\n" R"({"command":"echo","args":{"n":2}})" "\n");
+    socket.flush();
+    NT_COMPARE(::shutdown(fd, SHUT_WR), 0);
+    NT_VERIFY(nt::waitFor([&] { return static_cast<bool>(m_deferred); }, 2000));
+    (void)nt::waitFor([] { return false; }, 50);
+    m_deferred(Json{{"answered", "later"}});
+
+    std::string data;
+    NT_VERIFY(nt::waitFor([&] {
+        data += socket.readAll();
+        return countChar(data, '\n') >= 2;
+    }, 2000));
+    const auto lines = splitByNewline(data);
+    NT_COMPARE(muzaiten::native::getString(parseObj(lines[0]), "answered"), std::string("later"));
+    NT_VERIFY(muzaiten::native::getBool(parseObj(lines[1]), "ok"));
+    // With everything answered, the server closes its side too.
+    NT_VERIFY(nt::waitFor([&] { return m_server->connectedClientCount() == 0; }, 2000));
 }
 
 void IpcServerTest::multiplexedRequestsBypassHeadOfLineBlockingAndPreserveFifo()

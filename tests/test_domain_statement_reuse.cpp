@@ -29,6 +29,7 @@ class StatementReuseTest {
 public:
     NT_SUITE(StatementReuseTest)
         NT_CASE(repeatedTextCompilesOnce)
+        NT_CASE(aBoundLimitDoesNotCompileAgain)
         NT_CASE(nestedQueriesWithEqualTextStaySeparate)
         NT_CASE(aReusedStatementHoldsNoEarlierValues)
         NT_CASE(aFailedStatementDoesNotPoisonTheNext)
@@ -47,6 +48,23 @@ public:
         for (int i = 0; i < 100; ++i) write(db, insert, std::to_string(i));
         NT_COMPARE(compiled(db, insert), 1);
         NT_COMPARE(pragma(db, "SELECT count(DISTINCT name) FROM t"), RowId(100));
+    }
+
+    void aBoundLimitDoesNotCompileAgain()
+    {
+        const Database db;
+        db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1),(2),(3)");
+        constexpr std::string_view sql = "SELECT id FROM t ORDER BY id LIMIT ?1";
+        for (RowId limit = 1; limit <= 3; ++limit) {
+            Query rows(db, sql, limit);
+            RowId seen = 0;
+            while (rows.next()) ++seen;
+            NT_COMPARE(seen, limit);
+        }
+        int again = 0;
+        for (auto *held = sqlite3_next_stmt(db.get(), nullptr); held; held = sqlite3_next_stmt(db.get(), held))
+            again += sqlite3_stmt_status(held, SQLITE_STMTSTATUS_REPREPARE, 0);
+        NT_COMPARE(again, 0);
     }
 
     void nestedQueriesWithEqualTextStaySeparate()

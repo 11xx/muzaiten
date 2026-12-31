@@ -1,0 +1,60 @@
+#include "layout_config.h"
+#include "mzt_layout_dsl.h"
+#include "mzt_skin.h"
+
+#include <limits.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "linked files line %d: %s\n", __LINE__, #expr); abort(); } } while (0)
+
+static void check_link(const char *path) {
+    struct stat st;
+    CHECK(lstat(path, &st) == 0);
+    if (S_ISLNK(st.st_mode)) return;
+    fprintf(stderr, "%s was a link and is now a file of its own\n", strrchr(path, '/') + 1);
+    abort();
+}
+
+int main(void) {
+    char dir[PATH_MAX - 64], kept[PATH_MAX], link_path[PATH_MAX], err[256] = "";
+    snprintf(dir, sizeof(dir), "%s/linked-files.XXXXXX", getenv("TMPDIR"));
+    CHECK(mkdtemp(dir));
+    snprintf(kept, sizeof(kept), "%s/kept", dir);
+    CHECK(mkdir(kept, 0700) == 0);
+
+    mzt_layout_config layout, loaded;
+    mzt_layout_apply_preset(&layout, MZT_PRESET_CLASSIC);
+    snprintf(kept, sizeof(kept), "%s/kept/own.layout", dir);
+    snprintf(link_path, sizeof(link_path), "%s/own.layout", dir);
+    CHECK(mzt_layout_dsl_save_file(&layout, kept, err, sizeof(err)));
+    CHECK(symlink("kept/own.layout", link_path) == 0);
+    layout.artist_sidebar_width += 40.0f;
+    CHECK(mzt_layout_dsl_save_file(&layout, link_path, err, sizeof(err)));
+    check_link(link_path);
+    CHECK(mzt_layout_dsl_load_file(&loaded, kept, err, sizeof(err)));
+    CHECK(fabsf(loaded.artist_sidebar_width - layout.artist_sidebar_width) < 0.5f);
+
+    mzt_skin skin, read_back;
+    mzt_skin_init_defaults(&skin);
+    snprintf(kept, sizeof(kept), "%s/kept/own.skin", dir);
+    snprintf(link_path, sizeof(link_path), "%s/own.skin", dir);
+    CHECK(mzt_skin_save_file(&skin, kept, err, sizeof(err)));
+    CHECK(symlink(kept, link_path) == 0);
+    skin.dark.row_alt = MZT_RGBA(1, 2, 3, 255);
+    CHECK(mzt_skin_save_file(&skin, link_path, err, sizeof(err)));
+    check_link(link_path);
+    mzt_skin_init_defaults(&read_back);
+    CHECK(mzt_skin_load_file(&read_back, kept, err, sizeof(err)) && read_back.dark.row_alt == skin.dark.row_alt);
+
+    /* A link to nothing is no reason to refuse the save. */
+    snprintf(link_path, sizeof(link_path), "%s/lost.layout", dir);
+    CHECK(symlink("missing/other.layout", link_path) == 0);
+    CHECK(mzt_layout_dsl_save_file(&layout, link_path, err, sizeof(err)));
+    CHECK(mzt_layout_dsl_load_file(&loaded, link_path, err, sizeof(err)));
+    return 0;
+}

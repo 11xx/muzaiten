@@ -29,13 +29,19 @@ bool hasNonAsciiLetter(std::string_view s)
     return false;
 }
 
+// Letters of every script count, including combining marks. Leaving them out
+// would reduce names such as "k-pop 한국" to their ASCII part.
 std::string punctuationFoldKey(std::string_view s)
 {
     std::string out;
     out.reserve(s.size());
-    for (const char ch : s) {
-        if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')) {
-            out.push_back(ch);
+    std::size_t pos = 0;
+    while (pos < s.size()) {
+        char32_t cp = 0;
+        pos += muzaiten::native::decodeUtf8(s, pos, cp);
+        if (muzaiten::native::isUnicodeLetterOrNumber(cp) || muzaiten::native::isUnicodeNonSpacingMark(cp)
+            || muzaiten::native::isUnicodeSpacingCombiningMark(cp)) {
+            muzaiten::native::appendUtf8(out, cp);
         }
     }
     return out;

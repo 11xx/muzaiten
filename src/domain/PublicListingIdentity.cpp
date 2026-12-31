@@ -262,10 +262,10 @@ PublicPairLookup findUniquePublicListingPair(const Database &db, std::string_vie
 }
 
 bool sameAsPairBlockedByStandingState(const Database &db, std::string_view idA,
-    std::string_view idB, GraphBudget &budget)
+    std::string_view idB, GraphBudget &budget, bool rejectCandidate)
 {
     if (idA.empty() || idB.empty() || idA == idB) return false;
-    if (directSameAsBlocked(db, idA, idB, /*rejectCandidate=*/true, budget))
+    if (directSameAsBlocked(db, idA, idB, rejectCandidate, budget))
         return true;
 
     const GraphTrust trust{};

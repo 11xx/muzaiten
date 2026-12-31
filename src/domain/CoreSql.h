@@ -328,8 +328,22 @@ struct RetiredAdHocFile {
     binding::AdHocContentProof content;
 };
 
+// The content of a file in the forms that ops_binding_source.digest holds. A file
+// that a scan did not read whole is known by the checksum of its audio.
+struct SourceProof {
+    std::optional<std::string> whole, audio;
+
+    bool matches(std::string_view digest) const { return whole == digest || audio == digest; }
+};
+
+SourceProof sourceProof(const std::optional<std::string> &whole, const std::optional<binding::ContentMatch> &audio);
+// The proof of the current capture. Empty when the capture has none.
+SourceProof currentSourceProof(const Database &db, RowId file);
+
 std::optional<ScanReadWitness> directDiskWitness(const std::string &path);
 void verifyAdHocDiskWitness(const std::string &nativePath, const ScanReadWitness &expected, bool invokeTestHook = false);
+void retractFileBindings(const Database &db, AdmitCatalogue &batch, std::string_view origin, std::int64_t at,
+    RowId fileRid, std::string_view file);
 std::optional<RetiredAdHocFile> retireAdHocFileAtPath(const Database &db, AdmitCatalogue &batch,
     std::string_view origin, std::int64_t at, std::string_view nativePath, std::vector<std::string> &changedLocalFiles);
 bool adHocContentMatches(const RetiredAdHocFile &retired, const binding::AdHocContentProof &current,

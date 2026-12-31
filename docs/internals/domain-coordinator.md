@@ -32,6 +32,12 @@ Snapshots pin their own transaction and remain readable after the
 coordinator closes. Close those snapshots before reopening the owner in
 the same process. Core and History snapshots have independent frontiers.
 
+The History writer closes its connection after 30 seconds without work and
+opens it again for the next command. History snapshots in the owner process
+map the WAL index for writing until the lease ends, so the writer can return
+while one is open. The returning writer checks the schema and its write
+witness on that connection.
+
 ## Commands and completion
 
 Submit an owned `CoreCommand` or `ListenCommand` from the frontend.
@@ -84,6 +90,12 @@ each lane's fence and individual callbacks carry their command outcomes.
 the close callback. A single-store result describes only that store's
 commit.
 
+Play events, queue removals and Radio picks can arrive as one event per song
+in a single call. They are bounded by total size instead of by count and never
+take the capacity that listens use. The events that are waiting when the
+History lane reaches them share one transaction. Each callback carries the
+outcome of its own event.
+
 ## Mixed observations and restart
 
 Submit a `CrossStoreCommand` with a stable client ID and two explicitly
@@ -115,6 +127,11 @@ A transient storage error leaves the operation pending and causes a
 paired read or startup to return an error if the drain still fails.
 Another relevant change, a paired request or an owner reopen can retry.
 Missing, mismatched or rewound companions require explicit recovery.
+
+A portable import with History facts commits both stores through one SQLite
+super-journal, which requires rollback journal mode. A reader that opens
+before the switch back to WAL blocks it. The committed import still succeeds,
+and the next recovery repeats the switch and settles the pair.
 
 ## Selected catalogue observations
 
@@ -247,7 +264,10 @@ The capture stores its placement version, signature, assigned subjects,
 full property archive and current private evidence reference. Historical
 observations keep their original scope. The current archive records the
 fields present at the last successful read, including absence exposed by a
-retag. Failed reads are marked for retry on a later directory scan. A
+retag. A file that was read and refused, for example because it holds no
+audio, is not read again until it changes or a full rescan asks for it. A
+file that could not be opened stays pending. The metadata fill passes over
+it until the next directory scan, which reads it again. A
 managed file is eligible for new playback selections after its current
 signature has a successful capture. Pending and failed reads retain the last
 successful metadata while other eligible sources can supply the recording.
@@ -294,8 +314,13 @@ scanner ownership and retain their recorded authority.
 
 History schema 2 adds `ops_pair_receipt`, keyed by the same token with the
 sequence and Core frontier, the original History outcome and optional
-diagnostic. History accepts the next contiguous event. Its receipt
-watermark can be one ahead of Core settlement after an interrupted
+diagnostic. History accepts the next contiguous events. Consecutive events
+without a request settle in batches of at most 256 events or about 4 MiB,
+with one receipt transaction and one Core transaction per batch, because
+every commit and its witness flush the disk several times. Each event keeps
+its own stamp in both stores, and a restore settles one event at a time:
+the check that discards an interrupted restore relies on both. The receipt
+watermark can be one batch ahead of Core settlement after an interrupted
 completion. Each History receipt owns the corresponding
 `ops_dirty_listen` keys `(sequence, listen_id)`. Reverse indexes select
 currently held listens by recording, file, listing, connection, lineage
@@ -334,6 +359,9 @@ either witness cannot be published or verified, the read fails. The cut
 includes both fact frontiers and the admitted, settled, applied and
 quarantined operation positions. Check `PairedCut::complete()` before treating the cut as
 complete. Quarantined cuts remain available for diagnostics.
+
+Import files are parsed on a separate lane. Parsing on the reader lane would
+keep both writer queues reserved until the whole file had been read.
 
 An optional scan callback borrows `PairedRead` on the reader lane. Use
 its stores, `operation(sequence)` and `affectedListens(sequence, after, limit)`

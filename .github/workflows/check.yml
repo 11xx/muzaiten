@@ -15,15 +15,14 @@ concurrency:
 
 jobs:
   build:
-    name: Build and landing checks
+    name: Build and test
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
       CMAKE_BUILD_PARALLEL_LEVEL: 4
       CCACHE_MAXSIZE: 500M
     steps:
-      - &checkout
-        name: Check out the source
+      - name: Check out the source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The version embedded in the build is computed from tags and history.
@@ -31,22 +30,19 @@ jobs:
           persist-credentials: false
 
       # The runner's AppArmor policy blocks the sandbox that isolates the checks.
-      - &namespaces
-        name: Allow unprivileged user namespaces
+      - name: Allow unprivileged user namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       # Only master writes the caches. Pull requests would fill the repository's
       # limit with copies that no other pull request can read.
-      - &toolchain-restore
-        name: Restore the toolchain
+      - name: Restore the toolchain
         id: toolchain
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/muzaiten-toolchain
           key: toolchain-${{ hashFiles('tools/cloud/setup.sh', 'tools/cloud/packages.lock') }}
 
-      - &toolchain
-        name: Install the toolchain
+      - name: Install the toolchain
         run: tools/cloud/setup.sh
 
       - name: Save the toolchain
@@ -79,43 +75,5 @@ jobs:
       - name: Landing checks
         run: tools/cloud/run make test
 
-      # The CTest jobs use linked binaries and generated fixtures.
-      - name: Pack the build
-        run: tar --zstd -cf build.tar.zst --exclude='*.o' --exclude='*.a' --exclude='*.gch' build
-
-      - name: Share the build
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: build
-          path: build.tar.zst
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 1
-
-  suite:
-    name: Full suite, part ${{ matrix.part }} of 3
-    needs: build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        part: [1, 2, 3]
-    steps:
-      - *checkout
-      - *namespaces
-      - *toolchain-restore
-      - *toolchain
-
-      - name: Fetch the build
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: build
-
-      - name: Unpack the build
-        run: tar --zstd -xf build.tar.zst && rm build.tar.zst
-
-      - name: Run every third check
-        run: |
-          tools/cloud/run tools/test-session build ctest --test-dir build \
-              -I ${{ matrix.part }},,3 -j1 --no-tests=error --output-on-failure
+      - name: Full suite
+        run: tools/cloud/run make test-all TEST_JOBS=4

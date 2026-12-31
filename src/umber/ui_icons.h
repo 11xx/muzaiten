@@ -98,6 +98,8 @@ typedef enum mzt_icon_slot {
 
 enum {
     MZT_COVER_CACHE_SLOTS = 1400,
+    MZT_COVER_KEY_CAP = 384,
+    MZT_COVER_PATH_CAP = 512,
     MZT_PLACEHOLDER_POOL_SLOTS = 124,
     MZT_COVER_HASH_CAP = 4096,
     MZT_COVER_FALLBACK_BUCKETS = 1024,
@@ -122,8 +124,8 @@ typedef struct mzt_sidecar_miss_entry {
 } mzt_sidecar_miss_entry;
 
 typedef struct mzt_cover_entry {
-    char key[384];
-    char file_path[512];
+    char key[MZT_COVER_KEY_CAP];
+    char file_path[MZT_COVER_PATH_CAP];
     char content_id[65];
     uint64_t identity_hash;
     uint32_t slot;        /* 0 if miss (no sidecar PNG on disk), else MZT_IMG_COVER_BASE.. */
@@ -141,6 +143,7 @@ typedef struct mzt_cover_entry {
     uint64_t trace_id;
     double queued_ms;
     double uploaded_ms;
+    double retry_ms;      /* earliest next read of a file that could not be decoded */
     bool has_file_stat;
     bool stale;
     bool occupied;
@@ -155,7 +158,7 @@ typedef struct mzt_png_presentation {
 } mzt_png_presentation;
 
 typedef struct mzt_icon_decode_job {
-    char cache_key[384];
+    char cache_key[MZT_COVER_KEY_CAP];
     char path[PATH_MAX];
     char content_id[65];
     uint64_t identity_hash;
@@ -168,8 +171,8 @@ typedef struct mzt_icon_decode_job {
 } mzt_icon_decode_job;
 
 typedef struct mzt_icon_decode_result {
-    char cache_key[384];
-    char file_path[512];
+    char cache_key[MZT_COVER_KEY_CAP];
+    char file_path[MZT_COVER_PATH_CAP];
     char content_id[65];
     uint64_t identity_hash;
     uint8_t *rgba;
@@ -206,6 +209,7 @@ typedef struct mzt_placeholder_pool_slot {
     uint8_t bytes[48];
     uint8_t len;
     uint64_t last_used;
+    uint64_t last_frame; /* frame_epoch of the last use */
     bool used;
 } mzt_placeholder_pool_slot;
 
@@ -252,7 +256,7 @@ struct mzt_icon_bank {
     size_t pending_count;
     unsigned critical_dispatches;
     unsigned critical_uploads;
-    char inflight_keys[MZT_ICON_MAX_WORKERS][384];
+    char inflight_keys[MZT_ICON_MAX_WORKERS][MZT_COVER_KEY_CAP];
     uint64_t inflight_requested_frames[MZT_ICON_MAX_WORKERS];
     bool inflight_critical[MZT_ICON_MAX_WORKERS];
     bool has_inflight[MZT_ICON_MAX_WORKERS];

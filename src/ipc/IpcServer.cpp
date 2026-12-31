@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <filesystem>
 #include <limits>
 #include <mutex>
@@ -54,7 +55,9 @@ public:
         }
         const std::uint32_t events = (connected && readEnabled ? static_cast<std::uint32_t>(EPOLLIN) : 0u)
             | (connected && writeEnabled ? static_cast<std::uint32_t>(EPOLLOUT) : 0u);
-        if (events == 0u) {
+        // A client that only waits for its last replies stays watched for
+        // EPOLLHUP, which epoll reports without being asked.
+        if (events == 0u && !(connected && closeAfterWrite)) {
             if (fdWatched) {
                 loop->removeFd(fd);
                 fdWatched = false;
@@ -449,6 +452,7 @@ void IpcServer::setLimits(ClientLimits limits)
         limits.maxPendingArtworkDeferredReplies = 0;
     }
     limits.maxDeltaBacklog = std::max(1, limits.maxDeltaBacklog);
+    limits.maxClients = std::max(1, limits.maxClients);
     m_limits = limits;
 }
 
@@ -594,6 +598,23 @@ bool IpcServer::testIsClientWatched(std::uint64_t connId) const
     return it != m_byConnId.end() && it->second != nullptr && it->second->fdWatched;
 }
 
+IpcServer::Reply IpcServer::endWith(ReplyEnding ending, muzaiten::native::AliveToken serverAlive, Reply deliver)
+{
+    if (!ending) return deliver;
+    return [ending = std::make_shared<ReplyEnding>(std::move(ending)), serverAlive = std::move(serverAlive),
+            deliver = std::move(deliver)](Json payload) {
+        if (!serverAlive) return;
+        const auto end = std::exchange(*ending, {});
+        if (!end) return; // already answered
+        deliver(end(std::move(payload)));
+    };
+}
+
+void IpcServer::setCurrentReplyEnding(ReplyEnding ending)
+{
+    if (m_handlerCall != nullptr) m_handlerCall->ending = std::move(ending);
+}
+
 IpcServer::Reply IpcServer::deferReply(DisconnectHandler onDisconnect)
 {
     return deferReply(DeferCategory::Interactive, std::move(onDisconnect));
@@ -628,7 +649,7 @@ IpcServer::Reply IpcServer::deferReply(DeferCategory category, DisconnectHandler
     const bool isMultiplexed = m_handlerCall->context.hasRequestId;
     const Json requestId = m_handlerCall->context.requestId;
     const std::uint64_t fifoSeq = m_handlerCall->fifoSeq;
-    return [server = this, serverAlive = m_alive.token(),
+    return endWith(std::move(m_handlerCall->ending), m_alive.token(), [server = this, serverAlive = m_alive.token(),
             socket = m_handlerCall->socket, socketAlive = m_handlerCall->socket->alive.token(),
             request = m_handlerCall->request, fifoSeq, isMultiplexed, requestId](Json payload) {
         if (!serverAlive || !socketAlive) {
@@ -640,7 +661,7 @@ IpcServer::Reply IpcServer::deferReply(DeferCategory category, DisconnectHandler
         } else {
             server->answer(socket, request, fifoSeq, encoded);
         }
-    };
+    });
 }
 
 IpcServer::Reply IpcServer::deferAuthUrlReply(DisconnectHandler onDisconnect)
@@ -666,7 +687,7 @@ IpcServer::Reply IpcServer::deferAuthUrlReply(DisconnectHandler onDisconnect)
     const bool isMultiplexed = m_handlerCall->context.hasRequestId;
     const Json requestId = m_handlerCall->context.requestId;
     const std::uint64_t fifoSeq = m_handlerCall->fifoSeq;
-    return [server = this, serverAlive = m_alive.token(),
+    return endWith(std::move(m_handlerCall->ending), m_alive.token(), [server = this, serverAlive = m_alive.token(),
             socket = m_handlerCall->socket, socketAlive = m_handlerCall->socket->alive.token(),
             request = m_handlerCall->request, fifoSeq, isMultiplexed, requestId](Json payload) {
         if (!serverAlive || !socketAlive) {
@@ -678,7 +699,7 @@ IpcServer::Reply IpcServer::deferAuthUrlReply(DisconnectHandler onDisconnect)
         } else {
             server->answer(socket, request, fifoSeq, encoded);
         }
-    };
+    });
 }
 
 std::uint64_t IpcServer::requester() const
@@ -1098,6 +1119,7 @@ Json IpcServer::diagnosticsJson(std::uint64_t currentRuntimeRevision) const
             {"max_pending_deferred_replies", m_limits.maxPendingDeferredReplies},
             {"max_pending_artwork_deferred_replies", effectiveArtworkDeferredLimit()},
             {"max_delta_backlog", m_limits.maxDeltaBacklog},
+            {"max_clients", m_limits.maxClients},
         }},
         {"connected_clients", static_cast<int>(m_clients.size())},
         {"subscribed_clients", subscribedClients},
@@ -1198,7 +1220,19 @@ bool IpcServer::writeOutboundChunk(ClientConnection *socket, std::string_view ch
     if (!guard || !m_replyOrder.contains(socket)) {
         return false;
     }
+    if (socket->closeAfterWrite && socket->bytesToWrite() == 0 && !awaitsReplies(socket)) {
+        scheduleClientDisconnect(socket);
+    }
     return true;
+}
+
+// Whether a reply to an earlier request of this client is still to come or held
+// back behind one.
+bool IpcServer::awaitsReplies(ClientConnection *socket) const
+{
+    const auto order = m_replyOrder.find(socket);
+    return order != m_replyOrder.end()
+        && (order->second.pendingDeferred > 0 || !order->second.ready.empty());
 }
 
 void IpcServer::answerMultiplexed(ClientConnection *socket, std::uint64_t request, std::string_view reply)
@@ -1325,11 +1359,7 @@ bool IpcServer::listen(std::string path, std::string lockPath)
         return false;
     }
 
-    m_acceptWatched = m_loop->addFd(m_server.fd(), EPOLLIN, [this, alive = m_alive.token()](std::uint32_t) {
-        if (alive) {
-            onNewConnection();
-        }
-    });
+    watchListener();
 
     m_lock = std::move(lock);
     m_path = std::move(path);
@@ -1346,15 +1376,49 @@ std::string IpcServer::lastError() const
     return m_lastError;
 }
 
+void IpcServer::watchListener()
+{
+    m_acceptWatched = m_loop->addFd(m_server.fd(), EPOLLIN, [this, alive = m_alive.token()](std::uint32_t) {
+        if (alive) {
+            onNewConnection();
+        }
+    });
+}
+
+// A connection that cannot be accepted stays in the queue and keeps the listener
+// readable. Watching on would call back at once, over and over, so the listener
+// rests before the next attempt.
+void IpcServer::pauseListener()
+{
+    if (!m_acceptWatched) {
+        return;
+    }
+    m_loop->removeFd(m_server.fd());
+    m_acceptWatched = false;
+    m_loop->scheduleAfter(std::chrono::milliseconds(250), [this, alive = m_alive.token()]() {
+        if (alive && !m_acceptWatched && m_server.fd() >= 0) {
+            watchListener();
+        }
+    });
+}
+
 void IpcServer::onNewConnection()
 {
     for (;;) {
         const int clientFd = m_server.acceptNonBlocking();
         if (clientFd < 0) {
+            if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) {
+                pauseListener();
+            }
             break;
         }
         auto owned = std::make_shared<ClientConnection>(clientFd, m_loop);
         ClientConnection *socket = owned.get();
+        if (m_clients.size() >= static_cast<std::size_t>(m_limits.maxClients)) {
+            (void)socket->writeAndFlush(encodeReply(
+                errorPayload("Too many programs are connected to muzaiten", "too-many-clients")));
+            continue; // closes the connection
+        }
         m_ownedClients.emplace(socket, std::move(owned));
         m_buffers.emplace(socket, std::string{});
         m_replyOrder.emplace(socket, ReplyOrder{});
@@ -1372,6 +1436,9 @@ void IpcServer::onNewConnection()
                 }
                 if ((events & (EPOLLIN | EPOLLHUP | EPOLLERR)) != 0 && socket->readEnabled) {
                     onReadyRead(socket);
+                } else if ((events & (EPOLLHUP | EPOLLERR)) != 0 && !socket->readEnabled) {
+                    onClientDisconnected(socket);
+                    return;
                 }
                 if (serverAlive && socketAlive && (events & EPOLLOUT) != 0 && socket->writeEnabled) {
                     onWriteReady(socket);
@@ -1392,7 +1459,7 @@ void IpcServer::onWriteReady(ClientConnection *socket)
         onClientDisconnected(socket);
         return;
     }
-    if (socket->closeAfterWrite && socket->bytesToWrite() == 0) {
+    if (socket->closeAfterWrite && socket->bytesToWrite() == 0 && !awaitsReplies(socket)) {
         onClientDisconnected(socket);
         return;
     }
@@ -1553,7 +1620,12 @@ void IpcServer::onReadyRead(ClientConnection *socket)
     }
 
     if (serverGuard && guard && m_clients.contains(socket) && (peerClosed || readError)) {
-        if (peerClosed && socket->bytesToWrite() > 0 && socket->isConnected()) {
+        // A client may send its requests, close only its sending side and read
+        // the replies. One that closed the connection reports a hang-up instead.
+        pollfd pfd{socket->fd, 0, 0};
+        const bool stillReading = peerClosed && socket->isConnected()
+            && ::poll(&pfd, 1, 0) >= 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) == 0;
+        if (stillReading && (socket->bytesToWrite() > 0 || awaitsReplies(socket))) {
             socket->closeAfterWrite = true;
             socket->setReadEnabled(false);
         } else {

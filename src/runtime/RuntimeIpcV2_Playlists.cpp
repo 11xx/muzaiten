@@ -1534,9 +1534,14 @@ Json RuntimeIpcV2::handleQueuePlaylistRemote(const Json &args)
                                                "playlist_edit_uncertain");
                     if (!bound()) return (*send)(uncertain);
                     if (!applied.ok() || !applied.value) {
-                        if (!applied.error.code.empty()
-                            && applied.error.code != "timeout"
-                            && applied.error.code != "extension_exited")
+                        // These end a request whose answer never arrived or could not be read.
+                        // The service may hold the playlist by then.
+                        static const std::unordered_set<std::string> unanswered{
+                            "timeout", "canceled", "stale_connection", "invalid_playlist_apply",
+                            "extension_exited", "extension_protocol_error", "extension_output_limit",
+                            "extension_cancel_timeout", "extension_write_failed",
+                        };
+                        if (!applied.error.code.empty() && !unanswered.contains(applied.error.code))
                             return (*send)(makeError(applied.error.message.empty()
                                 ? "Could not create the playlist on the service." : applied.error.message,
                                 applied.error.code));
@@ -2054,14 +2059,12 @@ Json RuntimeIpcV2::handleQueuePlaylistSync(const Json &args, const std::string &
                         }
                     };
 
-                    auto runAppend = [this, state, playlistCore, runReorder]() mutable {
-                        if (state->newInputs.empty()) {
+                    auto runRemove = [this, state, playlistCore, runReorder]() mutable {
+                        if (state->toRemove.empty()) {
                             runReorder();
                             return;
                         }
-                        AppendPlaylistOccurrences cmd;
-                        cmd.playlist = playlistCore;
-                        cmd.occurrences = std::move(state->newInputs);
+                        RemovePlaylistOccurrences cmd{playlistCore, std::move(state->toRemove)};
                         const auto cmdId = mintUuidString();
                         const auto sent = m_core.m_catalogueOwner->submit(
                             m_alive.token(), CoreCommand{cmdId, PlaylistCommand{std::move(cmd)}, {}},
@@ -2070,12 +2073,6 @@ Json RuntimeIpcV2::handleQueuePlaylistSync(const Json &args, const std::string &
                                     if (*state->reply) (*state->reply)(makeError(out.error().detail));
                                     return;
                                 }
-                                std::size_t cursor = 0;
-                                for (const int slot : state->newTrackIndices) {
-                                    if (cursor < out->occurrenceIds.size() && slot >= 0 && static_cast<std::size_t>(slot) < state->resolvedOrder.size()) {
-                                        state->resolvedOrder[slot] = out->occurrenceIds[cursor++];
-                                    }
-                                }
                                 runReorder();
                             });
                         if (!sent && *state->reply) {
@@ -2083,23 +2080,33 @@ Json RuntimeIpcV2::handleQueuePlaylistSync(const Json &args, const std::string &
                         }
                     };
 
-                    if (!state->toRemove.empty()) {
-                        RemovePlaylistOccurrences cmd{playlistCore, std::move(state->toRemove)};
-                        const auto cmdId = mintUuidString();
-                        const auto sent = m_core.m_catalogueOwner->submit(
-                            m_alive.token(), CoreCommand{cmdId, PlaylistCommand{std::move(cmd)}, {}},
-                            [state, runAppend](CoreResult<CoreCommandOutcome> out) mutable {
-                                if (!out) {
-                                    if (*state->reply) (*state->reply)(makeError(out.error().detail));
-                                    return;
+                    // The queue's new songs go in before anything comes out. The store can
+                    // refuse them, and the playlist then still holds every song it had.
+                    if (state->newInputs.empty()) {
+                        runRemove();
+                        return;
+                    }
+                    AppendPlaylistOccurrences cmd;
+                    cmd.playlist = playlistCore;
+                    cmd.occurrences = std::move(state->newInputs);
+                    const auto cmdId = mintUuidString();
+                    const auto sent = m_core.m_catalogueOwner->submit(
+                        m_alive.token(), CoreCommand{cmdId, PlaylistCommand{std::move(cmd)}, {}},
+                        [state, runRemove](CoreResult<CoreCommandOutcome> out) mutable {
+                            if (!out) {
+                                if (*state->reply) (*state->reply)(makeError(out.error().detail));
+                                return;
+                            }
+                            std::size_t cursor = 0;
+                            for (const int slot : state->newTrackIndices) {
+                                if (cursor < out->occurrenceIds.size() && slot >= 0 && static_cast<std::size_t>(slot) < state->resolvedOrder.size()) {
+                                    state->resolvedOrder[slot] = out->occurrenceIds[cursor++];
                                 }
-                                runAppend();
-                            });
-                        if (!sent && *state->reply) {
-                            (*state->reply)(makeError(sent.error().detail));
-                        }
-                    } else {
-                        runAppend();
+                            }
+                            runRemove();
+                        });
+                    if (!sent && *state->reply) {
+                        (*state->reply)(makeError(sent.error().detail));
                     }
                 };
 
@@ -2153,9 +2160,8 @@ Json RuntimeIpcV2::handleQueuePlaylistSync(const Json &args, const std::string &
         const std::vector<PlaylistItem> items = m_core.m_playlistDb->items(playlistId);
         std::vector<std::string> paths;
         paths.reserve(items.size());
-        for (const PlaylistItem &it : items) {
-            if (!it.trackPath.empty()) paths.push_back(it.trackPath);
-        }
+        // One entry per row, so that a row without a file keeps its place below.
+        for (const PlaylistItem &it : items) paths.push_back(it.trackPath);
         const std::vector<Track> resolved = m_core.m_database != nullptr
             ? m_core.m_database->tracksForPaths(paths)
             : std::vector<Track>{};
@@ -2187,16 +2193,26 @@ Json RuntimeIpcV2::handleQueuePlaylistSync(const Json &args, const std::string &
             return makeError("Failed to update playlist from queue");
         }
     } else {
-        const std::vector<PlaylistItem> currentItems = m_core.m_playlistDb->items(playlistId);
+        PlaylistDatabase &db = *m_core.m_playlistDb;
+        // One transaction, so a failed write leaves the playlist as it was.
+        if (!db.beginBatch()) {
+            return makeError(db.lastError());
+        }
+        const auto failed = [&db] {
+            const std::string error = db.lastError();
+            db.rollbackBatch();
+            return makeError(error.empty() ? "Failed to update playlist from queue" : error);
+        };
+        const std::vector<PlaylistItem> currentItems = db.items(playlistId);
         std::unordered_map<std::string, std::vector<std::int64_t>> idsByPath;
-        std::unordered_set<std::int64_t> allCurrentIds;
         for (const PlaylistItem &item : currentItems) {
-            allCurrentIds.insert(item.id);
             idsByPath[item.trackPath].push_back(item.id);
         }
         std::unordered_map<std::string, std::size_t> cursorByPath;
         std::unordered_set<std::int64_t> keptIds;
         std::vector<std::int64_t> desiredIds;
+        std::vector<std::size_t> newSlots;
+        std::vector<PlaylistItem> newItems;
         desiredIds.reserve(static_cast<std::size_t>(liveQueue.size()));
         for (const Track &t : liveQueue) {
             if (t.path.empty()) continue;
@@ -2209,24 +2225,29 @@ Json RuntimeIpcV2::handleQueuePlaylistSync(const Json &args, const std::string &
                 }
             }
             if (itemId <= 0) {
-                itemId = m_core.m_playlistDb->addItem(playlistId, playlistItemFromTrack(t));
-                if (itemId <= 0) {
-                    return makeError(m_core.m_playlistDb->lastError());
-                }
+                newSlots.push_back(desiredIds.size());
+                newItems.push_back(playlistItemFromTrack(t));
+            } else {
+                keptIds.insert(itemId);
             }
-            keptIds.insert(itemId);
             desiredIds.push_back(itemId);
         }
-        for (const std::int64_t existingId : allCurrentIds) {
-            if (!keptIds.contains(existingId)) {
-                if (!m_core.m_playlistDb->removeItem(existingId)) {
-                    return makeError(m_core.m_playlistDb->lastError());
-                }
-            }
+        if (!newItems.empty()) {
+            const std::vector<std::int64_t> newIds = db.appendItems(playlistId, newItems);
+            if (newIds.size() != newItems.size()) return failed();
+            for (std::size_t i = 0; i < newIds.size(); ++i) desiredIds[newSlots[i]] = newIds[i];
         }
-        if (!desiredIds.empty() && !m_core.m_playlistDb->reorderItems(playlistId, desiredIds)) {
-            return makeError(m_core.m_playlistDb->lastError());
+        // Each removal renumbers every row after it. The rows to remove go to the
+        // end first and leave from there, so nothing is renumbered.
+        const auto kept = desiredIds.size();
+        for (const PlaylistItem &item : currentItems) {
+            if (!keptIds.contains(item.id)) desiredIds.push_back(item.id);
         }
+        if (!db.reorderItems(playlistId, desiredIds)) return failed();
+        for (auto last = desiredIds.size(); last > kept; --last) {
+            if (!db.removeItem(desiredIds[last - 1])) return failed();
+        }
+        if (!db.commitBatch()) return failed();
         notifyPlaylistsChanged();
     }
     return Json{
@@ -3887,25 +3908,27 @@ Json RuntimeIpcV2::handlePlaylistCreate(const Json &args)
     if (!inputs.empty() && !resolveLegacyPlaylistInputs(inputs, /*strictLocalFiles=*/false, resolvedTracks, parseErr)) {
         return makeError(parseErr.empty() ? "Invalid playlist tracks" : parseErr);
     }
-    const std::int64_t id = m_core.m_playlistDb->createPlaylist(name, comment);
-    if (id == 0) {
-        return makeError(m_core.m_playlistDb->lastError());
+    std::vector<PlaylistItem> items;
+    items.reserve(resolvedTracks.size());
+    for (const Track &t : resolvedTracks) {
+        items.push_back(playlistItemFromTrack(t));
     }
-    int added = 0;
-    if (!resolvedTracks.empty()) {
-        std::vector<PlaylistItem> items;
-        items.reserve(static_cast<std::size_t>(resolvedTracks.size()));
-        for (const Track &t : resolvedTracks) {
-            items.push_back(playlistItemFromTrack(t));
-        }
-        added = static_cast<int>(m_core.m_playlistDb->appendItems(id, items).size());
+    auto &db = *m_core.m_playlistDb;
+    if (!db.beginBatch()) {
+        return makeError(db.lastError());
+    }
+    const std::int64_t id = db.createPlaylist(name, comment);
+    if (id == 0 || db.appendItems(id, items).size() != items.size() || !db.commitBatch()) {
+        const std::string error = db.lastError();
+        db.rollbackBatch();
+        return makeError(error.empty() ? "Could not create the playlist" : error);
     }
     notifyPlaylistsChanged();
     return Json{
         {"id", id},
         {"name", name},
         {"comment", comment},
-        {"added", added},
+        {"added", static_cast<int>(items.size())},
         {"is_core", false},
     };
 }
@@ -3964,11 +3987,20 @@ Json RuntimeIpcV2::handlePlaylistRename(const Json &args)
     if (m_core.m_playlistDb == nullptr || id <= 0) {
         return makeError("playlist-rename requires a valid \"id\"", "invalid-request");
     }
-    if (!m_core.m_playlistDb->renamePlaylist(id, name)) {
-        return makeError(m_core.m_playlistDb->lastError());
+    auto &db = *m_core.m_playlistDb;
+    if (!db.beginBatch()) {
+        return makeError(db.lastError());
     }
-    if (nj::hasField(args, "comment")) {
-        m_core.m_playlistDb->setPlaylistComment(id, nj::getString(args, "comment"));
+    if (db.playlist(id).id == 0) {
+        db.rollbackBatch();
+        return makeError("Playlist not found", "not-found");
+    }
+    if (!db.renamePlaylist(id, name)
+        || (nj::hasField(args, "comment") && !db.setPlaylistComment(id, nj::getString(args, "comment")))
+        || !db.commitBatch()) {
+        const std::string error = db.lastError();
+        db.rollbackBatch();
+        return makeError(error.empty() ? "Could not rename the playlist" : error);
     }
     notifyPlaylistsChanged();
     return Json{
@@ -4357,12 +4389,14 @@ Json RuntimeIpcV2::handlePlaylistEdit(const std::string &command, const Json &ar
                         } else if (action == Action::Missing) {
                             remove = item.status == PlaylistItemStatus::Missing;
                         } else {
-                            const std::string duplicateKey = !item.recordingId.empty()
-                                ? ("rec:" + item.recordingId)
-                                : !item.trackPath.empty() ? ("path:" + item.trackPath)
-                                  : ("meta:" + item.titleSnapshot + '|' + item.artistSnapshot);
-                            remove = seen.contains(duplicateKey);
-                            seen.insert(duplicateKey);
+                            // A song goes only when it is certainly there already. Titles and file
+                            // names repeat between albums, and an approximate match is a guess.
+                            std::string song;
+                            if (item.status != PlaylistItemStatus::Approximate) {
+                                if (!item.recordingId.empty()) song = "rec:" + item.recordingId;
+                                else if (!item.trackPath.empty()) song = "path:" + item.trackPath;
+                            }
+                            remove = !song.empty() && !seen.insert(song).second;
                         }
                         if (remove) removed.push_back(item.occurrenceId);
                         return remove;
@@ -4391,6 +4425,31 @@ Json RuntimeIpcV2::handlePlaylistEdit(const std::string &command, const Json &ar
                 constexpr std::size_t historyLimit = 50;
                 if (history.undo.size() > historyLimit) history.undo.erase(history.undo.begin());
                 if (history.redo.size() > historyLimit) history.redo.erase(history.redo.begin());
+
+                // Each step holds the whole playlist twice, so long playlists keep fewer
+                // steps. Other playlists and clients give up theirs first.
+                constexpr std::size_t rowLimit = 100'000;
+                const auto stepRows = [](const PlaylistUndoEntry &step) {
+                    return step.before.items.size() + step.after.items.size();
+                };
+                std::size_t rows = 0;
+                for (const auto &[owner, steps] : m_playlistHistory) {
+                    for (const auto &step : steps.undo) rows += stepRows(step);
+                    for (const auto &step : steps.redo) rows += stepRows(step);
+                }
+                const auto dropOldest = [&](std::vector<PlaylistUndoEntry> &steps, std::size_t keep) {
+                    std::size_t count = 0;
+                    while (rows > rowLimit && steps.size() - count > keep) rows -= stepRows(steps[count++]);
+                    steps.erase(steps.begin(), steps.begin() + static_cast<std::ptrdiff_t>(count));
+                };
+                for (auto it = m_playlistHistory.begin(); rows > rowLimit && it != m_playlistHistory.end();) {
+                    if (&it->second == &history) { ++it; continue; }
+                    dropOldest(it->second.undo, 0);
+                    dropOldest(it->second.redo, 0);
+                    it = it->second.undo.empty() && it->second.redo.empty() ? m_playlistHistory.erase(it) : std::next(it);
+                }
+                dropOldest(history.redo, undo ? 1 : 0);
+                dropOldest(history.undo, 1);
             };
             if (undo || redo) response[undo ? "undone" : "redone"] = true;
             if (core) {
@@ -4469,11 +4528,15 @@ Json RuntimeIpcV2::handlePlaylistEdit(const std::string &command, const Json &ar
                 }
                 desired.push_back(item.id);
             }
-            for (const auto &[_, old] : std::as_const(oldItems))
-                if (ok) ok = db.removeItem(old.id);
+            // Each removal renumbers every row after it. The rows to remove go to the
+            // end first and leave from there, so nothing is renumbered.
+            const auto kept = desired.size();
+            for (const auto &[oldId, _] : std::as_const(oldItems)) desired.push_back(oldId);
+            if (ok) ok = db.reorderItems(legacyId, desired);
+            for (auto last = desired.size(); ok && last > kept; --last) ok = db.removeItem(desired[last - 1]);
             if (ok && before.playlist.comment != after.playlist.comment)
                 ok = db.setPlaylistComment(legacyId, after.playlist.comment);
-            if (ok) ok = db.reorderItems(legacyId, desired) && db.commitBatch();
+            if (ok) ok = db.commitBatch();
             if (!ok) {
                 const auto error = db.lastError();
                 db.rollbackBatch();

@@ -139,6 +139,8 @@ public:
         NT_CASE(fixedSeedPlaysThePickSequence)
         NT_CASE(pickPreparedBeforeSessionChangeIsReplaced)
         NT_CASE(pickExcludedBeforeItsBoundaryNeverPlays)
+        NT_CASE(songExcludedWhileRadioRunsIsSkippedNotFatal)
+        NT_CASE(songExcludedWhileRadioRunsStaysOutOfRefill)
         NT_CASE(skippedPickLeavesHistoryAndConstraintsUntouched)
         NT_CASE(deferredDsdTakeoverCommitsOnlyWhenAccepted)
         NT_CASE(unresolvedPinnedJitCandidateLeavesConstraintsUntouched)
@@ -301,6 +303,51 @@ public:
 
         NT_COMPARE(pathsOf(m_core->player()->queue()), (std::vector<std::string>{m_seed.path}));
         NT_VERIFY(historyPaths(*m_runtime).empty());
+    }
+
+    // Caller-visible claim: marking most of the pool Never play on radio while
+    // a session runs leaves the rest playable. Rejects a draw that lands on an
+    // excluded track, is refused at the boundary and ends the session early.
+    void songExcludedWhileRadioRunsIsSkippedNotFatal()
+    {
+        const auto library = pool(10);
+        startSession(library);
+        std::vector<std::string> allowed;
+        for (std::size_t index = 0; index < library.size(); ++index) {
+            const std::string &path = library.at(index).track.path;
+            if (index < 8) NT_VERIFY(m_core->setTrackFlagForSong(path, "never_radio", true));
+            else allowed.push_back(path);
+        }
+
+        for (std::size_t step = 0; step < allowed.size(); ++step) {
+            m_playback->finished();
+        }
+
+        auto played = pathsOf(m_core->player()->queue(), 1);
+        std::ranges::sort(played);
+        NT_COMPARE(played, allowed);
+    }
+
+    // Caller-visible claim: a refill of the queue adds none of the tracks
+    // marked Never play on radio since the session started, and still adds the
+    // others.
+    void songExcludedWhileRadioRunsStaysOutOfRefill()
+    {
+        const auto library = pool(10);
+        startSession(library);
+        std::vector<std::string> allowed;
+        for (std::size_t index = 0; index < library.size(); ++index) {
+            const std::string &path = library.at(index).track.path;
+            if (index < 8) NT_VERIFY(m_core->setTrackFlagForSong(path, "never_radio", true));
+            else allowed.push_back(path);
+        }
+
+        m_core->appendRadioBatch(static_cast<int>(library.size()));
+        NT_TRY_VERIFY_WITH_TIMEOUT(!m_core->m_radioTopUpInProgress, 5000);
+
+        auto queued = pathsOf(m_core->player()->queue(), 1);
+        std::ranges::sort(queued);
+        NT_COMPARE(queued, allowed);
     }
 
     // Caller-visible claim: a JIT pick rejected by PlaybackStartPlan::Skip

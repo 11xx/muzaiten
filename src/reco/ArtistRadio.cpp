@@ -13,17 +13,6 @@ namespace {
 
 constexpr double kMinimumCentroidNorm = 1e-12;
 
-int trackYear(const Track &track)
-{
-    const std::string &date = !track.originalDate.empty() ? track.originalDate : track.date;
-    if (date.size() < 4) {
-        return 0;
-    }
-    int year = 0;
-    const auto [ptr, ec] = std::from_chars(date.data(), date.data() + 4, year);
-    return (ec == std::errc{} && ptr == date.data() + 4) ? year : 0;
-}
-
 std::int64_t trackAffinityScore(
     const Track &track,
     const std::unordered_map<std::string, TrackScorer::Affinity> &affinities)
@@ -198,6 +187,20 @@ std::vector<std::string> aggregateSeedGenres(
         genres.push_back(ordered[i].first);
     }
     return genres;
+}
+
+int trackYear(const Track &track)
+{
+    for (const std::string &date : {track.originalDate, track.date}) {
+        const std::string trimmed = muzaiten::native::trimUnicode(date);
+        if (trimmed.size() < 4) continue;
+        int year = 0;
+        const auto [ptr, ec] = std::from_chars(trimmed.data(), trimmed.data() + 4, year);
+        if (ec == std::errc{} && ptr == trimmed.data() + 4 && year > 0) {
+            return year;
+        }
+    }
+    return 0;
 }
 
 int medianTrackYear(const std::vector<Track> &tracks)

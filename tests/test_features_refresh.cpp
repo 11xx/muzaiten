@@ -1,3 +1,5 @@
+#include "app/StoreFile.h"
+#include "features/QueryEmbedding.h"
 #include "indexer/Dsp.h"
 #include "native/Json.h"
 #include "native/SqliteDb.h"
@@ -30,39 +32,62 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+class StoreFixtureFile {
+public:
+    static StoreFile at(std::string path) { return StoreFile(std::move(path)); }
+};
+
 class IndexerScanTest final {
 public:
     NT_SUITE(IndexerScanTest)
         NT_CASE(generatedFixtureMatrixWritesSchemaV5Features)
+        NT_CASE(decoderThatCannotRunLeavesSongsPending)
         NT_CASE(groupIdsStayStableWhenLibraryGrows)
         NT_CASE(incrementalRegroupSplitsAndMergesAffectedGroup)
+        NT_CASE(retaggedSongKeepsItsGroup)
+        NT_CASE(forceMeasuresKnownSongsAgain)
         NT_CASE(contentGroupLookupIsIndexed)
         NT_CASE(powerOptionsReportEffectiveJobs)
         NT_CASE(cancelPersistsCompletedRowsAndRerunSkipsThem)
+        NT_CASE(storeWriteErrorsAreReported)
         NT_CASE(incrementalRescanPreservesFeatureRows)
+        NT_CASE(recordedFailuresAreRetriedOnce)
+        NT_CASE(unavailableSongsKeepTheirResults)
+        NT_CASE(stalledSongIsTriedAgain)
         NT_CASE(featurePhaseProgressAndStaleDenom)
         NT_CASE(featurePhaseCancelPreservesWrittenRows)
         NT_DATA_CASE(lateNativeCompletionCancelReportsCanceled)
         NT_CASE(schemaV3StoreUpgradesInPlaceKeepingFeatureRows)
         NT_CASE(interruptedSemanticMigrationResumesWithoutDuplicateRows)
         NT_CASE(providerStatusAllowsSlowModelInspection)
+        NT_CASE(searchTextIsNeverAnOption)
         NT_CASE(forcedRefreshCopiesWithoutTouchingAudio)
         NT_CASE(orphanedFileFeatureRowsAreSwept)
+        NT_CASE(remainingCopyIsMeasuredWhenTheFirstIsGone)
         NT_CASE(decodeCeilingReportsOversizedWithoutPartialWrite)
         NT_CASE(replacingAnalyzedFileWithOversizedClearsFileFeatures)
         NT_DATA_CASE(semanticProviderCancelEmitsTerminalResult)
         NT_CASE(semanticProviderCancelWithPinnedWalReaderFinishesUnderDeadline)
+        NT_CASE(incompleteNeighborsAreRebuiltWithoutNewEmbeddings)
         NT_CASE(decodeBudgetBoundsReservationsWithoutChangingResults)
         NT_CASE(refreshCheckpointsWalToZero)
     NT_END_SUITE()
 
+    void initTestCase();
     void generatedFixtureMatrixWritesSchemaV5Features();
+    void decoderThatCannotRunLeavesSongsPending();
     void groupIdsStayStableWhenLibraryGrows();
     void incrementalRegroupSplitsAndMergesAffectedGroup();
+    void retaggedSongKeepsItsGroup();
+    void forceMeasuresKnownSongsAgain();
     void contentGroupLookupIsIndexed();
     void powerOptionsReportEffectiveJobs();
     void cancelPersistsCompletedRowsAndRerunSkipsThem();
+    void storeWriteErrorsAreReported();
     void incrementalRescanPreservesFeatureRows();
+    void unavailableSongsKeepTheirResults();
+    void stalledSongIsTriedAgain();
+    void recordedFailuresAreRetriedOnce();
     void featurePhaseProgressAndStaleDenom();
     void featurePhaseCancelPreservesWrittenRows();
     void lateNativeCompletionCancelReportsCanceled_data();
@@ -70,15 +95,21 @@ public:
     void schemaV3StoreUpgradesInPlaceKeepingFeatureRows();
     void interruptedSemanticMigrationResumesWithoutDuplicateRows();
     void providerStatusAllowsSlowModelInspection();
+    void searchTextIsNeverAnOption();
     void forcedRefreshCopiesWithoutTouchingAudio();
     void orphanedFileFeatureRowsAreSwept();
+    void remainingCopyIsMeasuredWhenTheFirstIsGone();
     void decodeCeilingReportsOversizedWithoutPartialWrite();
     void replacingAnalyzedFileWithOversizedClearsFileFeatures();
     void semanticProviderCancelEmitsTerminalResult_data();
     void semanticProviderCancelEmitsTerminalResult();
     void semanticProviderCancelWithPinnedWalReaderFinishesUnderDeadline();
+    void incompleteNeighborsAreRebuiltWithoutNewEmbeddings();
     void decodeBudgetBoundsReservationsWithoutChangingResults();
     void refreshCheckpointsWalToZero();
+
+private:
+    nt::TempDir m_profile;
 };
 
 namespace {
@@ -574,6 +605,18 @@ double ffmpegIntegratedLufs(const std::string &path)
 
 } // namespace
 
+// Every run inherits a private profile, so one that names no settings file, or
+// that refreshes the projection cache, never reaches the profile of the user.
+void IndexerScanTest::initTestCase()
+{
+    NT_VERIFY(m_profile.isValid());
+    for (const char *name : {"MUZAITEN_STORE_GENERATION", "MUZAITEN_DATA_DIR", "MUZAITEN_STATE_DIR",
+                             "MUZAITEN_CACHE_DIR", "MUZAITEN_CONFIG_DIR"}) {
+        ::unsetenv(name);
+    }
+    ::setenv("MUZAITEN_STATE_ROOT", m_profile.filePathString("profile").c_str(), 1);
+}
+
 void IndexerScanTest::generatedFixtureMatrixWritesSchemaV5Features()
 {
     requireTool("ffmpeg");
@@ -784,6 +827,45 @@ void IndexerScanTest::generatedFixtureMatrixWritesSchemaV5Features()
     NT_COMPARE(muzaiten::native::getInt(status, "featured_fresh"),
                muzaiten::native::getInt(status, "featured_groups"));
     NT_COMPARE(muzaiten::native::getInt(status, "featured_stale"), 0);
+}
+
+// Claim: with no working ffmpeg the run stops, names it and records nothing,
+// so the same songs are analyzed once it works.
+void IndexerScanTest::decoderThatCannotRunLeavesSongsPending()
+{
+    requireTool("ffmpeg");
+
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    const std::string tone = dir.filePathString("tone.wav");
+    ffmpeg({"-f", "lavfi", "-i", "sine=frequency=440:duration=10:sample_rate=44100", tone});
+    const std::string library = dir.filePathString("library.sqlite");
+    const std::string features = dir.filePathString("features.sqlite");
+    createLibrary(library, {tone});
+    const std::vector<std::string> arguments{
+        "refresh", "--library", library, "--features", features,
+        "--state", dir.filePathString("state.sqlite"), "--no-semantic", "--json"};
+
+    NT_VERIFY(dir.mkpath("absent"));
+    NT_VERIFY(dir.mkpath("broken"));
+    const std::string broken = dir.filePathString("broken/ffmpeg");
+    NT_VERIFY(nt::writeFile(broken, "#!/bin/sh\necho 'missing shared library' >&2\nexit 127\n"));
+    NT_COMPARE(::chmod(broken.c_str(), 0700), 0);
+    for (const std::string folder : {"absent", "broken"}) {
+        nt::ProcessSpec spec;
+        spec.executable = muzaitenIndexPath();
+        spec.args = arguments;
+        spec.args.insert(spec.args.begin(), "features");
+        spec.env = {{"PATH", dir.filePathString(folder)}};
+        const auto result = nt::runProcess(spec);
+        NT_COMPARE(result.exitCode, 4);
+        NT_VERIFY2(result.stderrData.contains("ffmpeg is needed to analyze songs"), result.stderrData);
+        NT_COMPARE(fileRowCount(features), 0);
+    }
+
+    const Json repaired = runIndexer(arguments);
+    NT_COMPARE(muzaiten::native::getInt(repaired, "scanned"), 1);
+    NT_COMPARE(muzaiten::native::getInt(repaired, "failed"), 0);
 }
 
 void IndexerScanTest::groupIdsStayStableWhenLibraryGrows()
@@ -1076,6 +1158,111 @@ void IndexerScanTest::incrementalRegroupSplitsAndMergesAffectedGroup()
     }
 }
 
+// Claim: a song whose tags change keeps its group, so its sound comparison
+// stays. New audio in the same file gets a new group and loses the old one.
+void IndexerScanTest::retaggedSongKeepsItsGroup()
+{
+    requireTool("ffmpeg");
+
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    const std::string song = dir.filePathString("song.flac");
+    const std::string next = dir.filePathString("next.flac");
+    const std::string library = dir.filePathString("library.sqlite");
+    const std::string features = dir.filePathString("features.sqlite");
+    ffmpeg({"-f", "lavfi", "-i", "sine=frequency=440:duration=12:sample_rate=44100", song});
+    const auto refresh = [&] {
+        std::filesystem::remove(library);
+        createLibrary(library, {song});
+        return runIndexer({"refresh", "--library", library, "--features", features,
+                           "--state", dir.filePathString("state.sqlite"), "--json"});
+    };
+    const auto count = [&](const std::string &table) {
+        auto db = openReadOnly(features);
+        NT_VERIFY(db.has_value());
+        auto query = db->prepare("SELECT COUNT(*) FROM " + table);
+        NT_VERIFY(query.has_value());
+        NT_VERIFY(query->step().value_or(false));
+        return query->columnInt(0);
+    };
+    const auto group = [&] {
+        auto db = openReadOnly(features);
+        NT_VERIFY(db.has_value());
+        return groupFor(*db, song);
+    };
+    const auto replaceSong = [&](std::int64_t mtime) {
+        std::filesystem::rename(next, song);
+        NT_VERIFY(setFileMtime(song, mtime));
+    };
+
+    refresh();
+    const std::int64_t original = group();
+    {
+        auto db = muzaiten::native::SqliteDb::open(features);
+        NT_VERIFY(db.has_value());
+        std::string error;
+        NT_VERIFY2(execSql(*db,
+            "INSERT INTO semantic_generations(id, capability, model, checkpoint_sha256, feature_revision,"
+            " vector_dim, created_at, active) VALUES(1, 'clap', 'm', 'a', 'r', 2, 0, 1)", &error), error);
+        NT_VERIFY2(execSql(*db, "INSERT INTO embeddings(content_group_id, generation_id, dim, vector)"
+                                " VALUES(" + std::to_string(original) + ", 1, 2, x'00')", &error), error);
+    }
+
+    ffmpeg({"-i", song, "-c", "copy", "-metadata", "RATING=80", next});
+    replaceSong(1'700'000'000);
+    NT_COMPARE(muzaiten::native::getInt(refresh(), "scanned"), 1);
+    NT_COMPARE(group(), original);
+    NT_COMPARE(count("embeddings"), 1);
+    NT_COMPARE(count("content_groups"), 1);
+    NT_COMPARE(count("features"), 1);
+
+    ffmpeg({"-f", "lavfi", "-i", "anoisesrc=color=pink:duration=20:amplitude=0.2:sample_rate=44100:seed=3", next});
+    replaceSong(1'700'000'100);
+    NT_COMPARE(muzaiten::native::getInt(refresh(), "scanned"), 1);
+    NT_VERIFY(group() != original);
+    NT_COMPARE(count("embeddings"), 0);
+    NT_COMPARE(count("features"), 1);
+}
+
+// Claim: --force measures songs with a stored result again, replaces what is
+// stored and keeps their group ids. Without it nothing is measured twice.
+void IndexerScanTest::forceMeasuresKnownSongsAgain()
+{
+    requireTool("ffmpeg");
+
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    const std::string first = dir.filePathString("first.wav");
+    const std::string second = dir.filePathString("second.wav");
+    const std::string library = dir.filePathString("library.sqlite");
+    const std::string features = dir.filePathString("features.sqlite");
+    ffmpeg({"-f", "lavfi", "-i", "sine=frequency=440:duration=10:sample_rate=44100", first});
+    ffmpeg({"-f", "lavfi", "-i", "sine=frequency=660:duration=15:sample_rate=44100", second});
+    createLibrary(library, {first, second});
+    std::vector<std::string> arguments{
+        "refresh", "--library", library, "--features", features,
+        "--state", dir.filePathString("state.sqlite"), "--json"};
+    runIndexer(arguments);
+    std::vector<std::string> measured;
+    {
+        auto db = muzaiten::native::SqliteDb::open(features);
+        NT_VERIFY(db.has_value());
+        measured = featureRows(*db);
+        std::string error;
+        NT_VERIFY2(execSql(*db, "UPDATE features SET energy = 9", &error), error);
+        NT_VERIFY2(execSql(*db, "UPDATE file_features SET energy = 9", &error), error);
+    }
+    NT_COMPARE(muzaiten::native::getInt(runIndexer(arguments), "scanned"), 0);
+
+    arguments.push_back("--force");
+    const Json forced = runIndexer(arguments);
+    NT_COMPARE(muzaiten::native::getInt(forced, "scanned"), 2);
+    NT_COMPARE(muzaiten::native::getInt(forced, "skipped"), 0);
+    auto db = openReadOnly(features);
+    NT_VERIFY(db.has_value());
+    NT_COMPARE(featureRows(*db), measured);
+}
+
 void IndexerScanTest::contentGroupLookupIsIndexed()
 {
     // Resolving one radio pick asks which files share its content group. Without
@@ -1248,6 +1435,69 @@ void IndexerScanTest::cancelPersistsCompletedRowsAndRerunSkipsThem()
     NT_COMPARE(muzaiten::native::getInt(rerun, "scanned"), static_cast<int>(files.size()) - persisted);
 }
 
+// Claim: a store that refuses a write, as on a full disk, ends the run with an
+// error message and exit 4 in both decode phases. Rejects an abort.
+void IndexerScanTest::storeWriteErrorsAreReported()
+{
+    requireTool("ffmpeg");
+
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    std::vector<std::string> files;
+    for (int index = 0; index < 6; ++index) {
+        files.push_back(dir.filePathString("tone-" + std::to_string(index) + ".wav"));
+        ffmpeg({"-f", "lavfi", "-i",
+                "sine=frequency=440:sample_rate=44100:duration=" + std::to_string(5 + 4 * index), files.back()});
+    }
+    const std::string library = dir.filePathString("library.sqlite");
+    const std::string empty = dir.filePathString("empty.sqlite");
+    const std::string features = dir.filePathString("features.sqlite");
+    createLibrary(library, files);
+    createLibrary(empty, {});
+    const auto arguments = [&](const std::string &source) {
+        return std::vector<std::string>{
+            "refresh", "--library", source, "--features", features,
+            "--state", dir.filePathString("state.sqlite"), "--no-semantic", "--jobs", "4", "--json"};
+    };
+    const auto change = [&](const std::string &sql) {
+        auto db = muzaiten::native::SqliteDb::open(features);
+        NT_VERIFY(db.has_value());
+        std::string error;
+        NT_VERIFY2(execSql(*db, sql, &error), error);
+    };
+    const auto refused = [&] {
+        const auto result = nt::runProcess([&] {
+            nt::ProcessSpec spec;
+            spec.executable = muzaitenIndexPath();
+            spec.args = arguments(library);
+            spec.args.insert(spec.args.begin(), "features");
+            return spec;
+        }(), 60'000);
+        NT_COMPARE(result.termSignal, 0);
+        NT_COMPARE(result.exitCode, 4);
+        NT_VERIFY2(result.stderrData.contains("no room left"), result.stderrData);
+    };
+
+    runIndexer(arguments(empty));
+    {
+        change("CREATE TRIGGER refuse BEFORE INSERT ON files BEGIN SELECT RAISE(ABORT, 'no room left'); END");
+        refused();
+        change("DROP TRIGGER refuse");
+        NT_COMPARE(fileRowCount(features), 0);
+    }
+
+    NT_COMPARE(muzaiten::native::getInt(runIndexer(arguments(library)), "scanned"), 6);
+    change("DELETE FROM features");
+    change("DELETE FROM file_features");
+    change("CREATE TRIGGER refuse BEFORE INSERT ON features BEGIN SELECT RAISE(ABORT, 'no room left'); END");
+    refused();
+    change("DROP TRIGGER refuse");
+    runIndexer(arguments(library));
+    auto db = openReadOnly(features);
+    NT_VERIFY(db.has_value());
+    NT_COMPARE(featureRows(*db).size(), std::size_t{6});
+}
+
 void IndexerScanTest::incrementalRescanPreservesFeatureRows()
 {
     requireTool("ffmpeg");
@@ -1348,6 +1598,149 @@ void IndexerScanTest::incrementalRescanPreservesFeatureRows()
             NT_COMPARE(meta->columnText(0), std::string("1"));
         }
     }
+}
+
+// Claim: a song that cannot be read keeps its stored results, counts as failed
+// and is tried again once it can be read. Rejects storing a failure for it.
+void IndexerScanTest::unavailableSongsKeepTheirResults()
+{
+    requireTool("ffmpeg");
+
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    NT_VERIFY(dir.mkpath("drive"));
+    const std::filesystem::path drive = dir.filePath("drive");
+    const std::string first = (drive / "first.wav").string();
+    const std::string second = (drive / "second.wav").string();
+    const std::string added = (drive / "added.wav").string();
+    ffmpeg({"-f", "lavfi", "-i", "sine=frequency=440:duration=10:sample_rate=44100", first});
+    ffmpeg({"-f", "lavfi", "-i", "sine=frequency=660:duration=15:sample_rate=44100", second});
+    const std::string library = dir.filePathString("library.sqlite");
+    const std::string state = dir.filePathString("state.sqlite");
+    const std::string features = dir.filePathString("features.sqlite");
+    createLibrary(library, {first, second});
+    for (const std::string staging : {"0", "64M"}) {
+        const std::vector<std::string> arguments{
+            "refresh", "--library", library, "--features", features, "--state", state,
+            "--staging-bytes", staging, "--json"};
+        runIndexer(arguments);
+        const auto stored = storeSnapshot(features);
+        const auto results = [&] {
+            auto db = openReadOnly(features);
+            NT_VERIFY(db.has_value());
+            return featureRows(*db);
+        };
+        const auto groups = results();
+        NT_COMPARE(groups.size(), std::size_t{2});
+
+        std::filesystem::rename(drive, dir.filePath("unmounted"));
+        const Json unmounted = runIndexer(arguments);
+        std::filesystem::rename(dir.filePath("unmounted"), drive);
+        NT_COMPARE(storeSnapshot(features), stored);
+        NT_COMPARE(results(), groups);
+        NT_COMPARE(muzaiten::native::getInt(unmounted, "scanned"), 2);
+        NT_COMPARE(muzaiten::native::getInt(unmounted, "failed"), 2);
+
+        const Json mounted = runIndexer(arguments);
+        NT_COMPARE(muzaiten::native::getInt(mounted, "failed"), 0);
+        NT_COMPARE(storeSnapshot(features), stored);
+        NT_COMPARE(results(), groups);
+    }
+
+    // A song that was never analyzed gets no row while it cannot be read.
+    ffmpeg({"-f", "lavfi", "-i", "sine=frequency=550:duration=20:sample_rate=44100", added});
+    NT_VERIFY(std::filesystem::remove(library));
+    createLibrary(library, {first, second, added});
+    const std::vector<std::string> arguments{
+        "refresh", "--library", library, "--features", features, "--state", state, "--json"};
+    std::filesystem::rename(added, dir.filePath("added.wav"));
+    NT_COMPARE(muzaiten::native::getInt(runIndexer(arguments), "failed"), 1);
+    NT_COMPARE(fileRowCount(features), 2);
+    std::filesystem::rename(dir.filePath("added.wav"), added);
+    NT_COMPARE(muzaiten::native::getInt(runIndexer(arguments), "failed"), 0);
+    NT_COMPARE(fileRowCount(features), 3);
+}
+
+// Claim: a song whose decoder never finishes counts as failed, stores nothing
+// and is analyzed once the decoder answers again, from staged bytes as well.
+void IndexerScanTest::stalledSongIsTriedAgain()
+{
+    requireTool("ffmpeg");
+
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    const std::string tone = dir.filePathString("tone.wav");
+    ffmpeg({"-f", "lavfi", "-i", "sine=frequency=440:duration=10:sample_rate=44100", tone});
+    const std::string library = dir.filePathString("library.sqlite");
+    createLibrary(library, {tone});
+    NT_VERIFY(dir.mkpath("stalled"));
+    const std::string stalled = dir.filePathString("stalled/ffmpeg");
+    NT_VERIFY(nt::writeFile(stalled, "#!/bin/sh\nPATH=${PATH#*:}\n"
+                                     "case \"$*\" in *-version*) exec ffmpeg \"$@\";; esac\nexec sleep 60\n"));
+    NT_COMPARE(::chmod(stalled.c_str(), 0700), 0);
+
+    for (const std::string staging : {"0", "64M"}) {
+        const std::string features = dir.filePathString("features-" + staging + ".sqlite");
+        const std::vector<std::string> arguments{
+            "refresh", "--library", library, "--features", features, "--state",
+            dir.filePathString("state.sqlite"), "--staging-bytes", staging, "--no-semantic", "--json"};
+        nt::ProcessSpec spec;
+        spec.executable = muzaitenIndexPath();
+        spec.args = arguments;
+        spec.args.insert(spec.args.begin(), "features");
+        spec.env = {{"PATH", dir.filePathString("stalled") + ":" + std::getenv("PATH")},
+                    {"MUZAITEN_TEST_DECODE_TIMEOUT_MS", "300"}};
+        const auto result = nt::runProcess(spec);
+        NT_VERIFY2(result.exitCode == 0, result.stderrData);
+        const auto report = muzaiten::native::parseJsonObject(result.stdoutData);
+        NT_VERIFY(report.has_value());
+        NT_COMPARE(muzaiten::native::getInt(*report, "failed"), 1);
+        NT_COMPARE(fileRowCount(features), 0);
+
+        const Json repaired = runIndexer(arguments);
+        NT_COMPARE(muzaiten::native::getInt(repaired, "scanned"), 1);
+        NT_COMPARE(muzaiten::native::getInt(repaired, "failed"), 0);
+        NT_COMPARE(fileRowCount(features), 1);
+    }
+}
+
+// Claim: a store from before failures were verified gets one more attempt at
+// its recorded failures. A damaged file is then skipped again.
+void IndexerScanTest::recordedFailuresAreRetriedOnce()
+{
+    requireTool("ffmpeg");
+
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    const std::string tone = dir.filePathString("tone.wav");
+    const std::string damaged = dir.filePathString("damaged.wav");
+    ffmpeg({"-f", "lavfi", "-i", "sine=frequency=440:duration=10:sample_rate=44100", tone});
+    NT_VERIFY(nt::writeFile(damaged, "not audio"));
+    const std::string library = dir.filePathString("library.sqlite");
+    const std::string features = dir.filePathString("features.sqlite");
+    createLibrary(library, {tone, damaged});
+    const std::vector<std::string> arguments{
+        "refresh", "--library", library, "--features", features,
+        "--state", dir.filePathString("state.sqlite"), "--json"};
+    const Json first = runIndexer(arguments);
+    NT_COMPARE(muzaiten::native::getInt(first, "scanned"), 2);
+    NT_COMPARE(muzaiten::native::getInt(first, "failed"), 1);
+    NT_COMPARE(muzaiten::native::getInt(runIndexer(arguments), "scanned"), 0);
+    const auto stored = storeSnapshot(features);
+
+    {
+        auto db = muzaiten::native::SqliteDb::open(features);
+        NT_VERIFY(db.has_value());
+        std::string error;
+        NT_VERIFY2(execSql(*db, "UPDATE files SET status = 'decode_failed', duration_ms = NULL, decode_hash = NULL,"
+                                " chromaprint_fp = NULL, content_group_id = NULL", &error), error);
+        NT_VERIFY2(execSql(*db, "DELETE FROM meta WHERE key = 'decode_failures_verified'", &error), error);
+    }
+    const Json retried = runIndexer(arguments);
+    NT_COMPARE(muzaiten::native::getInt(retried, "scanned"), 2);
+    NT_COMPARE(muzaiten::native::getInt(retried, "failed"), 1);
+    NT_COMPARE(storeSnapshot(features), stored);
+    NT_COMPARE(muzaiten::native::getInt(runIndexer(arguments), "scanned"), 0);
 }
 
 void IndexerScanTest::featurePhaseProgressAndStaleDenom()
@@ -1945,6 +2338,36 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"],
                std::string("provider-ready"));
 }
 
+// Claim: the text of a sound search reaches the provider as typed, also when
+// it looks like an option of the helper command.
+void IndexerScanTest::searchTextIsNeverAnOption()
+{
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    const std::string provider = dir.filePathString("provider");
+    NT_VERIFY(nt::writeFile(provider, R"PY(#!/usr/bin/env python3
+import json, sys
+request = json.load(sys.stdin)
+result = {"capability": "clap", "protocol_versions": [1], "operations": ["capabilities", "query"],
+          "vector": [1.0, 0.0], "text": request["parameters"].get("text")}
+print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "event": "result", "result": result}))
+)PY"));
+    NT_COMPARE(::chmod(provider.c_str(), 0700), 0);
+    // The search looks for the helper beside its own program, then on PATH.
+    NT_VERIFY(dir.mkpath("bin"));
+    std::filesystem::create_symlink(muzaitenIndexPath(), dir.filePath("bin/muzaiten"));
+    nt::ScopedEnv path("PATH", dir.filePathString("bin") + ":" + std::getenv("PATH"));
+    nt::ScopedEnv profile("MUZAITEN_STATE_ROOT", dir.filePathString("profile"));
+    nt::ScopedEnv candidate("MUZAITEN_FEATURES_CLAP", provider);
+    const StoreFile settings = StoreFixtureFile::at(dir.filePathString("profile/state.sqlite"));
+    for (const std::string text : {"quiet piano", "-- soft drones --", "--", "--json", "--provider"}) {
+        const auto result = QueryEmbedding::viaFeatures(
+            text, settings, dir.filePathString("profile/features.sqlite"), 20'000);
+        NT_VERIFY2(result.ok(), text + ": " + result.error);
+        NT_COMPARE(muzaiten::native::getString(result.metadata, "text"), text);
+    }
+}
+
 void IndexerScanTest::forcedRefreshCopiesWithoutTouchingAudio()
 {
     requireTool("ffmpeg");
@@ -2115,6 +2538,46 @@ void IndexerScanTest::orphanedFileFeatureRowsAreSwept()
         NT_VERIFY(r.has_value() && *r);
         NT_COMPARE(gone->columnInt(0), 0);
     }
+}
+
+// Claim: when the first path of a group is gone, a new analyzer version still
+// measures the group, from a copy that can be read.
+void IndexerScanTest::remainingCopyIsMeasuredWhenTheFirstIsGone()
+{
+    requireTool("ffmpeg");
+
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    const std::string first = dir.filePathString("a.wav");
+    const std::string copy = dir.filePathString("b.wav");
+    ffmpeg({"-f", "lavfi", "-i",
+            "anoisesrc=color=pink:duration=12:amplitude=0.2:sample_rate=44100:seed=21", first});
+    std::filesystem::copy_file(first, copy);
+    const std::string library = dir.filePathString("library.sqlite");
+    const std::string features = dir.filePathString("features.sqlite");
+    createLibrary(library, {first, copy});
+    const std::vector<std::string> arguments{
+        "refresh", "--library", library, "--features", features,
+        "--state", dir.filePathString("state.sqlite"), "--json"};
+    runIndexer(arguments);
+    std::vector<std::string> measured;
+    {
+        auto db = muzaiten::native::SqliteDb::open(features);
+        NT_VERIFY(db.has_value());
+        NT_COMPARE(groupFor(*db, first), groupFor(*db, copy));
+        measured = featureRows(*db);
+        std::string error;
+        NT_VERIFY2(execSql(*db, "UPDATE features SET version = 'older'", &error), error);
+        NT_VERIFY2(execSql(*db, "UPDATE file_features SET version = 'older'", &error), error);
+    }
+    NT_VERIFY(std::filesystem::remove(first));
+    NT_VERIFY(std::filesystem::remove(library));
+    createLibrary(library, {copy});
+
+    runIndexer(arguments);
+    auto db = openReadOnly(features);
+    NT_VERIFY(db.has_value());
+    NT_COMPARE(featureRows(*db), measured);
 }
 
 // Claim: a stream that decodes past the per-track ceiling is reported as
@@ -2572,6 +3035,66 @@ sys.exit(2)
                        muzaiten::native::getObjectOrEmpty(completeTerminal, "result"), "semantic"),
                    "state"),
                std::string("ready"));
+}
+
+// Claim: a refresh that adds no embedding still builds the neighbors when the
+// active embeddings have no completed graph, and leaves a completed one alone.
+void IndexerScanTest::incompleteNeighborsAreRebuiltWithoutNewEmbeddings()
+{
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    const std::string library = dir.filePathString("library.sqlite");
+    const std::string features = dir.filePathString("features.sqlite");
+    createLibrary(library, {});
+    const std::string provider = dir.filePathString("provider");
+    NT_VERIFY(nt::writeFile(provider, R"PY(#!/usr/bin/env python3
+import json, sqlite3, sys
+
+request = json.load(sys.stdin)
+operation = request["operation"]
+result = {"capability": "clap", "protocol_versions": [1], "operations": ["capabilities", "scan", "neighbors"]}
+if operation != "capabilities":
+    db = sqlite3.connect(request["parameters"]["features"])
+    if operation == "scan":
+        result = {"embedded": 0}
+    else:
+        db.execute("INSERT INTO analysis_neighbor_graph VALUES(2)")
+        db.commit()
+        result = {"rebuilt": True}
+    db.close()
+print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "event": "result", "result": result}))
+)PY"));
+    NT_COMPARE(::chmod(provider.c_str(), 0700), 0);
+
+    const auto neighbors = [&] {
+        const Json report = runIndexer({
+            "refresh", "--library", library, "--features", features,
+            "--state", dir.filePathString("state.sqlite"),
+            "--semantic", "--provider", provider, "--json"});
+        return muzaiten::native::getObjectOrEmpty(muzaiten::native::getObjectOrEmpty(report, "semantic"), "neighbors");
+    };
+    const auto change = [&](const std::string &sql) {
+        auto db = muzaiten::native::SqliteDb::open(features);
+        NT_VERIFY(db.has_value());
+        std::string error;
+        NT_VERIFY2(execSql(*db, sql, &error), error);
+    };
+
+    // No embeddings, and a store whose graph was never marked.
+    NT_VERIFY(!muzaiten::native::getBool(neighbors(), "rebuilt"));
+    change("INSERT INTO semantic_generations(id, capability, model, checkpoint_sha256, feature_revision,"
+           " vector_dim, created_at, active)"
+           " VALUES(1, 'clap', 'm', 'a', 'r', 2, 0, 0), (2, 'clap', 'm', 'b', 'r', 2, 0, 1)");
+    change("INSERT INTO embeddings(content_group_id, generation_id, dim, vector)"
+           " VALUES(1, 2, 2, x'00'), (2, 2, 2, x'00')");
+    NT_VERIFY(!muzaiten::native::getBool(neighbors(), "rebuilt"));
+
+    change("CREATE TABLE analysis_neighbor_graph(generation_id INTEGER PRIMARY KEY)");
+    change("INSERT INTO analysis_neighbor_graph VALUES(1)");
+    NT_VERIFY(muzaiten::native::getBool(neighbors(), "rebuilt"));
+    NT_VERIFY(!muzaiten::native::getBool(neighbors(), "rebuilt"));
+    change("DELETE FROM analysis_neighbor_graph WHERE generation_id = 2");
+    NT_VERIFY(muzaiten::native::getBool(neighbors(), "rebuilt"));
 }
 
 // Claim: the decoded-memory budget bounds what admitted tracks reserve

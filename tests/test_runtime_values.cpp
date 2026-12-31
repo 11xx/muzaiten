@@ -18,6 +18,9 @@ public:
         NT_CASE(seekingNeverCountsAsRenderedProgress)
         NT_CASE(realPlaybackAccumulatesRenderedProgress)
         NT_CASE(gaplessPairsNaturalEndWithNextSession)
+        NT_CASE(latePositionReportsKeepListeningTime)
+        NT_CASE(stalledPositionLeavesLittleRoomForAJump)
+        NT_CASE(trailingReportOfShortGaplessTrackIsIgnored)
         NT_CASE(pausedPrerollIsNotAStartedPlay)
     NT_END_SUITE()
 
@@ -27,6 +30,9 @@ public:
     void seekingNeverCountsAsRenderedProgress();
     void realPlaybackAccumulatesRenderedProgress();
     void gaplessPairsNaturalEndWithNextSession();
+    void latePositionReportsKeepListeningTime();
+    void stalledPositionLeavesLittleRoomForAJump();
+    void trailingReportOfShortGaplessTrackIsIgnored();
     void pausedPrerollIsNotAStartedPlay();
 };
 
@@ -157,6 +163,84 @@ void RuntimeValuesTest::gaplessPairsNaturalEndWithNextSession()
     NT_COMPARE(started.gaplessFrom, outgoing.sessionId);
     NT_VERIFY(started.sessionId != outgoing.sessionId);
     NT_COMPARE(started.eventSeq, std::uint32_t{1});
+}
+
+void RuntimeValuesTest::latePositionReportsKeepListeningTime()
+{
+    std::int64_t now = 1000;
+    PlaybackSessionTracker tracker;
+    tracker.setClock([&now] { return now; });
+    nt::SignalSpy events(tracker.eventReady);
+    Track track;
+    track.path = "busy.flac";
+    tracker.stage(track, muzaiten::native::Json::object(), true);
+    tracker.stateChanged(PlaybackBackend::State::Playing);
+    tracker.sample(0);
+    // Each report holds the position of its own second. The odd ones arrive 400 ms late.
+    for (int second = 1; second <= 10; ++second) {
+        now = 1000 + second * 1000 + (second % 2 == 1 ? 400 : 0);
+        tracker.sample(second * 1000);
+    }
+    // An unannounced jump stays outside the listening time.
+    now += 1000;
+    tracker.sample(60000);
+    tracker.end(PlaybackSessionEvent::EndReason::Stopped);
+    int seeks = 0;
+    for (std::size_t i = 0; i < events.count(); ++i) {
+        if (events.arg<0>(i).kind == PlaybackSessionEvent::Kind::Seeked) ++seeks;
+    }
+    NT_COMPARE(seeks, 1);
+    NT_COMPARE(std::get<0>(events.last()).audibleMs, std::int64_t{10000});
+}
+
+void RuntimeValuesTest::stalledPositionLeavesLittleRoomForAJump()
+{
+    std::int64_t now = 1000;
+    PlaybackSessionTracker tracker;
+    tracker.setClock([&now] { return now; });
+    nt::SignalSpy events(tracker.eventReady);
+    Track track;
+    track.path = "stalled.flac";
+    tracker.stage(track, muzaiten::native::Json::object(), true);
+    tracker.stateChanged(PlaybackBackend::State::Playing);
+    tracker.sample(0);
+    now += 1000;
+    tracker.sample(1000);
+    now += 30000;
+    tracker.sample(1000);
+    now += 100;
+    tracker.sample(20000);
+    tracker.end(PlaybackSessionEvent::EndReason::Stopped);
+    NT_COMPARE(std::get<0>(events.last()).audibleMs, std::int64_t{1000});
+}
+
+void RuntimeValuesTest::trailingReportOfShortGaplessTrackIsIgnored()
+{
+    std::int64_t now = 1000;
+    PlaybackSessionTracker tracker;
+    tracker.setClock([&now] { return now; });
+    nt::SignalSpy events(tracker.eventReady);
+    Track first;
+    first.path = "short-one.flac";
+    Track second;
+    second.path = "short-two.flac";
+    tracker.stage(first, muzaiten::native::Json::object(), false);
+    tracker.stateChanged(PlaybackBackend::State::Playing);
+    tracker.sample(0);
+    now += 1800;
+    tracker.sample(1800);
+    tracker.gapless(second, muzaiten::native::Json::object());
+    now += 10;
+    tracker.sample(1790); // Left over from the first track.
+    for (int step = 1; step <= 18; ++step) {
+        now += step == 1 ? 90 : 100;
+        tracker.sample(step * 100);
+    }
+    tracker.end(PlaybackSessionEvent::EndReason::Natural);
+    for (std::size_t i = 0; i < events.count(); ++i) {
+        NT_VERIFY(events.arg<0>(i).kind != PlaybackSessionEvent::Kind::Seeked);
+    }
+    NT_COMPARE(std::get<0>(events.last()).audibleMs, std::int64_t{1800});
 }
 
 void RuntimeValuesTest::pausedPrerollIsNotAStartedPlay()

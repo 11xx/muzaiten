@@ -253,6 +253,8 @@ struct PackedBrowseSource {
 };
 static_assert(std::is_trivially_copyable_v<PackedBrowseSource>);
 
+class CatalogueSnapshot;
+
 // Copy-on-write live overlay layered over an immutable CatalogueSnapshot
 // for user rating and radio-flag edits before the next background projection refresh.
 // Readers pinning Snapshot observe an immutable point-in-time view without torn reads.
@@ -261,6 +263,7 @@ public:
     struct RatingEdit {
         int effectiveRating = Rating::unset;
         bool hasUserRating = false;
+        std::uint64_t version = 0; // overlay version that added the edit
     };
     struct FlagEdit {
         std::optional<bool> neverRadio;
@@ -321,6 +324,9 @@ public:
     void setRatingByRecording(std::string_view recordingUtf8, int rating0To100, bool hasUserRating = true);
     void setFlagBySubject(std::string_view subjectUtf8, std::optional<bool> neverRadio,
                           std::optional<bool> noLearn, std::optional<bool> contentPin);
+    // Adds the stored ratings that the snapshot and this overlay do not show yet.
+    // Returns whether any row changed.
+    bool applyStoredRatings(const CatalogueSnapshot &snapshot, const Search::StoredRatings &ratings);
     void clear();
     bool clearIfVersion(std::uint64_t expectedVersion);
 
@@ -388,6 +394,9 @@ public:
     std::optional<std::uint32_t> findFirstTrackByPath(std::string_view pathUtf8) const noexcept;
     void forEachTrackByPath(std::string_view pathUtf8, const std::function<void(std::uint32_t)> &fn) const;
     void forEachTrackByRecording(std::string_view recUtf8, const std::function<void(std::uint32_t)> &fn) const;
+    // Visits every row with a stored rating, some more than once.
+    void forEachStoredRating(const Search::StoredRatings &ratings,
+                             const std::function<void(std::uint32_t, int)> &fn) const;
 
     std::optional<std::uint32_t> findBrowseArtist(std::string_view keyUtf8) const noexcept;
     std::optional<std::uint32_t> findBrowseAlbum(std::string_view keyUtf8) const noexcept;

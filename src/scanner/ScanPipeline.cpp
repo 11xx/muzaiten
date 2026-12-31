@@ -18,6 +18,7 @@
 #include <deque>
 #include <fcntl.h>
 #include <filesystem>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <system_error>
@@ -72,6 +73,21 @@ ThreadCounts resolveThreads(const std::string &root, const ScanPipeline::Options
         }
     }
     return {walkers, tags};
+}
+
+// Tells a file nobody could look at (the drive is gone, permission is denied,
+// the read failed) from one whose content was examined and refused.
+bool cannotExamine(const muzaiten::domain::PendingFileRead &file)
+{
+    struct stat info {};
+    if (lstat(file.absolutePath.c_str(), &info) != 0) return true;
+    const auto now = scanReadWitness(info);
+    // The next scan sees a changed signature by itself.
+    if (!now || now->signature != file.target.signature) return false;
+    const int fd = open(file.absolutePath.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return true;
+    close(fd);
+    return false;
 }
 
 } // namespace
@@ -509,10 +525,24 @@ void ScanPipeline::runFill()
     finished(total, indexed, 0, m_cancel);
 }
 
+int ScanPipeline::readerThreads(const FileReadList &files) const
+{
+    // One page can span several sources. The slowest medium sets the pace.
+    int threads = std::numeric_limits<int>::max();
+    std::optional<std::int64_t> root;
+    for (const auto &file : files) {
+        if (root == file.target.scan.root) continue;
+        root = file.target.scan.root;
+        const auto folder = std::filesystem::path(file.absolutePath).parent_path().string();
+        threads = std::min(threads, resolveThreads(folder, m_options).tags);
+    }
+    return std::max(1, m_options.profile == Profile::Background ? std::min(2, threads) : threads);
+}
+
 std::int64_t ScanPipeline::processFileReads(FileReadList &files, std::int64_t enumerated, std::int64_t overallTotal,
     std::int64_t baseProcessed, const std::string &phase)
 {
-    TagReader reader;
+    const TagReader reader;
     std::int64_t read = 0, processed = 0;
     const auto total = static_cast<std::int64_t>(files.size());
     const std::int64_t reportTotal = overallTotal > 0 ? overallTotal : total;
@@ -520,16 +550,60 @@ std::int64_t ScanPipeline::processFileReads(FileReadList &files, std::int64_t en
     const std::string reportPhase = phase.empty()
         ? (m_mode == Mode::Fill ? std::string("filling") : std::string("reading"))
         : phase;
-    for (auto &file : files) {
-        if (m_cancel) break;
-        auto track = std::make_shared<Track>();
-        MetadataBlob::FullMetadata metadata;
-        auto witness = reader.readObserved(file.absolutePath, file.target.signature, *track, metadata);
-        if (witness) {
-            const auto encoded = MetadataBlob::encode(metadata);
-            track->fullMetadataBlob = encoded.data;
-            track->fullMetadataRawSize = encoded.rawSize;
+    // Workers read ahead of the writer. Results leave in file order, so the
+    // content budget goes to the same files at any thread count.
+    struct Read {
+        std::optional<ScanReadWitness> witness;
+        std::shared_ptr<Track> track;
+        bool inconclusive = false;
+    };
+    const auto workerCount = std::min<std::size_t>(static_cast<std::size_t>(readerThreads(files)), files.size());
+    const std::size_t readAhead = 2 * workerCount;
+    std::vector<std::optional<Read>> results(files.size());
+    std::mutex mutex;
+    std::condition_variable room, ready;
+    std::size_t next = 0, taken = 0;
+    const auto work = [&] {
+        if (m_options.lowPriority) setpriority(PRIO_PROCESS, 0, 10);
+        std::unique_lock lock(mutex);
+        while (next < files.size()) {
+            // cancel() sets a flag and cannot notify, so look at it now and then.
+            if (!room.wait_for(lock, std::chrono::milliseconds(100),
+                    [&] { return m_cancel || next < taken + readAhead || next >= files.size(); })) continue;
+            if (m_cancel || next >= files.size()) return;
+            const auto index = next++;
+            const auto &file = files[index];
+            lock.unlock();
+            Read result{{}, std::make_shared<Track>()};
+            MetadataBlob::FullMetadata metadata;
+            result.witness = reader.readObserved(file.absolutePath, file.target.signature, *result.track, metadata,
+                false, &result.inconclusive);
+            if (result.witness) {
+                const auto encoded = MetadataBlob::encode(metadata);
+                result.track->fullMetadataBlob = encoded.data;
+                result.track->fullMetadataRawSize = encoded.rawSize;
+            }
+            lock.lock();
+            results[index] = std::move(result);
+            ready.notify_one();
         }
+    };
+    std::vector<std::jthread> workers;
+    workers.reserve(workerCount);
+    for (std::size_t i = 0; i < workerCount; ++i) workers.emplace_back(work);
+
+    for (auto &file : files) {
+        std::optional<Read> taking;
+        {
+            std::unique_lock lock(mutex);
+            auto &slot = results[taken];
+            while (!m_cancel && !slot) ready.wait_for(lock, std::chrono::milliseconds(100));
+            if (m_cancel) break;
+            taking = std::exchange(slot, std::nullopt);
+            ++taken;
+        }
+        room.notify_all();
+        auto &[witness, track, inconclusive] = *taking;
         const auto content = witness && m_contentBudget
             ? muzaiten::domain::binding::FileContentProof::read(file, *witness, *track, *m_contentBudget,
                 [this] { return m_cancel.load(); })
@@ -537,8 +611,12 @@ std::int64_t ScanPipeline::processFileReads(FileReadList &files, std::int64_t en
         const std::optional<muzaiten::domain::binding::RootIdentity> rootIdentity = content
             ? std::optional(content->root())
             : (witness ? muzaiten::domain::binding::FileContentProof::observeRoot(file, *witness) : std::nullopt);
-        if (!acquireDelivery()) break;
-        fileReadReady(std::move(file), witness, witness ? std::move(track) : nullptr, content, rootIdentity);
+        if (!witness && (inconclusive || cannotExamine(file))) {
+            fileUnread(std::move(file));
+        } else {
+            if (!acquireDelivery()) break;
+            fileReadReady(std::move(file), witness, witness ? std::move(track) : nullptr, content, rootIdentity);
+        }
         read += witness.has_value();
         ++processed;
         if (processed % 16 == 0 || (m_mode == Mode::Fill && processed == total)) {
@@ -546,6 +624,11 @@ std::int64_t ScanPipeline::processFileReads(FileReadList &files, std::int64_t en
             progress(reportEnumerated, reportTotal, currentProcessed, reportPhase);
         }
     }
+    {
+        const std::scoped_lock lock(mutex);
+        next = files.size();
+    }
+    room.notify_all();
     drainDelivery();
     return read;
 }

@@ -27,6 +27,11 @@ add_test(NAME test_legacy_playable_at_once
 set_tests_properties(test_legacy_playable_at_once PROPERTIES TIMEOUT 180 LABELS publication
     ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1")
 
+add_test(NAME test_legacy_album_ratings
+    COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_album_ratings.py"
+        "$<TARGET_FILE:muzaiten>" "${MUZAITEN_RUNTIME_SYMLINK}" "${MUZAITEN_MUSICDATA_CONTRACT}")
+set_tests_properties(test_legacy_album_ratings PROPERTIES TIMEOUT 90)
+
 muzaiten_add_native_helper(
     TARGET test_legacy_delivery_authority
     LINK_TEST_RUNNER

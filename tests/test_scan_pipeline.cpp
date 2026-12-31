@@ -1,5 +1,6 @@
 #include "NativeTest.h"
 #include "NativeTestSupport.h"
+#include "core/ScanReadWitness.h"
 #include "db/Database.h"
 #include "native/EventLoop.h"
 #include "native/Utf8.h"
@@ -10,15 +11,18 @@
 #include "scanner/ScanPipeline.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <format>
 #include <memory>
 #include <optional>
 #include <ranges>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -26,6 +30,7 @@
 #include <utility>
 #include <vector>
 
+#include <sys/inotify.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -210,6 +215,7 @@ public:
         NT_CASE(finishedWaitsForMissingRelease)
         NT_CASE(directoryExclusionsSkipTrashCustomGlobsUnreadableAndRetire)
         NT_CASE(failedPlacementUnchangedSignatureRetryPolicy)
+        NT_CASE(coreReadsRunAheadOfTheWriter)
     NT_END_SUITE()
 
     void unreadableDirectoryDoesNotMarkTracksMissing()
@@ -872,6 +878,88 @@ public:
             NT_VERIFY(fps.contains(keepWavStd));
             NT_VERIFY(!fps.contains(trashUidWavStd));
         }
+    }
+
+    // Claim: Core reads run ahead of a busy writer, up to a limit, and arrive in
+    // file order. Rejects a reader that opens the next file only once the writer
+    // took the last one, and a reader that piles up results.
+    void coreReadsRunAheadOfTheWriter()
+    {
+        constexpr int count = 60;
+        nt::TempDir root("scan-pipeline-ahead-");
+        NT_VERIFY(root.isValid());
+        std::vector<muzaiten::domain::PendingFileRead> files;
+        std::vector<std::string> names;
+        for (int i = 0; i < count; ++i) {
+            const auto name = std::format("{:02d}.wav", i);
+            writeWav(root.filePath(name), 44100, 16, 2, 2048);
+            const auto seen = scanPathWitness(root.filePathString(name));
+            NT_VERIFY(seen);
+            files.push_back({{{1, 1, "generation"}, name, {"file-" + name, 1}, seen->signature}, root.filePathString(name)});
+            names.push_back(name);
+        }
+        const int watch = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+        NT_VERIFY(watch >= 0);
+        NT_VERIFY(inotify_add_watch(watch, root.pathString().c_str(), IN_OPEN) >= 0);
+        std::set<std::string> opened;
+        const auto look = [&] {
+            alignas(inotify_event) std::array<char, 16384> buffer;
+            for (ssize_t size; (size = ::read(watch, buffer.data(), buffer.size())) > 0;) {
+                for (ssize_t at = 0; at < size;) {
+                    const auto *event = reinterpret_cast<const inotify_event *>(buffer.data() + at);
+                    if (event->len) opened.insert(event->name);
+                    at += static_cast<ssize_t>(sizeof(inotify_event) + event->len);
+                }
+            }
+            return opened.size();
+        };
+
+        ScanPipeline::Options options;
+        options.tagThreads = 4;
+        options.walkerThreads = 1;
+        options.lowPriority = false;
+        options.delivery = std::make_shared<ScanDelivery>();
+        for (const bool cancel : {false, true}) {
+            options.delivery = std::make_shared<ScanDelivery>();
+            look();
+            opened.clear();
+            ScanPipeline fill(root.pathString(), {}, options);
+            fill.selectFileFill([page = files](const std::vector<std::string> &) mutable { return std::exchange(page, {}); });
+            std::vector<std::string> order;
+            std::atomic_bool taking = false, done = false, failed = false;
+            const auto received = fill.fileReadReady.connectScoped([&](const muzaiten::domain::PendingFileRead &file,
+                const std::optional<ScanReadWitness> &witness, const auto &...) {
+                failed = failed || !witness;
+                order.push_back(file.target.relativePath);
+                if (taking) options.delivery->release();
+            });
+            const auto finished = fill.finished.connectScoped([&](std::int64_t, std::int64_t, std::int64_t, bool canceled) {
+                failed = failed || canceled != cancel;
+                done = true;
+            });
+            std::jthread producer([&] { fill.run(); });
+            // A failed check must still let the producer end.
+            const auto stop = std::unique_ptr<ScanPipeline, void (*)(ScanPipeline *)>(
+                &fill, [](ScanPipeline *pipeline) { pipeline->cancel(); });
+            NT_VERIFY2(nt::waitFor([&] { return look() >= 6; }, 5000), "reads stopped at the first undelivered song");
+            // Give a reader without a limit time to open everything.
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            NT_VERIFY2(look() <= 16, "finished reads piled up behind the writer");
+            if (cancel) {
+                fill.cancel();
+                NT_VERIFY(nt::waitFor([&] { return done.load(); }, 5000));
+                producer.join();
+                NT_COMPARE(order.size(), std::size_t{1});
+            } else {
+                taking = true;
+                options.delivery->release();
+                NT_VERIFY(nt::waitFor([&] { return done.load(); }, 10000));
+                producer.join();
+                NT_COMPARE(order, names);
+            }
+            NT_VERIFY(!failed);
+        }
+        ::close(watch);
     }
 
     void failedPlacementUnchangedSignatureRetryPolicy()

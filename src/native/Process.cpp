@@ -353,6 +353,18 @@ void decodeWaitStatus(int status, int &exitCode, int &termSignal) noexcept
     }
 }
 
+// Reports whether the child has exited without reaping it. Until it is reaped
+// its PID, and so the ID of its process group, cannot be reused.
+bool hasExitedUnreaped(pid_t pid) noexcept
+{
+    siginfo_t info{};
+    int rc = 0;
+    do {
+        rc = ::waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOHANG | WNOWAIT);
+    } while (rc != 0 && errno == EINTR);
+    return rc != 0 || info.si_pid == pid;
+}
+
 void signalTarget(pid_t pid, bool processGroup, int sig) noexcept
 {
     if (pid <= 0) {
@@ -517,21 +529,12 @@ ProcessResult runSync(
     if (result.timedOut || result.cancelled || !result.error.empty()) {
         signalTarget(child.pid, spec.newProcessGroup, SIGTERM);
         const auto graceEnd = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
-        while (std::chrono::steady_clock::now() < graceEnd) {
-            const pid_t w = ::waitpid(child.pid, &status, WNOHANG);
-            if (w == child.pid) {
-                reaped = true;
-                break;
-            }
-            if (w < 0 && errno != EINTR) {
-                reaped = true;
-                break;
-            }
+        while (!hasExitedUnreaped(child.pid) && std::chrono::steady_clock::now() < graceEnd) {
             ::poll(nullptr, 0, 10);
         }
-        if (!reaped) {
-            signalTarget(child.pid, spec.newProcessGroup, SIGKILL);
-        }
+        // Processes the child started may outlive it, so the group is always
+        // killed, and before the child is reaped.
+        signalTarget(child.pid, spec.newProcessGroup, SIGKILL);
     } else if (hasTimeout || cancelled) {
         // Pipes closed, wait for exit bounded by remaining timeout/cancellation.
         for (;;) {
@@ -553,11 +556,7 @@ ProcessResult runSync(
                 result.timedOut = true;
                 signalTarget(child.pid, spec.newProcessGroup, SIGTERM);
                 ::poll(nullptr, 0, 50);
-                if (::waitpid(child.pid, &status, WNOHANG) == child.pid) {
-                    reaped = true;
-                } else {
-                    signalTarget(child.pid, spec.newProcessGroup, SIGKILL);
-                }
+                signalTarget(child.pid, spec.newProcessGroup, SIGKILL);
                 break;
             }
             ::poll(nullptr, 0, 5);
@@ -673,6 +672,9 @@ void AsyncProcess::attachWatches()
         fallbackPollTimer_ = loop_.scheduleEvery(std::chrono::milliseconds(15), [this, tok = alive_.token()]() {
             if (!tok.alive() || !running_) {
                 return;
+            }
+            if (terminating_ && hasExitedUnreaped(pid_)) {
+                (void)killGroup(SIGKILL);
             }
             int status = 0;
             const pid_t w = ::waitpid(pid_, &status, WNOHANG);
@@ -890,6 +892,11 @@ void AsyncProcess::handleChildExit()
     closeFd(stderrFd_);
     closeFd(pidFd_);
 
+    if (terminating_) {
+        // Members of the group may ignore the SIGTERM that ended their leader.
+        // The unreaped child still reserves the group ID.
+        (void)killGroup(SIGKILL);
+    }
     int status = 0;
     pid_t w = 0;
     do {
@@ -931,6 +938,7 @@ void AsyncProcess::terminate(std::chrono::milliseconds gracePeriod)
     if (!running_) {
         return;
     }
+    terminating_ = true;
     (void)killGroup(SIGTERM);
     if (killEscalationTimer_ != 0) {
         loop_.cancelTimer(killEscalationTimer_);

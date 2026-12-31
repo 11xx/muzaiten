@@ -64,7 +64,24 @@ struct HttpResponse {
     std::string etag;
     int retryAfterMs = -1;
     std::string networkError;
+    bool connectionLost = false;
 };
+
+bool retryable(const HttpResponse &response, bool unreachable)
+{
+    if (response.connectionLost) return !unreachable;
+    return response.statusCode == 429 || response.statusCode == 503 || response.statusCode == 502;
+}
+
+void waitBeforeRetry(const HttpResponse &response, int attempt)
+{
+    const int backoffMs = response.retryAfterMs >= 0
+        ? std::min(response.retryAfterMs, 5000)
+        : std::min(250 * (1 << std::min(attempt, 10)), 4000);
+    if (backoffMs > 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(backoffMs));
+    }
+}
 
 HttpResponse sendSyncRequest(native::EventLoop &loop, native::HttpClient &client,
     std::string_view url, std::string_view userAgent, const std::vector<native::HttpHeader> &headers,
@@ -114,11 +131,13 @@ HttpResponse sendSyncRequest(native::EventLoop &loop, native::HttpClient &client
     }
     if (nativeResp.timedOut) {
         out.networkError = "HTTP request timed out";
+        out.connectionLost = true;
     } else if (!nativeResp.transportOk()) {
         if (nativeResp.error == "response exceeded maxResponseBytes") {
             out.networkError = "HTTP response exceeded maximum size limit";
         } else {
             out.networkError = nativeResp.error;
+            out.connectionLost = true;
         }
     }
     return out;
@@ -242,6 +261,7 @@ MusicBrainzResolution AuthorityClient::resolveMusicBrainzRecording(
 
         const HttpResponse response = sendSyncRequest(loop, client, urlText, ua, headers, nullptr, config.timeoutMs);
         result.httpStatus = response.statusCode;
+        if (!response.connectionLost) m_mbUnreachable = false;
 
         if (response.statusCode == 304 && !cacheJsonPath.empty()) {
             const auto cachedBody = native::readFileText(cacheJsonPath);
@@ -259,15 +279,16 @@ MusicBrainzResolution AuthorityClient::resolveMusicBrainzRecording(
             continue;
         }
 
-        if (response.statusCode == 200) {
+        if (response.statusCode == 200 && response.networkError.empty()) {
             if (!parseMusicBrainzRecordingPayload(response.body, uuid, result)) {
                 result.outcome = "unavailable";
                 result.detail = "Malformed MusicBrainz recording JSON payload";
                 return result;
             }
             if (!cacheJsonPath.empty()) {
-                (void)native::atomicWriteFile(cacheJsonPath, std::string_view(response.body));
-                if (!response.etag.empty()) {
+                // The tag names the body beside it, so it is saved only after that body.
+                const bool bodySaved = native::atomicWriteFile(cacheJsonPath, std::string_view(response.body)).has_value();
+                if (bodySaved && !response.etag.empty()) {
                     (void)native::atomicWriteFile(cacheEtagPath, std::string_view(response.etag));
                 }
             }
@@ -280,17 +301,12 @@ MusicBrainzResolution AuthorityClient::resolveMusicBrainzRecording(
             return result;
         }
 
-        const bool retryable = response.statusCode == 429 || response.statusCode == 503 || response.statusCode == 502;
-        if (retryable && attempt + 1 < attempts) {
+        if (attempt + 1 < attempts && retryable(response, m_mbUnreachable)) {
             ++result.retries;
-            const int backoffMs = response.retryAfterMs >= 0
-                ? std::min(response.retryAfterMs, 5000)
-                : std::min(250 * (1 << attempt), 4000);
-            if (backoffMs > 0) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(backoffMs));
-            }
+            waitBeforeRetry(response, attempt);
             continue;
         }
+        m_mbUnreachable = response.connectionLost;
 
         result.outcome = "unavailable";
         result.resolved.reset();
@@ -323,8 +339,6 @@ std::expected<AcoustIdLookupResult, std::string> AuthorityClient::lookupAcoustId
     const std::int64_t durationSec = std::max<std::int64_t>(
         1, static_cast<std::int64_t>(std::llround(static_cast<double>(durationMs) / 1000.0)));
 
-    throttle(m_lastAcoustIdRequest, config.minIntervalMs);
-
     const std::string payload =
         "client=" + native::urlEncodeComponent(apiKey)
         + "&duration=" + std::to_string(durationSec)
@@ -339,8 +353,16 @@ std::expected<AcoustIdLookupResult, std::string> AuthorityClient::lookupAcoustId
         {"Accept", "application/json"},
     };
 
-    const HttpResponse response = sendSyncRequest(
-        loop, client, config.baseUrl, ua, headers, &payload, config.timeoutMs);
+    const int attempts = std::max(1, config.maxRetries + 1);
+    HttpResponse response;
+    for (int attempt = 0; attempt < attempts; ++attempt) {
+        throttle(m_lastAcoustIdRequest, config.minIntervalMs);
+        response = sendSyncRequest(loop, client, config.baseUrl, ua, headers, &payload, config.timeoutMs);
+        if (!response.connectionLost) m_acoustIdUnreachable = false;
+        if (attempt + 1 >= attempts || !retryable(response, m_acoustIdUnreachable)) break;
+        waitBeforeRetry(response, attempt);
+    }
+    m_acoustIdUnreachable = response.connectionLost;
     if (!response.networkError.empty()) {
         return std::unexpected(response.networkError);
     }

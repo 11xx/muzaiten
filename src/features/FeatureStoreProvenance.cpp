@@ -399,7 +399,16 @@ BackfillResult backfill(const std::string &featuresPath, const std::vector<Witne
         return rollback();
     }
 
-    (void)execSql(db, "PRAGMA wal_checkpoint(PASSIVE);", nullptr);
+    // The upgrade writes a row for every file, and a passive checkpoint keeps
+    // the log at that size. Truncating it succeeds only while no reader holds a
+    // snapshot, so it is tried without waiting and may fail.
+    (void)execSql(db, "PRAGMA busy_timeout=0;", nullptr);
+    bool truncated = false;
+    if (auto checkpoint = db.prepare("PRAGMA wal_checkpoint(TRUNCATE);")) {
+        const auto row = checkpoint->step();
+        truncated = row && *row && checkpoint->columnInt(0) == 0;
+    }
+    if (!truncated) (void)execSql(db, "PRAGMA wal_checkpoint(PASSIVE);", nullptr);
     return result;
 }
 

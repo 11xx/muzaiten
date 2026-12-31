@@ -331,6 +331,24 @@ sys.stdin.read()
             report = json.loads(self.run_cli(prep.CTL, "--json", "legacy-bridge", "facts", env=env).stdout)
             self.assertEqual(report["facts"], [])
 
+    def test_private_facts_page_past_one_hundred(self):
+        with prep.connect(self.library) as lib, lib:
+            lib.executemany("INSERT INTO user_album_ratings VALUES(?,?,?,'2024-01-02 03:04:05')",
+                            [("Invented Artist", f"Invented Album {n}", 1 + n % 100) for n in range(150)])
+        self.prepare("paged-facts")
+        self.cutover("confirm")
+        albums, sizes, after = set(), [], []
+        while len(sizes) < 4:
+            page = json.loads(self.run_cli(prep.CTL, "--json", "legacy-bridge", "facts", *after,
+                                           env=self.selected()).stdout)
+            sizes.append(len(page["facts"]))
+            albums.update(fact["value"]["album"] for fact in page["facts"])
+            if not page["next"]:
+                break
+            after = [page["next"]]
+        self.assertEqual(sizes, [100, 50])
+        self.assertEqual(albums, {f"Invented Album {n}" for n in range(150)})
+
     def test_reviewed_checkpoint_successor(self):
         adopted = self.prepare("successor")["generation"]
         self.cutover("confirm")

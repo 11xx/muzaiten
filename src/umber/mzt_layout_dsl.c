@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 typedef enum dsl_ctx_kind {
@@ -488,11 +489,14 @@ bool mzt_layout_dsl_parse(mzt_layout_config *cfg, const char *src, size_t len,
                         return false;
                     }
                 } else if (strcmp(k, "skin") == 0) {
-                    if (!mzt_paths_is_safe_name(v)) {
+                    /* A percent sign that starts no escape belongs to the name. */
+                    char decoded[sizeof(out.skin_name)];
+                    const char *name = parse_path(decoded, sizeof(decoded), v) ? decoded : v;
+                    if (!mzt_paths_is_safe_name(name)) {
                         set_err(err, err_cap, source_name, line_no, "invalid skin name '%s'", v);
                         return false;
                     }
-                    ccopy(out.skin_name, sizeof(out.skin_name), v);
+                    ccopy(out.skin_name, sizeof(out.skin_name), name);
                 } else if (strcmp(k, "default-view") == 0) {
                     if (!mzt_view_from_name(v, &out.default_view)) {
                         set_err(err, err_cap, source_name, line_no, "unknown default-view '%s'", v);
@@ -1043,7 +1047,7 @@ bool mzt_layout_dsl_parse(mzt_layout_config *cfg, const char *src, size_t len,
             int def_idx = mzt_col_table_find_key(&column_defaults, cs->key);
             const mzt_col_spec *def = def_idx >= 0 ? &column_defaults.cols[def_idx] : NULL;
             ccopy(cs->label, sizeof(cs->label), def != NULL ? def->label : clabel);
-            cs->right_align = ralign;
+            cs->right_align = def != NULL ? def->right_align : ralign;
             cs->min_width = def != NULL ? def->min_width : def_min;
             cs->baseline_width = def_min > 80.0f ? def_min : 80.0f;
             cs->priority = MZT_COL_NORMAL;
@@ -1181,11 +1185,17 @@ static size_t layout_format(const mzt_layout_config *cfg, char *out, size_t cap,
     dsl_buf b = {out, cap, 0U, false};
 
     db_printf(&b, "# Muzaiten workspace layout\n");
-    db_printf(&b, "layout version=%d preset=%s theme=%s skin=%s default-view=%s status-bar=%s art-resolution=%d\n",
+    db_printf(&b, "layout version=%d preset=%s theme=%s skin=",
               cfg->version > 0 ? cfg->version : 1,
               mzt_preset_name(cfg->preset),
-              mzt_theme_name(cfg->theme),
-              mzt_paths_is_safe_name(cfg->skin_name) ? cfg->skin_name : "classic",
+              mzt_theme_name(cfg->theme));
+    /* A space or an operator in a file name would end the value or be refused. */
+    const char *skin = mzt_paths_is_safe_name(cfg->skin_name) ? cfg->skin_name : "classic";
+    for (const unsigned char *c = (const unsigned char *)skin; *c != 0U; ++c) {
+        if (*c >= 0x80U || isalnum(*c) || strchr("_.-", *c) != NULL) db_printf(&b, "%c", *c);
+        else db_printf(&b, "%%%02X", (unsigned int)*c);
+    }
+    db_printf(&b, " default-view=%s status-bar=%s art-resolution=%d\n",
               mzt_view_name(cfg->default_view),
               yesno(cfg->show_status_bar),
               cfg->album_art_resolution > 0 ? cfg->album_art_resolution : 512);
@@ -1316,9 +1326,11 @@ static size_t layout_format(const mzt_layout_config *cfg, char *out, size_t cap,
             db_printf(&b, "    tab search icon=%s visible=%s row-pad=%d\n",
                       icon, vis, cfg->search_row_pad);
         } else if (tv == MZT_VIEW_FILES) {
-            db_printf(&b, "    tab files icon=%s visible=%s mode=%s layout=%s row-height=%d sort=%s desc=%s reverse-groups=%s\n",
+            /* Saved adjustments are tagged with the hash of the built-in text, so it must not grow. */
+            db_printf(&b, "    tab files icon=%s visible=%s mode=%s%s%s row-height=%d sort=%s desc=%s reverse-groups=%s\n",
                       icon, vis, cfg->files_system_mode ? "system" : "library",
-                      files_layout_names[clamp_i(cfg->files_layout, 0, 2)], cfg->files_row_height,
+                      builtin_base ? "" : " layout=",
+                      builtin_base ? "" : files_layout_names[clamp_i(cfg->files_layout, 0, 2)], cfg->files_row_height,
                       cfg->files_sort_field[0] ? cfg->files_sort_field : "name",
                       yesno(cfg->files_sort_desc),
                       yesno(cfg->files_sort_reverse_groups));
@@ -1364,6 +1376,12 @@ bool mzt_atomic_write_file(const char *path, const void *data, size_t len,
         return false;
     }
 
+    /* Settings are often links into a folder kept under version control. Write the file
+     * behind the link, because a rename onto the link would replace it. */
+    char target[PATH_MAX];
+    struct stat st;
+    if (lstat(path, &st) == 0 && S_ISLNK(st.st_mode) && realpath(path, target) != NULL) path = target;
+
     const char *slash = strrchr(path, '/');
     if (slash != NULL && slash > path) {
         char dir[PATH_MAX];
@@ -1389,8 +1407,10 @@ bool mzt_atomic_write_file(const char *path, const void *data, size_t len,
     }
     size_t wr = len > 0U ? fwrite(data, 1U, len, fp) : 0U;
     int fl = fflush(fp);
+    /* The contents must reach the disk before the rename publishes them. */
+    int sy = fl == 0 ? fsync(fileno(fp)) : -1;
     int cl = fclose(fp);
-    if (wr != len || fl != 0 || cl != 0) {
+    if (wr != len || fl != 0 || sy != 0 || cl != 0) {
         (void)unlink(tmp_path);
         if (err != NULL && err_cap > 0U) snprintf(err, err_cap, "write failed for %s", path);
         return false;

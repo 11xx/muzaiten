@@ -3,6 +3,7 @@
 #include "app/StoreFile.h"
 
 #include "core/Playlist.h"
+#include "mpd/MpdCatalogue.h"
 #include "native/EventLoop.h"
 #include "native/Signal.h"
 
@@ -60,6 +61,9 @@ public:
 
 private:
     struct MpdWriterReply;
+    struct MpdWriterGuard;
+    void submitMpdStep(std::shared_ptr<MpdWriterGuard> guard, std::shared_ptr<const MpdCatalogue::Step> step,
+                       std::shared_ptr<const std::atomic_bool> cancelled);
     void wakeActiveMpdReply();
     void startDropWorker();
     void finishDrops(bool interrupted);

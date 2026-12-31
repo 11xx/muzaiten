@@ -139,9 +139,9 @@ void CatalogueDelta::setRatingByPath(std::string_view pathUtf8, int rating0To100
     std::scoped_lock lock(m_writeMutex);
     const auto prev = m_state.load(std::memory_order_relaxed);
     auto next = std::make_shared<State>(*prev);
-    next->ratingsByPath.insert_or_assign(std::string(pathUtf8), RatingEdit{rating0To100, hasUserRating});
-    next->empty = false;
     ++next->version;
+    next->ratingsByPath.insert_or_assign(std::string(pathUtf8), RatingEdit{rating0To100, hasUserRating, next->version});
+    next->empty = false;
     m_state.store(std::move(next), std::memory_order_release);
 }
 
@@ -151,9 +151,9 @@ void CatalogueDelta::setRatingByRecording(std::string_view recordingUtf8, int ra
     std::scoped_lock lock(m_writeMutex);
     const auto prev = m_state.load(std::memory_order_relaxed);
     auto next = std::make_shared<State>(*prev);
-    next->ratingsByRecording.insert_or_assign(std::string(recordingUtf8), RatingEdit{rating0To100, hasUserRating});
-    next->empty = false;
     ++next->version;
+    next->ratingsByRecording.insert_or_assign(std::string(recordingUtf8), RatingEdit{rating0To100, hasUserRating, next->version});
+    next->empty = false;
     m_state.store(std::move(next), std::memory_order_release);
 }
 
@@ -171,6 +171,31 @@ void CatalogueDelta::setFlagBySubject(std::string_view subjectUtf8, std::optiona
     next->empty = false;
     ++next->version;
     m_state.store(std::move(next), std::memory_order_release);
+}
+
+bool CatalogueDelta::applyStoredRatings(const CatalogueSnapshot &snapshot, const Search::StoredRatings &ratings)
+{
+    std::scoped_lock lock(m_writeMutex);
+    const auto prev = m_state.load(std::memory_order_relaxed);
+    const Snapshot shown(prev);
+    const auto tracks = snapshot.tracks();
+    std::shared_ptr<State> next;
+    snapshot.forEachStoredRating(ratings, [&](std::uint32_t row, int rating) {
+        const PackedTrack &track = tracks[row];
+        const std::string_view path = snapshot.string(track.path);
+        const auto edit = shown.ratingFor(path, snapshot.string(track.recording),
+            snapshot.string(track.canonicalRecording), snapshot.string(track.observedRecording));
+        if ((edit ? edit->effectiveRating : track.effectiveRating) == rating) return;
+        if (!next) {
+            next = std::make_shared<State>(*prev);
+            ++next->version;
+            next->empty = false;
+        }
+        next->ratingsByPath.insert_or_assign(std::string(path), RatingEdit{rating, true, next->version});
+    });
+    if (!next) return false;
+    m_state.store(std::move(next), std::memory_order_release);
+    return true;
 }
 
 void CatalogueDelta::clear()
@@ -204,18 +229,22 @@ std::optional<CatalogueDelta::RatingEdit> CatalogueDelta::Snapshot::ratingFor(
     std::string_view observedRecordingUtf8) const
 {
     if (!m_state || m_state->empty) return std::nullopt;
+    // The later edit wins: an older one may have reached this file by its path
+    // before another file of the same recording was rated.
+    std::optional<RatingEdit> found;
     if (!pathUtf8.empty()) {
         if (const auto it = m_state->ratingsByPath.find(pathUtf8); it != m_state->ratingsByPath.end()) {
-            return it->second;
+            found = it->second;
         }
     }
     for (const std::string_view rec : {recordingUtf8, canonicalRecordingUtf8, observedRecordingUtf8}) {
         if (rec.empty()) continue;
         if (const auto it = m_state->ratingsByRecording.find(rec); it != m_state->ratingsByRecording.end()) {
-            return it->second;
+            if (!found || it->second.version > found->version) found = it->second;
+            break;
         }
     }
-    return std::nullopt;
+    return found;
 }
 
 CatalogueDelta::FlagEdit CatalogueDelta::Snapshot::flagsFor(
@@ -454,6 +483,21 @@ void CatalogueSnapshot::forEachTrackByRecording(std::string_view recUtf8,
             break;
         }
         ++it;
+    }
+}
+
+void CatalogueSnapshot::forEachStoredRating(const Search::StoredRatings &ratings,
+                                            const std::function<void(std::uint32_t, int)> &fn) const
+{
+    if (!fn) return;
+    for (const auto &[recording, unused] : ratings) {
+        forEachTrackByRecording(recording, [&](std::uint32_t row) {
+            const PackedTrack &track = m_tracks[row];
+            if (const auto rating = Search::storedRating(ratings, string(track.recording),
+                                                         string(track.observedRecording))) {
+                fn(row, *rating);
+            }
+        });
     }
 }
 

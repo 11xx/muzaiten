@@ -324,8 +324,10 @@ static const char *const STOP_COND_LABELS[6] = {
 static const char *const STOP_COND_MODES[6] = {
     "off", "current", "count", "minutes", "album", "end"
 };
-static const char *const ANCHOR_MODES[4] = {"seed", "artist", "taste", "queue"};
-static const char *const ANCHOR_LABELS[4] = {"Seed Track", "Artist", "Taste Profile", "Queue Context"};
+/* The two modes the player stores. It reads every other name as "pinned". */
+#define ANCHOR_COUNT 2
+static const char *const ANCHOR_MODES[ANCHOR_COUNT] = {"pinned", "drift"};
+static const char *const ANCHOR_LABELS[ANCHOR_COUNT] = {"Stay near the start", "Drift with what plays"};
 static const struct { const char *key; const char *label; } RANK_KINDS[] = {
     {"relevance", "Relevance"},
     {"audioQuality", "Audio quality"},
@@ -375,6 +377,8 @@ static const char *const SCROB_STORAGE_DESCS[3] = {
     "Keep credentials in memory for this session only.",
 };
 static const char *const TASTE_EXCL_KINDS[3] = {"artist", "genre", "track"};
+/* The player finds a track by its file, because several songs can share a title. */
+static const char *const TASTE_EXCL_HINTS[3] = {"Artist name...", "Genre name...", "Full path of a music file..."};
 static const char *const PANEL_NAMES[4] = {"Artists", "Albums", "Tracks", "Queue"};
 static const struct {
     mzt_view view;
@@ -978,11 +982,14 @@ static void radio_sync_weight_editor(mzt_dialog_state *d, const mzt_ipc_state *s
 
 static int radio_anchor_from_str(const char *mode) {
     if (mode == NULL) return 0;
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < ANCHOR_COUNT; ++i) {
         if (strcasecmp(mode, ANCHOR_MODES[i]) == 0) return i;
     }
     return 0;
 }
+
+/* The player adds at most this many songs at a time and stores a larger number as this one. */
+enum { RADIO_BATCH_MAX = 100 };
 
 static void radio_sync_tuning_fields(mzt_dialog_state *d, const mzt_radio_config *rc) {
     d->radio_exploration = rc->exploration;
@@ -1020,7 +1027,9 @@ static void radio_reset_live_state(mzt_dialog_state *d) {
 void mzt_dialogs_close(mzt_ui *ui, SDL_Window *win) {
     if (ui == NULL) return;
     if (ui->dlg.active == MZT_DLG_RADIO_CUSTOM && ui->dlg.inputs[2].focused && ui->dlg.workflow_row >= 0) {
-        (void)radio_commit_weight_input(ui, ui->dlg.workflow_ipc, win, false);
+        /* The dialog's own message goes away with it. */
+        if (!radio_commit_weight_input(ui, ui->dlg.workflow_ipc, win, false))
+            mzt_ui_set_notice_ex(ui, "The Radio weight was not saved.", true, false, 5000);
     }
     edit_destroy(&ui->dlg);
     free(ui->dlg.confirm_items);
@@ -1328,9 +1337,12 @@ static void dlg_sync_drafts_from_ipc(mzt_dialog_state *d, const mzt_ipc_state *s
     if (d->active == MZT_DLG_RANKING) {
         (void)dlg_ranking_sync_from_ipc(d, st);
     }
-    if (d->active == MZT_DLG_CHECKPOINT_RESTORE && st->checkpoints_loaded &&
-        d->inputs[0].len == 0U && st->recovery_folder[0] != '\0') {
-        (void)p6_text_input_set_text(&d->inputs[0], st->recovery_folder);
+    if (d->active == MZT_DLG_CHECKPOINT_RESTORE && !d->ckpt_folder_loaded &&
+        st->checkpoints_loaded && st->recovery_folder[0] != '\0') {
+        d->ckpt_folder_loaded = true;
+        if (d->inputs[0].len == 0U) {
+            (void)p6_text_input_set_text(&d->inputs[0], st->recovery_folder);
+        }
     }
 }
 
@@ -1408,6 +1420,7 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
     d->audio_combo_count = 0;
     d->workflow_ipc = ipc;
     d->workflow_serial = 0U;
+    d->mpd_fields_loaded = false;
     d->annotation_serial = 0U;
     d->workflow_row = -1;
     d->workflow_subrow = -1;
@@ -1421,6 +1434,7 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
     d->confirm_track_count = -1;
     d->confirm_is_core = false;
     d->radio_delete_pending = false;
+    d->genre_reset_pending = false;
     d->stop_after_dirty = false;
     radio_reset_live_state(d);
     d->ranking_draft_dirty = false;
@@ -1453,6 +1467,7 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
     d->rank_selected_idx = -1;
     d->ckpt_selected_idx = 0;
     d->ckpt_accept_prefix = false;
+    d->ckpt_folder_loaded = false;
     d->ckpt_drawn_id[0] = '\0';
     mzt_smooth_cancel(&d->smooth);
     dlg_hits_clear(d);
@@ -1461,6 +1476,7 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
     const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
     d->notice_seen_rev = (st != NULL) ? st->dialog_notice_rev : 0ULL;
     d->pref_open_notice_rev = d->notice_seen_rev;
+    d->open_notice_rev = d->notice_seen_rev;
 
     switch (id) {
     case MZT_DLG_SOURCE_DIRS:
@@ -1567,6 +1583,7 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
     case MZT_DLG_CHECKPOINT_RESTORE:
         if (ipc != NULL) (void)mzt_ipc_checkpoints_list(ipc);
         if (st != NULL && st->recovery_folder[0] != '\0') {
+            d->ckpt_folder_loaded = true;
             (void)p6_text_input_set_text(&d->inputs[0], st->recovery_folder);
         }
         break;
@@ -2268,9 +2285,9 @@ static bool radio_commit_tuning(mzt_ui *ui, mzt_ipc *ipc, int expl, int batch, i
     mzt_dialog_state *d = &ui->dlg;
     const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
     expl = SDL_clamp(expl, 0, 100);
-    batch = SDL_clamp(batch, 1, 200);
+    batch = SDL_clamp(batch, 1, RADIO_BATCH_MAX);
     refill = SDL_clamp(refill, 1, 100);
-    anchor_idx = ((anchor_idx % 4) + 4) % 4;
+    anchor_idx = SDL_clamp(anchor_idx, 0, ANCHOR_COUNT - 1);
     d->radio_delete_pending = false;
     if (expl == d->radio_exploration &&
         batch == d->radio_batch_size &&
@@ -2538,6 +2555,12 @@ bool mzt_dialogs_tick(mzt_ui *ui, double now_ms) {
                         }
                         (void)mzt_ipc_radio_profiles_list(d->workflow_ipc);
                     }
+                } else if (d->active == MZT_DLG_SCROBBLE_CREDS) {
+                    cat_copy(d->notice, sizeof(d->notice), "Disconnected scrobbler credentials.");
+                    d->notice_is_error = false;
+                    d->scrob_original_user[0] = '\0';
+                    (void)p6_text_input_clear(&d->inputs[2]);
+                    (void)mzt_ipc_fetch_scrobblers(d->workflow_ipc);
                 } else if (d->active == MZT_DLG_ANNOTATION_CONFLICT) {
                     d->notice[0] = '\0';
                     d->notice_is_error = false;
@@ -2552,6 +2575,7 @@ bool mzt_dialogs_tick(mzt_ui *ui, double now_ms) {
             } else if (d->active == MZT_DLG_RATING_REVIEW ||
                        d->active == MZT_DLG_DUPLICATE_COPIES ||
                        d->active == MZT_DLG_ANNOTATION_CONFLICT ||
+                       d->active == MZT_DLG_SCROBBLE_CREDS ||
                        d->active == MZT_DLG_AUDIO_ANALYSIS || d->active == MZT_DLG_RADIO_CUSTOM) {
                 const char *err = workflow_text(reply->data, "error");
                 cat_copy(d->notice, sizeof(d->notice), err[0] ? err : "Request failed.");
@@ -7290,6 +7314,28 @@ static float dlg_emit_annotation_conflict(mzt_ui *ui, const mzt_ipc_state *ipc, 
 }
 #include "ui_classic_editors.inc"
 
+static bool dlg_genre_listed(const mzt_genre_entry *genre, int tab) {
+    if (tab == 1) return genre->hidden;
+    return genre->canonical[0] != '\0' && strcasecmp(genre->canonical, genre->name) != 0;
+}
+
+/* Scroll a table inside a dialog body. Returns the top of its first row. */
+static float dlg_table_scroll(mzt_dialog_state *d, const gishur_box *rows, double content_h) {
+    d->max_scroll = fmax(0.0, content_h - (double)rows->height);
+    d->scroll_y = fmin(fmax(d->scroll_y, 0.0), d->max_scroll);
+    return rows->y - (float)d->scroll_y;
+}
+
+static bool dlg_table_row_visible(const gishur_box *rows, float y, float height) {
+    return y + height > rows->y && y < rows->y + rows->height;
+}
+
+static void dlg_table_scrollbar(mzt_ui *ui, const gishur_box *rows, uint16_t clip) {
+    mzt_dialog_state *d = &ui->dlg;
+    mzt_emit_overlay_scrollbar_ex(ui, &d->sb, rows, d->scroll_y, d->max_scroll,
+                                  (double)rows->height, ID_SCROLLBAR_THUMB, clip, true);
+}
+
 void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) {
     if (ui == NULL || ui->dlg.active == MZT_DLG_NONE) return;
     mzt_dialog_state *d = &ui->dlg;
@@ -7452,8 +7498,8 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
     }
     case MZT_DLG_MPD_CONFIG: {
         const mzt_json *mpd = workflow_data(ipc, MZT_WORKFLOW_MPD);
-        if (d->workflow_serial == 0U && workflow_text(mpd, "host")[0]) {
-            d->workflow_serial = 1U;
+        if (!d->mpd_fields_loaded && workflow_text(mpd, "host")[0]) {
+            d->mpd_fields_loaded = true;
             (void)p6_text_input_set_text(&d->inputs[0], workflow_text(mpd, "host"));
             char port[12];
             snprintf(port, sizeof(port), "%d", (int)mzt_json_i64(mzt_json_get(mpd, "port"), 6600));
@@ -7735,7 +7781,7 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
             gishur_box kb = {bx, y, 70.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
             dlg_emit_btn(ui, elem++, &kb, TASTE_EXCL_KINDS[d->taste_excl_kind % 3], false, false, bclip, DACT_TASTE_EXCL_KIND, 0, 0, true);
             gishur_box inb = {bx + 76.0f, y, bw - 154.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-            dlg_emit_input_field(ui, elem++, &inb, 0, "Artist, genre, or track...", bclip);
+            dlg_emit_input_field(ui, elem++, &inb, 0, TASTE_EXCL_HINTS[d->taste_excl_kind % 3], bclip);
             gishur_box addb = {bx + bw - 72.0f, y, 72.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
             dlg_emit_btn_ex(ui, elem++, &addb, "Exclude", true, false,
                             p6_text_input_text(&d->inputs[0])[0] != '\0',
@@ -7769,6 +7815,7 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
 
     case MZT_DLG_GENRE_CURATION: {
         allow_body_scroll = false;
+        if (d->genre_tab != 2) y = by;
         static const char *const GTABS[3] = {"Aliases", "Ignored radio genres", "Vocabulary"};
         float tx = bx;
         for (int ti = 0; ti < 3; ++ti) {
@@ -7869,31 +7916,43 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         mzt_emit_text(ui, elem, &h0, h0_lbl, STYLE_CAPTION, th->text_primary, true, false, tclip);
         mzt_emit_text(ui, elem++, &h1, h1_lbl, STYLE_CAPTION, th->text_primary, true, false, tclip);
 
-        float ry = tbox.y + hdr_th;
+        const float rh = 26.0f;
+        const gishur_box rows = {tbox.x, tbox.y + hdr_th, tbox.width, tbox.height - hdr_th,
+                                 gishur_attach_idx_invalid(), 0U};
+        const uint16_t rclip = mzt_push_clip_intersect(ui, &rows, tclip);
+        size_t listed = 0U;
+        for (size_t i = 0U; ipc != NULL && i < ipc->genre_count; ++i) {
+            if (dlg_genre_listed(&ipc->genres[i], d->genre_tab)) ++listed;
+        }
+        float ry = dlg_table_scroll(d, &rows, (double)listed * (double)rh);
         int shown = 0;
         if (ipc != NULL) {
             for (size_t i = 0U; i < ipc->genre_count; ++i) {
                 const mzt_genre_entry *ge = &ipc->genres[i];
-                if (d->genre_tab == 0 && (ge->canonical[0] == '\0' || strcasecmp(ge->canonical, ge->name) == 0)) continue;
-                if (d->genre_tab == 1 && !ge->hidden) continue;
+                if (!dlg_genre_listed(ge, d->genre_tab)) continue;
+                if (!dlg_table_row_visible(&rows, ry, rh)) {
+                    ry += rh;
+                    shown++;
+                    continue;
+                }
                 bool sel = (d->selected_genre_idx == (int)i);
-                float rh = 26.0f;
                 gishur_box rb = {tbox.x + 1.0f, ry, tbox.width - 2.0f, rh, gishur_attach_idx_invalid(), 0U};
-                mzt_emit_fill(ui, elem, &rb, 0.0f, sel ? th->row_selected : ((shown % 2 == 1) ? th->row_alt : th->surface_content), tclip);
-                mzt_emit_fill_xywh(ui, elem, tbox.x, ry + rh - 1.0f, tbox.width, 1.0f, 0.0f, th->border_subtle, tclip);
-                (void)dlg_hits_push_clipped(d, MZT_DHIT_ROW, &rb, DACT_GENRE_SELECT, (int)i, 0,
+                mzt_emit_fill(ui, elem, &rb, 0.0f, sel ? th->row_selected : ((shown % 2 == 1) ? th->row_alt : th->surface_content), rclip);
+                mzt_emit_fill_xywh(ui, elem, tbox.x, ry + rh - 1.0f, tbox.width, 1.0f, 0.0f, th->border_subtle, rclip);
+                (void)dlg_hits_push_clipped_to(d, MZT_DHIT_ROW, &rb, &rows, DACT_GENRE_SELECT, (int)i, 0,
                         ge->name, sel, true);
 
                 gishur_box c0 = {tbox.x + 8.0f, ry, half_w - 14.0f, rh, gishur_attach_idx_invalid(), 0U};
                 gishur_box c1 = {tbox.x + half_w + 8.0f, ry, tbox.width - half_w - 14.0f, rh, gishur_attach_idx_invalid(), 0U};
-                mzt_emit_text(ui, elem, &c0, ge->name, sel ? STYLE_SMALL_BOLD : STYLE_SMALL, th->text_primary, false, false, tclip);
+                mzt_emit_text(ui, elem, &c0, ge->name, sel ? STYLE_SMALL_BOLD : STYLE_SMALL, th->text_primary, false, false, rclip);
                 const char *col2 = (d->genre_tab == 0) ? ge->canonical
                                  : ((d->genre_tab == 1) ? "Ignored in radio"
                                  : mzt_arena_printf(ui, "%d tracks%s", ge->track_count, ge->hidden ? " (ignored)" : ""));
-                mzt_emit_text(ui, elem++, &c1, col2, STYLE_SMALL, ge->hidden ? th->text_muted : th->text_primary, false, false, tclip);
+                mzt_emit_text(ui, elem++, &c1, col2, STYLE_SMALL, ge->hidden ? th->text_muted : th->text_primary, false, false, rclip);
                 ry += rh;
                 shown++;
             }
+            dlg_table_scrollbar(ui, &rows, rclip);
         }
         if (shown == 0) {
             const char *empty_msg = (d->genre_tab == 0) ? "No genre aliases configured. Click Add to map an alias."
@@ -7935,6 +7994,7 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
 
     case MZT_DLG_SEMANTIC_SEARCH: {
         allow_body_scroll = false;
+        y = by;
         const mzt_semantic_state *sm = ipc != NULL ? &ipc->semantic : NULL;
         gishur_box inb = {bx, y, bw, 28.0f, gishur_attach_idx_invalid(), 0U};
         dlg_emit_input_field(ui, elem++, &inb, 0, "Describe the music: warm piano with brushed drums, aggressive breakbeats, ...", bclip);
@@ -7971,17 +8031,21 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         }
         elem++;
 
-        float ry = y + hdr_th;
+        const float rh = 24.0f;
+        const gishur_box rows = {bx, y + hdr_th, bw, tbl_h - hdr_th, gishur_attach_idx_invalid(), 0U};
+        const uint16_t rclip = mzt_push_clip_intersect(ui, &rows, tclip);
+        float ry = dlg_table_scroll(d, &rows, sm != NULL ? (double)sm->result_count * (double)rh : 0.0);
         if (sm != NULL && sm->result_count > 0U) {
             if (d->sem_selected_idx >= (int)sm->result_count) d->sem_selected_idx = (int)sm->result_count - 1;
             if (d->sem_selected_idx < 0) d->sem_selected_idx = 0;
-            for (size_t i = 0U; i < sm->result_count && ry < y + tbl_h; ++i) {
+            const size_t first = (size_t)(d->scroll_y / (double)rh);
+            ry += (float)first * rh;
+            for (size_t i = first; i < sm->result_count && ry < y + tbl_h; ++i) {
                 const mzt_semantic_hit *sh = &sm->results[i];
                 bool sel = (d->sem_selected_idx == (int)i);
-                float rh = 24.0f;
                 gishur_box rb = {bx + 1.0f, ry, bw - 2.0f, rh, gishur_attach_idx_invalid(), 0U};
-                mzt_emit_fill(ui, elem, &rb, 0.0f, sel ? th->accent : ((i % 2U == 1U) ? th->row_alt : th->surface_content), tclip);
-                (void)dlg_hits_push_clipped(d, MZT_DHIT_ROW, &rb, DACT_SEMANTIC_SELECT, (int)i, 0,
+                mzt_emit_fill(ui, elem, &rb, 0.0f, sel ? th->accent : ((i % 2U == 1U) ? th->row_alt : th->surface_content), rclip);
+                (void)dlg_hits_push_clipped_to(d, MZT_DHIT_ROW, &rb, &rows, DACT_SEMANTIC_SELECT, (int)i, 0,
                         sh->track.title, sel, true);
                 uint32_t fg = sel ? th->text_on_accent : th->text_primary;
                 char dstr[32] = "-";
@@ -7994,11 +8058,12 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
                 for (int ci = 0; ci < 6; ++ci) {
                     gishur_box cb = {cx_cols[ci] + 6.0f, ry, cw_cols[ci] - 10.0f, rh, gishur_attach_idx_invalid(), 0U};
                     mzt_emit_text(ui, elem, &cb, mzt_arena_ellipsize(ui, vals[ci], cb.width, STYLE_SMALL),
-                                  STYLE_SMALL, fg, false, ci == 5, tclip);
+                                  STYLE_SMALL, fg, false, ci == 5, rclip);
                 }
                 elem++;
                 ry += rh;
             }
+            dlg_table_scrollbar(ui, &rows, rclip);
         }
         break;
     }
@@ -8057,6 +8122,7 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
 
     case MZT_DLG_LINK_ROOTS: {
         allow_body_scroll = false;
+        y = by;
         float add_h = d->link_add_open ? 68.0f : 0.0f;
         float tbl_h = (by + bh) - y - add_h;
         if (tbl_h < 120.0f) tbl_h = 120.0f;
@@ -8079,7 +8145,10 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         mzt_emit_text(ui, elem, &h1, "Target prefix", STYLE_CAPTION, th->text_primary, true, false, tclip);
         mzt_emit_text(ui, elem++, &h2, "Tracks", STYLE_CAPTION, th->text_primary, true, false, tclip);
 
-        float ry = y + hdr_th;
+        const float rh = 26.0f;
+        const gishur_box rows = {bx, y + hdr_th, bw, tbl_h - hdr_th, gishur_attach_idx_invalid(), 0U};
+        const uint16_t rclip = mzt_push_clip_intersect(ui, &rows, tclip);
+        float ry = dlg_table_scroll(d, &rows, ipc != NULL ? (double)ipc->link_root_count * (double)rh : 0.0);
         if (ipc == NULL || ipc->link_root_count == 0U) {
             gishur_box emp = {bx + 10.0f, ry + 12.0f, bw - 20.0f, 22.0f, gishur_attach_idx_invalid(), 0U};
             mzt_emit_text(ui, elem++, &emp, "No active link roots. Click Add to relocate a path prefix.",
@@ -8088,20 +8157,24 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
             for (size_t i = 0U; i < ipc->link_root_count; ++i) {
                 const mzt_link_root *lr = &ipc->link_roots[i];
                 bool sel = (d->link_selected_idx == (int)i);
-                float rh = 26.0f;
+                if (!dlg_table_row_visible(&rows, ry, rh)) {
+                    ry += rh;
+                    continue;
+                }
                 gishur_box rb = {bx + 1.0f, ry, bw - 2.0f, rh, gishur_attach_idx_invalid(), 0U};
-                mzt_emit_fill(ui, elem, &rb, 0.0f, sel ? th->row_selected : ((i % 2U == 1U) ? th->row_alt : th->surface_content), tclip);
-                mzt_emit_fill_xywh(ui, elem, bx, ry + rh - 1.0f, bw, 1.0f, 0.0f, th->border_subtle, tclip);
-                (void)dlg_hits_push_clipped(d, MZT_DHIT_ROW, &rb, DACT_LINK_SELECT, (int)i, 0,
+                mzt_emit_fill(ui, elem, &rb, 0.0f, sel ? th->row_selected : ((i % 2U == 1U) ? th->row_alt : th->surface_content), rclip);
+                mzt_emit_fill_xywh(ui, elem, bx, ry + rh - 1.0f, bw, 1.0f, 0.0f, th->border_subtle, rclip);
+                (void)dlg_hits_push_clipped_to(d, MZT_DHIT_ROW, &rb, &rows, DACT_LINK_SELECT, (int)i, 0,
                         lr->old_prefix, sel, true);
                 gishur_box c0 = {bx + 8.0f, ry, w_half - 14.0f, rh, gishur_attach_idx_invalid(), 0U};
                 gishur_box c1 = {bx + w_half + 8.0f, ry, w_half - 14.0f, rh, gishur_attach_idx_invalid(), 0U};
                 gishur_box c2 = {bx + w_half * 2.0f + 6.0f, ry, w_trk - 12.0f, rh, gishur_attach_idx_invalid(), 0U};
-                mzt_emit_text(ui, elem, &c0, mzt_arena_ellipsize(ui, lr->old_prefix, c0.width, STYLE_SMALL), STYLE_SMALL, th->text_primary, false, false, tclip);
-                mzt_emit_text(ui, elem, &c1, mzt_arena_ellipsize(ui, lr->new_prefix, c1.width, STYLE_SMALL), STYLE_SMALL, th->text_primary, false, false, tclip);
-                mzt_emit_text(ui, elem++, &c2, mzt_arena_printf(ui, "%d", lr->affected_tracks), STYLE_SMALL, th->text_secondary, true, false, tclip);
+                mzt_emit_text(ui, elem, &c0, mzt_arena_ellipsize(ui, lr->old_prefix, c0.width, STYLE_SMALL), STYLE_SMALL, th->text_primary, false, false, rclip);
+                mzt_emit_text(ui, elem, &c1, mzt_arena_ellipsize(ui, lr->new_prefix, c1.width, STYLE_SMALL), STYLE_SMALL, th->text_primary, false, false, rclip);
+                mzt_emit_text(ui, elem++, &c2, mzt_arena_printf(ui, "%d", lr->affected_tracks), STYLE_SMALL, th->text_secondary, true, false, rclip);
                 ry += rh;
             }
+            dlg_table_scrollbar(ui, &rows, rclip);
         }
         y += tbl_h + 8.0f;
 
@@ -8718,7 +8791,8 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
     }
     case MZT_DLG_GENRE_CURATION: {
         dlg_footer_emit_close_right(ui, &fb, &elem, "Close", DLG_BTN_SECONDARY);
-        dlg_footer_emit_btn_right(ui, &fb, &elem, "Reset", 72.0f, DLG_BTN_QUIET, true,
+        dlg_footer_emit_btn_right(ui, &fb, &elem, d->genre_reset_pending ? "Remove all?" : "Reset",
+                                  d->genre_reset_pending ? 100.0f : 72.0f, DLG_BTN_QUIET, true,
                                   DACT_GENRE_RESET, 0, 0);
         if (d->genre_tab == 2) {
             dlg_footer_emit_btn_right(ui, &fb, &elem, "Hide/Show", 104.0f, DLG_BTN_SECONDARY,
@@ -8903,7 +8977,7 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
 
     /* Transient status notice in remaining non-overlapping footer span */
     const char *f_notice = d->notice[0] != '\0' ? d->notice
-        : ((ipc != NULL && ipc->dialog_notice[0] != '\0') ? ipc->dialog_notice : "");
+        : ((ipc != NULL && ipc->dialog_notice_rev != d->open_notice_rev) ? ipc->dialog_notice : "");
     if (d->active == MZT_DLG_PLAYLIST_METADATA) {
         f_notice = "";
     }
@@ -9141,7 +9215,7 @@ static void dlg_open_combo(mzt_ui *ui, const mzt_dlg_hit *h, const mzt_ipc_state
             cat_copy(d->combo.labels[i], sizeof(d->combo.labels[i]), SCROB_KIND_LABELS[i]);
             d->combo.values[i] = i;
         }
-        d->combo.selected_idx = d->scrob_kind_idx % 3;
+        d->combo.selected_idx = d->scrob_kind_idx;
         break;
     case DCOMBO_PL_SUBTITLE:
         d->combo.count = MZT_PL_SUBTITLE_COUNT;
@@ -9219,12 +9293,12 @@ static void dlg_open_combo(mzt_ui *ui, const mzt_dlg_hit *h, const mzt_ipc_state
         }
         break;
     case DCOMBO_RADIO_ANCHOR:
-        d->combo.count = 4;
-        for (int i = 0; i < 4; ++i) {
+        d->combo.count = ANCHOR_COUNT;
+        for (int i = 0; i < ANCHOR_COUNT; ++i) {
             cat_copy(d->combo.labels[i], sizeof(d->combo.labels[i]), ANCHOR_LABELS[i]);
             d->combo.values[i] = i;
         }
-        d->combo.selected_idx = d->radio_anchor_idx % 4;
+        d->combo.selected_idx = d->radio_anchor_idx;
         break;
     case DCOMBO_CKPT_POINT:
         if (st != NULL) {
@@ -10122,6 +10196,36 @@ static void dlg_kb_assign(mzt_ui *ui, bool confirmed) {
     dlg_kb_cancel_capture(d);
 }
 
+/* A new search starts at its best match. */
+static void dlg_semantic_run(mzt_ui *ui, mzt_ipc *ipc) {
+    mzt_dialog_state *d = &ui->dlg;
+    const char *query = p6_text_input_text(&d->inputs[0]);
+    if (query[0] == '\0' || ipc == NULL || !mzt_ipc_semantic_search_query(ipc, query, 0)) return;
+    d->sem_selected_idx = 0;
+    d->scroll_y = 0.0;
+    mzt_smooth_cancel(&d->smooth);
+}
+
+/* Each change sends the whole list, so it must start from the saved one. */
+static bool dlg_src_excl_ready(mzt_dialog_state *d, mzt_ipc *ipc, const mzt_ipc_state *st) {
+    if (st->conn != MZT_CONN_CONNECTED) return true;
+    const bool pending = st->workflows[MZT_WORKFLOW_SCAN_CONFIG].pending;
+    if (st->scan_excluded_dirs_loaded && !pending) return true;
+    if (!pending) (void)mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_SCAN_CONFIG, "library-scan-config", "{}");
+    cat_copy(d->notice, sizeof(d->notice), "Still reading the excluded directories. Try again.");
+    d->notice_is_error = true;
+    return false;
+}
+
+/* A genre is ignored under its own name or under the name its alias points to. */
+static bool dlg_genre_unhide(mzt_ipc *ipc, const mzt_genre_entry *genre) {
+    char canonical[sizeof(genre->canonical)];
+    cat_copy(canonical, sizeof(canonical), genre->canonical);
+    return mzt_ipc_genre_curation_set(ipc, "unhide", genre->name, NULL, false) &&
+           (canonical[0] == '\0' || strcmp(canonical, genre->name) == 0 ||
+            mzt_ipc_genre_curation_set(ipc, "unhide", canonical, NULL, false));
+}
+
 static void dlg_src_excl_submit_add(mzt_ui *ui, mzt_ipc *ipc) {
     mzt_dialog_state *d = &ui->dlg;
     const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
@@ -10139,7 +10243,7 @@ static void dlg_src_excl_submit_add(mzt_ui *ui, mzt_ipc *ipc) {
     memcpy(trimmed, raw, len);
     trimmed[len] = '\0';
 
-    if (ipc == NULL || st == NULL) return;
+    if (ipc == NULL || st == NULL || !dlg_src_excl_ready(d, ipc, st)) return;
     for (size_t i = 0U; i < st->scan_excluded_dir_count; ++i) {
         if (strcmp(st->scan_excluded_dirs[i], trimmed) == 0) {
             p6_text_input_reset(&d->inputs[1]);
@@ -10215,6 +10319,7 @@ static bool dlg_save_playlist_date(mzt_ui *ui, SDL_Window *win) {
 static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_ipc *ipc, SDL_Window *win) {
     mzt_dialog_state *d = &ui->dlg;
     const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
+    if (h->action_id != DACT_GENRE_RESET) d->genre_reset_pending = false;
 
     switch (h->action_id) {
     case DACT_REMOTE_PUSH:
@@ -10360,20 +10465,28 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
             } else if (!mzt_ipc_scrobbler_remove(ipc, d->confirm_scrobbler.id)) {
                 mzt_ui_set_notice_ex(ui, "Could not send the scrobbler removal request.", true, false, 5000);
             }
-        } else if (ipc != NULL && st != NULL && st->connection_generation == d->confirm_connection) {
-            if (d->confirm_action == MZT_CONFIRM_CLEAR_QUEUE) {
-                (void)mzt_ipc_queue_clear(ipc);
-            } else if (d->confirm_action == MZT_CONFIRM_DELETE_PLAYLIST) {
-                (void)mzt_ipc_playlist_delete(ipc, d->confirm_id, d->workflow_key);
-            } else if (d->confirm_action == MZT_CONFIRM_DELETE_SELECTION) {
-                for (size_t i = 0; i < d->confirm_count; ++i) {
-                    const mzt_confirm_playlist *entry = &d->confirm_items[i];
-                    if (entry->snapshot) (void)mzt_ipc_snapshot_remove(ipc, entry->key);
-                    else (void)mzt_ipc_playlist_delete(ipc, entry->id, entry->key);
+        } else {
+            bool sent = false;
+            if (ipc != NULL && st != NULL && st->connection_generation == d->confirm_connection) {
+                if (d->confirm_action == MZT_CONFIRM_CLEAR_QUEUE) {
+                    sent = mzt_ipc_queue_clear(ipc);
+                } else if (d->confirm_action == MZT_CONFIRM_DELETE_PLAYLIST) {
+                    sent = mzt_ipc_playlist_delete(ipc, d->confirm_id, d->workflow_key);
+                } else if (d->confirm_action == MZT_CONFIRM_DELETE_SELECTION) {
+                    sent = true;
+                    for (size_t i = 0; i < d->confirm_count; ++i) {
+                        const mzt_confirm_playlist *entry = &d->confirm_items[i];
+                        if (!(entry->snapshot ? mzt_ipc_snapshot_remove(ipc, entry->key)
+                                              : mzt_ipc_playlist_delete(ipc, entry->id, entry->key))) sent = false;
+                    }
+                    if (sent) mzt_pl_sb_sel_clear(ui);
+                } else {
+                    sent = mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_ACTION, "library-remove-missing", "{}");
                 }
-                mzt_pl_sb_sel_clear(ui);
-            } else {
-                (void)mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_ACTION, "library-remove-missing", "{}");
+            }
+            if (!sent) {
+                mzt_ui_set_notice_ex(ui, "The player connection changed. Check the result and try again.",
+                                     true, false, 5000);
             }
         }
         mzt_dialogs_close(ui, win);
@@ -10550,7 +10663,8 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         dlg_src_excl_submit_add(ui, ipc);
         return true;
     case DACT_SRC_EXCL_REMOVE:
-        if (ipc != NULL && st != NULL && h->index >= 0 && (size_t)h->index < st->scan_excluded_dir_count) {
+        if (ipc != NULL && st != NULL && h->index >= 0 && (size_t)h->index < st->scan_excluded_dir_count &&
+            dlg_src_excl_ready(d, ipc, st)) {
             size_t next_count = st->scan_excluded_dir_count - 1U;
             char (*next_dirs)[256] = next_count > 0U
                 ? (char (*)[256])calloc(next_count, sizeof(*next_dirs))
@@ -11217,7 +11331,7 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
                                    d->radio_refill_threshold + 1, d->radio_anchor_idx, d->radio_adventurous);
     case DACT_RADIO_ANCHOR_SEL:
         return radio_commit_tuning(ui, ipc, d->radio_exploration, d->radio_batch_size,
-                                   d->radio_refill_threshold, h->index % 4, d->radio_adventurous);
+                                   d->radio_refill_threshold, h->index, d->radio_adventurous);
     case DACT_RADIO_ADVENTUROUS:
         return radio_commit_tuning(ui, ipc, d->radio_exploration, d->radio_batch_size,
                                    d->radio_refill_threshold, d->radio_anchor_idx, !d->radio_adventurous);
@@ -11296,8 +11410,8 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
     case DACT_TASTE_EXCL_ADD: {
         const char *val = p6_text_input_text(&d->inputs[0]);
         if (val[0] != '\0' && ipc != NULL) {
-            (void)mzt_ipc_taste_profile_exclude(ipc, "add", TASTE_EXCL_KINDS[d->taste_excl_kind % 3], val);
-            (void)p6_text_input_clear(&d->inputs[0]);
+            if (mzt_ipc_taste_profile_exclude(ipc, "add", TASTE_EXCL_KINDS[d->taste_excl_kind % 3], val))
+                (void)p6_text_input_clear(&d->inputs[0]);
         }
         return true;
     }
@@ -11345,7 +11459,8 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
     case DACT_GENRE_HIDE_TOGGLE:
         if (ipc != NULL && st != NULL && h->index >= 0 && (size_t)h->index < st->genre_count) {
             const mzt_genre_entry *ge = &st->genres[h->index];
-            (void)mzt_ipc_genre_curation_set(ipc, ge->hidden ? "unhide" : "hide", ge->name, NULL, !ge->hidden);
+            if (ge->hidden) (void)dlg_genre_unhide(ipc, ge);
+            else (void)mzt_ipc_genre_curation_set(ipc, "hide", ge->name, NULL, true);
         }
         return true;
     case DACT_GENRE_ADD_TOGGLE:
@@ -11373,15 +11488,21 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
     case DACT_GENRE_REMOVE:
         if (ipc != NULL && st != NULL && h->index >= 0 && (size_t)h->index < st->genre_count) {
             const mzt_genre_entry *ge = &st->genres[h->index];
-            if (d->genre_tab == 1) {
-                (void)mzt_ipc_genre_curation_set(ipc, "unhide", ge->name, NULL, false);
-            } else {
-                (void)mzt_ipc_genre_curation_set(ipc, "hide", ge->name, NULL, true);
+            /* A removed row leaves the list, so the selection must not outlive it. */
+            if (d->genre_tab == 1 ? dlg_genre_unhide(ipc, ge)
+                                  : mzt_ipc_genre_curation_set(ipc, "unalias", ge->name, NULL, false)) {
+                d->selected_genre_idx = -1;
             }
         }
         return true;
     case DACT_GENRE_RESET:
-        if (ipc != NULL) (void)mzt_ipc_genre_curation_set(ipc, "reset", NULL, NULL, false);
+        /* Resetting removes every alias and ignored genre, so it takes a second press. */
+        if (!d->genre_reset_pending) {
+            d->genre_reset_pending = true;
+            return true;
+        }
+        if (ipc != NULL && mzt_ipc_genre_curation_set(ipc, "reset", NULL, NULL, false)) d->selected_genre_idx = -1;
+        d->genre_reset_pending = false;
         return true;
 
     /* 10. Audio Analysis */
@@ -11428,11 +11549,9 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         return true;
 
     /* 11. Semantic Search */
-    case DACT_SEMANTIC_RUN: {
-        const char *q = p6_text_input_text(&d->inputs[0]);
-        if (q[0] != '\0' && ipc != NULL) (void)mzt_ipc_semantic_search_query(ipc, q, 0);
+    case DACT_SEMANTIC_RUN:
+        dlg_semantic_run(ui, ipc);
         return true;
-    }
     case DACT_SEMANTIC_SELECT:
         d->sem_selected_idx = h->index;
         return true;
@@ -11499,10 +11618,14 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         const char *old_p = p6_text_input_text(&d->inputs[0]);
         const char *new_p = p6_text_input_text(&d->inputs[1]);
         if (old_p[0] != '\0' && new_p[0] != '\0' && ipc != NULL) {
-            (void)mzt_ipc_library_link_roots_apply(ipc, old_p, new_p);
-            d->link_add_open = false;
-            cat_copy(d->notice, sizeof(d->notice), "Link root prefix submitted.");
-            d->notice_is_error = false;
+            if (mzt_ipc_library_link_roots_apply(ipc, old_p, new_p)) {
+                d->link_add_open = false;
+                cat_copy(d->notice, sizeof(d->notice), "Link root prefix submitted.");
+                d->notice_is_error = false;
+            } else {
+                cat_copy(d->notice, sizeof(d->notice), "The player is not connected. Nothing was changed.");
+                d->notice_is_error = true;
+            }
         } else {
             cat_copy(d->notice, sizeof(d->notice), "Enter both source and target prefixes.");
             d->notice_is_error = true;
@@ -11870,6 +11993,7 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         }
         return true;
     case DACT_SCROB_KIND_SEL:
+        if (h->index == d->scrob_kind_idx) return true;
         p6_password_clear(&d->scrob_api_secret_pw);
         p6_password_clear(&d->scrob_token_pw);
         d->scrob_kind_idx = h->index;
@@ -11897,9 +12021,15 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         return true;
     case DACT_SCROB_DISCONNECT:
         if (ipc != NULL && d->scrob_edit_mode && d->scrob_edit_id[0] != '\0') {
-            (void)mzt_ipc_scrobbler_credentials_set(ipc, d->scrob_edit_id, "", "", "");
-            cat_copy(d->notice, sizeof(d->notice), "Disconnected scrobbler credentials.");
-            d->notice_is_error = false;
+            char id[580], args[640];
+            bool sent = mzt_json_quote(d->scrob_edit_id, id, sizeof(id));
+            if (sent) {
+                snprintf(args, sizeof(args), "{\"id\":%s,\"username\":\"\",\"disconnect\":true}", id);
+                sent = mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_ACTION, "scrobbler-credentials-set", args);
+            }
+            d->workflow_serial = sent && st != NULL ? st->workflows[MZT_WORKFLOW_ACTION].serial : 0U;
+            cat_copy(d->notice, sizeof(d->notice), sent ? "Disconnecting..." : "Could not disconnect this scrobbler.");
+            d->notice_is_error = !sent;
         }
         return true;
     case DACT_SCROB_REFRESH:
@@ -12856,8 +12986,7 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
         if (rdlg_handle_focused_key(ui, i, key, mod, ipc, win)) return true;
         if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
             if (d->active == MZT_DLG_SEMANTIC_SEARCH) {
-                const char *q = p6_text_input_text(&d->inputs[0]);
-                if (q[0] != '\0' && ipc != NULL) (void)mzt_ipc_semantic_search_query(ipc, q, 0);
+                dlg_semantic_run(ui, ipc);
             } else if (d->active == MZT_DLG_SOURCE_DIRS) {
                 if (d->src_tab == 1 && i == 1) {
                     dlg_src_excl_submit_add(ui, ipc);

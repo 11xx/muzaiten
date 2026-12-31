@@ -6,7 +6,6 @@
 #include "native/BinaryStream.h"
 #include "native/Crypto.h"
 #include "native/Fs.h"
-#include "native/Utf8.h"
 #include "search/fold/Fold.h"
 
 #include <zstd.h>
@@ -204,20 +203,9 @@ public:
             out.clear();
             return true;
         }
-        if (byteLen > kMaxHeaderStringBytes || (byteLen % 2u) != 0u) {
-            return false;
-        }
-        std::vector<unsigned char> raw(byteLen);
-        if (!readExact(raw.data(), byteLen)) return false;
-        const std::size_t units = byteLen / 2u;
-        std::u16string wide(units, u'\0');
-        for (std::size_t i = 0; i < units; ++i) {
-            wide[i] = static_cast<char16_t>(
-                (static_cast<unsigned int>(raw[i * 2]) << 8u)
-                | static_cast<unsigned int>(raw[i * 2 + 1]));
-        }
-        out = muzaiten::native::utf16ToUtf8(wide);
-        return true;
+        if (byteLen > kMaxHeaderStringBytes) return false;
+        out.resize(byteLen);
+        return readExact(out.data(), byteLen);
     }
 
 private:
@@ -267,18 +255,12 @@ bool zstdDecompressInto(ZSTD_DCtx *ctx, const std::vector<std::uint8_t> &blob, s
     return true;
 }
 
-// Preserves the v7 UTF-16BE wire encoding so existing on-disk caches stay valid.
+// Stores the bytes as they are: a path need not be valid UTF-8, and it has to
+// name the same file after a round trip.
 void writeStringBe(muzaiten::native::BinaryWriter &w, std::string_view s)
 {
-    if (s.empty()) {
-        w.writeBe32(0u);
-        return;
-    }
-    const std::u16string wide = muzaiten::native::utf8ToUtf16Lossy(s);
-    w.writeBe32(static_cast<uint32_t>(wide.size() * 2));
-    for (const char16_t u : wide) {
-        w.writeBe16(static_cast<uint16_t>(u));
-    }
+    w.writeBe32(static_cast<uint32_t>(s.size()));
+    w.writeBytes(s);
 }
 
 void writeStringListBe(muzaiten::native::BinaryWriter &w, const std::vector<std::string> &list)
@@ -297,15 +279,9 @@ bool readStringBe(muzaiten::native::BinaryReader &r, std::string &out)
         out.clear();
         return true;
     }
-    if ((byteLen % 2u) != 0u || byteLen > r.remaining()) return false;
     std::span<const uint8_t> raw;
-    if (!r.readBytes(byteLen, raw)) return false;
-    const std::size_t units = byteLen / 2u;
-    std::u16string wide(units, u'\0');
-    for (std::size_t i = 0; i < units; ++i) {
-        wide[i] = static_cast<char16_t>(muzaiten::native::readBe16(raw.data() + i * 2));
-    }
-    out = muzaiten::native::utf16ToUtf8(wide);
+    if (byteLen > r.remaining() || !r.readBytes(byteLen, raw)) return false;
+    out.assign(raw.begin(), raw.end());
     return true;
 }
 
@@ -527,16 +503,13 @@ bool writeStagedFromGenerator(int fd, const CacheSignature &signature,
                               const ChunkLimits &limits,
                               const std::function<bool()> &cancelled)
 {
-    const auto utf16ByteLen = [](std::string_view s) {
-        return static_cast<std::uint64_t>(muzaiten::native::utf8ToUtf16Lossy(s).size()) * 2;
-    };
     if ((cancelled && cancelled()) || !signature.valid() || signature.formatVersion != kFormatVersion
         || limits.records == 0 || limits.records > kMaxChunkRecords
         || limits.maxBytes == 0 || limits.maxBytes > kMaxChunkBytes
         || limits.targetBytes > limits.maxBytes
-        || utf16ByteLen(signature.databaseId) > kMaxHeaderStringBytes
-        || utf16ByteLen(signature.databasePath) > kMaxHeaderStringBytes
-        || utf16ByteLen(signature.contentToken) > kMaxHeaderStringBytes) {
+        || signature.databaseId.size() > kMaxHeaderStringBytes
+        || signature.databasePath.size() > kMaxHeaderStringBytes
+        || signature.contentToken.size() > kMaxHeaderStringBytes) {
         return false;
     }
 

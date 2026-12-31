@@ -84,6 +84,7 @@
 #include <vector>
 
 #include <fcntl.h>
+#include <sys/file.h>
 #include <poll.h>
 #include <pwd.h>
 #ifdef __linux__
@@ -369,6 +370,9 @@ constexpr int replyTimeoutMs = 5000;
 constexpr int radioStartServerTimeoutMs = 30000;
 constexpr int radioStartClientTimeoutMs = 35000;
 constexpr int semanticQueryTimeoutMs = 10 * 60 * 1000;
+constexpr int releaseTimeoutMs = 2 * 60 * 1000;
+// The player ends a release download itself after ten minutes, then installs it.
+constexpr int releaseDownloadTimeoutMs = 10 * 60 * 1000 + releaseTimeoutMs;
 constexpr int defaultSemanticSearchLimit = 20;
 
 void printUsage()
@@ -687,9 +691,19 @@ std::string trackLine(const Json &track)
     return line;
 }
 
-int fail(const std::string &message)
+// Set once --json is known, before any command can fail.
+bool jsonErrors = false;
+
+int failPlain(const std::string &message)
 {
     std::fprintf(stderr, "muzaiten: %s\n", (message).c_str());
+    return 1;
+}
+
+int fail(const std::string &message)
+{
+    if (!jsonErrors) return failPlain(message);
+    std::puts(nj::dumpJsonSafe(Json{{"ok", false}, {"error", message}}).c_str());
     return 1;
 }
 
@@ -1310,6 +1324,25 @@ void printRadioLearnPlain(const WeightLearner::Result &learned,
     }
 }
 
+// A running app keeps its own copy of the radio profiles and writes all of
+// them at its next change, so a profile written beside it would be lost.
+bool holdClosedApp(const StoreGeneration &generation, std::optional<muzaiten::native::LockFile> &lock,
+                   std::string &error)
+{
+    const std::string stateDir = AppPaths::stateDir(generation.profile(), true);
+    if (!muzaiten::native::ensureDir(std::filesystem::path(stateDir))) {
+        error = "Could not prepare the muzaiten state directory";
+        return false;
+    }
+    lock.emplace(std::filesystem::path(IpcSocket::lockPath(stateDir)));
+    lock->setKernelOwnership();
+    if (!lock->tryLock()) {
+        error = "Close the running muzaiten app before changing radio profiles";
+        return false;
+    }
+    return true;
+}
+
 int runRadioLearn(std::vector<std::string> arguments, bool json)
 {
     bool dryRun = false;
@@ -1337,6 +1370,11 @@ int runRadioLearn(std::vector<std::string> arguments, bool json)
         return fail(std::format("history database not found at {}", historyPath));
     }
 
+    std::optional<muzaiten::native::LockFile> closedApp;
+    std::string lockError;
+    if (!dryRun && !holdClosedApp(generation, closedApp, lockError)) {
+        return fail(lockError);
+    }
     RadioProfileStore profiles;
     if (!loadRadioProfiles(generation, &profiles)) {
         return fail("could not load radio profiles");
@@ -1491,15 +1529,16 @@ int runRadioTaste(std::vector<std::string> arguments)
     muzaiten::core::ConsoleWriter out(stdout);
     out << preview;
     out.flush();
+    // The preview is the result on stdout, so later errors stay on stderr.
     muzaiten::core::ConsoleWriter diagnostics(stderr);
     diagnostics << TasteProfiles::contentsDescription() << '\n';
     diagnostics.flush();
     if (exporting) {
         if (!dryRun && !TasteProfiles::write(files.front(), preview, replace, &error)) {
-            return fail(error);
+            return failPlain(error);
         }
     } else if (!TasteProfiles::importProfile(name, profile, replace, dryRun, &error)) {
-        return fail(error);
+        return failPlain(error);
     }
     diagnostics << (dryRun ? "Preview only; no file or seed saved.\n"
                           : exporting ? "Taste file saved locally.\n" : "Taste seed imported; selection is unchanged.\n");
@@ -1543,16 +1582,9 @@ int runRadioProfileExchange(const std::string &verb, std::vector<std::string> ar
         return fail(error);
     }
     const auto generation = StoreGeneration::process();
-    const std::string stateDir = AppPaths::stateDir(generation.profile(), true);
-    muzaiten::native::LockFile instanceLock{std::filesystem::path(IpcSocket::lockPath(stateDir))};
-    instanceLock.setKernelOwnership();
-    if (!exporting && !dryRun) {
-        if (!muzaiten::native::ensureDir(std::filesystem::path(stateDir))) {
-            return fail("Could not prepare the muzaiten state directory");
-        }
-        if (!instanceLock.tryLock()) {
-            return fail("Close the running muzaiten app before importing a radio profile");
-        }
+    std::optional<muzaiten::native::LockFile> closedApp;
+    if (!exporting && !dryRun && !holdClosedApp(generation, closedApp, error)) {
+        return fail(error);
     }
     RadioProfileStore profiles;
     if (!loadRadioProfilesForExchange(generation, &profiles)) {
@@ -1640,6 +1672,11 @@ int runRadioWeights(std::vector<std::string> arguments, bool json)
         return fail("radio-weights set needs exactly one JSON object");
     }
     const auto generation = StoreGeneration::process();
+    std::optional<muzaiten::native::LockFile> closedApp;
+    std::string lockError;
+    if (verb != "get" && verb != "list" && !holdClosedApp(generation, closedApp, lockError)) {
+        return fail(lockError);
+    }
     RadioProfileStore profiles;
     if (!loadRadioProfiles(generation, &profiles)) {
         return fail("could not load radio profiles");
@@ -2364,7 +2401,7 @@ int runFeaturesStatus(std::vector<std::string> arguments, bool json)
         if (json) {
             out << nj::dumpJson(featureStatusJson(path, true, false, {}, -1, message)) << '\n';
         }
-        return fail(std::format("{} at {}", message, path));
+        return failPlain(std::format("{} at {}", message, path));
     }
 
     const FeatureStore::Status status = store.status();
@@ -3018,7 +3055,7 @@ int runCheckpoint(const std::vector<std::string> &args)
     const auto verb = vecValue(args, 0);
     const auto directory = std::filesystem::path(vecValue(args, 1));
     if (verb == "restore") return runCheckpointRestore(args, directory);
-    if (verb == "survivor") return runCheckpointSurvivor(args, directory);
+    if (verb == "survivor") return runCheckpointSurvivor(args, directory, jsonErrors);
     if (verb == "preview") return runCheckpointPreview(args, directory);
     if (verb == "activate") return runCheckpointActivate(args, directory);
     if ((verb == "discover" && args.size() == 2)
@@ -3961,9 +3998,7 @@ std::optional<int> dispatchFront(int argc, char **argv, std::vector<char *> &cli
     return std::nullopt;
 }
 
-}
-
-int main(int argc, char **argv) try
+int runProgram(int argc, char **argv) try
 {
     if (argc > 0 && executableBasename(argv[0]) == "muzaiten-runtime") {
         setProcessName("muzaiten-runtime");
@@ -3988,6 +4023,7 @@ int main(int argc, char **argv) try
     }
 
     const bool json = removeAll(arguments, "--json") > 0;
+    jsonErrors = json;
     if (arguments.empty() || arguments.front() == "--help" || arguments.front() == "-h") {
         printUsage();
         return arguments.empty() ? 1 : 0;
@@ -3995,7 +4031,10 @@ int main(int argc, char **argv) try
 
     std::string command = takeFirst(arguments);
     if (command == "ui") {
-        if (arguments != std::vector<std::string>{"state"}) return 2;
+        if (arguments != std::vector<std::string>{"state"}) {
+            fail("ui needs the subcommand state");
+            return 2;
+        }
         command = "ui-state";
         arguments.clear();
     }
@@ -4204,6 +4243,7 @@ int main(int argc, char **argv) try
             };
             StoreGeneration::createIfRequested();
             const auto generation = StoreGeneration::process();
+            // An empty generation names the older storage on both sides.
             const std::string expectedGen = generation.selectedCore()
                 ? generation.selectedCore()->generationId().text()
                 : std::string();
@@ -4233,7 +4273,7 @@ int main(int argc, char **argv) try
             Json existing = Json::object();
             if (probeRuntimeInfo(existing, 250, 1000)) {
                 const std::string runningGen = nj::getString(existing, "generation");
-                if (!expectedGen.empty() && !runningGen.empty() && runningGen != expectedGen) {
+                if (runningGen != expectedGen) {
                     return reportStartError("The running instance has a different store generation");
                 }
                 existing["started"] = false;
@@ -4286,13 +4326,22 @@ int main(int argc, char **argv) try
             muzaiten::native::Deadline waitDeadline(timeoutMs);
             Json readyInfo = Json::object();
             bool becameReady = false;
+            // Another start can win the profile. The player launched here then
+            // exits, and the one that holds the profile lock is worth waiting for.
+            const auto profileIsHeld = [&] {
+                const int fd = ::open(IpcSocket::lockPath(stateDir).c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+                if (fd < 0) return false;
+                const bool held = ::flock(fd, LOCK_SH | LOCK_NB) != 0 && errno == EWOULDBLOCK;
+                ::close(fd);
+                return held;
+            };
             while (!waitDeadline.hasExpired()) {
                 if (probeRuntimeInfo(readyInfo, 200, 1000)
                     && nj::getBool(readyInfo, "startup_complete")) {
                     becameReady = true;
                     break;
                 }
-                if (::kill(static_cast<pid_t>(spawnedPid), 0) != 0 && errno == ESRCH) {
+                if (::kill(static_cast<pid_t>(spawnedPid), 0) != 0 && errno == ESRCH && !profileIsHeld()) {
                     return reportStartError("muzaiten-runtime exited before becoming ready");
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(25));
@@ -4301,16 +4350,17 @@ int main(int argc, char **argv) try
                 return reportStartError("Timed out waiting for muzaiten-runtime to become ready");
             }
             const std::string runningGen = nj::getString(readyInfo, "generation");
-            if (!expectedGen.empty() && !runningGen.empty() && runningGen != expectedGen) {
+            if (runningGen != expectedGen) {
                 return reportStartError("The running instance has a different store generation");
             }
-            readyInfo["started"] = true;
-            readyInfo["already_running"] = false;
+            const bool started = nj::getInt64(readyInfo, "pid", spawnedPid) == spawnedPid;
+            readyInfo["started"] = started;
+            readyInfo["already_running"] = !started;
             readyInfo["waited"] = true;
             if (json) {
                 std::printf("%s\n", muzaiten::native::dumpJsonSafe(readyInfo).c_str());
             } else {
-                std::printf("runtime started (pid %lld, mode %s)\n",
+                std::printf("runtime %s (pid %lld, mode %s)\n", started ? "started" : "already running",
                             static_cast<long long>(nj::getInt64(readyInfo, "pid", spawnedPid)),
                             nj::getBool(readyInfo, "headless") ? "headless" : "desktop");
                 std::printf("runtime_socket: %s\n",
@@ -4684,8 +4734,9 @@ int main(int argc, char **argv) try
     }
 
     const auto generation = StoreGeneration::process();
-    if (const auto core = generation.selectedCore())
-        args["store_generation"] = core->generationId().text();
+    // The older storage has no name. Sending that too lets a player on Core refuse.
+    const auto core = generation.selectedCore();
+    args["store_generation"] = core ? core->generationId().text() : std::string();
     const std::string stateDirStd = AppPaths::stateDir(generation.profile(), true);
     const std::string stateDir = stateDirStd;
     const std::string encodedServerPath = IpcSocket::serverPath(stateDirStd);
@@ -4733,9 +4784,9 @@ int main(int argc, char **argv) try
     const Json request{{"command", command}, {"args", args}};
     const std::string encodedRequest = muzaiten::native::dumpJsonSafe(request) + '\n';
 
-    const bool releaseRequest = command == "extensions-install" || command == "extensions-install-update"
-        || command == "extensions-check-updates";
-    const int waitTimeoutMs = releaseRequest ? 120000
+    const bool releaseRequest = command == "extensions-install" || command == "extensions-check-updates";
+    const int waitTimeoutMs = command == "extensions-install-update" ? releaseDownloadTimeoutMs
+        : releaseRequest ? releaseTimeoutMs
         : (command == "runtime-shutdown" && runtimeStopWait) ? runtimeStopTimeoutMs
         : deferredRadioStart ? radioStartClientTimeoutMs : replyTimeoutMs;
     muzaiten::native::Deadline deadline(waitTimeoutMs);
@@ -5011,4 +5062,15 @@ int main(int argc, char **argv) try
 } catch (const StoreGeneration::Refusal &refusal) {
     const std::string reason(refusal.what());
     return fail(refusal.path.empty() ? reason : std::format("{} ({})", reason, refusal.path));
+}
+
+}
+
+int main(int argc, char **argv)
+{
+    const int result = runProgram(argc, argv);
+    const bool runtime = argc > 0 && executableBasename(argv[0]) == "muzaiten-runtime";
+    if (result != 0 || runtime || (std::fflush(stdout) == 0 && std::ferror(stdout) == 0)) return result;
+    std::fputs("muzaiten: Could not write the output\n", stderr);
+    return 1;
 }

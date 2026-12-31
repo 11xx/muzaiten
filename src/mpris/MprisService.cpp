@@ -14,8 +14,10 @@
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <limits>
 #include <string>
@@ -27,6 +29,11 @@ constexpr auto objectPath = "/org/mpris/MediaPlayer2";
 constexpr auto rootInterface = "org.mpris.MediaPlayer2";
 constexpr auto playerInterface = "org.mpris.MediaPlayer2.Player";
 constexpr auto muzaitenPlayerInterface = "org.muzaiten.Player";
+
+// Clients advance the position themselves and expect a Seeked signal when it
+// leaves that course. Reports differ from it by the start-up time of the
+// output and by timer delays, so smaller differences are left to them.
+constexpr std::int64_t kSeekedToleranceMs = 1000;
 
 std::int64_t msToUsec(std::int64_t value)
 {
@@ -200,14 +207,22 @@ std::string metaSort(const MetadataBlob::FullMetadata &meta, const std::string &
     return primary.empty() ? latin : primary + ' ' + latin;
 }
 
+// D-Bus refuses a message with invalid UTF-8. File names can hold any bytes,
+// so what does not decode is shown with replacement characters.
+std::string busText(const std::string &value)
+{
+    if (muzaiten::native::isValidUtf8(value)) return value;
+    return muzaiten::native::utf16ToUtf8(muzaiten::native::utf8ToUtf16Lossy(value));
+}
+
 int appendUtf8String(sd_bus_message *reply, const std::string &value)
 {
-    return sd_bus_message_append_basic(reply, 's', value.c_str());
+    return sd_bus_message_append_basic(reply, 's', busText(value).c_str());
 }
 
 int appendMetadataEntryString(sd_bus_message *reply, const char *key, const std::string &value)
 {
-    return sd_bus_message_append(reply, "{sv}", key, "s", value.c_str());
+    return sd_bus_message_append(reply, "{sv}", key, "s", busText(value).c_str());
 }
 
 int appendMetadataEntryObjectPath(sd_bus_message *reply, const char *key, const std::string &value)
@@ -225,7 +240,7 @@ int appendMetadataEntryStringArray(sd_bus_message *reply, const char *key, const
     if (r < 0) return r;
     r = sd_bus_message_open_container(reply, 'a', "s");
     if (r < 0) return r;
-    r = sd_bus_message_append_basic(reply, 's', singleValue.c_str());
+    r = appendUtf8String(reply, singleValue);
     if (r < 0) return r;
     r = sd_bus_message_close_container(reply);
     if (r < 0) return r;
@@ -394,7 +409,11 @@ int setPlayerShuffle(sd_bus *, const char *, const char *, const char *, sd_bus_
     const int r = sd_bus_message_read(value, "b", &on);
     if (r < 0) return r;
     auto *service = static_cast<MprisService *>(userdata);
-    service->shuffleModeRequested(on != 0 ? ShuffleMode::Queue : ShuffleMode::Off);
+    // The interface knows on and off only. Turning on what is on already must
+    // not replace the Library or Radio shuffle that the listener chose.
+    if (service->shuffle() != (on != 0)) {
+        service->shuffleModeRequested(on != 0 ? ShuffleMode::Queue : ShuffleMode::Off);
+    }
     return 0;
 }
 
@@ -485,7 +504,7 @@ int getMuzaitenCurrentTrackJson(sd_bus *, const char *, const char *, const char
 int onMuzaitenGetCurrentTrackJson(sd_bus_message *m, void *userdata, sd_bus_error *)
 {
     const auto *service = static_cast<const MprisService *>(userdata);
-    const std::string json = service->currentTrackJson();
+    const std::string json = busText(service->currentTrackJson());
     return sd_bus_reply_method_return(m, "s", json.c_str());
 }
 
@@ -518,8 +537,7 @@ struct MprisService::BusState {
                     target = duration;
                 }
             }
-            service->relativeSeekRequested(offsetUsec / 1000);
-            service->emitSeeked(target);
+            service->runSeekRequest([&] { service->relativeSeekRequested(offsetUsec / 1000); }, target);
         }
         return sd_bus_reply_method_return(m, "");
     }
@@ -535,8 +553,7 @@ struct MprisService::BusState {
         if (service->canSeek() && trackPath == service->currentTrackObjectPath()) {
             const std::int64_t duration = service->durationUsec();
             if (positionUsec >= 0 && (duration <= 0 || positionUsec <= duration)) {
-                service->seekRequested(positionUsec / 1000);
-                service->emitSeeked(positionUsec);
+                service->runSeekRequest([&] { service->seekRequested(positionUsec / 1000); }, positionUsec);
             }
         }
         return sd_bus_reply_method_return(m, "");
@@ -812,7 +829,8 @@ bool MprisService::canPlay() const
 
 bool MprisService::canPause() const
 {
-    return m_state == PlaybackBackend::State::Playing || m_state == PlaybackBackend::State::Buffering;
+    // A property of the song, not of the moment: true while it is paused, too.
+    return playbackStatus() != "Stopped";
 }
 
 bool MprisService::canSeek() const
@@ -822,6 +840,10 @@ bool MprisService::canSeek() const
 
 void MprisService::setTrack(const Track &track, MetadataBlob::FullMetadata captured)
 {
+    ++m_trackRevision;
+    // Clients start a new track at zero. The same track starting over needs a
+    // Seeked signal, which its next position report gives.
+    if (trackObjectPath(track) != trackObjectPath(m_track)) rebaseClientPosition(0);
     m_track = track;
     m_currentMeta = std::move(captured);
     if (m_database != nullptr && !TrackJson::publicPath(track.path).empty() && !track.hasServiceSource()) {
@@ -859,7 +881,10 @@ void MprisService::setPlaybackState(PlaybackBackend::State state)
     if (m_state == state) {
         return;
     }
+    const std::string previousStatus = playbackStatus();
     m_state = state;
+    // Clients read the position again when the status changes.
+    if (playbackStatus() != previousStatus) rebaseClientPosition(m_positionMs);
     emitPropertiesChanged(playerInterface, {"PlaybackStatus", "CanPause"});
     emitPropertiesChanged(muzaitenPlayerInterface, {"CurrentTrackJson"});
 }
@@ -867,6 +892,41 @@ void MprisService::setPlaybackState(PlaybackBackend::State state)
 void MprisService::setPositionMs(std::int64_t positionMs)
 {
     m_positionMs = std::max<std::int64_t>(0, positionMs);
+    // While the buffer fills, the position stands still and clients run ahead.
+    // One signal after it has filled puts them right.
+    if (m_seekRequestActive || m_state == PlaybackBackend::State::Buffering) return;
+    if (std::abs(m_positionMs - clientPositionMs()) <= kSeekedToleranceMs) return;
+    rebaseClientPosition(m_positionMs);
+    if (playbackStatus() != "Stopped") emitSeeked(msToUsec(m_positionMs));
+}
+
+std::int64_t MprisService::clientPositionMs() const
+{
+    if (playbackStatus() != "Playing") return m_clientPositionMs;
+    return m_clientPositionMs + std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - m_clientPositionAt).count();
+}
+
+void MprisService::rebaseClientPosition(std::int64_t positionMs)
+{
+    m_clientPositionMs = positionMs;
+    m_clientPositionAt = std::chrono::steady_clock::now();
+}
+
+void MprisService::runSeekRequest(const std::function<void()> &request, std::int64_t targetUsec)
+{
+    const auto revision = m_trackRevision;
+    m_seekRequestActive = true;
+    request();
+    m_seekRequestActive = false;
+    if (revision != m_trackRevision) {
+        // A seek to the end moved on to the next song or restarted this one.
+        setPositionMs(m_positionMs);
+        return;
+    }
+    m_positionMs = targetUsec / 1000;
+    rebaseClientPosition(m_positionMs);
+    emitSeeked(targetUsec);
 }
 
 void MprisService::setDurationMs(std::int64_t durationMs)

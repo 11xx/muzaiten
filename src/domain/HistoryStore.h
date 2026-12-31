@@ -123,7 +123,9 @@ struct HistoryInstallation {
     std::uint64_t frontier;
 };
 
-enum class HistoryOpen { ReadSnapshot, WriteExisting, InitializePair };
+// ResumeWriter reopens a store that this lease already verified and closed while
+// idle. Snapshots may be open beside it.
+enum class HistoryOpen { ReadSnapshot, WriteExisting, InitializePair, ResumeWriter };
 
 struct HistoryRecord {
     musicdata::RecordKind kind;
@@ -277,10 +279,20 @@ private:
         std::optional<std::uint64_t> expectedFrontier = {}, bool witnessed = false, bool *retryCoreWitness = nullptr);
     CoreResult<void> retireNativeListenAssociation(std::string_view id, const std::function<bool()> &cancelled);
 
-    CoreResult<void> appendRuntime(const HistoryRuntimeRecord &event, const std::function<bool()> &cancelled);
+    struct RuntimeWrite {
+        const HistoryRuntimeRecord &event;
+        std::function<bool()> cancelled;
+        CoreResult<void> &result; // this event's own refusal
+    };
+    // Writes the accepted events in one transaction.
+    CoreResult<void> appendRuntime(std::span<const RuntimeWrite> events);
     CoreResult<HistoryCommit> appendObservations(std::span<const HistoryRecord> records, const std::function<bool()> &cancelled);
 
     void refreshCounts(std::uint64_t sequence, const std::function<bool()> &cancelled);
+
+    // Declares that this process may close and resume the writer until the lease
+    // ends. Its snapshots then keep the shared WAL index writable.
+    static void keepWriterResumable(const HistoryPath &path, const std::shared_ptr<detail::GenerationLease> &lease);
 
     struct Connection;
     explicit HistoryStore(std::unique_ptr<Connection> connection);

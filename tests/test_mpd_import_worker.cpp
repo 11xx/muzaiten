@@ -27,6 +27,7 @@ public:
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -85,6 +86,7 @@ public:
     NT_SUITE(MpdImportWorkerTest)
         NT_CASE(importWaitsForAnotherLibraryWriter)
         NT_CASE(legacyEditWhileReplacementIsStaged)
+        NT_CASE(songsWithoutAnAlbumArtistCanBeBrowsed)
     NT_END_SUITE()
 
     // Claim: an import that reaches the library while another connection (the scan
@@ -169,6 +171,59 @@ public:
         NT_VERIFY(check.open(path.string()));
         NT_COMPARE(check.mpdTrackCount(check.mpdSourceId()), kTracks);
         NT_COMPARE(check.setting("holder"), std::string("kept"));
+    }
+
+    void songsWithoutAnAlbumArtistCanBeBrowsed()
+    {
+        nt::TempDir dir("mpd-import-");
+        const auto path = dir.filePath("library.sqlite");
+        {
+            Database setup("mpd-import-setup");
+            NT_VERIFY2(setup.open(path.string()), setup.lastError());
+        }
+        std::uint16_t port = 0;
+        const int serverFd = makeLoopbackServer(&port);
+        if (serverFd < 0 && errno == EPERM) {
+            NT_SKIP("loopback TCP sockets are blocked by this sandbox");
+        }
+        NT_VERIFY(serverFd >= 0);
+
+        std::thread server([serverFd] {
+            const int clientFd = ::accept(serverFd, nullptr, nullptr);
+            if (clientFd < 0) return;
+            const std::string_view greeting = "OK MPD 0.23.0\n";
+            (void)::send(clientFd, greeting.data(), greeting.size(), 0);
+            std::string received;
+            char buffer[256] {};
+            while (received.find("listallinfo\n") == std::string::npos) {
+                const ssize_t bytes = ::recv(clientFd, buffer, sizeof(buffer), 0);
+                if (bytes <= 0) break;
+                received.append(buffer, static_cast<std::size_t>(bytes));
+            }
+            const std::string_view response =
+                "file: Quill/Tide/01.flac\nArtist: Quill\nAlbum: Tide\n"
+                "file: Mix/01.flac\nArtist: Quill\nAlbumArtist: Osier\nAlbum: Moss\n"
+                "file: noise.flac\nTitle: Noise\n"
+                "OK\n";
+            (void)::send(clientFd, response.data(), response.size(), 0);
+            ::close(clientFd);
+        });
+
+        MpdImportWorker worker(StoreFixtureFile::at(path.string()), "/etc/mpd.conf", "/music",
+                               "127.0.0.1", port, 3000);
+        std::string error;
+        auto finConn = worker.finished.connectScoped([&](int, std::string err) { error = std::move(err); });
+        worker.run();
+        server.join();
+        ::close(serverFd);
+
+        NT_COMPARE(error, std::string());
+        Database check("mpd-import-check");
+        NT_VERIFY(check.open(path.string()));
+        NT_COMPARE(check.mpdTrackCount(check.mpdSourceId()), 3);
+        std::vector<std::string> names;
+        for (const Artist &artist : check.mpdAlbumArtists()) names.push_back(artist.name);
+        NT_COMPARE(names, (std::vector<std::string>{"Osier", "Quill"}));
     }
 
     // A fully staged batch leaves the old catalogue searchable and releases the

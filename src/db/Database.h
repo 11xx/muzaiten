@@ -349,7 +349,8 @@ private:
     bool loadSettingsMirror(const std::string &path);
     bool ensureSearchRevision();
     bool rebuildTrackGenres(bool clearFirst, std::string *error);
-    std::int64_t upsertArtist(const std::string &name, const std::string &sortName = {});
+    std::int64_t upsertArtist(const std::string &name, const std::string &sortName = {},
+                              const std::string &musicBrainzId = {});
     std::int64_t upsertAlbum(const Track &track, std::int64_t albumArtistId);
     bool updateTrackSongIdentityKey(std::int64_t trackId, const std::string &artist, const std::string &title);
     bool updateTrackSongIdentityKey(muzaiten::native::SqliteStmt &prepared, std::int64_t trackId, const std::string &artist, const std::string &title);
@@ -359,12 +360,16 @@ private:
     mutable std::string m_lastError;
     std::shared_ptr<SettingsMirror> m_settingsMirror;
 
+    struct CachedAlbum {
+        std::int64_t id = 0;
+        std::string releaseGroupId;
+    };
     // Per-scan-session id memoization (see beginScanSession). Only consulted
     // while m_scanSession is true; artists/albums are append-only during a scan
     // so a resolved id stays valid until the session ends.
     bool m_scanSession = false;
     std::unordered_map<std::string, std::int64_t> m_artistIdCache;
-    std::unordered_map<std::string, std::int64_t> m_albumIdCache;
+    std::unordered_map<std::string, CachedAlbum> m_albumIdCache;
     bool m_showGuessedPlaceholders = false;
     bool m_rejectContentGroupPinWrites = false;
     bool m_exclusionFuncRegistered = false;

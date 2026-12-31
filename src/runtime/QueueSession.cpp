@@ -42,6 +42,7 @@
 #include <ctime>
 #include <filesystem>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 
 namespace {
@@ -1386,9 +1387,31 @@ std::string resolveLocalTrackRecording(CoreStore &core, const Track &track)
     return recording;
 }
 
+// Appends every field of a value, so that a field added to Track counts too.
+template <typename T>
+void appendFields(std::string &out, const T &value)
+{
+    if constexpr (std::is_arithmetic_v<T> || std::is_enum_v<T>) {
+        out.append(reinterpret_cast<const char *>(&value), sizeof(value));
+    } else if constexpr (std::is_same_v<T, std::string> || std::is_same_v<T, Bytes>) {
+        appendFields(out, value.size());
+        out.append(reinterpret_cast<const char *>(value.data()), value.size());
+    } else if constexpr (requires { value.has_value(); }) {
+        appendFields(out, value.has_value());
+        if (value) appendFields(out, *value);
+    } else if constexpr (requires { value.begin(); }) {
+        appendFields(out, value.size());
+        for (const auto &item : value) appendFields(out, item);
+    } else {
+        const auto &[...fields] = value;
+        (appendFields(out, fields), ...);
+    }
+}
+
 std::vector<QueueOccurrenceInput> queueInputs(std::span<const Track> tracks, const CorePath &path,
                                               const QueueSession::PlaylistLinks &links = {},
-                                              const std::function<std::optional<EntryProvenanceInput>(const Track &)> &provenanceFor = {})
+                                              const std::function<std::optional<EntryProvenanceInput>(const Track &)> &provenanceFor = {},
+                                              QueueSession::SavedCoreRows *saved = nullptr)
 {
     std::vector<QueueOccurrenceInput> inputs;
     inputs.reserve(tracks.size());
@@ -1404,32 +1427,65 @@ std::vector<QueueOccurrenceInput> queueInputs(std::span<const Track> tracks, con
         if (id.empty()) return false;
         auto *core = ensureReader();
         if (!core) return false;
+        if (saved) ++saved->lookups;
         const auto row = core->find(id);
         return row && *row && (*row)->kind == kind;
     };
+    decltype(QueueSession::SavedCoreRows::rows) kept;
+    std::string fields;
     for (const auto &track : tracks) {
         if (track.path.empty()) continue;
+        const auto link = mapValue(links, track.queueOccurrenceId);
+        const bool reusable = saved && !track.queueOccurrenceId.empty();
+        std::size_t source = 0;
+        if (reusable) {
+            fields.clear();
+            appendFields(fields, track);
+            appendFields(fields, link);
+            source = std::hash<std::string>{}(fields);
+            auto held = saved->rows.extract(track.queueOccurrenceId);
+            if (!held.empty() && held.mapped().source == source) {
+                PlaylistOccurrenceInput occInput{held.mapped().body};
+                if (provenanceFor) occInput.entryProvenance = provenanceFor(track);
+                inputs.push_back({track.queueOccurrenceId, std::move(occInput), held.mapped().privateHints});
+                kept.insert(std::move(held));
+                continue;
+            }
+        }
+        // Core keeps every record it holds, so an ID that was found stays valid.
+        // A scan or an extension can still supply what is missing now.
+        bool settled = true;
         auto [body, privateHints] = queueOccurrenceParts(track);
-        if (const auto id = mapValue(links, track.queueOccurrenceId); !id.empty())
-            setMember(privateHints, "playlist_occurrence", stringValue(id));
+        if (saved) ++saved->built;
+        if (!link.empty()) setMember(privateHints, "playlist_occurrence", stringValue(link));
         if (track.localFile && textMember(body, "recording").empty() && track.queueOccurrenceBody.empty()) {
+            settled = false;
             if (auto *core = ensureReader()) {
+                if (saved) ++saved->lookups;
                 if (const auto recording = resolveLocalTrackRecording(*core, track); !recording.empty()) {
                     setMember(body, "recording", stringValue(recording));
                     setMember(body, "status", stringValue("resolved"));
                 }
             }
         }
-        if (const auto bound = textMember(body, "bound_to"); !bound.empty() && !isHeld(bound, prefix(bound)))
+        if (const auto bound = textMember(body, "bound_to"); !bound.empty() && !isHeld(bound, prefix(bound))) {
             eraseMember(body, "bound_to");
-        if (const auto conn = textMember(body, "connection"); !conn.empty() && !isHeld(conn, "connection"))
+            settled = false;
+        }
+        if (const auto conn = textMember(body, "connection"); !conn.empty() && !isHeld(conn, "connection")) {
             eraseMember(body, "connection");
+            settled = false;
+        }
         const auto *hintMap = get<Value::Map>(&privateHints);
         PlaylistOccurrenceInput occInput{encodeRecord(body)};
         if (provenanceFor) occInput.entryProvenance = provenanceFor(track);
         inputs.push_back({track.queueOccurrenceId, std::move(occInput),
             hintMap && !hintMap->empty() ? encodeRecord(privateHints) : Bytes{}});
+        if (reusable && settled)
+            kept.insert_or_assign(track.queueOccurrenceId,
+                QueueSession::SavedCoreRows::Row{source, inputs.back().value.body, inputs.back().privateHints});
     }
+    if (saved) saved->rows = std::move(kept);
     return inputs;
 }
 
@@ -2253,7 +2309,7 @@ void QueueSession::saveCoreQueueState()
             m_queueSourceKind, m_queueSourcePlaylistCoreId, m_queueSourceName,
             nowEpochSecs(), {}};
         command.body = ReplaceCurrentQueue{std::move(metadata), queueInputs(m_player.queue(), m_core->ratingCorePath(), m_playlistLinks,
-            [this](const Track &track) { return queueEntryProvenanceForTrack(track); })};
+            [this](const Track &track) { return queueEntryProvenanceForTrack(track); }, &m_savedCoreRows)};
     }
     if (submitCore({newQueueIdentity(), std::move(command), {}}, true)) {
         m_savedStructureFingerprint = fingerprint;
@@ -2719,6 +2775,24 @@ void QueueSession::saveQueueSnapshotsRoot(const Json &root)
     snapshotsChanged();
 }
 
+// A saved queue keeps a copy of each track. The library row wins, so ratings
+// and tags that changed since then are shown. A file outside the library keeps
+// its copy.
+static void refreshLocalTracks(const Database &database, std::vector<Track> &tracks)
+{
+    std::vector<std::string> paths;
+    std::vector<std::size_t> rows;
+    for (std::size_t i = 0; i < tracks.size(); ++i) {
+        if (tracks[i].hasServiceSource()) continue;
+        rows.push_back(i);
+        paths.push_back(tracks[i].path);
+    }
+    auto refreshed = database.tracksForPaths(paths);
+    for (std::size_t i = 0; i < refreshed.size() && i < rows.size(); ++i) {
+        if (!refreshed[i].path.empty()) tracks[rows[i]] = std::move(refreshed[i]);
+    }
+}
+
 static Json findQueueSnapshot(const Json &root, const std::string &keyOrId)
 {
     if (keyOrId.empty()) {
@@ -2783,7 +2857,13 @@ void QueueSession::ensureCurrentQueueIdentity()
 
 bool QueueSession::currentQueueBacklogEligible() const
 {
-    return m_player.queue().size() >= 2 && m_queueSourceKind == "queue";
+    if (m_player.queue().size() < 2) return false;
+    if (m_queueSourceKind == "queue") return true;
+    if (m_queueSourceKind != "playlist" || m_playlistSyncMode != PlaylistSyncMode::Staged) return false;
+    // A plain copy of a playlist can be opened again from the playlist. Changes
+    // that were not written to it exist only here. After a restart or a restore
+    // the rows to compare with are unknown, and a spare entry is the safe side.
+    return m_basePlaylistTracks.empty() || currentPlaylistDiff().hasSubstantiveChanges();
 }
 
 Json QueueSession::captureCurrentQueueSnapshot(const std::string &source)
@@ -2822,14 +2902,14 @@ void QueueSession::pushQueueSnapshotToBacklog(const Json &snapshot)
     Json updatedBacklog = Json::array();
     updatedBacklog.push_back(snapshot);
     for (const Json &value : targetBacklog) {
+        if (limit > 0 && static_cast<int>(updatedBacklog.size()) >= limit) {
+            break;
+        }
         if (!value.is_object() || value.empty()
             || (!snapshotId.empty() && nj::getString(value, "id") == snapshotId)) {
             continue;
         }
         updatedBacklog.push_back(value);
-        if (limit > 0 && static_cast<int>(updatedBacklog.size()) >= limit) {
-            break;
-        }
     }
     targetBacklog = std::move(updatedBacklog);
     root.erase("previous");
@@ -2882,6 +2962,7 @@ int QueueSession::mergeSnapshot(const Json &snapshot, const std::string &actorId
             Track track = trackFromJson(value.is_object() ? value : Json::object());
             if (!track.path.empty()) tracks.push_back(std::move(track));
         }
+        refreshLocalTracks(m_database, tracks);
     }
     if (m_extensionTrackHydrator) m_extensionTrackHydrator(tracks);
     const auto before = m_player.queue().size();
@@ -2926,14 +3007,14 @@ std::vector<std::string> QueueSession::enqueueEphemeral(std::vector<Track> track
     return ids;
 }
 
-void QueueSession::restoreSnapshot(const Json &snapshot, const std::string &snapshotKey, int playIndex)
+bool QueueSession::restoreSnapshot(const Json &snapshot, const std::string &snapshotKey, int playIndex)
 {
     if (m_core) {
         auto core = CoreStore::open(m_core->ratingCorePath());
-        if (!core) return;
+        if (!core) return false;
         const auto key = nj::getString(snapshot, "id");
         const auto document = core->queueDocument(key);
-        if (!document || !*document || (*document)->role == "current") return;
+        if (!document || !*document || (*document)->role == "current") return false;
         const auto &metadata = (*document)->metadata;
         const auto sources = m_core->sourceIndex();
         const auto preferences = sourcePreferences(m_state);
@@ -2941,7 +3022,7 @@ void QueueSession::restoreSnapshot(const Json &snapshot, const std::string &snap
         const auto routing = m_serviceRouting ? m_serviceRouting() : ServiceRoutingTable::empty();
         std::vector<Track> restored = hydrateQueueTracks(*core, bridge, sources, m_coreSourceRoots,
             (*document)->occurrences, preferences, /*clearOccurrenceId=*/true, *routing);
-        if (restored.empty()) return;
+        if (restored.empty()) return false;
         if (m_extensionTrackHydrator) m_extensionTrackHydrator(restored);
         pushCurrentQueueToBacklog({});
         if ((*document)->role != "saved") removeSnapshots({snapshotKey});
@@ -2956,8 +3037,9 @@ void QueueSession::restoreSnapshot(const Json &snapshot, const std::string &snap
         const int boundary = index == metadata.currentIndex ? static_cast<int>(metadata.playNextIndex) : index + 1;
         m_player.resetQueue(std::vector<Track>(restored.begin(), restored.end()), index, boundary);
         if (m_extensionQueueRestored) m_extensionQueueRestored();
+        setBasePlaylistTracks({});
         m_player.playAt(index, true, false, false);
-        return;
+        return true;
     }
 
     std::vector<Track> tracks;
@@ -2968,25 +3050,36 @@ void QueueSession::restoreSnapshot(const Json &snapshot, const std::string &snap
         }
     }
     if (tracks.empty()) {
-        return;
+        return false;
     }
+    refreshLocalTracks(m_database, tracks);
     if (m_extensionTrackHydrator) m_extensionTrackHydrator(tracks);
     pushCurrentQueueToBacklog(std::string());
     Json root = loadQueueSnapshotsRoot();
-    removeQueueSnapshotFromRoot(&root, snapshotKey);
-    saveQueueSnapshotsRoot(root);
+    Json saved = nj::getArrayOrEmpty(root, "saved");
+    // A queue saved by name stays in the list. The restored copy gets its own
+    // identity, so saving that copy later cannot be mistaken for the original.
+    const bool named = removeQueueSnapshotFromArray(&saved, nj::getString(snapshot, "id"));
+    if (!named) {
+        removeQueueSnapshotFromRoot(&root, snapshotKey);
+        saveQueueSnapshotsRoot(root);
+    }
     std::int64_t sourcePlaylistId = 0;
     if (const Json *v = nj::findField(snapshot, "sourcePlaylistId")) {
         sourcePlaylistId = v->is_string() ? parseInt64Or(nj::getStringOr(*v), 0) : nj::getInt64Or(*v, 0);
     }
-    setQueueIdentity(nj::getString(snapshot, "id"),
+    setQueueIdentity(named ? newQueueIdentity() : nj::getString(snapshot, "id"),
                      nj::getString(snapshot, "sourceKind"),
                      sourcePlaylistId,
                      nj::getString(snapshot, "sourceName"));
     const int index = std::clamp(playIndex, 0, static_cast<int>(tracks.size()) - 1);
-    m_player.resetQueue(std::vector<Track>(tracks.begin(), tracks.end()), index);
+    const int boundary = index == nj::getInt(snapshot, "index", -1)
+        ? nj::getInt(snapshot, "playNextInsertIndex", index + 1) : index + 1;
+    m_player.resetQueue(std::vector<Track>(tracks.begin(), tracks.end()), index, boundary);
     if (m_extensionQueueRestored) m_extensionQueueRestored();
+    setBasePlaylistTracks({});
     m_player.playAt(index);
+    return true;
 }
 
 int QueueSession::removeSnapshots(const std::vector<std::string> &keys)
@@ -3754,11 +3847,38 @@ QueueSession::PreconditionStatus QueueSession::resetQueueToBasePlaylistFenced(
     return PreconditionStatus::Ok;
 }
 
+bool QueueSession::restoreClearedQueue()
+{
+    if (!m_clearedQueue) return false;
+    RadioRollbackStash cleared = std::move(*m_clearedQueue);
+    m_clearedQueue.reset();
+    if (!m_queueId.empty()) return false;
+    // Occurrence ids are unique, so one row of the emptied queue is enough to
+    // tell an undo from a new queue.
+    std::unordered_set<std::string> rows = cleared.generatedIds;
+    for (const auto &[id, link] : cleared.playlistLinks) rows.insert(id);
+    for (const Track &track : cleared.basePlaylistTracks) rows.insert(track.queueOccurrenceId);
+    const bool undone = std::ranges::any_of(m_player.queue(), [&](const Track &track) {
+        return !track.queueOccurrenceId.empty() && rows.contains(track.queueOccurrenceId);
+    });
+    if (!undone) return false;
+    cleared.queueId = newQueueIdentity();
+    cleared.playlistSyncMode = m_playlistSyncMode;
+    restoreRadioRollbackStash(cleared);
+    ++m_playlistRevision;
+    return true;
+}
+
 void QueueSession::syncQueueIdentity()
 {
     if (m_player.queue().empty() && !hasObservedLink()) {
+        if (!m_queueId.empty() && (m_queueSourceKind == "playlist" || !m_generatedIds.empty())) {
+            m_clearedQueue = captureRadioRollbackStash();
+            m_pendingEphemeralPaths.clear();
+            m_playlistRevisions.clear();
+        }
         setQueueIdentity({});
-    } else {
+    } else if (!restoreClearedQueue()) {
         ensureCurrentQueueIdentity();
     }
     scheduleQueueStateSave();

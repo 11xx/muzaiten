@@ -12,8 +12,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -86,6 +89,8 @@ public:
         NT_CASE(reportsAckErrorWithoutLeadingNewline)
         NT_CASE(decodesUtf8SplitAcrossReads)
         NT_CASE(keepsTagsEndingInOkAcrossReads)
+        NT_CASE(keepsEveryArtistOfASong)
+        NT_CASE(asksByFolderWhenTheWholeListIsTooLarge)
     NT_END_SUITE()
 
     void allowsOnlyReadOnlyCommands()
@@ -281,6 +286,112 @@ public:
         NT_COMPARE(tracks.size(), std::size_t{1});
         NT_COMPARE(tracks.front().title, std::string("Title OK"));
         NT_COMPARE(tracks.front().albumTitle, std::string("Album OK"));
+    }
+
+    void keepsEveryArtistOfASong()
+    {
+        std::uint16_t port = 0;
+        const int serverFd = makeLoopbackServer(&port);
+        if (loopbackBlockedBySandbox(serverFd)) {
+            NT_SKIP("loopback TCP sockets are blocked by this sandbox");
+        }
+        NT_VERIFY(serverFd >= 0);
+
+        std::thread serverThread([serverFd]() {
+            serveChunks(serverFd, {"file: Quill/Tide/01.flac\n"
+                                   "Artist: Quill\n"
+                                   "Artist: Osier\n"
+                                   "AlbumArtist: Quill\n"
+                                   "Title: Amber\n"
+                                   "Date: 1998\n"
+                                   "Date: 2011\n"
+                                   "MUSICBRAINZ_ARTISTID: first-artist\n"
+                                   "MUSICBRAINZ_ARTISTID: second-artist\n"
+                                   "file: Osier/Moss/01.flac\n"
+                                   "Artist: Osier\n"
+                                   "OK\n"}, 0);
+        });
+
+        MpdClient client;
+        std::string error;
+        const bool connected = client.connectToServer("127.0.0.1", port, 3000, &error);
+        std::vector<MpdTrack> tracks;
+        if (connected) {
+            tracks = client.listAllInfo(&error);
+        }
+        serverThread.join();
+        ::close(serverFd);
+
+        NT_VERIFY2(error.empty(), error);
+        NT_COMPARE(tracks.size(), std::size_t{2});
+        NT_COMPARE(tracks[0].artistName, std::string("Quill; Osier"));
+        NT_COMPARE(tracks[0].albumArtistName, std::string("Quill"));
+        NT_COMPARE(tracks[0].date, std::string("1998"));
+        NT_COMPARE(tracks[0].musicBrainz.artistId, std::string("first-artist"));
+        NT_COMPARE(tracks[1].artistName, std::string("Osier"));
+    }
+
+    // MPD closes the connection instead of answering when listallinfo needs
+    // more than its output buffer.
+    void asksByFolderWhenTheWholeListIsTooLarge()
+    {
+        std::uint16_t port = 0;
+        const int serverFd = makeLoopbackServer(&port);
+        if (loopbackBlockedBySandbox(serverFd)) {
+            NT_SKIP("loopback TCP sockets are blocked by this sandbox");
+        }
+        NT_VERIFY(serverFd >= 0);
+        // The test closes the listener last, so a client that never comes back
+        // must not leave the server waiting for it.
+        const timeval patience{3, 0};
+        (void)::setsockopt(serverFd, SOL_SOCKET, SO_RCVTIMEO, &patience, sizeof(patience));
+
+        std::vector<std::string> requests;
+        std::thread serverThread([serverFd, &requests]() {
+            for (int connection = 0; connection < 2; ++connection) {
+                const int clientFd = ::accept(serverFd, nullptr, nullptr);
+                if (clientFd < 0) return;
+                const auto send = [clientFd](std::string_view text) {
+                    (void)::send(clientFd, text.data(), text.size(), MSG_NOSIGNAL);
+                };
+                send("OK MPD 0.25.0\n");
+                std::string pending;
+                for (char byte = 0; ::recv(clientFd, &byte, 1, 0) == 1;) {
+                    if (byte != '\n') {
+                        pending.push_back(byte);
+                        continue;
+                    }
+                    const std::string request = std::exchange(pending, {});
+                    requests.push_back(request);
+                    if (request == "listallinfo") break;
+                    if (request == "password \"key\"") send("OK\n");
+                    else if (request == "lsinfo \"\"")
+                        send("directory: A \"B\"\nLast-Modified: 2026-01-01T00:00:00Z\ndirectory: Gone\n"
+                             "file: loose.flac\nTitle: Loose\nplaylist: mix.m3u\nOK\n");
+                    else if (request == "lsinfo \"A \\\"B\\\"\"")
+                        send("file: A \"B\"/01.flac\nTitle: Amber\nOK\n");
+                    else send("ACK [50@0] {lsinfo} No such directory\n");
+                }
+                ::close(clientFd);
+            }
+        });
+
+        std::optional<MpdClient> client(std::in_place);
+        std::string error;
+        std::vector<MpdTrack> tracks;
+        if (client->connectToServer("127.0.0.1", port, 3000, &error) && client->authenticate("key", 3000, &error)) {
+            tracks = client->listAllInfo(&error);
+        }
+        const auto commands = client->sentCommands();
+        client.reset();
+        serverThread.join();
+        ::close(serverFd);
+
+        NT_VERIFY2(error.empty(), error);
+        NT_COMPARE(tracks.size(), std::size_t{2});
+        NT_COMPARE(tracks[0].title, std::string("Loose"));
+        NT_COMPARE(tracks[1].title, std::string("Amber"));
+        NT_COMPARE(commands, (std::vector<std::string>{"password", "listallinfo", "password", "lsinfo", "lsinfo", "lsinfo"}));
     }
 };
 

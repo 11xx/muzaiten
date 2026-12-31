@@ -11,6 +11,7 @@
 #include "native/SqliteDb.h"
 #include "projections/FeaturesProjection.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -64,6 +65,7 @@ public:
         NT_CASE(preMdmProvenanceBackfillAndProjectionParity)
         NT_CASE(nativeStoreWithDeletedProvenanceIsNotBackfilled)
         NT_CASE(rankSemanticUsesMappedProjectionAndMatchesFallback)
+        NT_CASE(halfReadStoreIsNotPublished)
     NT_END_SUITE()
 
     void float16CosineAccuracyWithinTolerance()
@@ -227,13 +229,35 @@ public:
                 "INSERT INTO track_neighbors VALUES(10, 30, 2, 0.0, 1, 'cosine-blockwise-v1', 100)").has_value());
         }
 
+        const std::string pinnedPath = dir.filePathString("pinned.sqlite");
+        std::filesystem::copy_file(dbPath, pinnedPath);
+
         // Eligible for automatic one-time provenance backfill
         NT_VERIFY(FeatureStoreProvenance::needsBackfill(dbPathStd));
+        // The desktop keeps the store open, so closing the writer leaves the log.
+        const auto idle = muzaiten::native::SqliteDb::open(dbPath);
+        NT_VERIFY(idle.has_value());
+        NT_VERIFY(idle->hasTable("files"));
         const auto bf = FeatureStoreProvenance::backfill(dbPathStd, {
             {fileAStd, *witA},
             {fileBStd, *witB},
             {fileCStd, *witC},
         });
+        NT_COMPARE(nt::fileSize(dbPathStd + "-wal").value_or(0), 0);
+
+        // A reader's snapshot prevents that. The upgrade succeeds without waiting.
+        {
+            auto reader = muzaiten::native::SqliteDb::open(pinnedPath);
+            NT_VERIFY(reader.has_value());
+            NT_VERIFY(reader->exec("CREATE TABLE unrelated(value INTEGER)").has_value());
+            NT_VERIFY(reader->exec("BEGIN").has_value());
+            NT_VERIFY(reader->hasTable("files"));
+            const auto started = std::chrono::steady_clock::now();
+            const auto pinned = FeatureStoreProvenance::backfill(pinnedPath, {{fileAStd, *witA}});
+            NT_VERIFY2(pinned.error.empty(), pinned.error);
+            NT_COMPARE(pinned.matchedFiles, std::int64_t{1});
+            NT_VERIFY(std::chrono::steady_clock::now() - started < std::chrono::seconds{4});
+        }
         NT_VERIFY2(bf.error.empty(), bf.error);
         NT_VERIFY(bf.attempted);
         NT_COMPARE(bf.matchedFiles, std::int64_t{3});
@@ -334,6 +358,48 @@ public:
         const auto res = FeatureStoreProvenance::backfill(dbPathStd, {});
         NT_VERIFY(!res.attempted);
         NT_VERIFY(res.skippedNative);
+    }
+
+    void halfReadStoreIsNotPublished()
+    {
+        nt::TempDir dir;
+        NT_VERIFY(dir.isValid());
+        const std::string store = dir.filePathString("features.sqlite");
+        const std::string index = dir.filePathString("features.idx");
+        std::int64_t page = 0, pageSize = 0;
+        {
+            auto db = muzaiten::native::SqliteDb::open(store);
+            NT_VERIFY(db.has_value());
+            for (const char *sql : {
+                     "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)",
+                     "INSERT INTO meta VALUES('schema_version', '5')",
+                     "CREATE TABLE files(path TEXT PRIMARY KEY, content_group_id INTEGER, status TEXT)",
+                     "INSERT INTO files VALUES('/music/a.flac', 1, 'ok')",
+                     "CREATE TABLE semantic_generations(id INTEGER PRIMARY KEY, capability TEXT, model TEXT,"
+                     " checkpoint_sha256 TEXT, feature_revision TEXT, vector_dim INTEGER, active INTEGER)",
+                     "INSERT INTO semantic_generations VALUES(1, 'text-audio', 'model', 'sum', 'r1', 4, 1)",
+                     "CREATE TABLE embeddings(content_group_id INTEGER, generation_id INTEGER, dim INTEGER, vector BLOB)",
+                     "INSERT INTO embeddings VALUES(1, 1, 4, X'0000803F000000000000000000000000')"}) {
+                const auto done = db->exec(sql);
+                NT_VERIFY2(done.has_value(), done ? "" : done.error());
+            }
+            auto root = db->prepare("SELECT rootpage, (SELECT page_size FROM pragma_page_size)"
+                                    " FROM sqlite_schema WHERE name = 'embeddings'");
+            NT_VERIFY(root.has_value());
+            NT_VERIFY(root->step().value_or(false));
+            page = root->columnInt64(0);
+            pageSize = root->columnInt64(1);
+        }
+        std::string error;
+        NT_VERIFY2(FeaturesProjection::build(store, index, false, &error), error);
+        NT_VERIFY(std::filesystem::remove(index));
+
+        auto bytes = nt::readFileBytes(store).value_or(std::vector<std::uint8_t>{});
+        NT_VERIFY(page > 1 && bytes.size() >= static_cast<std::size_t>(page * pageSize));
+        std::fill_n(bytes.begin() + (page - 1) * pageSize, pageSize, std::uint8_t{0xEE});
+        NT_VERIFY(nt::writeFile(store, bytes));
+        NT_VERIFY(!FeaturesProjection::build(store, index, false, &error));
+        NT_VERIFY(!std::filesystem::exists(index));
     }
 
     void rankSemanticUsesMappedProjectionAndMatchesFallback()

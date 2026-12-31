@@ -922,7 +922,10 @@ public:
         NT_VERIFY(RadioProfileExchange::write(input, profile, false, false, &error));
 
         std::string output;
-        std::string stderrOutput;
+        const auto refusal = [&] {
+            const auto reply = nj::parseJson(output);
+            return reply ? nj::getString(*reply, "error") : std::string{};
+        };
         const auto run = [&](const std::string &root, const std::vector<std::string> &arguments) {
             nt::ProcessSpec spec;
             spec.executable = ctl;
@@ -939,7 +942,6 @@ public:
                 return -1;
             }
             output = res.stdoutData;
-            stderrOutput = res.stderrData;
             return res.exitCode;
         };
         const auto bytes = [](const std::string &path) {
@@ -962,10 +964,18 @@ public:
         nj::LockFile runningApp(liveLockPath);
         NT_VERIFY(runningApp.tryLock());
         NT_COMPARE(run(recipient, {"import", exported, "--replace"}), 1);
-        NT_VERIFY(stderrOutput.find("Close the running muzaiten app") != std::string::npos);
+        NT_VERIFY(refusal().find("Close the running muzaiten app") != std::string::npos);
         NT_COMPARE(bytes(storage), before);
         NT_COMPARE(run(recipient, {"import", exported, "--dry-run"}), 0);
         NT_COMPARE(bytes(storage), before);
+        const std::string profileName = profile.name;
+        for (const std::vector<std::string> &change : std::vector<std::vector<std::string>>{
+                 {"set", TrackScorer::weightsToJson(profile.weights)}, {"save", "Night"},
+                 {"apply", profileName}, {"remove", profileName}}) {
+            NT_VERIFY2(run(recipient, change) == 1, change.front() + " ran beside the app");
+            NT_COMPARE(bytes(storage), before);
+        }
+        NT_COMPARE(run(recipient, {"list"}), 0);
         runningApp.unlock();
         NT_COMPARE(run(recipient, {"import", exported}), 1);
         NT_COMPARE(bytes(storage), before);
@@ -1016,7 +1026,7 @@ public:
         NT_COMPARE(run(sender, {"import", input}), 0);
         const std::string learned = isolated.filePathString("learned.json");
         NT_COMPARE(run(sender, {"export", learned, "--profile", profile.name}), 1);
-        NT_VERIFY(stderrOutput.find("--allow-learned") != std::string::npos);
+        NT_VERIFY(refusal().find("--allow-learned") != std::string::npos);
         NT_VERIFY(!nt::fileExists(learned));
         NT_COMPARE(run(sender, {"export", learned, "--profile", profile.name, "--allow-learned"}), 0);
         NT_COMPARE(run(recipient, {"import", learned}), 0);

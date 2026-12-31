@@ -1,4 +1,6 @@
 #include "cli/IdentityCli.h"
+#include <algorithm>
+#include <array>
 #include <cassert>
 #include <charconv>
 #include <cstdlib>
@@ -165,14 +167,8 @@ int runFingerprint(std::vector<std::string> arguments, bool json)
     int skipped = 0;
     int failed = 0;
 
-    struct PendingSubmission {
-        CoreStore::LocalChromaprintCandidate candidate;
-        AdmitFileChromaprint command;
-        bool fromFeatures = false;
-    };
-    std::vector<PendingSubmission> work;
+    std::vector<CoreStore::LocalChromaprintCandidate> work;
     work.reserve(candidates.size());
-
     for (const auto &candidate : candidates) {
         if (candidate.hasChromaprint && !force) {
             ++skipped;
@@ -183,6 +179,14 @@ int runFingerprint(std::vector<std::string> arguments, bool json)
             });
             continue;
         }
+        work.push_back(candidate);
+    }
+
+    struct PendingSubmission {
+        AdmitFileChromaprint command;
+        bool fromFeatures = false;
+    };
+    const auto prepare = [&](const CoreStore::LocalChromaprintCandidate &candidate) -> std::optional<PendingSubmission> {
         ++processed;
         const auto witness = readNoSymlinkWitness(candidate.nativePath);
         if (!witness) {
@@ -193,7 +197,7 @@ int runFingerprint(std::vector<std::string> arguments, bool json)
                 {"status", "failed"},
                 {"error", "File is unavailable or uses a symbolic link"},
             });
-            continue;
+            return std::nullopt;
         }
 
         std::optional<ChromaprintResult> fp = readFromFeaturesStore(
@@ -214,7 +218,7 @@ int runFingerprint(std::vector<std::string> arguments, bool json)
                     {"status", "failed"},
                     {"error", computed.error()},
                 });
-                continue;
+                return std::nullopt;
             }
             fp = std::move(*computed);
         }
@@ -226,9 +230,11 @@ int runFingerprint(std::vector<std::string> arguments, bool json)
         cmd.durationMs = fp->durationMs;
         cmd.fingerprint = std::move(fp->rawFingerprint);
         cmd.at = std::max<std::int64_t>(0, nowEpochMs());
-        work.push_back(PendingSubmission{candidate, std::move(cmd), fp->fromFeaturesStore});
-    }
+        return PendingSubmission{std::move(cmd), fp->fromFeaturesStore};
+    };
 
+    // Each fingerprint is saved before the next file is decoded, so an
+    // interrupted run over a large library keeps what it finished.
     std::string coordinatorError;
     if (!work.empty()) {
         muzaiten::native::EventLoop loop;
@@ -244,11 +250,12 @@ int runFingerprint(std::vector<std::string> arguments, bool json)
             *submitNext = [&, submitNext]() {
                 while (nextIndex < work.size()) {
                     const std::size_t current = nextIndex++;
-                    auto &entry = work[current];
-                    const std::string fileId = entry.candidate.fileId;
-                    const std::string nativePath = entry.candidate.nativePath;
-                    const bool fromFeatures = entry.fromFeatures;
-                    CoreCommand coreCmd{TypeId::mint("cmd").format(), std::move(entry.command), std::nullopt};
+                    auto entry = prepare(work[current]);
+                    if (!entry) continue;
+                    const std::string fileId = work[current].fileId;
+                    const std::string nativePath = work[current].nativePath;
+                    const bool fromFeatures = entry->fromFeatures;
+                    CoreCommand coreCmd{TypeId::mint("cmd").format(), std::move(entry->command), std::nullopt};
                     const auto req = owner.submit({}, std::move(coreCmd),
                         [&, fileId, nativePath, fromFeatures, submitNext](CoreResult<CoreCommandOutcome> res) {
                             if (!res) {
@@ -529,7 +536,9 @@ int runListMatches(std::vector<std::string> arguments, bool json)
     for (std::size_t i = 0; i < arguments.size(); ++i) {
         const std::string &arg = arguments[i];
         if (arg == "--state") {
-            if (i + 1 >= arguments.size()) {
+            static constexpr std::array<std::string_view, 5> states{
+                "candidate", "accepted", "rejected", "retracted", "all"};
+            if (i + 1 >= arguments.size() || !std::ranges::contains(states, arguments[i + 1])) {
                 return printError("--state requires candidate, accepted, rejected, retracted, or all", json);
             }
             stateFilter = arguments[++i];

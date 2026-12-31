@@ -185,6 +185,8 @@ if(MUZAITEN_ALLOCATOR_UPPER STREQUAL "AUTO" OR MUZAITEN_ALLOCATOR_UPPER STREQUAL
     if(MIMALLOC_FOUND)
         set(MUZAITEN_ACTIVE_ALLOCATOR "mimalloc")
         set(MUZAITEN_ALLOCATOR_TARGET PkgConfig::MIMALLOC)
+        include(cmake/MimallocOptions.cmake)
+        muzaiten_mimalloc_definitions(MUZAITEN_MIMALLOC_DEFINITIONS "${MIMALLOC_VERSION}" "${MIMALLOC_INCLUDE_DIRS}")
     elseif(MUZAITEN_ALLOCATOR_UPPER STREQUAL "MIMALLOC")
         message(FATAL_ERROR "MUZAITEN_ALLOCATOR=MIMALLOC requested, but pkg-config could not find mimalloc")
     endif()
@@ -250,7 +252,8 @@ target_compile_options(muzaiten_musicdata PRIVATE
 )
 target_link_libraries(muzaiten_musicdata PRIVATE PkgConfig::ZSTD PkgConfig::GLIB)
 
-find_package(SQLite3 3.31 REQUIRED)
+# SqliteDb opens every store with SQLITE_OPEN_EXRESCODE, new in 3.37.
+find_package(SQLite3 3.37 REQUIRED)
 if(TARGET SQLite3::SQLite3)
     set(MUZAITEN_SQLITE_TARGET SQLite3::SQLite3)
 else()
@@ -332,6 +335,11 @@ endif()
 if(GIF_FOUND)
     string(APPEND MUZAITEN_TOOLCHAIN_ID "-GIF${GIF_VERSION}")
 endif()
+foreach(library IN ITEMS SQLite3 PIPEWIRE MIMALLOC JEMALLOC JXL_THREADS FREETYPE2 HARFBUZZ USH_JSON_C USH_ATSPI)
+    if(${library}_VERSION)
+        string(APPEND MUZAITEN_TOOLCHAIN_ID "-${library}${${library}_VERSION}")
+    endif()
+endforeach()
 string(APPEND MUZAITEN_TOOLCHAIN_ID
     "-C${CMAKE_C_COMPILER_ID}-${CMAKE_C_COMPILER_VERSION}"
     "-SDL3${SDL3_VERSION}"
@@ -741,7 +749,10 @@ target_link_libraries(muzaiten_core_native
     PRIVATE PkgConfig::ZSTD
 )
 if(MUZAITEN_ACTIVE_ALLOCATOR STREQUAL "mimalloc")
-    target_compile_definitions(muzaiten_core_native PUBLIC MUZAITEN_HAVE_MIMALLOC=1)
+    target_compile_definitions(muzaiten_core_native
+        PUBLIC MUZAITEN_HAVE_MIMALLOC=1
+        PRIVATE ${MUZAITEN_MIMALLOC_DEFINITIONS}
+    )
 elseif(MUZAITEN_ACTIVE_ALLOCATOR STREQUAL "jemalloc")
     target_compile_definitions(muzaiten_core_native PUBLIC MUZAITEN_HAVE_JEMALLOC=1)
 endif()
@@ -1708,24 +1719,8 @@ install(TARGETS muzaiten-artwork-signer muzaiten-umber
 install(TARGETS muzaiten-audio-verify
     LIBRARY DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/muzaiten"
 )
-file(RELATIVE_PATH MUZAITEN_RUNTIME_INSTALL_REL
-    "/${CMAKE_INSTALL_LIBEXECDIR}/muzaiten"
-    "/${CMAKE_INSTALL_BINDIR}/muzaiten"
-)
-install(CODE "
-    set(_mzt_libexec_dir \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_LIBEXECDIR}/muzaiten\")
-    set(_mzt_link \"\${_mzt_libexec_dir}/muzaiten-runtime\")
-    file(MAKE_DIRECTORY \"\${_mzt_libexec_dir}\")
-    file(REMOVE \"\${_mzt_link}\")
-    execute_process(
-        COMMAND \"${CMAKE_COMMAND}\" -E create_symlink \"${MUZAITEN_RUNTIME_INSTALL_REL}\" \"\${_mzt_link}\"
-        RESULT_VARIABLE _mzt_rc
-    )
-    if(NOT _mzt_rc EQUAL 0)
-        message(FATAL_ERROR \"Failed to create muzaiten-runtime symlink at \${_mzt_link}\")
-    endif()
-    list(APPEND CMAKE_INSTALL_MANIFEST_FILES \"\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_LIBEXECDIR}/muzaiten/muzaiten-runtime\")
-")
+include(cmake/RuntimeLink.cmake)
+muzaiten_install_runtime_link()
 # The standalone playlist-import helper (convert/youtube subcommands). Deployed
 # to bin/ alongside the binaries so it shares the muzaiten* namespace and turns
 # up under `muzaiten<Tab>`. PROGRAMS (not FILES) preserves its executable bit; a

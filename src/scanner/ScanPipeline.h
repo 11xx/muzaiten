@@ -85,6 +85,9 @@ public:
                              std::shared_ptr<const Track>,
                              std::shared_ptr<const muzaiten::domain::binding::FileContentProof>,
                              std::optional<muzaiten::domain::binding::RootIdentity>> fileReadReady;
+    // The file could not be opened, so nothing is known about its content.
+    // Runs on the producer thread and takes no delivery slot.
+    muzaiten::native::Signal<muzaiten::domain::PendingFileRead> fileUnread;
     muzaiten::native::Signal<std::int64_t, std::int64_t, std::int64_t, std::string> progress;
     muzaiten::native::Signal<std::vector<std::string>> missingReady;
     muzaiten::native::Signal<std::vector<std::string>> presentReady;
@@ -100,6 +103,7 @@ private:
     std::int64_t deliverFilePlacements(std::string_view root, std::vector<DirectoryWalker::Found> &found,
         PlacementMap &unseen, bool incomplete, std::vector<std::string> &foreground,
         muzaiten::domain::binding::PlacementWalk *walk);
+    int readerThreads(const FileReadList &files) const;
     std::int64_t processFileReads(FileReadList &files, std::int64_t enumerated = 0, std::int64_t overallTotal = 0,
         std::int64_t baseProcessed = 0, const std::string &phase = {});
     FileReadLoader m_fileReads;

@@ -193,8 +193,9 @@ double applyDecayToWeight(double baseWeight, int trackNumber, const TrackScorer:
                           double floor)
 {
     // A zero scoring-weight is an intentional user setting, not an invitation
-    // for the session floor to silently turn that signal back on.
-    return baseWeight > 0.0
+    // for the session floor to silently turn that signal back on. Likewise the
+    // floor stops a weight from fading and never raises one set below it.
+    return baseWeight > floor
         ? std::max(floor, baseWeight * TrackScorer::computeDecayFactor(trackNumber, decay))
         : baseWeight;
 }
@@ -384,9 +385,8 @@ Scored score(const Candidate &candidate, const Affinity &affinity, const SeedCon
             return it != seed.genreIdf.end() ? it->second : 0.0;
         };
         if (seed.weightedGenres.empty()) {
-            const std::unordered_set<std::string> seedGenres(seed.genresFolded.cbegin(), seed.genresFolded.cend());
             for (const std::string &genre : candidate.genresFolded) {
-                if (seedGenres.contains(genre)) {
+                if (std::ranges::find(seed.genresFolded, genre) != seed.genresFolded.end()) {
                     idfSum += idfFor(genre);
                 }
             }
@@ -452,7 +452,7 @@ Scored score(const Candidate &candidate, const Affinity &affinity, const SeedCon
     }
 
     // history: how much this track has been heard, saturating.
-    const int heard = affinity.listenCount + affinity.baselineMax + affinity.finished;
+    const int heard = timesHeard(affinity);
     if (heard > 0) {
         const double ratio = std::min(1.0, std::log1p(heard) / std::log1p(effectiveWeights.historySaturation));
         pushIfNonZero(scored, "history", effectiveWeights.historyWeight * ratio);
@@ -460,7 +460,7 @@ Scored score(const Candidate &candidate, const Affinity &affinity, const SeedCon
 
     // novelty: reward the unheard, decaying to nothing by kNoveltyZeroAt total
     // plays, and scaled up with exploration.
-    const int totalPlays = affinity.playEvents + affinity.listenCount + affinity.baselineMax;
+    const int totalPlays = timesPlayed(affinity);
     const double noveltyRatio = std::max(0.0, 1.0 - totalPlays / effectiveWeights.noveltyZeroAt);
     if (noveltyRatio > 0.0) {
         const double explorationScale = 0.5 + exploration / 100.0;

@@ -244,6 +244,30 @@ typedef struct mzt_ctx_submenu {
     bool is_account_picker;
 } mzt_ctx_submenu;
 
+/* The songs behind the selected Library rows, in selection order, then those
+ * behind selected_row, focused_row and selection_anchor_row. */
+typedef struct mzt_library_mark {
+    size_t path; /* into mzt_library_marks.paths; 0 is the empty path of an unset row */
+    int row;     /* -1 while the song is not among the loaded rows */
+} mzt_library_mark;
+
+enum { MZT_MARK_SELECTED, MZT_MARK_FOCUSED, MZT_MARK_ANCHOR, MZT_MARK_ROLES };
+
+typedef struct mzt_library_marks {
+    mzt_library_mark *items;
+    size_t count, cap;
+    char *paths;
+    size_t paths_used, paths_cap;
+    int *rows; /* the selection these marks describe */
+    int row_count, row_cap;
+    int roles[MZT_MARK_ROLES];
+    uint64_t state_version;
+    bool valid;
+    bool placed;  /* rows refer to the table of the connected runtime */
+    bool hidden;  /* that table is gone, and the selection waits for the next one */
+    bool missing; /* some songs are not among the loaded rows yet */
+} mzt_library_marks;
+
 typedef struct mzt_files_visit {
     char directory[PATH_MAX];
     char selection[PATH_MAX];
@@ -1204,6 +1228,7 @@ typedef struct mzt_history_pane {
     uint64_t drawn_scrobblers_revision;
     mzt_history_sel_key *pending_sel;
     size_t pending_sel_count;
+    size_t pending_sel_rows; /* Rows to load before the search for these is over. */
     mzt_history_sel_key pending_anchor;
     mzt_history_sel_key pending_focus;
     bool has_pending_anchor;
@@ -1331,6 +1356,14 @@ typedef struct mzt_prefetch_state {
     char queued_core_id[128];
 } mzt_prefetch_state;
 
+typedef enum mzt_live_page {
+    MZT_LIVE_PAGE_ARTISTS = 0,
+    MZT_LIVE_PAGE_ALBUMS,
+    MZT_LIVE_PAGE_TRACKS,
+    MZT_LIVE_PAGE_SEARCH,
+    MZT_LIVE_PAGE_COUNT,
+} mzt_live_page;
+
 struct mzt_ui {
     mzt_marquees marquees;
     umber *measure_core;
@@ -1396,6 +1429,7 @@ struct mzt_ui {
 
     /* Non-intrusive transient status / error notice */
     char status_notice[256];
+    char file_notice[256]; /* Refused layout or skin file, repeated once the runtime answers. */
     double status_notice_until_ms;
     const char *link_notice; /* Persistent, shown while no other notice is. NULL when linked. */
     bool status_notice_is_error;
@@ -1416,7 +1450,7 @@ struct mzt_ui {
     bool library_music_explorer;
     char explorer_expanded_album[128];
     char explorer_expanded_album_key[256];
-    char selected_facet[128];
+    char selected_facet[192];
     char selected_album[128];
     char selected_album_key[256];
     mzt_local_source locate_source;
@@ -1456,6 +1490,7 @@ struct mzt_ui {
     int selected_row_cap;
     int selection_anchor_row;
     int focused_row;
+    mzt_library_marks library_marks;
     int last_table_total_rows;
 
     /* The workspace retains its pane and row while a player control owns the keyboard. */
@@ -2122,7 +2157,7 @@ struct mzt_ui {
     char *live_lib_artist_filter_sent;
     char *live_lib_album_filter_sent;
     char *live_lib_track_filter_sent;
-    char live_lib_facet_sent[128];
+    char live_lib_facet_sent[192];
     char live_lib_album_sent[256];
     int live_lib_artist_req_off;
     int live_lib_album_req_off;
@@ -2136,6 +2171,10 @@ struct mzt_ui {
     bool live_search_fuzzy;
     bool live_search_fuzzy_sent;
     int live_search_req_off;
+    struct {
+        int attempts;
+        double sent_ms;
+    } live_page_sent[MZT_LIVE_PAGE_COUNT];
 
     bool live_playlists_requested;
     uint64_t live_seen_playlists_rev;
@@ -2224,7 +2263,7 @@ struct mzt_ui {
     char *cat_cache_artist_filter;
     char *cat_cache_album_filter;
     char *cat_cache_track_filter;
-    char cat_cache_facet[128];
+    char cat_cache_facet[192];
     char cat_cache_album[128];
     char cat_cache_album_key[256];
     bool cat_cache_valid;

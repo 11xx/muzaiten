@@ -4,6 +4,10 @@ Run `muzaiten --help` for commands and `muzaiten --version` for the
 installed version. For a keyboard shortcut, bind `muzaiten play-pause`.
 It needs a running player, which can be playing without a window.
 
+A command that fails exits with a nonzero status and explains why on
+standard error. With `--json` the reason goes to standard output instead,
+as `{"ok":false,"error":"..."}`.
+
 <a id="select-the-desktop-frontend"></a>
 ## Start and stop the player
 
@@ -179,10 +183,11 @@ muzaiten radio-taste import taste.json --name Evening --dry-run
 ```
 
 Drop `--dry-run` to write after checking the preview. Close the player
-before importing weights. Importing saves a profile without selecting it.
+before changing weights or profiles. Importing saves a profile without selecting it.
 Learned weights require `--allow-learned` on export. Taste export requires
 `--opt-in` even for a preview. Add `--decades` to include eras. Use
-`--replace` only to overwrite a file or a named profile or seed.
+`--replace` only to overwrite a file or a named profile or seed. An export
+never replaces a link.
 
 List or delete saved seeds with `radio-taste list` or `radio-taste remove
 Evening`. Use `muzaiten start-taste-radio Evening` with a running player.
@@ -204,7 +209,8 @@ muzaiten features query 'quiet piano' --device cpu --json
 Status with `--semantic-only` checks the provider without reading analysis
 results. Refresh defaults to `turbo` (all hardware threads). `balanced`
 uses half with a minimum of two, `background` a quarter with a minimum of
-one. Add `--semantic` for sound comparisons after [setup](semantic-analysis.md).
+one. `--force` measures every song again, including those with a result.
+Add `--semantic` for sound comparisons after [setup](semantic-analysis.md).
 Use `--progress=jsonl` for progress or `--json` for one result. Query
 returns a text vector and accepts `auto`, `cpu` or `cuda` for this call.
 Use `semantic-search` to get songs. If refresh or status refuses the
@@ -219,12 +225,15 @@ for transferring measurements between libraries.
 ## Identify recordings
 
 Close the player before writing matches. `muzaiten identity fingerprint
---all` computes local evidence. Try `muzaiten identity match --all
+--all` computes local evidence. It saves each file as it goes, so you can
+stop it and run it again for the rest. Try `muzaiten identity match --all
 --no-auto-link` to avoid automatic links. Inspect `identity matches
 --state candidate` before using `identity accept A B`, `identity reject A B`
-or `identity retract A B` with recording IDs. For matches based on other
-evidence, `matches RECORDING` supplies the basis for `match accept
-RECORDING OTHER BASIS`. Use `match withdraw RECORDING OTHER LINK` with the accepted link ID.
+or `identity retract A B` with recording IDs. Later matching keeps a
+rejected or retracted pair apart, also through other copies of either
+recording. For matches based on other evidence, `matches RECORDING`
+supplies the basis for `match accept RECORDING OTHER BASIS`. Use `match
+withdraw RECORDING OTHER LINK` with the accepted link ID.
 
 To fingerprint one file, replace `--all` with `--file ID` or `--path PATH`.
 `--features-db PATH` can reuse stored evidence and `--force` requests a

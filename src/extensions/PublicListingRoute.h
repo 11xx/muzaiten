@@ -2,7 +2,7 @@
 
 #include "extensions/ServiceRouting.h"
 
-// Artwork and provider keys follow the extension that supplied them.
+// Artwork, provider keys and the reported like state follow the extension that supplied them.
 inline void applyPublicListingRoute(Track &track, const ServiceRouteResult &route)
 {
     if (route.uri.empty() || route.uri == track.path) return;
@@ -16,5 +16,9 @@ inline void applyPublicListingRoute(Track &track, const ServiceRouteResult &rout
         track.extensionArtworkSha256.clear();
         track.extensionArtworkWidth = 0;
         track.extensionArtworkHeight = 0;
+        track.extensionArtworkProvisional = false;
+        track.extensionArtworkRefDead = false;
+        track.extensionArtworkPublicFallback = false;
+        track.extensionLikeStatus.clear();
     }
 }

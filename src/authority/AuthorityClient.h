@@ -39,6 +39,7 @@ struct AcoustIdConfig {
     std::string userAgent;
     int minIntervalMs = 350;
     int timeoutMs = 15000;
+    int maxRetries = 3;
     double minScore = 0.85;
 };
 
@@ -69,6 +70,10 @@ public:
 private:
     std::chrono::steady_clock::time_point m_lastMbRequest{};
     std::chrono::steady_clock::time_point m_lastAcoustIdRequest{};
+    // Set when a lookup ran out of retries without reaching the service. Until a
+    // request gets through, later lookups try once so a long batch ends soon.
+    bool m_mbUnreachable = false;
+    bool m_acoustIdUnreachable = false;
 };
 
 } // namespace muzaiten::authority

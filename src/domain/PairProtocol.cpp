@@ -31,6 +31,9 @@ using enum RecordKind;
 
 constexpr auto decodeBudget = 4 * CatalogueBatch::maxBytes;
 constexpr std::size_t maxDiagnostic = 240;
+// Invalidations that share one receipt commit and one settlement commit.
+constexpr RowId maxSettlementBatch = 256;
+constexpr std::size_t maxSettlementBytes = 4 * 1024 * 1024;
 
 [[noreturn]] void recovery(std::string message)
 {
@@ -277,13 +280,13 @@ Receipt receiptFor(const Database &db, const EventRef &event)
     return {row.integer(2), row.integer(3) != 0, row.null(4) ? std::nullopt : std::optional(std::string(row.text(4)))};
 }
 
+// The last settled event and every event whose receipt is still to be settled.
 std::vector<EventRef> watermarkEvents(const Database &core, RowId admitted, RowId settled, RowId applied)
 {
-    if (applied < settled || applied > admitted || applied - settled > 1)
+    if (applied < settled || applied > admitted || applied - settled > maxSettlementBatch)
         recovery("Core and History operational watermarks disagree");
     std::vector<EventRef> tips;
-    for (const auto sequence : {settled, applied > settled ? applied : RowId(0)}) {
-        if (!sequence) continue;
+    for (auto sequence = std::max<RowId>(settled, 1); sequence <= applied; ++sequence) {
         Query row(core, R"(SELECT seq,core_frontier,state,core_changed,token
             FROM ops_pair_event WHERE seq=?1)", sequence);
         if (!row.next() || ((sequence <= settled) != (row.integer(2) != 0)))
@@ -456,9 +459,58 @@ Receipt apply(HistoryStore &history, const Event &event, const std::optional<Mix
     return std::move(*outcome);
 }
 
-void settle(const Database &core, const EventRef &event, const Receipt &receipt)
+struct Invalidation {
+    Event event;
+    CoreInvalidation scope;
+    std::set<std::string> edits;
+};
+
+// Consecutive pending events that carry no History facts of their own.
+std::vector<Invalidation> pendingInvalidations(const Database &core, RowId settled, RowId limit)
 {
-    Transaction tx(core);
+    std::vector<Invalidation> result;
+    Query rows(core, R"(SELECT seq,core_frontier,state,core_changed,token,request,effect
+        FROM ops_pair_event WHERE seq>?1 ORDER BY seq LIMIT ?2)", settled, limit);
+    std::size_t bytes = 0;
+    while (bytes < maxSettlementBytes && rows.next() && rows.null(5)) {
+        auto event = readEvent(rows);
+        bytes += event.effect.size();
+        if (event.ref.seq != ++settled || event.ref.state != 0) recovery("Core pending event is missing");
+        auto scope = decodeScope(event.effect);
+        auto edits = annotationEdits(core, scope);
+        result.push_back({std::move(event), std::move(scope), std::move(edits)});
+    }
+    return result;
+}
+
+std::vector<Receipt> applyInvalidations(HistoryStore &history, const std::vector<Invalidation> &batch)
+{
+    const auto &db = PairProtocol::sql(history);
+    const auto applied = lastReceipt(db);
+    if (applied < batch.front().event.ref.seq - 1 || applied > batch.back().event.ref.seq)
+        recovery("History receipt order is broken");
+    std::vector<Receipt> receipts;
+    receipts.reserve(batch.size());
+    Transaction tx(db);
+    const auto frontier = static_cast<RowId>(historyFrontier(db));
+    for (const auto &[event, scope, edits] : batch) {
+        if (event.ref.seq <= applied) {
+            receipts.push_back(receiptFor(db, event.ref));
+            continue;
+        }
+        write(db, "INSERT INTO ops_pair_receipt VALUES(?1,?2,?3,?4,0,NULL)",
+            event.ref.seq, event.ref.token, event.ref.coreFrontier, frontier);
+        markDirty(db, event, nullptr, scope, edits);
+        recordStamp(db);
+        receipts.push_back({frontier, false, std::nullopt});
+    }
+    if (applied != batch.back().event.ref.seq) tx.commit();
+    PairProtocol::publish(history);
+    return receipts;
+}
+
+void settleEvent(const Database &core, const EventRef &event, const Receipt &receipt)
+{
     write(core, "UPDATE ops_pair_event SET state=?2 WHERE seq=?1 AND state=0",
         event.seq, receipt.diagnostic ? RowId(2) : RowId(1));
     if (sqlite3_changes(core.get()) != 1) recovery("Core event cannot be settled");
@@ -467,6 +519,19 @@ void settle(const Database &core, const EventRef &event, const Receipt &receipt)
         WHERE singleton=1 AND settled=?1-1)", event.seq, receipt.diagnostic);
     if (sqlite3_changes(core.get()) != 1) recovery("Core event order is broken");
     recordStamp(core);
+}
+
+void settle(const Database &core, const EventRef &event, const Receipt &receipt)
+{
+    Transaction tx(core);
+    settleEvent(core, event, receipt);
+    tx.commit();
+}
+
+void settle(const Database &core, const std::vector<Invalidation> &batch, const std::vector<Receipt> &receipts)
+{
+    Transaction tx(core);
+    for (std::size_t i = 0; i < batch.size(); ++i) settleEvent(core, batch[i].event.ref, receipts[i]);
     tx.commit();
 }
 
@@ -628,6 +693,19 @@ void baseline(const Database &db, const WitnessState &state, const WriteWitness 
     tx.commit();
 }
 
+// A reader that opened during an import can keep a store in rollback mode. The
+// store stays correct there, but its readers and writer then block each other.
+void resumeWal(const Database &db)
+{
+    {
+        Query mode(db, "PRAGMA journal_mode");
+        if (mode.next() && mode.text(0) == "wal") return;
+    }
+    db.check(sqlite3_busy_timeout(db.get(), 0));
+    (void)storeResult([&] { db.configureWal(true); });
+    db.check(sqlite3_busy_timeout(db.get(), 1500));
+}
+
 std::vector<EventRef> checkedWatermarks(const Database &core, RowId settled, RowId admitted, RowId applied)
 {
     auto tips = watermarkEvents(core, admitted, settled, applied);
@@ -759,13 +837,15 @@ void PairProtocol::flushWitnesses(CoreStore &core, const HistoryCall &history)
     clearCoreWitnessAdvanced(core);
 }
 
-void PairProtocol::recover(CoreStore &core, const HistoryCall &history, const Stop &cancelled)
+void PairProtocol::recover(CoreStore &core, const HistoryCall &history, const Stop &cancelled, bool restoring)
 {
     const auto &db = sql(core);
+    resumeWal(db);
     const auto admitted = lastEvent(db);
     std::string historyOrigin;
     RowId applied = 0;
     history([&](HistoryStore &store) {
+        resumeWal(sql(store));
         historyOrigin = checkedResult(store.installation()).writerOrigin;
         applied = lastReceipt(sql(store));
     });
@@ -775,7 +855,20 @@ void PairProtocol::recover(CoreStore &core, const HistoryCall &history, const St
         history([&](HistoryStore &store) {
             for (const auto &event : tips) receiptFor(sql(store), event);
         });
+    // An interrupted restore can be discarded only while at most one receipt
+    // is ahead of Core.
+    const auto batchLimit = restoring ? RowId(1) : maxSettlementBatch;
     while (settled < admitted) {
+        // Each commit and its witness flush the disk several times, so a scan
+        // settles its captures together instead of one by one.
+        if (const auto batch = pendingInvalidations(db, settled, batchLimit); !batch.empty()) {
+            std::vector<Receipt> receipts;
+            history([&](HistoryStore &store) { receipts = applyInvalidations(store, batch); });
+            settle(db, batch, receipts);
+            publish(core);
+            settled = batch.back().event.ref.seq;
+            continue;
+        }
         const auto event = eventAt(db, ++settled);
         if (!event || event->ref.state != 0) recovery("Core pending event is missing");
         const auto body = event->request.empty() ? std::nullopt : std::optional(decodeObservation(event->request));
@@ -885,38 +978,19 @@ PortableImportOutcome PairProtocol::importPortable(CoreStore &core, const Histor
         readers.emplace(mainFile ? std::string(mainFile) : std::string{});
     }
     bool historyRollback = false, coreRollback = false, attached = false;
-    const auto restore = [&](bool preserveOuterException) {
-        std::exception_ptr firstError;
-        const auto runStep = [&](auto &&fn) {
+    // The transaction has already ended either way, so the result does not
+    // depend on this. Recovery retries a switch that a reader has blocked.
+    const auto restore = [&] {
+        const auto runStep = [](auto &&step) {
             try {
-                fn();
+                step();
             } catch (...) {
-                if (!preserveOuterException && !firstError) {
-                    firstError = std::current_exception();
-                }
             }
         };
-        if (attached) {
-            runStep([&] {
-                db.exec("DETACH DATABASE imported_history");
-                attached = false;
-            });
-        }
-        if (coreRollback) {
-            runStep([&] {
-                db.configureWal(true);
-                coreRollback = false;
-            });
-        }
-        if (historyRollback) {
-            runStep([&] {
-                history([](HistoryStore &other) { sql(other).configureWal(true); });
-                historyRollback = false;
-            });
-        }
-        if (firstError) {
-            std::rethrow_exception(firstError);
-        }
+        if (attached) runStep([&] { db.exec("DETACH DATABASE imported_history"); });
+        if (coreRollback) runStep([&] { db.configureWal(true); });
+        if (historyRollback)
+            runStep([&] { history([](HistoryStore &other) { sql(other).configureWal(true); }); });
     };
     PortableImportOutcome outcome;
     try {
@@ -941,11 +1015,14 @@ PortableImportOutcome PairProtocol::importPortable(CoreStore &core, const Histor
         checkCancelled(stop);
         core.commitSources(tx, catalogue, stop);
     } catch (...) {
-        restore(true);
+        restore();
         throw;
     }
-    restore(false);
-    recover(core, history);
+    restore();
+    // The import is durable. A reader that blocks settlement in rollback mode
+    // leaves it to the next recovery.
+    const auto settled = storeResult([&] { recover(core, history, {}, choice != nullptr); });
+    if (!settled && settled.error().code != CoreErrorCode::Busy) throw Failure{settled.error()};
     return outcome;
 }
 

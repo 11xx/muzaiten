@@ -14,6 +14,9 @@ namespace muzaiten::artwork {
 
 struct ArtworkSignResult {
     bool ok = false;
+    // The helper examined this image and turned it down. Asking again gives
+    // the same answer, unlike a helper that is missing, slow or killed.
+    bool refused = false;
     std::string error;
     std::array<std::uint8_t, 32> sha256{};
     std::string sha256Hex;

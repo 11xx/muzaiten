@@ -15,6 +15,7 @@
 #include "reco/TasteProfile.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -32,7 +33,20 @@
 #include <utility>
 #include <vector>
 
+#include <fcntl.h>
+#include <unistd.h>
+
 extern char **environ;
+
+// Stands in for link(2) of the C library, which a filesystem without hard
+// links makes fail with this error. 0 links as usual.
+static int linkError = 0;
+extern "C" int link(const char *from, const char *to) noexcept
+{
+    if (linkError == 0) return ::linkat(AT_FDCWD, from, AT_FDCWD, to, 0);
+    errno = linkError;
+    return -1;
+}
 
 class StoreFixtureFile {
 public:
@@ -302,10 +316,13 @@ public:
         NT_CASE(supportAndScoreBounds)
         NT_CASE(quantizedAggregates)
         NT_CASE(libraryScope)
+        NT_CASE(untaggedFilesAreSeparateSongs)
         NT_CASE(genreLabels)
         NT_CASE(strictParsing)
         NT_CASE(normalizedBound)
+        NT_CASE(exportReplaceKeepsLink)
         NT_CASE(twoInstallations)
+        NT_CASE(exportsWithoutHardLinks)
         NT_CASE(seedStoreLimits)
         NT_CASE(legacySeedStore)
         NT_CASE(constraintsAndSessionSnapshots)
@@ -315,10 +332,13 @@ public:
     void supportAndScoreBounds();
     void quantizedAggregates();
     void libraryScope();
+    void untaggedFilesAreSeparateSongs();
     void genreLabels();
     void strictParsing();
     void normalizedBound();
+    void exportReplaceKeepsLink();
     void twoInstallations();
+    void exportsWithoutHardLinks();
     void seedStoreLimits();
     void legacySeedStore();
     void constraintsAndSessionSnapshots();
@@ -643,6 +663,32 @@ void TasteProfileTest::libraryScope()
     NT_COMPARE(readFileOrEmpty(outdated), outdatedBefore);
 }
 
+void TasteProfileTest::untaggedFilesAreSeparateSongs()
+{
+    auto temporary = makeTempDir("taste-untagged-", "untagged-");
+    NT_VERIFY(temporary.isValid());
+    const auto libraryPath = temporary.path() / "library.sqlite";
+    {
+        Database library("taste-untagged-fixture");
+        NT_VERIFY(library.open(libraryPath.string()));
+        // Six folders that each hold an untagged 01.flac.
+        for (int i = 0; i < 6; ++i) {
+            Track track = libraryTrack(temporary.path() / std::to_string(i) / "01.flac", "Jazz", "1999", i);
+            track.artistName = "[unknown artist]";
+            track.albumArtistName = track.artistName;
+            track.title = "01";
+            track.musicBrainz = {};
+            NT_VERIFY2(library.upsertTrack(track), library.lastError());
+        }
+    }
+    TasteProfile profile;
+    std::string error;
+    NT_VERIFY2(TasteProfiles::fromLibrary(StoreFixtureFile::at(libraryPath.string()),
+                                          temporary.filePath("features.sqlite").string(), true, false,
+                                          &profile, &error), error);
+    NT_VERIFY(profile.genres == (std::map<std::string, double>{{"jazz", 1.0}}));
+}
+
 void TasteProfileTest::genreLabels()
 {
     // Thai lukthung carries three nonspacing marks; Devanagari sangeet carries
@@ -698,6 +744,10 @@ void TasteProfileTest::genreLabels()
     source.genres.emplace("swing", 0.4);
     NT_VERIFY(TasteProfiles::withAliases(source, aliases).genres
               == (std::map<std::string, double>{{"jazz", 0.6}, {"swing", 0.4}}));
+    // 0.33 + 0.56 + 0.11 is slightly more than 1 in floating point.
+    source.genres = {{"bebop", 0.33}, {"hard bop", 0.56}, {"jazz", 0.11}};
+    NT_VERIFY(source.genres.at("bebop") + source.genres.at("hard bop") + source.genres.at("jazz") > 1.0);
+    NT_VERIFY2(TasteProfiles::encode(TasteProfiles::withAliases(source, aliases), &bytes, &error), error);
     source.genres = {{"noise", 1.0}};
     const TasteProfile featureOnly = TasteProfiles::withAliases(source, aliases);
     NT_VERIFY(featureOnly.genres.empty());
@@ -785,6 +835,36 @@ void TasteProfileTest::normalizedBound()
         NT_VERIFY(!TasteProfiles::parse(bytes, &spelled, &error));
         NT_VERIFY2(error.contains("Normalized"), error);
     }
+}
+
+void TasteProfileTest::exportReplaceKeepsLink()
+{
+    nt::TempDir temporary;
+    NT_VERIFY(temporary.isValid());
+    TasteProfile profile;
+    profile.genres = {{"jazz", 1.0}};
+    std::string preview;
+    std::string error;
+    NT_VERIFY(TasteProfiles::encode(profile, &preview, &error));
+    const auto target = temporary.filePath("target.json");
+    const auto path = temporary.filePath("taste.json");
+    const auto dangling = temporary.filePath("dangling.json");
+    NT_VERIFY(nt::writeFile(target, "linked file"));
+    std::error_code ec;
+    std::filesystem::create_symlink(target, path, ec);
+    NT_VERIFY(!ec);
+    std::filesystem::create_symlink(temporary.filePath("missing.json"), dangling, ec);
+    NT_VERIFY(!ec);
+    for (const auto &link : {path, dangling}) {
+        NT_VERIFY(!TasteProfiles::write(link.string(), preview, true, &error));
+        NT_COMPARE(error, std::string("Export needs a regular file destination. Links are not replaced."));
+        NT_VERIFY(std::filesystem::is_symlink(link, ec));
+    }
+    NT_COMPARE(readFileOrEmpty(target), std::string("linked file"));
+    NT_VERIFY(!nt::fileExists(temporary.filePath("missing.json")));
+
+    NT_VERIFY(TasteProfiles::write(target.string(), preview, true, &error));
+    NT_COMPARE(readFileOrEmpty(target), preview);
 }
 
 void TasteProfileTest::twoInstallations()
@@ -943,6 +1023,25 @@ void TasteProfileTest::twoInstallations()
     seeded.setTasteProfile({}, {});
     NT_VERIFY(seeded.tasteProfileName().empty());
     m_evidence.clear();
+}
+
+void TasteProfileTest::exportsWithoutHardLinks()
+{
+    nt::TempDir temporary;
+    NT_VERIFY(temporary.isValid());
+    TasteProfile profile;
+    profile.genres = {{"jazz", 1.0}};
+    std::string preview;
+    std::string error;
+    NT_VERIFY(TasteProfiles::encode(profile, &preview, &error));
+    for (const int code : {EPERM, ENOSYS}) {
+        const auto path = temporary.filePath("taste-" + std::to_string(code) + ".json").string();
+        linkError = code;
+        const bool written = TasteProfiles::write(path, preview, false, &error);
+        linkError = 0;
+        NT_VERIFY2(written, error);
+        NT_COMPARE(readFileOrEmpty(path), preview);
+    }
 }
 
 void TasteProfileTest::seedStoreLimits()

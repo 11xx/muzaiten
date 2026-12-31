@@ -238,6 +238,10 @@ public:
     NT_CASE(runnerProtocolAndIsolation)
     NT_CASE(siblingTamperDetection)
     NT_CASE(hostLifecycleAndManualRollback)
+    NT_CASE(declinedOptionalCapabilityIsNotNewAgain)
+    NT_CASE(unseenCapabilityStillNeedsReview)
+    NT_CASE(installsBelowSymlinkedDataFolder)
+    NT_CASE(quittingDuringLaunchCheckLeavesReleaseUsable)
     NT_END_SUITE()
 
     void manifestValidation()
@@ -728,6 +732,175 @@ public:
     NT_VERIFY(st4.has_value());
     NT_COMPARE(st4->version, std::string("3"));
     NT_COMPARE(st4->approvedVersion, std::string("3"));
+}
+
+// Claim: a release that asks for the same optional capability the user declined
+// activates without another review. A capability never shown still needs one.
+    void declinedOptionalCapabilityIsNotNewAgain()
+{
+    HostFixture fx;
+    fx.timing.launchProbationMs = 100;
+    const std::string ext = "example.solver";
+    const auto manifestFor = [&](const std::string &version, const std::string &executable, const nj::Json &optional) {
+        return nj::Json{
+            {"manifest_version", 1}, {"id", ext}, {"name", "Solver Fixture"}, {"version", version},
+            {"executable", executable}, {"args", nj::Json::array({version})},
+            {"protocol_versions", nj::Json::array({1})}, {"capabilities", nj::Json::array()},
+            {"optional_capabilities", optional},
+        };
+    };
+    const fs::path local = fs::path(fx.paths.manifestDirs.front()) / (ext + ".extension.json");
+    const fs::path helper = fx.temp.filePath("bin/helper");
+    NT_VERIFY(writeFile(helper, shellHelperScript(), true));
+    NT_VERIFY(writeFile(local, manifestFor("1", helper.string(), nj::Json::array({"lease"})).dump()));
+    NT_VERIFY(fx.start());
+    NT_VERIFY2(fx.host->setEnabled(ext, true, false, {}), fx.host->lastError());
+    NT_COMPARE(fx.status(ext)->granted.size(), std::size_t{0});
+    NT_VERIFY(fx.close());
+    std::error_code ec;
+    NT_VERIFY(fs::remove(local, ec) && !ec);
+
+    const auto release = [&](const std::string &version, const nj::Json &optional) {
+        return writeUnsignedRelease(fx.temp.filePath("archives"), ext, version, {
+            {ext + ".extension.json", manifestFor(version, "helper", optional).dump()},
+            {"helper", shellHelperScript()},
+        }).archivePath;
+    };
+    NT_VERIFY(fx.start());
+    const auto adopted = fx.installLocal(release("2", nj::Json::array({"lease"})), nj::Json{{"adopt_local", true}});
+    NT_VERIFY2(nj::getBool(adopted, "ok") && !nj::getBool(adopted, "review_required"), adopted.dump());
+    const auto st = fx.status(ext);
+    NT_VERIFY(st.has_value());
+    NT_COMPARE(st->approvedVersion, std::string("2"));
+    NT_COMPARE(st->granted.size(), std::size_t{0});
+}
+
+    void unseenCapabilityStillNeedsReview()
+{
+    HostFixture fx;
+    fx.timing.launchProbationMs = 100;
+    const std::string ext = "example.solver";
+    const fs::path local = fs::path(fx.paths.manifestDirs.front()) / (ext + ".extension.json");
+    const fs::path helper = fx.temp.filePath("bin/helper");
+    NT_VERIFY(writeFile(helper, shellHelperScript(), true));
+    nj::Json manifest{
+        {"manifest_version", 1}, {"id", ext}, {"name", "Solver Fixture"}, {"version", "1"},
+        {"executable", helper.string()}, {"args", nj::Json::array({"1"})},
+        {"protocol_versions", nj::Json::array({1})}, {"capabilities", nj::Json::array()},
+        {"optional_capabilities", nj::Json::array({"lease"})},
+    };
+    NT_VERIFY(writeFile(local, manifest.dump()));
+    NT_VERIFY(fx.start());
+    NT_VERIFY2(fx.host->setEnabled(ext, true, false, {}), fx.host->lastError());
+    NT_VERIFY(fx.close());
+    std::error_code ec;
+    NT_VERIFY(fs::remove(local, ec) && !ec);
+
+    manifest["version"] = "2";
+    manifest["executable"] = "helper";
+    manifest["optional_capabilities"] = nj::Json::array({"lease", "work.status"});
+    NT_VERIFY(fx.start());
+    const auto adopted = fx.installLocal(writeUnsignedRelease(fx.temp.filePath("archives"), ext, "2", {
+        {ext + ".extension.json", manifest.dump()},
+        {"helper", shellHelperScript()},
+    }).archivePath, nj::Json{{"adopt_local", true}});
+    NT_VERIFY2(nj::getBool(adopted, "review_required"), adopted.dump());
+    NT_COMPARE(nj::getArrayOrEmpty(adopted, "added_capabilities").dump(), std::string("[\"work.status\"]"));
+}
+
+// Claim: a release installs and starts when the data folder is reached through a
+// symbolic link, such as /home on an image-based system.
+    void installsBelowSymlinkedDataFolder()
+{
+    HostFixture fx;
+    std::error_code ec;
+    const fs::path real = fx.temp.filePath("real-data");
+    const fs::path link = fx.temp.filePath("linked-data");
+    NT_VERIFY(fs::create_directories(real, ec) && !ec);
+    fs::create_directory_symlink(real, link, ec);
+    NT_VERIFY(!ec);
+    fx.paths.managedRoot = (link / "managed").string();
+    NT_VERIFY(fx.start());
+    const std::string ext = "example.solver";
+    const nj::Json manifest{
+        {"manifest_version", 1}, {"id", ext}, {"name", "Solver Fixture"}, {"version", "1"},
+        {"executable", "helper"}, {"args", nj::Json::array({"1"})},
+        {"protocol_versions", nj::Json::array({1})}, {"capabilities", nj::Json::array()},
+    };
+    const auto installed = fx.installLocal(writeUnsignedRelease(fx.temp.filePath("archives"), ext, "1", {
+        {ext + ".extension.json", manifest.dump()},
+        {"helper", shellHelperScript()},
+    }).archivePath);
+    NT_VERIFY2(nj::getBool(installed, "ok"), installed.dump());
+    NT_VERIFY2(fx.host->setEnabled(ext, true), fx.host->lastError());
+
+    // The release is still trusted after a restart, and a link inside the folder is not.
+    NT_VERIFY(fx.close());
+    NT_VERIFY(fx.start());
+    NT_COMPARE(fx.status(ext)->approvedVersion, std::string("1"));
+    NT_VERIFY(fx.status(ext)->state != ExtensionStatus::State::NeedsApproval);
+    NT_VERIFY(fx.close());
+    const fs::path stored = real / "managed" / ext;
+    fs::rename(stored, real / "moved", ec);
+    NT_VERIFY(!ec);
+    fs::create_directory_symlink(real / "moved", stored, ec);
+    NT_VERIFY(!ec);
+    NT_VERIFY(ExtensionReleaseStore(fx.paths.managedRoot).records().empty());
+}
+
+// Claim: quitting before a new release has passed its launch check restores the
+// previous release without recording a failure. Rejects blaming the release.
+    void quittingDuringLaunchCheckLeavesReleaseUsable()
+{
+    HostFixture fx;
+    fx.timing.launchProbationMs = 60000;
+    NT_VERIFY(fx.start());
+    const std::string ext = "example.solver";
+    const fs::path slow = fx.temp.filePath("slow-start");
+    std::string helper = shellHelperScript();
+    helper.insert(helper.find('\n') + 1, "if [ \"$1\" = 2 ] && [ -e '" + slow.string() + "' ]; then sleep 30; fi\n");
+    const auto buildRelease = [&](const std::string &version) {
+        const nj::Json manifest{
+            {"manifest_version", 1}, {"id", ext}, {"name", "Solver Fixture"}, {"version", version},
+            {"executable", "helper"}, {"args", nj::Json::array({version})},
+            {"protocol_versions", nj::Json::array({1})}, {"capabilities", nj::Json::array()},
+        };
+        return writeUnsignedRelease(fx.temp.filePath("archives"), ext, version, {
+            {ext + ".extension.json", manifest.dump()},
+            {"helper", helper},
+        });
+    };
+    const auto active = [&] {
+        const auto text = nt::readFile(fs::path(fx.paths.managedRoot) / ext / "active.json");
+        return nj::parseJsonObject(text.value_or("{}")).value_or(nj::Json::object());
+    };
+    const auto v1 = fx.installLocal(buildRelease("1").archivePath);
+    NT_VERIFY2(nj::getBool(v1, "ok"), v1.dump());
+    NT_VERIFY2(fx.host->setEnabled(ext, true), fx.host->lastError());
+
+    NT_VERIFY(writeFile(slow, ""));
+    const auto archive = buildRelease("2").archivePath;
+    fx.host->releaseCommand("install", nj::Json{{"archive", archive.string()}, {"confirm_unsigned", true}}, [](nj::Json) {});
+    NT_VERIFY(nt::waitFor([&] {
+        const auto st = fx.status(ext);
+        return active().contains("probation") && st && st->state == ExtensionStatus::State::Starting;
+    }, 5000));
+    NT_COMPARE(nj::getString(active(), "version"), std::string("2"));
+    NT_VERIFY(fx.close());
+
+    fx.timing.launchProbationMs = 5000;
+    std::error_code ec;
+    NT_VERIFY(fs::remove(slow, ec) && !ec);
+    NT_VERIFY(fx.start());
+    NT_VERIFY(nt::waitFor([&] {
+        return nj::getString(active(), "version") == "1" && !active().contains("restore_approval");
+    }, 5000));
+    NT_COMPARE(nj::getString(active(), "failed_version"), std::string());
+    NT_COMPARE(nj::getString(active(), "rollback_reason"), std::string());
+
+    const auto again = fx.installLocal(archive);
+    NT_VERIFY2(nj::getBool(again, "ok"), again.dump());
+    NT_COMPARE(nj::getString(active(), "version"), std::string("2"));
 }
 
 };

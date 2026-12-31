@@ -80,6 +80,13 @@ public:
         // cannot answer; the caller then scans historyRows.
         std::optional<FilteredHistory> filteredHistory(const std::string &filter, const HistorySlice &slice) const;
         int totalListens() const;
+        struct TrackPlays {
+            int count = 0;
+            std::int64_t lastPlayedAtSecs = 0;
+        };
+        // How often and when the listener last played a track. In the Core
+        // history a play belongs to its recording, so every copy counts.
+        TrackPlays trackPlays(const Track &track) const;
         int deliveryCount(const std::string &destination, bool sent) const;
     };
 

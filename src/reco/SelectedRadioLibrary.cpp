@@ -8,6 +8,7 @@
 #include "projections/CatalogueSnapshot.h"
 #include "runtime/LocalCatalogue.h"
 #include "scanner/LibraryScanner.h"
+#include "search/SearchSource.h"
 
 #include <algorithm>
 #include <charconv>
@@ -399,6 +400,7 @@ try {
     if (!stamp.empty()) {
         handle.snapshot = CatalogueRegistry::openCached(cachePath, stamp);
     }
+    const bool opened = handle.snapshot != nullptr;
     if (!handle.snapshot && allowCompile) {
         auto compiled = compileCatalogueProjection(config, corePath, core, {}, {}, /*writeProjectionFile=*/true);
         if (compiled.ok && compiled.snapshot) {
@@ -408,6 +410,9 @@ try {
     if (handle.snapshot) {
         handle.delta = CatalogueRegistry::deltaFor(cachePath);
         if (allowCompile) {
+            // The stamp does not follow ratings, so a saved index can miss the
+            // ones made since it was written. A compiled one has read them.
+            if (opened) handle.delta->applyStoredRatings(*handle.snapshot, Search::readStoredRatings(core));
             bool foundBridged = false;
             const auto check = core.visitBridgedLocalFiles([&](std::string_view, std::string_view,
                 std::string_view, const Value &) {
@@ -763,7 +768,9 @@ RadioCandidateRow candidateRow(const File &file)
     const auto &date = track.originalDate.empty() ? track.date : track.originalDate;
     int year = 0;
     if (date.size() >= 4) {
-        (void)std::from_chars(date.data(), date.data() + 4, year);
+        // A date such as 12/05/1999 starts with a shorter number, which is no year.
+        const auto [end, ec] = std::from_chars(date.data(), date.data() + 4, year);
+        if (ec != std::errc{} || end != date.data() + 4 || year < 0) year = 0;
     }
     return {track.path, track.artistName, track.title, track.albumArtistName, track.albumTitle,
         track.musicBrainz.recordingId, track.musicBrainz.releaseGroupId, file.foldedGenres,

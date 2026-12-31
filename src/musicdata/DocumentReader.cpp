@@ -351,6 +351,7 @@ public:
     std::pmr::unordered_map<NodeId, std::size_t> editByNode;
     std::optional<BundleRecoveryPoint> last;
     std::size_t segment = 1;
+    bool newest = false;
     bool profileSharing = false;
     bool playlistCarrier = false;
 };
@@ -359,6 +360,9 @@ void StrictRead::remember(RecordKind kind, const Value &body, NodeId node)
 {
     if (node == noNode || (kind != Mark && kind != History && kind != Listen && kind != Annotation
         && kind != Link && kind != Evidence && kind != Ext))
+        return;
+    // An identity occurs once per document, so only a later document of the chain reads what this one adds.
+    if (newest && !immutable.contains(node))
         return;
     const auto record = recordName(kind);
     auto fields = std::pmr::vector<ImmutableField>(&memory);
@@ -1017,6 +1021,7 @@ try {
     try {
         for (std::size_t index = 0; ; ++index) {
             Carrier carrier{};
+            state.newest = index == ancestorCount;
             {
                 Segment segment(state, options, bundle);
                 struct Forward final : RecordVisitor {

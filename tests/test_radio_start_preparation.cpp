@@ -124,7 +124,10 @@ public:
         NT_CASE(delayedIpcStartSucceedsBeyondDefaultCliTimeout)
         NT_CASE(disconnectedOrTimedOutIpcStartNeverReplacesQueue)
         NT_CASE(expandedNeighborCandidatePathsFindsTwoHopNeighborsAndPrefersSonicPool)
+        NT_CASE(seedWithUnreadableOriginalDateUsesReleaseYear)
         NT_CASE(artistRadioPreparationAndRestoreShareMultiRecordingCentroidAndFallbacks)
+        NT_CASE(mixFindsTheOneFavoriteInALargeLibrary)
+        NT_CASE(untaggedFilesWithOneNameAreSeparateSongs)
     NT_END_SUITE()
 
     void initTestCase()
@@ -1112,6 +1115,25 @@ public:
         NT_COMPARE(pool.at(1).path, hop2.path);
     }
 
+    // Claim: the song Radio starts from takes its year from the release date
+    // when the original date holds no year, as the candidates do.
+    void seedWithUnreadableOriginalDateUsesReleaseYear()
+    {
+        const RadioSources sources(nullptr, nullptr, static_cast<const ListenHistoryStore *>(nullptr));
+        const auto yearOf = [&](const char *originalDate, const char *date) {
+            Track seed;
+            seed.path = "/music/seed.flac";
+            seed.originalDate = originalDate;
+            seed.date = date;
+            return sources.seedCandidate(seed, {}, {}).year;
+        };
+        NT_COMPARE(yearOf("1972-05-01", "2004"), 1972);
+        NT_COMPARE(yearOf("ca. 1972", "2004"), 2004);
+        NT_COMPARE(yearOf("0000", "2004-02"), 2004);
+        NT_COMPARE(yearOf("72", "2004"), 2004);
+        NT_COMPARE(yearOf("0000", "unknown"), 0);
+    }
+
     // Claim: prepareArtistRadio and prepareRestoredRadio both build the same
     // L2-normalized multi-recording CLAP centroid from up to 8 distinct eligible
     // analyzed artist audio groups (honoring NeverRadio and duplicate copies),
@@ -1363,6 +1385,95 @@ private:
             return hooks;
         }
     };
+
+    // Claim: Rediscovery chooses from the whole library, however large, both
+    // when it starts and when a restart restores it. Rejects filtering a random
+    // part of the library, which misses most favorites and changes from one
+    // start to the next.
+    void mixFindsTheOneFavoriteInALargeLibrary()
+    {
+        nt::RuntimeFixture runtime([] { return new FakePlayback; });
+        NT_VERIFY2(runtime.start(), runtime.startupError().c_str());
+        AppCore &core = runtime.core();
+        constexpr int songs = 10000;
+        Track favorite;
+        NT_VERIFY(core.database()->beginTransaction());
+        for (int number = 0; number < songs; ++number) {
+            Track track;
+            track.parentDir = m_root->filePathString("music");
+            track.filename = "large-" + std::to_string(number) + ".flac";
+            track.path = track.parentDir + "/" + track.filename;
+            track.title = "Song " + std::to_string(number);
+            track.artistName = track.albumArtistName = "Large artist " + std::to_string(number % 500);
+            track.durationMs = 180000;
+            track.codec = "flac";
+            NT_VERIFY2(core.database()->upsertTrack(track), core.database()->lastError().c_str());
+            if (number == songs / 2) favorite = track;
+        }
+        NT_VERIFY(core.database()->commitTransaction());
+        const std::int64_t now = nowEpochSecs();
+        for (int listen = 0; listen < 6; ++listen) {
+            NT_VERIFY(core.listenHistory()->recordListen(favorite, now - 400LL * 86400 + listen * 600, {}) > 0);
+        }
+
+        PoolRadioRequest request;
+        request.mode = "rediscovery";
+        request.batchSize = 1;
+        request.nowSecs = now;
+        RestoredRadioRequest restore;
+        restore.kind = "rediscovery";
+        restore.nowSecs = now;
+        restore.state = Json::object();
+        // A sample of half the library would miss the song every other time.
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            const PoolRadioStart start = preparePoolRadio(core.radioSources(), request);
+            NT_VERIFY2(start.session != nullptr, "attempt " + std::to_string(attempt));
+            NT_COMPARE(start.picks.size(), std::size_t(1));
+            NT_COMPARE(start.picks.front().path, favorite.path);
+            const RestoredRadio restored = prepareRestoredRadio(core.radioSources(), restore);
+            NT_VERIFY2(restored.session != nullptr, restored.discardReason);
+        }
+    }
+
+    // Claim: two files without tags are two songs, even when both are called
+    // "01": Radio can pick both, and a choice made for one leaves the other
+    // alone. Two copies of a tagged song still count as one.
+    void untaggedFilesWithOneNameAreSeparateSongs()
+    {
+        nt::RuntimeFixture runtime([] { return new FakePlayback; });
+        NT_VERIFY2(runtime.start(), runtime.startupError().c_str());
+        AppCore &core = runtime.core();
+        const auto add = [&](const std::string &folder, const std::string &artist, const std::string &title) {
+            Track track;
+            track.parentDir = m_root->filePathString("music/" + folder);
+            track.filename = "01.flac";
+            track.path = track.parentDir + "/" + track.filename;
+            track.artistName = track.albumArtistName = artist;
+            track.title = title;
+            track.albumTitle = folder;
+            track.durationMs = 180000;
+            track.codec = "flac";
+            NT_VERIFY2(core.database()->upsertTrack(track), core.database()->lastError().c_str());
+            return track.path;
+        };
+        // What the scanner stores for a file without tags.
+        const std::string first = add("disc1", "[unknown artist]", "01");
+        const std::string second = add("disc2", "[unknown artist]", "01");
+        const std::string original = add("album", "Tagged artist", "Tagged song");
+        const std::string copy = add("best of", "Tagged artist", "Tagged song");
+
+        const auto keys = core.radioSources().resolvedSongKeys();
+        NT_VERIFY2(keys.at(first) != keys.at(second), keys.at(first));
+        NT_COMPARE(keys.at(original), keys.at(copy));
+
+        NT_VERIFY(core.setTrackFlagForSong(first, "never_radio", true));
+        NT_VERIFY(core.setTrackFlagForSong(original, "never_radio", true));
+        const auto blocked = core.radioSources().flaggedPaths(Database::TrackFlag::NeverRadio);
+        NT_VERIFY(blocked.contains(first));
+        NT_VERIFY(!blocked.contains(second));
+        NT_VERIFY(blocked.contains(original));
+        NT_VERIFY(blocked.contains(copy));
+    }
 
     void populateLibrary(AppCore &core, std::vector<Track> *tracks = nullptr)
     {

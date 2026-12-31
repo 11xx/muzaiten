@@ -69,6 +69,34 @@ class VersionTest(unittest.TestCase):
              str(self.root.parent), self.root.name], text=True)
         self.assertEqual(package.strip(), "2026.9.11")
 
+    def sign_head(self):
+        """Give HEAD a signature that a stand-in verifier always reports on."""
+        verifier = self.root / ".git/verifier"
+        verifier.write_text("#!/bin/sh\necho 'verifier: checked' >&2\nexit 1\n")
+        verifier.chmod(0o755)
+        self.git("config", "gpg.program", str(verifier))
+        headers, body = self.git("cat-file", "commit", "HEAD").split("\n\n", 1)
+        signed = (headers + "\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n AAAA\n"
+                  " -----END PGP SIGNATURE-----\n\n" + body + "\n")
+        commit = subprocess.check_output(["git", "hash-object", "-t", "commit", "-w", "--stdin"],
+                                         cwd=self.root, env=self.env, input=signed, text=True).strip()
+        self.git("reset", "-q", "--soft", commit)
+
+    def test_personal_git_settings_do_not_change_the_version(self):
+        self.sign_head()
+        self.git("tag", "2026.9.10")
+        self.git("tag", "2026.9.11")
+        for setting in ("log.showSignature=true", "column.ui=always"):
+            with self.subTest(setting):
+                count = int(self.env.get("GIT_CONFIG_COUNT", "0"))
+                name, value = setting.split("=")
+                self.env.update({"GIT_CONFIG_COUNT": str(count + 1),
+                                 f"GIT_CONFIG_KEY_{count}": name, f"GIT_CONFIG_VALUE_{count}": value})
+                try:
+                    self.assertEqual(self.version()["version"], "2026.9.11")
+                finally:
+                    self.env["GIT_CONFIG_COUNT"] = str(count)
+
     @unittest.skipUnless(shutil.which("vercmp"), "Arch comparator is not installed")
     def test_arch_ordering(self):
         versions = ["2026.9.11a0.dev1+gabc", "2026.9.11",

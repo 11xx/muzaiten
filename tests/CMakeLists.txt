@@ -299,6 +299,16 @@ add_test(NAME test_s1_manifest_service_validation COMMAND test_extension_host ma
 add_test(NAME test_extension_settings_host COMMAND test_extension_host manifestSettingsValidation extensionSettingsPersistenceUpgradeAndRestart)
 add_test(NAME test_stream_gateway_fixture COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/extension_conformance/stream_gateway_cases.py")
+add_test(NAME test_extension_conformance_runner COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/extension_conformance/test_runner.py")
+set_tests_properties(test_extension_conformance_runner PROPERTIES TIMEOUT 60)
+add_test(NAME test_extension_protocol_registry COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/extension_conformance/test_registry_and_codegen.py")
+set_tests_properties(test_extension_protocol_registry PROPERTIES
+    TIMEOUT 120 ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
+add_test(NAME test_extension_protocol_runner COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/extension_conformance/test_runner.py")
+set_tests_properties(test_extension_protocol_runner PROPERTIES TIMEOUT 120)
 add_test(NAME test_stream_host_conformance COMMAND test_extension_leases_reporting speculativeCapacityAndPushback)
 set_tests_properties(test_stream_host_conformance PROPERTIES
     ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1;MUZAITEN_E1B_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_e1b_fixture.py;MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py;MUZAITEN_SECRETS_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_secrets_fixture.py")
@@ -341,6 +351,9 @@ target_compile_options(test_extension_leases_reporting PRIVATE
 muzaiten_enable_test_pch(test_extension_leases_reporting)
 muzaiten_require_qt_free(test_extension_leases_reporting "")
 add_test(NAME test_extension_leases_reporting COMMAND test_extension_leases_reporting)
+add_test(NAME test_extension_release_tool COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_extension_release_tool.py")
+set_tests_properties(test_extension_release_tool PROPERTIES TIMEOUT 30)
 add_test(NAME test_extension_compatibility COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/check_extension_compatibility.py" "${CMAKE_BINARY_DIR}")
 set_tests_properties(test_extension_compatibility PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 60)
@@ -357,6 +370,9 @@ if(MUZAITEN_RELEASE_FIXTURES)
     add_test(NAME test_extension_release_channels COMMAND "${Python3_EXECUTABLE}" -IB
         "${CMAKE_CURRENT_SOURCE_DIR}/check_extension_releases.py" "${CMAKE_BINARY_DIR}" --channels)
     set_tests_properties(test_extension_release_channels PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 90)
+    add_test(NAME test_extension_release_slow_download COMMAND "${Python3_EXECUTABLE}" -IB
+        "${CMAKE_CURRENT_SOURCE_DIR}/check_extension_releases.py" "${CMAKE_BINARY_DIR}" --slow-download)
+    set_tests_properties(test_extension_release_slow_download PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 180)
 endif()
 configure_file(check_auto_update_policy.py "${CMAKE_BINARY_DIR}/check_auto_update_policy.py" COPYONLY)
 add_test(NAME test_extension_auto_update_policy COMMAND "${Python3_EXECUTABLE}" -IB
@@ -402,6 +418,20 @@ add_test(NAME test_s6_prospective_gapless_start COMMAND test_extension_leases_re
 set_tests_properties(test_s6_prospective_gapless_start PROPERTIES
     TIMEOUT 30 ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1;MUZAITEN_E1B_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_e1b_fixture.py;MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py;MUZAITEN_SECRETS_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_secrets_fixture.py")
 
+add_executable(test_extension_catalogue_actions test_extension_catalogue_actions.cpp)
+set_target_properties(test_extension_catalogue_actions PROPERTIES
+    AUTOMOC OFF AUTOUIC OFF AUTORCC OFF MUZAITEN_QT_FREE TRUE)
+target_include_directories(test_extension_catalogue_actions PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(test_extension_catalogue_actions PRIVATE muzaiten_native_test testlib::runtime)
+target_compile_features(test_extension_catalogue_actions PRIVATE cxx_std_26)
+target_compile_options(test_extension_catalogue_actions PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-pthread -Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+    ${MUZAITEN_TEST_CXX_OPT_FLAGS})
+muzaiten_enable_test_pch(test_extension_catalogue_actions)
+muzaiten_require_qt_free(test_extension_catalogue_actions "")
+add_test(NAME test_extension_catalogue_actions COMMAND test_extension_catalogue_actions)
+set_tests_properties(test_extension_catalogue_actions PROPERTIES TIMEOUT 60)
+
 add_executable(test_extension_playlists_radio test_extension_playlists_radio.cpp)
 set_target_properties(test_extension_playlists_radio PROPERTIES
     AUTOMOC OFF AUTOUIC OFF AUTORCC OFF MUZAITEN_QT_FREE TRUE)
@@ -416,6 +446,20 @@ muzaiten_require_qt_free(test_extension_playlists_radio "")
 add_test(NAME test_extension_playlists_radio COMMAND test_extension_playlists_radio)
 set_tests_properties(test_extension_playlists_radio PROPERTIES
     TIMEOUT 60 ENVIRONMENT "MUZAITEN_PLAYLISTS_RADIO_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_playlists_radio_fixture.py")
+
+add_executable(test_extension_catalogue_routes test_extension_catalogue_routes.cpp)
+set_target_properties(test_extension_catalogue_routes PROPERTIES
+    AUTOMOC OFF AUTOUIC OFF AUTORCC OFF MUZAITEN_QT_FREE TRUE)
+target_include_directories(test_extension_catalogue_routes PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(test_extension_catalogue_routes PRIVATE muzaiten_native_test testlib::runtime)
+target_compile_features(test_extension_catalogue_routes PRIVATE cxx_std_26)
+target_compile_options(test_extension_catalogue_routes PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-pthread -Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+    ${MUZAITEN_TEST_CXX_OPT_FLAGS})
+muzaiten_enable_test_pch(test_extension_catalogue_routes)
+muzaiten_require_qt_free(test_extension_catalogue_routes "")
+add_test(NAME test_extension_catalogue_routes COMMAND test_extension_catalogue_routes)
+set_tests_properties(test_extension_catalogue_routes PROPERTIES TIMEOUT 60)
 
 add_executable(test_extension_sign_in test_extension_sign_in.cpp)
 set_target_properties(test_extension_sign_in PROPERTIES
@@ -485,8 +529,37 @@ foreach(playback_test test_observed_draft test_observed_playback)
 endforeach()
 
 muzaiten_add_native_test(
+    TARGET test_saved_queue_named
+    SOURCES test_saved_queue_named.cpp
+    LIBS testlib::runtime
+)
+muzaiten_add_native_test(
+    TARGET test_playlist_duplicates
+    SOURCES test_playlist_duplicates.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 60
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+
+muzaiten_add_native_test(
+    TARGET test_public_listing_route
+    SOURCES test_public_listing_route.cpp
+    LIBS testlib::runtime
+)
+muzaiten_add_native_test(
     TARGET test_queue_playlist_diff
     SOURCES test_queue_playlist_diff.cpp
+    LIBS testlib::runtime
+)
+muzaiten_add_native_test(
+    TARGET test_saved_queue_limit
+    SOURCES test_saved_queue_limit.cpp
+    LIBS testlib::runtime
+)
+muzaiten_add_native_test(
+    TARGET test_extension_message_actions
+    SOURCES test_extension_message_actions.cpp
     LIBS testlib::runtime
 )
 muzaiten_add_native_test(
@@ -543,9 +616,27 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_superseded_search_cache
+    SOURCES test_superseded_search_cache.cpp
+    LIBS testlib::catalogue_search testlib::runtime testlib::domain
+)
+
+muzaiten_add_native_test(
     TARGET test_search_worker
     SOURCES test_search_worker.cpp
     LIBS testlib::catalogue_search
+)
+
+muzaiten_add_native_test(
+    TARGET test_stored_ratings
+    SOURCES test_stored_ratings.cpp
+    LIBS testlib::cli testlib::catalogue_search testlib::runtime testlib::domain
+)
+
+muzaiten_add_native_test(
+    TARGET test_radio_stored_ratings
+    SOURCES test_radio_stored_ratings.cpp
+    LIBS testlib::catalogue_search testlib::runtime testlib::domain
 )
 
 muzaiten_add_native_test(
@@ -575,9 +666,29 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_saved_queue_metadata
+    SOURCES test_saved_queue_metadata.cpp
+    LIBS testlib::runtime
+)
+muzaiten_add_native_test(
+    TARGET test_playlist_rename_missing
+    SOURCES test_playlist_rename_missing.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 60
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+
+muzaiten_add_native_test(
     TARGET test_playlist_database
     SOURCES test_playlist_database.cpp
     LIBS testlib::db
+)
+
+muzaiten_add_native_test(
+    TARGET test_invalidation_settlement
+    SOURCES test_invalidation_settlement.cpp
+    LIBS testlib::core testlib::domain testlib::musicdata PkgConfig::GLIB ${MUZAITEN_SQLITE_TARGET}
 )
 
 muzaiten_add_native_test(
@@ -586,6 +697,14 @@ muzaiten_add_native_test(
     LIBS testlib::scrobble
 )
 
+muzaiten_add_native_test(
+    TARGET test_resume_counted_listen
+    SOURCES test_resume_counted_listen.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 60
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
 muzaiten_add_native_test(
     TARGET test_listen_tracker
     SOURCES test_listen_tracker.cpp
@@ -615,6 +734,15 @@ muzaiten_add_native_test(
     TARGET test_staging_buffer
     SOURCES test_staging_buffer.cpp
     LIBS muzaiten_native
+)
+
+muzaiten_add_native_test(
+    TARGET test_semantic_query_results
+    SOURCES test_semantic_query_results.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::features testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 120
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
 )
 
 muzaiten_add_native_test(
@@ -714,6 +842,15 @@ muzaiten_add_native_helper(
     LIBS testlib::catalogue_search
 )
 
+muzaiten_add_native_test(
+    TARGET test_stop_after_target
+    SOURCES test_stop_after_target.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 120
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+
 # Queue-state save benchmark. Built by default but not registered with CTest:
 # it times persisted-document writes, a product-decision artifact, not a gate.
 muzaiten_add_native_helper(
@@ -723,15 +860,33 @@ muzaiten_add_native_helper(
     LIBS testlib::runtime
 )
 
+# Native half of tools/scan-benchmark. Built by default but not registered with
+# CTest: its timings need a generated library and an otherwise idle machine.
+muzaiten_add_native_helper(
+    TARGET bench_scan
+    LINK_TEST_RUNNER
+    SOURCES bench_scan.cpp
+    LIBS testlib::runtime testlib::domain testlib::scanner testlib::db testlib::core
+)
+
+muzaiten_add_native_test(
+    TARGET test_long_queue_saves
+    SOURCES test_long_queue_saves.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    TIMEOUT 60
+    ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+
 muzaiten_add_native_helper(
     TARGET features_cancel_fixture
     SOURCES features_cancel_fixture.cpp ../src/indexer/FeaturesPack.cpp
     LIBS testlib::version testlib::core testlib::dsp testlib::features testlib::sql testlib::audio_fingerprint
+        testlib::runtime testlib::domain
 )
 muzaiten_add_native_test(
     TARGET test_features_refresh
     SOURCES test_features_refresh.cpp
-    LIBS testlib::sql
+    LIBS testlib::features testlib::sql
     DEPENDS muzaiten features_cancel_fixture
 )
 
@@ -769,6 +924,15 @@ muzaiten_add_native_test(
     TARGET test_features_pack_publish
     SOURCES test_features_pack_publish.cpp ../src/indexer/FeaturesPack.cpp
     LIBS testlib::core testlib::features testlib::sql
+)
+
+muzaiten_add_native_test(
+    TARGET test_force_reanalysis
+    SOURCES test_force_reanalysis.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 180
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
 )
 
 muzaiten_add_native_test(
@@ -811,6 +975,13 @@ add_test(NAME test_file_rating_mirrors
         "$<TARGET_FILE:file_rating_mirror_caller>" "$<TARGET_FILE:test_domain_source_index>")
 set_tests_properties(test_file_rating_mirrors PROPERTIES TIMEOUT 90)
 
+add_library(no_inode_flags MODULE scanner/no_inode_flags.c)
+target_link_libraries(no_inode_flags PRIVATE ${CMAKE_DL_LIBS})
+add_test(NAME test_rating_without_inode_flags
+    COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/scanner/check_rating_without_inode_flags.py"
+        "$<TARGET_FILE:test_domain_source_index>" "$<TARGET_FILE:no_inode_flags>")
+set_tests_properties(test_rating_without_inode_flags PROPERTIES TIMEOUT 90)
+
 muzaiten_add_native_test(
     TARGET test_scan_ingest_service
     SOURCES test_scan_ingest_service.cpp
@@ -824,9 +995,69 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_tag_reader_totals
+    SOURCES test_tag_reader_totals.cpp
+    LIBS testlib::scanner
+)
+
+muzaiten_add_native_test(
+    TARGET test_core_scan_busy_writer
+    SOURCES test_core_scan_busy_writer.cpp
+    LIBS testlib::runtime testlib::domain testlib::db ${MUZAITEN_SQLITE_TARGET}
+)
+
+muzaiten_add_native_test(
+    TARGET test_core_scan_unread
+    SOURCES test_core_scan_unread.cpp
+    LIBS testlib::runtime testlib::domain testlib::db
+)
+
+muzaiten_add_native_test(
     TARGET test_tag_rating
     SOURCES test_tag_rating.cpp
     LIBS testlib::scanner
+)
+
+muzaiten_add_native_test(
+    TARGET test_directory_walker
+    SOURCES test_directory_walker.cpp
+    LIBS testlib::scanner
+)
+
+muzaiten_add_native_test(
+    TARGET test_directory_exclusion
+    SOURCES test_directory_exclusion.cpp
+    LIBS testlib::scanner
+)
+
+muzaiten_add_native_test(
+    TARGET test_apple_double_files
+    SOURCES test_apple_double_files.cpp
+    LIBS testlib::scanner
+)
+
+muzaiten_add_native_test(
+    TARGET test_tag_rating_writer
+    SOURCES test_tag_rating_writer.cpp
+    LIBS testlib::scanner
+)
+
+muzaiten_add_native_test(
+    TARGET test_tag_rating_attributes
+    SOURCES test_tag_rating_attributes.cpp
+    LIBS testlib::scanner
+)
+
+muzaiten_add_native_test(
+    TARGET test_tag_rating_refusal
+    SOURCES test_tag_rating_refusal.cpp
+    LIBS testlib::scanner
+)
+
+muzaiten_add_native_test(
+    TARGET test_store_path_checks
+    SOURCES test_store_path_checks.cpp
+    LIBS muzaiten_store_paths
 )
 
 muzaiten_add_native_test(
@@ -860,6 +1091,15 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_playlist_long_edits
+    SOURCES test_playlist_long_edits.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 60
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+
+muzaiten_add_native_test(
     TARGET test_mpd_config
     SOURCES test_mpd_config.cpp
     LIBS testlib::mpd
@@ -872,9 +1112,33 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_paired_read_during_import
+    SOURCES test_paired_read_during_import.cpp
+    LIBS testlib::core testlib::domain testlib::musicdata PkgConfig::GLIB
+)
+
+muzaiten_add_native_test(
+    TARGET test_playlist_undo_memory
+    SOURCES test_playlist_undo_memory.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 120
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+
+muzaiten_add_native_test(
     TARGET test_mpd_import_worker
     SOURCES test_mpd_import_worker.cpp
     LIBS testlib::mpd testlib::db
+)
+
+muzaiten_add_native_test(
+    TARGET test_playlist_queue_save_batch
+    SOURCES test_playlist_queue_save_batch.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 60
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
 )
 
 muzaiten_add_native_test(
@@ -887,6 +1151,18 @@ muzaiten_add_native_test(
     TARGET test_listenbrainz_multi_destination
     SOURCES test_listenbrainz_multi_destination.cpp
     INCLUDES ${CMAKE_CURRENT_BINARY_DIR}/../generated
+    LIBS testlib::scrobble
+)
+
+muzaiten_add_native_test(
+    TARGET test_scrobble_retry_timer
+    SOURCES test_scrobble_retry_timer.cpp
+    LIBS testlib::scrobble
+)
+
+muzaiten_add_native_test(
+    TARGET test_now_playing_clock
+    SOURCES test_now_playing_clock.cpp
     LIBS testlib::scrobble
 )
 
@@ -972,12 +1248,42 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_remote_playlist_unverified
+    SOURCES test_remote_playlist_unverified.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 60
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+
+muzaiten_add_native_test(
+    TARGET test_import_journal_mode
+    SOURCES test_import_journal_mode.cpp
+    LIBS testlib::core testlib::domain testlib::musicdata PkgConfig::GLIB ${MUZAITEN_SQLITE_TARGET}
+)
+
+muzaiten_add_native_test(
     TARGET test_playlist_import
     SOURCES test_playlist_import.cpp
     LIBS testlib::playlist
 )
 
+muzaiten_add_native_test(
+    TARGET test_playlist_export
+    SOURCES test_playlist_export.cpp
+    LIBS testlib::playlist
+)
+
+muzaiten_add_native_test(
+    TARGET test_playlist_export_names
+    SOURCES test_playlist_export_names.cpp
+    LIBS testlib::playlist
+)
+
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
+add_test(NAME test_session_umask
+    COMMAND ${Python3_EXECUTABLE} -IB ${CMAKE_CURRENT_SOURCE_DIR}/test_session_umask.py
+)
 add_test(NAME test_extension_service_exchange
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/extension_service_exchange.py
 )
@@ -985,41 +1291,104 @@ add_test(NAME test_features_pack
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_features_pack.py $<TARGET_FILE:muzaiten>
             --scratch ${CMAKE_CURRENT_BINARY_DIR}/test_features_pack)
 set_tests_properties(test_features_pack PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
+add_test(NAME test_scan_library
+    COMMAND ${Python3_EXECUTABLE} -IB ${CMAKE_CURRENT_SOURCE_DIR}/check_scan_library.py
+)
+set_tests_properties(test_scan_library PROPERTIES TIMEOUT 120)
 add_test(NAME test_version
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_version.py
+)
+add_test(NAME test_make_run
+    COMMAND ${Python3_EXECUTABLE} -IB ${CMAKE_CURRENT_SOURCE_DIR}/test_make_run.py
+)
+add_test(NAME test_cloud_setup
+    COMMAND ${Python3_EXECUTABLE} -IB ${CMAKE_CURRENT_SOURCE_DIR}/test_cloud_setup.py
 )
 add_test(NAME test_features_status
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_features_status.py $<TARGET_FILE:muzaiten>
 )
+add_test(NAME test_features_core
+    COMMAND ${Python3_EXECUTABLE} -IB ${CMAKE_CURRENT_SOURCE_DIR}/test_features_core.py $<TARGET_FILE:muzaiten>
+            $<TARGET_FILE:test_domain_source_index> "${MUZAITEN_RUNTIME_SYMLINK}" "${MUZAITEN_MUSICDATA_CONTRACT}")
+set_tests_properties(test_features_core PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
 add_test(NAME test_features_indexes
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_features_indexes.py $<TARGET_FILE:muzaiten>
 )
 add_test(NAME test_umber_scrobblers COMMAND muzaiten-umber --backend cpu --smoke-scrobblers)
 set_tests_properties(test_umber_scrobblers PROPERTIES ENVIRONMENT
     "SDL_VIDEO_DRIVER=offscreen;SDL_AUDIO_DRIVER=dummy;MUZAITEN_DEMO_SILENT_AUDIO=1")
+# The fixtures link the desktop's own objects, without the sanitizer runtime.
+if(NOT MUZAITEN_SANITIZERS)
+    add_test(NAME test_umber_fixtures COMMAND bash
+        "${CMAKE_CURRENT_SOURCE_DIR}/check_umber_access.sh" "${CMAKE_BINARY_DIR}")
+    set_tests_properties(test_umber_fixtures PROPERTIES
+        SKIP_RETURN_CODE 77 TIMEOUT 240 ENVIRONMENT "CC=${CMAKE_C_COMPILER}")
+endif()
+add_test(NAME test_make_smoke COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/test_make_smoke.py")
 add_test(NAME test_gui_launcher COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/check_gui_launcher.py" "$<TARGET_FILE:muzaiten>")
 add_test(NAME test_storage_cli COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/check_storage_cli.py" "$<TARGET_FILE:muzaiten>")
 add_test(NAME test_runtime_timing COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/check_runtime_timing.py" "$<TARGET_FILE:muzaiten>")
+add_test(NAME test_umber_window_state COMMAND ${umber_display} "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_umber_window_state.py" "$<TARGET_FILE:muzaiten-umber>")
 add_test(NAME test_umber_control COMMAND ${umber_display} "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/check_umber_control.py" "$<TARGET_FILE:muzaiten>")
 add_test(NAME test_umber_link COMMAND ${umber_display} "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/check_umber_link.py" "$<TARGET_FILE:muzaiten>")
-set_tests_properties(test_umber_link PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 240)
+set_tests_properties(test_umber_link PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 240)
+add_test(NAME test_umber_slow_tray COMMAND ${umber_display} "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_umber_slow_tray.py" "$<TARGET_FILE:muzaiten>")
+set_tests_properties(test_umber_slow_tray PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 240)
+add_test(NAME test_umber_idle COMMAND ${umber_display} "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_umber_idle.py" "$<TARGET_FILE:muzaiten-umber>")
+set_tests_properties(test_umber_idle PROPERTIES RUN_SERIAL TRUE)
+add_test(NAME test_umber_startup_wait COMMAND ${umber_display} "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_umber_startup_wait.py" "$<TARGET_FILE:muzaiten-umber>")
+# These start their own display and session bus.
+add_test(NAME test_umber_activation COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_umber_activation.py"
+    "$<TARGET_FILE:muzaiten-umber>" "${MUZAITEN_RUNTIME_SYMLINK}")
+add_test(NAME test_umber_desktop COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_umber_desktop.py" "$<TARGET_FILE:muzaiten-umber>")
+set_tests_properties(test_umber_activation test_umber_desktop PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+add_test(NAME test_umber_text_optics COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_umber_text_optics.py" "$<TARGET_FILE:muzaiten-umber>")
+set_tests_properties(test_umber_text_optics PROPERTIES TIMEOUT 120)
+add_test(NAME test_force_quit COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_force_quit.py" "$<TARGET_FILE:muzaiten>")
+set_tests_properties(test_force_quit PROPERTIES TIMEOUT 60)
 add_test(NAME test_umber_boot COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/check_umber_boot.py" "$<TARGET_FILE:muzaiten>")
+# A desktop built without the at-spi headers has nothing to check.
+if(USH_ATSPI_FOUND)
+    add_test(NAME test_umber_accessibility COMMAND "${Python3_EXECUTABLE}" -IB
+        "${CMAKE_CURRENT_SOURCE_DIR}/check_umber_access_host.py" "$<TARGET_FILE:muzaiten-umber>")
+    set_tests_properties(test_umber_accessibility PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+endif()
+add_test(NAME test_test_session
+    COMMAND ${Python3_EXECUTABLE} -IB ${CMAKE_CURRENT_SOURCE_DIR}/test_test_session.py
+)
 add_test(NAME test_cli_version
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_cli_version.py
             ${CMAKE_COMMAND} ${CMAKE_BINARY_DIR} "${MUZAITEN_VERSION}"
+)
+add_test(NAME test_install_runtime_link
+    COMMAND ${Python3_EXECUTABLE} -IB ${CMAKE_CURRENT_SOURCE_DIR}/test_install_runtime_link.py ${CMAKE_COMMAND}
 )
 add_test(NAME test_vendored_stack_integrity
     COMMAND ${Python3_EXECUTABLE} -IB ${CMAKE_CURRENT_SOURCE_DIR}/test_vendored_stack_integrity.py
             "${CMAKE_SOURCE_DIR}"
 )
+add_test(NAME test_sqlite_minimum
+    COMMAND ${Python3_EXECUTABLE} -IB ${CMAKE_CURRENT_SOURCE_DIR}/test_sqlite_minimum.py ${CMAKE_COMMAND})
 add_test(NAME test_front_command
     COMMAND ${umber_display} ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_front_command.py $<TARGET_FILE:muzaiten>
+)
+add_test(NAME test_make_goals
+    COMMAND ${Python3_EXECUTABLE} -IB ${CMAKE_CURRENT_SOURCE_DIR}/test_make_goals.py
 )
 add_test(NAME test_startup_storage
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_startup_storage.py "${MUZAITEN_RUNTIME_SYMLINK}"
@@ -1028,6 +1397,9 @@ add_test(NAME test_store_generation
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_store_generation.py
             "${MUZAITEN_RUNTIME_SYMLINK}" $<TARGET_FILE:muzaiten> $<TARGET_FILE:muzaiten>
 )
+add_test(NAME test_toolchain_fingerprint
+    COMMAND ${Python3_EXECUTABLE} -IB ${CMAKE_CURRENT_SOURCE_DIR}/test_toolchain_fingerprint.py ${CMAKE_COMMAND})
+set_tests_properties(test_toolchain_fingerprint PROPERTIES TIMEOUT 120)
 add_test(NAME test_playlist_converter
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_playlist_converter.py
             ${CMAKE_SOURCE_DIR}/tools/playlist-import/muzaiten-import)
@@ -1042,9 +1414,63 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_history_reopen_beside_reader
+    SOURCES test_history_reopen_beside_reader.cpp
+    LIBS testlib::core testlib::domain testlib::musicdata PkgConfig::GLIB
+)
+
+muzaiten_add_native_test(
+    TARGET test_undo_clear_playlist_link
+    SOURCES test_undo_clear_playlist_link.cpp
+    LIBS testlib::runtime
+)
+muzaiten_add_native_test(
+    TARGET test_guessed_metadata_setting
+    SOURCES test_guessed_metadata_setting.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 60
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+
+muzaiten_add_native_test(
+    TARGET test_files_import_reply
+    SOURCES test_files_import_reply.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 120
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+
+muzaiten_add_native_test(
+    TARGET test_mpd_core_import
+    SOURCES test_mpd_core_import.cpp
+    LIBS testlib::runtime testlib::mpd testlib::domain testlib::db testlib::core
+)
+
+add_test(NAME test_mimalloc_options
+    COMMAND ${Python3_EXECUTABLE} -IB ${CMAKE_CURRENT_SOURCE_DIR}/test_mimalloc_options.py
+            ${CMAKE_COMMAND} ${CMAKE_C_COMPILER} ${CMAKE_CXX_COMPILER})
+
+muzaiten_add_native_test(
     TARGET test_history_filter_index
     SOURCES test_history_filter_index.cpp
     LIBS testlib::runtime testlib::domain testlib::musicdata testlib::scrobble testlib::db testlib::core
+)
+
+muzaiten_add_native_test(
+    TARGET test_library_writer_stores
+    SOURCES test_library_writer_stores.cpp
+    LIBS testlib::runtime testlib::scrobble testlib::db testlib::core
+)
+
+muzaiten_add_native_test(
+    TARGET test_scan_unavailable_folder
+    SOURCES test_scan_unavailable_folder.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 60
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
 )
 
 muzaiten_add_native_test(
@@ -1139,10 +1565,30 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_recovery_retry
+    SOURCES test_recovery_retry.cpp
+    LIBS testlib::runtime testlib::domain
+    TIMEOUT 60
+)
+
+muzaiten_add_native_test(
     TARGET test_recovery_directory
     SOURCES test_recovery_directory.cpp
     LIBS testlib::runtime testlib::domain
     TIMEOUT 30
+)
+
+muzaiten_add_native_test(
+    TARGET test_recovery_queue_hints
+    SOURCES test_recovery_queue_hints.cpp
+    LIBS testlib::runtime testlib::domain
+    TIMEOUT 120
+)
+
+muzaiten_add_native_test(
+    TARGET test_restore_large_records
+    SOURCES test_restore_large_records.cpp
+    LIBS testlib::domain ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB
 )
 
 # Offline matcher benchmark tool (dev only; not a registered test). Needs a real
@@ -1157,6 +1603,12 @@ muzaiten_add_native_helper(
     LIBS testlib::playlist
 )
 endif()
+
+add_test(NAME test_random_sessions COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_random_sessions.py" "$<TARGET_FILE:muzaiten>" --steps 150)
+add_test(NAME test_random_sessions_core COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_random_sessions.py" "$<TARGET_FILE:muzaiten>" --steps 150 --core)
+set_tests_properties(test_random_sessions test_random_sessions_core PROPERTIES TIMEOUT 180)
 
 add_test(NAME test_headless_runtime_sliced_ipc
     COMMAND "${Python3_EXECUTABLE}" -IB
@@ -1179,6 +1631,15 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_playlist_queue_save
+    SOURCES test_playlist_queue_save.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 120
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+
+muzaiten_add_native_test(
     TARGET test_runtime_ipc_v2
     SOURCES
         test_runtime_ipc_v2.cpp
@@ -1190,15 +1651,50 @@ muzaiten_add_native_test(
     TIMEOUT 150
     ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_ARTWORK_SIGNER_BIN=$<TARGET_FILE:muzaiten-artwork-signer>;MUZAITEN_PREFERENCES_SAMPLE_MANIFEST=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_preferences_sample.extension.json;MUZAITEN_DEMO_SILENT_AUDIO=1"
 )
+muzaiten_add_native_test(
+    TARGET test_runtime_refused_covers
+    SOURCES test_runtime_refused_covers.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-artwork-signer
+    TIMEOUT 60
+    ENVIRONMENT "MUZAITEN_ARTWORK_SIGNER_BIN=$<TARGET_FILE:muzaiten-artwork-signer>;MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
 add_test(NAME test_extension_settings_ipc COMMAND test_runtime_ipc_v2 extensionSettingsIpcContract)
 set_tests_properties(test_extension_settings_ipc PROPERTIES
     TIMEOUT 45
     ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_ARTWORK_SIGNER_BIN=$<TARGET_FILE:muzaiten-artwork-signer>;MUZAITEN_PREFERENCES_SAMPLE_MANIFEST=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_preferences_sample.extension.json;MUZAITEN_DEMO_SILENT_AUDIO=1"
 )
+
+muzaiten_add_native_test(
+    TARGET test_storage_genres
+    SOURCES test_storage_genres.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 60
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
 add_test(NAME test_scrobble_threshold_ipc COMMAND test_runtime_ipc_v2 scrobbleThresholdIpcAndPersistence)
 set_tests_properties(test_scrobble_threshold_ipc PROPERTIES
     TIMEOUT 60
     ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_ARTWORK_SIGNER_BIN=$<TARGET_FILE:muzaiten-artwork-signer>;MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+
+muzaiten_add_native_test(
+    TARGET test_scrobbler_refused_token
+    SOURCES test_scrobbler_refused_token.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 60
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+
+muzaiten_add_native_test(
+    TARGET test_runtime_removed_cover
+    SOURCES test_runtime_removed_cover.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 60
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
 )
 
 # Cross the compact-page threshold so that the first scan cannot rely on
@@ -1208,9 +1704,106 @@ set_tests_properties(test_library_compact_restart PROPERTIES TIMEOUT 120
     ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1;MUZAITEN_LIBRARY_SCALE=2100")
 
 muzaiten_add_native_test(
+    TARGET test_adoption_rating_count
+    SOURCES test_adoption_rating_count.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 60
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+
+muzaiten_add_native_test(
+    TARGET test_analysis_status_count
+    SOURCES test_analysis_status_count.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 60
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+
+muzaiten_add_native_test(
+    TARGET test_source_scan_time
+    SOURCES test_source_scan_time.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 60
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+
+muzaiten_add_native_test(
+    TARGET test_link_root_counts
+    SOURCES test_link_root_counts.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 60
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+
+muzaiten_add_native_test(
+    TARGET test_link_root_flags
+    SOURCES test_link_root_flags.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 60
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+
+muzaiten_add_native_test(
+    TARGET test_library_page_revision
+    SOURCES test_library_page_revision.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 120
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+
+muzaiten_add_native_test(
+    TARGET test_playlist_queue_load
+    SOURCES test_playlist_queue_load.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 60
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+
+muzaiten_add_native_test(
+    TARGET test_saved_queue_position
+    SOURCES test_saved_queue_position.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 60
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+muzaiten_add_native_test(
+    TARGET test_history_paths
+    SOURCES test_history_paths.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 60
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+
+muzaiten_add_native_test(
     TARGET test_startup_stall_regression
     SOURCES test_startup_stall_regression.cpp
     LIBS testlib::runtime testlib::ipc testlib::playback testlib::domain
+    DEPENDS muzaiten-runtime
+    TIMEOUT 120
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+
+muzaiten_add_native_test(
+    TARGET test_saved_queue_failure
+    SOURCES test_saved_queue_failure.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 60
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+muzaiten_add_native_test(
+    TARGET test_remove_missing_reply
+    SOURCES test_remove_missing_reply.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
     DEPENDS muzaiten-runtime
     TIMEOUT 120
     ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
@@ -1224,6 +1817,15 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_track_details_plays
+    SOURCES test_track_details_plays.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 90
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+
+muzaiten_add_native_test(
     TARGET test_taste_radio_appcore
     SOURCES test_taste_radio_appcore.cpp
     LIBS testlib::runtime
@@ -1231,10 +1833,33 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_core_cross_folder_move
+    SOURCES test_core_cross_folder_move.cpp
+    LIBS testlib::runtime testlib::domain PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET}
+    TIMEOUT 120
+)
+
+muzaiten_add_native_test(
     TARGET test_core_exact_content_identity
     SOURCES test_core_exact_content_identity.cpp
     LIBS testlib::runtime testlib::domain PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET}
     TIMEOUT 90
+)
+
+muzaiten_add_native_test(
+    TARGET test_core_move_batches
+    SOURCES test_core_move_batches.cpp
+    LIBS testlib::runtime testlib::domain PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET}
+    TIMEOUT 120
+)
+
+muzaiten_add_native_test(
+    TARGET test_album_rating
+    SOURCES test_album_rating.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 120
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
 )
 
 muzaiten_add_native_test(
@@ -1247,12 +1872,26 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_core_content_match_limit
+    SOURCES test_core_content_match_limit.cpp
+    LIBS testlib::runtime testlib::domain PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET}
+    TIMEOUT 120
+)
+
+muzaiten_add_native_test(
     TARGET test_core_local_audio_match
     SOURCES test_core_local_audio_match.cpp
     LIBS testlib::runtime testlib::domain testlib::audio_fingerprint PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET}
     DEPENDS muzaiten mdm-conform
     TIMEOUT 120
     ENVIRONMENT "MUZAITEN_BINARY=$<TARGET_FILE:muzaiten>;MDM_CONFORM_BINARY=$<TARGET_FILE:mdm-conform>"
+)
+
+muzaiten_add_native_test(
+    TARGET test_core_file_retitle
+    SOURCES test_core_file_retitle.cpp
+    LIBS testlib::runtime testlib::domain PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET}
+    TIMEOUT 120
 )
 
 muzaiten_add_native_test(
@@ -1265,10 +1904,31 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_core_retag_after_move
+    SOURCES test_core_retag_after_move.cpp
+    LIBS testlib::runtime testlib::domain PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET}
+    TIMEOUT 120
+)
+
+muzaiten_add_native_test(
     TARGET test_radio_jit
     SOURCES test_radio_jit.cpp
     LIBS testlib::runtime
     TIMEOUT 45
+)
+
+muzaiten_add_native_test(
+    TARGET test_changed_playlist_queue
+    SOURCES test_changed_playlist_queue.cpp
+    LIBS testlib::runtime
+)
+muzaiten_add_native_test(
+    TARGET test_playlist_create_failure
+    SOURCES test_playlist_create_failure.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 60
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
 )
 
 muzaiten_add_native_test(
@@ -1279,6 +1939,98 @@ muzaiten_add_native_test(
     TIMEOUT 60
 )
 
+muzaiten_add_native_test(
+    TARGET test_artist_radio_core_storage
+    SOURCES test_artist_radio_core_storage.cpp
+    LIBS testlib::runtime testlib::domain PkgConfig::TAGLIB
+    TIMEOUT 90
+)
+
+muzaiten_add_native_test(
+    TARGET test_status_unknown_length
+    SOURCES test_status_unknown_length.cpp
+    LIBS testlib::runtime
+    TIMEOUT 60
+)
+
+muzaiten_add_native_test(
+    TARGET test_radio_exclusions
+    SOURCES test_radio_exclusions.cpp
+    LIBS testlib::runtime
+    TIMEOUT 60
+)
+
+muzaiten_add_native_test(
+    TARGET test_media_key_capabilities
+    SOURCES test_media_key_capabilities.cpp
+    LIBS testlib::runtime
+    TIMEOUT 60
+)
+
+muzaiten_add_native_test(
+    TARGET test_metadata_cache_save
+    SOURCES test_metadata_cache_save.cpp
+    LIBS testlib::runtime
+    TIMEOUT 60
+)
+
+muzaiten_add_native_test(
+    TARGET test_missing_queue_run
+    SOURCES test_missing_queue_run.cpp
+    LIBS testlib::runtime
+    TIMEOUT 60
+)
+
+muzaiten_add_native_test(
+    TARGET test_modes_without_queue
+    SOURCES test_modes_without_queue.cpp
+    LIBS testlib::runtime testlib::domain
+    TIMEOUT 60
+)
+
+muzaiten_add_native_test(
+    TARGET test_portable_track_disk
+    SOURCES test_portable_track_disk.cpp
+    LIBS testlib::runtime testlib::domain PkgConfig::TAGLIB
+    TIMEOUT 60
+)
+
+muzaiten_add_native_test(
+    TARGET test_preferred_copy
+    SOURCES test_preferred_copy.cpp
+    LIBS testlib::runtime testlib::domain PkgConfig::TAGLIB
+    TIMEOUT 90
+)
+
+muzaiten_add_native_test(
+    TARGET test_radio_flag_edits
+    SOURCES test_radio_flag_edits.cpp
+    LIBS testlib::runtime testlib::domain PkgConfig::TAGLIB
+    TIMEOUT 60
+)
+
+muzaiten_add_native_test(
+    TARGET test_rate_transaction
+    SOURCES test_rate_transaction.cpp
+    LIBS testlib::runtime
+    TIMEOUT 60
+)
+
+muzaiten_add_native_test(
+    TARGET test_radio_album_limit
+    SOURCES test_radio_album_limit.cpp
+    LIBS testlib::runtime
+    TIMEOUT 60
+)
+
+muzaiten_add_native_test(
+    TARGET test_core_radio_exclusions
+    SOURCES test_core_radio_exclusions.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 60
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
 muzaiten_add_native_test(
     TARGET test_radio_start_preparation
     SOURCES test_radio_start_preparation.cpp
@@ -1301,8 +2053,21 @@ add_test(NAME test_lastfm_build_inputs
     COMMAND ${Python3_EXECUTABLE} -IB ${CMAKE_CURRENT_SOURCE_DIR}/test_lastfm_build_inputs.py)
 set_tests_properties(test_lastfm_build_inputs PROPERTIES TIMEOUT 120)
 
+add_test(NAME test_arch_packages
+    COMMAND ${Python3_EXECUTABLE} -IB ${CMAKE_CURRENT_SOURCE_DIR}/test_arch_packages.py
+            $<TARGET_FILE:muzaiten> $<TARGET_FILE:muzaiten-umber> $<TARGET_FILE:muzaiten-artwork-signer>
+            $<TARGET_FILE:muzaiten-audio-verify>)
+
 add_test(NAME test_han_notices
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_han_notices.py)
+add_test(NAME test_make_rebuild
+    COMMAND ${Python3_EXECUTABLE} -IB ${CMAKE_CURRENT_SOURCE_DIR}/test_make_rebuild.py)
+
+muzaiten_add_native_test(
+    TARGET test_library_rating_order
+    SOURCES test_library_rating_order.cpp
+    LIBS testlib::catalogue_search testlib::runtime testlib::domain
+)
 
 muzaiten_add_native_test(
     TARGET test_catalogue_projection
@@ -1311,9 +2076,24 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_history_event_burst
+    SOURCES test_history_event_burst.cpp
+    LIBS testlib::core testlib::domain testlib::musicdata PkgConfig::GLIB
+)
+
+muzaiten_add_native_test(
     TARGET test_history_affinity_projection
     SOURCES test_history_affinity_projection.cpp
     LIBS testlib::reco testlib::search testlib::domain testlib::musicdata
+)
+
+muzaiten_add_native_test(
+    TARGET test_large_track_list_order
+    SOURCES test_large_track_list_order.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 180
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
 )
 
 muzaiten_add_native_test(
@@ -1358,10 +2138,13 @@ target_compile_options(test_artwork_signer PRIVATE
     ${MUZAITEN_TEST_CXX_OPT_FLAGS}
 )
 muzaiten_require_qt_free(test_artwork_signer "")
+file(ARCHIVE_EXTRACT INPUT "${MUZAITEN_MUSICDATA_CONTRACT}"
+    DESTINATION "${CMAKE_CURRENT_BINARY_DIR}/musicdata-contract" PATTERNS "vectors/artwork/*")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${MUZAITEN_MUSICDATA_CONTRACT}")
 add_test(NAME test_artwork_signer COMMAND test_artwork_signer)
 set_tests_properties(test_artwork_signer PROPERTIES
     TIMEOUT 30
-    ENVIRONMENT "MUZAITEN_ARTWORK_SIGNER_BIN=$<TARGET_FILE:muzaiten-artwork-signer>"
+    ENVIRONMENT "MUZAITEN_ARTWORK_SIGNER_BIN=$<TARGET_FILE:muzaiten-artwork-signer>;MUZAITEN_ARTWORK_VECTORS=${CMAKE_CURRENT_BINARY_DIR}/musicdata-contract/vectors/artwork"
 )
 
 add_executable(test_helper_paths test_helper_paths.cpp)
@@ -1420,7 +2203,7 @@ muzaiten_add_native_test(
 
 add_subdirectory(p4)
 
-set_tests_properties(test_version test_cli_version test_han_notices test_arch_provider_gate
+set_tests_properties(test_version test_cli_version test_han_notices test_arch_provider_gate test_arch_packages
     test_gui_launcher test_storage_cli test_runtime_timing test_umber_boot test_umber_control test_front_command
     test_lastfm_build_credentials test_lastfm_build_inputs
     PROPERTIES LABELS publication)
@@ -1429,6 +2212,8 @@ set_tests_properties(test_version test_cli_version test_han_notices test_arch_pr
 # assert real-time GStreamer/PipeWire playback timing windows must not contend
 # with sibling CTest jobs.
 set_tests_properties(
+    test_extension_service_gapless_core
+    test_extension_service_gapless_leases
     test_mpris_service
     test_gstreamer_playback
     test_shared_output_routing
@@ -1437,6 +2222,7 @@ set_tests_properties(
     test_extension_switch_boot-mid
     test_extension_switch_boot-paused-zero
     test_queue_autoplay
+    test_umber_link
     PROPERTIES RUN_SERIAL TRUE
 )
 
@@ -1454,6 +2240,7 @@ set(_muzaiten_ld_preload_tests
     test_extension_switch_stall
     test_extension_service_gapless_core
     test_extension_service_gapless_leases
+    test_rating_without_inode_flags
 )
 set_property(TEST ${_muzaiten_ld_preload_tests} APPEND PROPERTY LABELS no-sanitizer)
 

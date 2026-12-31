@@ -11,6 +11,7 @@
 #include <vector>
 #include "native/Utf8.h"
 #include "native/Json.h"
+#include "native/ScopeGuard.h"
 #include "scanner/FileTagCapture.h"
 
 namespace muzaiten::app_core_detail {
@@ -1432,11 +1433,11 @@ void AppCore::loadExtensionMetadataCache()
 
 void AppCore::saveExtensionMetadataCache(bool force)
 {
-    using muzaiten::native::Json;
-    namespace nj = muzaiten::native;
     if (!m_extensionMetaCacheDirty) return;
     const std::int64_t now = nowEpochMs();
-    if (!force && (now - m_extensionMetaLastSavedMs) < 3000) return;
+    // A save still running leaves the cache dirty, so the next change or the
+    // shutdown writes what it missed.
+    if (!force && ((now - m_extensionMetaLastSavedMs) < 3000 || m_extensionMetaSaving.load())) return;
     const std::string cacheDir = !m_stores.profile().cache.empty()
         ? m_stores.profile().cache
         : parentDirPath(m_stores.artwork());
@@ -1445,8 +1446,29 @@ void AppCore::saveExtensionMetadataCache(bool force)
     m_extensionMetaCacheDirty = false;
     m_extensionMetaLastSavedMs = now;
 
+    const std::string target = joinPath(cacheDir, "extension-metadata-v1.json");
+    if (m_extensionMetaSaver.joinable()) m_extensionMetaSaver.join();
+    if (force) {
+        writeExtensionMetadataCache(target, m_extensionTrackMetaCache, m_extensionAlbumMetaCache);
+        return;
+    }
+    // Thousands of entries take long to encode and to sync to disk.
+    m_extensionMetaSaving = true;
+    m_extensionMetaSaver = std::jthread([this, target, tracks = m_extensionTrackMetaCache, albums = m_extensionAlbumMetaCache] {
+        const auto finished = muzaiten::native::makeScopeGuard([this] { m_extensionMetaSaving = false; });
+        try {
+            writeExtensionMetadataCache(target, tracks, albums);
+        } catch (...) { /* The cache is rebuilt from the services. */ }
+    });
+}
+
+void AppCore::writeExtensionMetadataCache(const std::string &target,
+    const std::unordered_map<std::string, CachedExtensionTrackMeta> &tracks,
+    const std::unordered_map<std::string, CachedExtensionAlbumMeta> &albums)
+{
+    using muzaiten::native::Json;
     Json tracksObj = Json::object();
-    for (auto it = m_extensionTrackMetaCache.cbegin(); it != m_extensionTrackMetaCache.cend(); ++it) {
+    for (auto it = tracks.cbegin(); it != tracks.cend(); ++it) {
         const auto &m = it->second;
         Json o = Json::object();
         if (!m.title.empty()) o["title"] = m.title;
@@ -1472,7 +1494,7 @@ void AppCore::saveExtensionMetadataCache(bool force)
         tracksObj[it->first] = std::move(o);
     }
     Json albumsObj = Json::object();
-    for (auto it = m_extensionAlbumMetaCache.cbegin(); it != m_extensionAlbumMetaCache.cend(); ++it) {
+    for (auto it = albums.cbegin(); it != albums.cend(); ++it) {
         const auto &m = it->second;
         Json o = Json::object();
         if (!m.title.empty()) o["title"] = m.title;
@@ -1496,14 +1518,11 @@ void AppCore::saveExtensionMetadataCache(bool force)
         {"albums", std::move(albumsObj)},
     };
 
-    const std::string target = joinPath(cacheDir, "extension-metadata-v1.json");
-    const std::string payload = muzaiten::native::dumpJsonSafe(root);
     (void)muzaiten::native::atomicWriteFile(
         std::filesystem::path(target),
-        payload,
+        muzaiten::native::dumpJsonSafe(root),
         0600);
 }
-
 
 std::optional<AppCore::CachedArtworkHint> AppCore::lookupCachedExtensionArtwork(
     const std::string &mediaUri, const std::string &connectionId, bool *blockedByPinOut) const

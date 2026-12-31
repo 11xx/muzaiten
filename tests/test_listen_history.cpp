@@ -126,6 +126,7 @@ public:
     NT_CASE(bridgedLegacyIntentsRefuseUnappliedAdoptedStateWithoutOverwriting)
     NT_CASE(bridgedOldFormatSparseMarkOwedIsolatesDestinationAndUnblocksUnrelatedQueues)
     NT_CASE(largePathForgetAndHistoryRowsChunkSafely)
+    NT_CASE(skipsFollowTheListeningThreshold)
     NT_END_SUITE()
 
     void concurrentConnectionsInitialize();
@@ -180,6 +181,7 @@ public:
     void bridgedLegacyIntentsRefuseUnappliedAdoptedStateWithoutOverwriting();
     void bridgedOldFormatSparseMarkOwedIsolatesDestinationAndUnblocksUnrelatedQueues();
     void largePathForgetAndHistoryRowsChunkSafely();
+    void skipsFollowTheListeningThreshold();
 
 private:
     // A history database as an earlier build left it: fixed owed_*/sent_*
@@ -3130,6 +3132,54 @@ void TestListenHistory::largePathForgetAndHistoryRowsChunkSafely()
 
     const int forgotten = store.forgetTrackBehavior(paths, /*includeImportedListens=*/true);
     NT_COMPARE(forgotten, kCount);
+}
+
+void TestListenHistory::skipsFollowTheListeningThreshold()
+{
+    nt::TempDir dir;
+    ListenHistoryStore store(dir.filePathString("history.sqlite"));
+    NT_VERIFY(store.isOpen());
+    const auto skippedAt = [&](const std::string &path, std::int64_t durationMs, std::int64_t playedMs) {
+        ListenHistoryStore::PlayEvent event;
+        event.track = makeTrack(path);
+        event.track.path = path;
+        event.startedAtSecs = 1000;
+        event.durationMs = durationMs;
+        event.playedMs = playedMs;
+        event.outcome = "skipped";
+        event.source = "queue_auto";
+        event.sessionId = "s1";
+        return store.recordPlayEvent(event) > 0;
+    };
+    // A 4 minute song left after a minute, and a song of unknown length left
+    // after 100 seconds.
+    NT_VERIFY(skippedAt("/music/known.flac", 240'000, 60'000));
+    NT_VERIFY(skippedAt("/music/unknown.flac", 0, 100'000));
+
+    const auto skips = [&](ListenTracker::Policy threshold) {
+        const auto rows = store.trackAffinities(threshold);
+        return std::pair{rows.at("/music/known.flac").skipped, rows.at("/music/unknown.flac").skipped};
+    };
+    NT_VERIFY((skips({}) == std::pair{1, 1}));
+    // The threshold is reached at 20% (48 s), or at 90 s when the length is unknown.
+    NT_VERIFY((skips({20, 90}) == std::pair{0, 0}));
+    // 26% is 62.4 s, and 101 s is just past the second play.
+    NT_VERIFY((skips({26, 101}) == std::pair{1, 1}));
+    // The seconds limit applies to the known length too.
+    NT_VERIFY((skips({100, 60}) == std::pair{0, 0}));
+    // An invalid threshold means the default one.
+    NT_VERIFY((skips({0, 0}) == std::pair{1, 1}));
+
+    // The default gives the results of half the song or 4 minutes.
+    for (const std::int64_t durationMs : {200'001, 200'003, 600'000}) {
+        const std::int64_t limit = std::min<std::int64_t>(durationMs / 2, 240'000);
+        const std::string base = "/music/" + std::to_string(durationMs);
+        NT_VERIFY(skippedAt(base + "-before.flac", durationMs, limit - 1));
+        NT_VERIFY(skippedAt(base + "-at.flac", durationMs, limit));
+        const auto rows = store.trackAffinities();
+        NT_COMPARE(rows.at(base + "-before.flac").skipped, 1);
+        NT_COMPARE(rows.at(base + "-at.flac").skipped, 0);
+    }
 }
 
 NT_MAIN(TestListenHistory)

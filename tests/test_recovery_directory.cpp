@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <fcntl.h>
@@ -19,6 +20,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
@@ -121,14 +123,19 @@ public:
     NT_SUITE(RecoveryDirectoryTest)
         NT_DATA_CASE(acceptsExistingParent)
         NT_CASE(refusesUnsafeChoices)
+        NT_CASE(completesInterruptedMarker)
         NT_CASE(detectsReplacementAtSavedPath)
         NT_CASE(refusesMutatedNewSegmentDuringPublication)
         NT_CASE(pausesAutomaticRetriesOnDeterministicFailure)
+        NT_CASE(pausesAfterSlowCopy)
         NT_CASE(rollsOverSixteenSegmentsAndCleansScratch)
+        NT_CASE(keepsNoNamedScratchWhileCopying)
         NT_CASE(uiConfigSnapshotRoundTripAndStaleCleanup)
+        NT_CASE(uiConfigWritesOnlyChangedFiles)
         NT_CASE(uiConfigRestoreDetectsCorruptionWithoutOverwriting)
         NT_CASE(uiConfigRejectsSymlinksTraversalAndNonRegular)
         NT_CASE(uiConfigEmptyAndAbsentDirectoriesSucceed)
+        NT_CASE(uiConfigReplacesInterruptedFiles)
         NT_CASE(storeGenerationContainedProfileValidatesUiAndUmberPaths)
     NT_END_SUITE()
 
@@ -136,14 +143,19 @@ public:
     void acceptsExistingParent_data();
     void acceptsExistingParent();
     void refusesUnsafeChoices();
+    void completesInterruptedMarker();
     void detectsReplacementAtSavedPath();
     void refusesMutatedNewSegmentDuringPublication();
     void pausesAutomaticRetriesOnDeterministicFailure();
+    void pausesAfterSlowCopy();
     void rollsOverSixteenSegmentsAndCleansScratch();
+    void keepsNoNamedScratchWhileCopying();
     void uiConfigSnapshotRoundTripAndStaleCleanup();
+    void uiConfigWritesOnlyChangedFiles();
     void uiConfigRestoreDetectsCorruptionWithoutOverwriting();
     void uiConfigRejectsSymlinksTraversalAndNonRegular();
     void uiConfigEmptyAndAbsentDirectoriesSucceed();
+    void uiConfigReplacesInterruptedFiles();
     void storeGenerationContainedProfileValidatesUiAndUmberPaths();
 
 private:
@@ -295,6 +307,21 @@ void RecoveryDirectoryTest::refusesUnsafeChoices()
         NT_VERIFY2(!nt::fileExists(path), path);
     }
     NT_COMPARE(readFileBytesStr(marker(child(badMarker))), std::string("invalid"));
+}
+
+// A folder whose marker was created but never written can still be chosen.
+void RecoveryDirectoryTest::completesInterruptedMarker()
+{
+    const auto area = (m_root / "interrupted-marker").string();
+    NT_VERIFY(mkpath(area));
+    NT_COMPARE(::mkdir(child(area).c_str(), 0700), 0);
+    NT_VERIFY(writeMarker(child(area), ""));
+    RecoveryFolder recovery(*m_owner, m_profile);
+    const auto message = recovery.choose(area);
+    NT_VERIFY2(message.empty(), message);
+    const auto identity = nt::readFile(marker(child(area)));
+    NT_VERIFY(identity.has_value());
+    NT_VERIFY2(isUuidString(*identity), *identity);
 }
 
 // Reopening a saved choice still uses the original directory after the
@@ -531,6 +558,49 @@ void RecoveryDirectoryTest::pausesAutomaticRetriesOnDeterministicFailure()
     NT_VERIFY(muzaiten::native::getString(recovery.status(), "error").empty());
 }
 
+// A copy that took long is not followed by another one right after the next
+// change. An explicit retry does not wait.
+void RecoveryDirectoryTest::pausesAfterSlowCopy()
+{
+    using namespace muzaiten::musicdata;
+
+    const auto area = m_root / "slow-copy";
+    NT_VERIFY(mkpath(area));
+
+    RecoveryFolder recovery(*m_owner, m_profile);
+    int copies = 0;
+    bool wasBusy = false;
+    auto changedConn = recovery.changed.connectScoped([&] {
+        const bool busy = muzaiten::native::getBool(recovery.status(), "busy");
+        // Holding the event loop delays the reply of the first copy.
+        if (busy && !wasBusy && ++copies == 1) std::this_thread::sleep_for(std::chrono::milliseconds(1300));
+        wasBusy = busy;
+    });
+    const auto chosen = recovery.choose(area.string());
+    NT_VERIFY2(chosen.empty(), chosen);
+    NT_VERIFY(nt::waitFor([&] { return muzaiten::native::getBool(recovery.status(), "current"); }, 15000));
+    NT_COMPARE(copies, 1);
+
+    auto body = object();
+    setMember(body, "id", stringValue(TypeId::mint("recording").format()));
+    setMember(body, "title", stringValue("Added after a slow copy"));
+    AdmitCatalogue batch;
+    batch.records.push_back({RecordKind::Recording, encodeRecord(body)});
+    std::optional<CoreResult<CoreCommandOutcome>> done;
+    auto req = m_owner->submit(m_owner->aliveToken(), CoreCommand{"slow-copy-1", std::move(batch), {}},
+        [&](CoreResult<CoreCommandOutcome> reply) { done = std::move(reply); });
+    NT_VERIFY(req.has_value());
+    NT_VERIFY(nt::waitFor([&] { return done.has_value(); }, 10000));
+    NT_VERIFY(done->has_value());
+    NT_WAIT(4000);
+    NT_COMPARE(copies, 1);
+    NT_VERIFY(muzaiten::native::getBool(recovery.status(), "newer"));
+
+    recovery.retry();
+    NT_VERIFY(nt::waitFor([&] { return muzaiten::native::getBool(recovery.status(), "current"); }, 15000));
+    NT_COMPARE(copies, 2);
+}
+
 // Rolling over a 16-segment chain must succeed via content-addressed scratch
 // storage under XDG_CACHE_HOME without leaving stray scratch files behind.
 void RecoveryDirectoryTest::rollsOverSixteenSegmentsAndCleansScratch()
@@ -581,6 +651,38 @@ void RecoveryDirectoryTest::rollsOverSixteenSegmentsAndCleansScratch()
     NT_VERIFY2(scan.has_value(), scan ? "" : scan.error().detail);
     NT_COMPARE(scan->lineages.size(), std::size_t{1});
     NT_COMPARE(scan->lineages.front().current, CheckpointRecoveryLineage::Current::Verified);
+}
+
+// A player that is killed during a copy must not leave its scratch file in the
+// cache, and a file that such a player left there is removed.
+void RecoveryDirectoryTest::keepsNoNamedScratchWhileCopying()
+{
+    namespace fs = std::filesystem;
+    const auto folder = m_root / "scratch-names";
+    NT_COMPARE(::mkdir(folder.c_str(), 0700), 0);
+    const fs::path scratchDir = m_root / "XDG_CACHE_HOME" / "muzaiten" / "checkpoint-scratch";
+    const auto left = scratchDir / "scratch-abcdef";
+    const auto unrelated = scratchDir / "notes";
+    for (const auto &file : {left, unrelated}) {
+        NT_VERIFY(writeFileBytes(file.string(), "left behind"));
+        fs::last_write_time(file, fs::file_time_type::clock::now() - std::chrono::hours(1));
+    }
+
+    std::vector<std::string> during;
+    std::optional<CoreResult<CheckpointOutcome>> done;
+    auto cp = checkpoint(*m_owner, m_owner->aliveToken(), folder, CheckpointMode::Advance,
+        [&](CoreResult<CheckpointOutcome> reply) { done = std::move(reply); }, {},
+        [&](CheckpointPhase phase) {
+            if (phase != CheckpointPhase::BeforeSegment) return;
+            for (const auto &entry : fs::directory_iterator(scratchDir))
+                during.push_back(entry.path().filename().string());
+        });
+    NT_VERIFY2(cp.has_value(), cp ? "" : cp.error().detail);
+    NT_VERIFY(nt::waitFor([&] { return done.has_value(); }, 20000));
+    NT_VERIFY2(done->has_value(), *done ? "" : done->error().detail);
+    NT_COMPARE(during.size(), std::size_t{1});
+    NT_COMPARE(during.front(), std::string("notes"));
+    fs::remove(unrelated);
 }
 
 // Companion UI configuration snapshots round-trip config, layouts, skins and
@@ -711,6 +813,47 @@ void RecoveryDirectoryTest::uiConfigSnapshotRoundTripAndStaleCleanup()
     NT_COMPARE(liveFiles.size(), std::size_t{1});
     NT_COMPARE(muzaiten::native::getString(liveFiles.at(0), "rel"), std::string("config/layouts/live.layout"));
     NT_COMPARE(muzaiten::native::getString(liveFiles.at(0), "sha256"), nt::sha256Hex(livePayload));
+}
+
+// A snapshot follows every checkpoint on the runtime thread, so a file that
+// already holds the current settings is not written and synced again.
+void RecoveryDirectoryTest::uiConfigWritesOnlyChangedFiles()
+{
+    const auto area = m_root / "ui-config-unchanged";
+    NT_VERIFY(mkpath(area));
+    const auto source = makeTestProfile(area / "source");
+    const std::string recoveryDir = (area / "recovery").string();
+    NT_COMPARE(::mkdir(recoveryDir.c_str(), 0700U), 0);
+    NT_VERIFY(writeFileBytes(source.config + "/muzaiten.conf", "first\n"));
+    NT_VERIFY(writeFileBytes(source.config + "/layouts/mine.layout", "layout\n"));
+
+    const std::string uiRoot = recoveryDir + "/ui-config";
+    const auto inodeOf = [](const std::string &path) {
+        struct stat st {};
+        return ::lstat(path.c_str(), &st) == 0 ? st.st_ino : ino_t{0};
+    };
+    const std::vector<std::string> files{uiRoot + "/config/muzaiten.conf", uiRoot + "/config/layouts/mine.layout",
+        uiRoot + "/manifest.json"};
+    // An open descriptor keeps each inode number in use after a replacement.
+    const auto snapshot = [&] {
+        std::string err;
+        NT_VERIFY2(RecoveryFolder::snapshotUiConfig(source, recoveryDir, &err), err);
+        std::vector<ino_t> inodes;
+        for (const auto &file : files) {
+            NT_VERIFY(::open(file.c_str(), O_RDONLY | O_CLOEXEC) >= 0);
+            inodes.push_back(inodeOf(file));
+        }
+        return inodes;
+    };
+    const auto first = snapshot();
+    NT_VERIFY(first == snapshot());
+
+    NT_VERIFY(writeFileBytes(source.config + "/muzaiten.conf", "second\n"));
+    const auto changed = snapshot();
+    NT_VERIFY(changed.at(0) != first.at(0));
+    NT_COMPARE(changed.at(1), first.at(1));
+    NT_VERIFY(changed.at(2) != first.at(2));
+    NT_COMPARE(readFileBytesStr(files.at(0)), std::string("second\n"));
 }
 
 // Tampering with any snapshot file or manifest entry must fail verification
@@ -944,6 +1087,34 @@ void RecoveryDirectoryTest::uiConfigEmptyAndAbsentDirectoriesSucceed()
     NT_COMPARE(muzaiten::native::getArrayOrEmpty(*objB, "files").size(), std::size_t{0});
     NT_VERIFY2(RecoveryFolder::restoreUiConfigSnapshot(recoveryB, emptyTarget, &err), err);
     NT_VERIFY(err.empty());
+}
+
+// A player that ends between the publication of a file and its private mode
+// must not keep every later snapshot from being made.
+void RecoveryDirectoryTest::uiConfigReplacesInterruptedFiles()
+{
+    const auto area = m_root / "ui-config-interrupted";
+    NT_VERIFY(mkpath(area));
+    const auto source = makeTestProfile(area / "source");
+    const std::string recoveryDir = (area / "recovery").string();
+    NT_COMPARE(::mkdir(recoveryDir.c_str(), 0700U), 0);
+    NT_VERIFY(writeFileBytes(source.config + "/muzaiten.conf", "first\n"));
+    std::string err;
+    NT_VERIFY2(RecoveryFolder::snapshotUiConfig(source, recoveryDir, &err), err);
+
+    const std::string published = recoveryDir + "/ui-config/config/muzaiten.conf";
+    const std::string partial = recoveryDir + "/ui-config/config/muzaiten.conf.XXXX.tmp";
+    NT_COMPARE(::chmod(published.c_str(), 0644), 0);
+    NT_VERIFY(writeFileBytes(partial, "fir", 0644U));
+    NT_VERIFY(writeFileBytes(source.config + "/muzaiten.conf", "second\n"));
+    NT_VERIFY2(RecoveryFolder::snapshotUiConfig(source, recoveryDir, &err), err);
+    NT_COMPARE(readFileBytesStr(published), std::string("second\n"));
+    NT_VERIFY(hasExactMode(published, 0600U, false));
+    NT_VERIFY(!std::filesystem::exists(partial));
+
+    // A restore still refuses files that others could have changed.
+    NT_COMPARE(::chmod(published.c_str(), 0644), 0);
+    NT_VERIFY(!RecoveryFolder::restoreUiConfigSnapshot(recoveryDir, makeTestProfile(area / "target"), &err));
 }
 
 // Isolated profile containment validates config/layouts, config/skins,

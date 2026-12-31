@@ -433,6 +433,33 @@ void CoreLocalAudioMatchTest::crossCodecFlacMp3OpusAutoUnifiesAndPropagatesRatin
     const Json confJson = parseObj(out);
     NT_COMPARE(muzaiten::native::getString(confJson, "format"), std::string("mzt"));
     NT_COMPARE(muzaiten::native::getArrayOrEmpty(confJson, "diagnostics").size(), std::size_t{0});
+
+    // Separating one matched pair keeps the other pair together. Matching
+    // again must not reach the separated recording through the remaining pair.
+    const std::string splitA = sqlText(coreDb, R"(SELECT i.public_id FROM link_key k JOIN identity i ON i.rid=k.from_rid
+        WHERE k.relation='same-as' AND k.state=3 ORDER BY k.k LIMIT 1)");
+    const std::string splitB = sqlText(coreDb, R"(SELECT i.public_id FROM link_key k JOIN identity i ON i.rid=k.to_rid
+        WHERE k.relation='same-as' AND k.state=3 ORDER BY k.k LIMIT 1)");
+    NT_VERIFY(!splitA.empty() && !splitB.empty());
+    NT_COMPARE(runTool(ctlBin, {"--json", "identity", "retract", splitA, splitB}, out, err), 0);
+    const std::string keptA = sqlText(coreDb, R"(SELECT i.public_id FROM link_key k JOIN identity i ON i.rid=k.from_rid
+        WHERE k.relation='same-as' AND k.state=3 ORDER BY k.k LIMIT 1)");
+    const std::string keptB = sqlText(coreDb, R"(SELECT i.public_id FROM link_key k JOIN identity i ON i.rid=k.to_rid
+        WHERE k.relation='same-as' AND k.state=3 ORDER BY k.k LIMIT 1)");
+    NT_VERIFY(!keptA.empty() && !keptB.empty());
+    const int links = sqlInt(coreDb, "SELECT count(*) FROM link");
+    for (int run = 0; run < 2; ++run) {
+        NT_COMPARE(runTool(ctlBin, {"--json", "identity", "match", "--all"}, out, err), 0);
+        const auto store = domain::CoreStore::open(pair->corePath());
+        NT_VERIFY(store.has_value());
+        const auto kept = store->canonical(domain::AliasRelation::SameAs, keptA);
+        const auto split = store->canonical(domain::AliasRelation::SameAs, splitA);
+        NT_VERIFY(kept.has_value() && split.has_value());
+        NT_COMPARE(kept->members.size(), std::size_t{2});
+        NT_VERIFY(std::ranges::find(kept->members, keptB) != kept->members.end());
+        NT_VERIFY(std::ranges::find(split->members, splitB) == split->members.end());
+        NT_COMPARE(sqlInt(coreDb, "SELECT count(*) FROM link"), links);
+    }
 }
 
 void CoreLocalAudioMatchTest::conflictingMbidAndTrimmedAreCandidateOnlyAndRetractStaysSplit()

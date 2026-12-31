@@ -40,14 +40,9 @@ file permission checks are real.
 
 [Check](../../.github/workflows/check.yml) runs when a pull request opens,
 reopens or receives a push, and on pushes to `master`. A newer push to the
-same pull request cancels the older run. The build job runs `make test`
-and shares the linked binaries and generated fixtures. Three fresh runners
-each run every third CTest entry in a private session. To repeat part 2
-after a full build, run
-
-```sh
-tools/cloud/run tools/test-session build ctest --test-dir build -I 2,,3 -j1 --no-tests=error --output-on-failure
-```
+same pull request cancels the older run. One runner builds, runs `make test`
+and then `make test-all TEST_JOBS=4`. Entries marked `RUN_SERIAL` measure real
+time or claim a shared name. They run alone after the others.
 
 Only pushes to `master` save the toolchain and compiler caches. The
 checkout uses a read-only token and does not retain Git credentials.

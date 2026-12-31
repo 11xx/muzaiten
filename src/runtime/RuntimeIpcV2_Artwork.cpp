@@ -174,6 +174,7 @@ Json RuntimeIpcV2::buildArtworkMissReply(const std::string &missStatus,
     const bool matchesCurrentTrack = isCurrentTrack && m_core.m_player &&
         currentTrackIdentity == artworkKeyForTrack(m_core.m_player->currentTrack());
     if (matchesCurrentTrack && missStatus == "definitive_missing") {
+        m_currentArtworkKey = currentTrackIdentity;
         m_currentArtworkPath.clear();
     }
     return Json{
@@ -1915,6 +1916,10 @@ void RuntimeIpcV2::admitArtworkSyncEntry(std::uint64_t clientId, DesiredArtworkE
                                                         && generation == m_artworkGeneration) {
                                                         rememberLocalArtworkMiss(fbNegKey);
                                                     }
+                                                    (void)buildArtworkMissReply(
+                                                        "definitive_missing",
+                                                        isCurrentTrack && generation == m_artworkGeneration,
+                                                        currentIdentity);
                                                     onArtworkSyncJobCompleted(
                                                         flight,
                                                         buildArtworkSyncResultObject(
@@ -1930,6 +1935,9 @@ void RuntimeIpcV2::admitArtworkSyncEntry(std::uint64_t clientId, DesiredArtworkE
                         const std::string status = definitive
                             ? "definitive_missing"
                             : "transient_missing";
+                        // Status must stop naming a cover the current song no longer has.
+                        (void)buildArtworkMissReply(
+                            status, isCurrentTrack && generation == m_artworkGeneration, currentIdentity);
                         onArtworkSyncJobCompleted(
                             flight,
                             buildArtworkSyncResultObject(key, status, {}, fallbackContentId, 0, true, std::nullopt, pal, ph));
@@ -4396,13 +4404,15 @@ void RuntimeIpcV2::artworkSignWorkerLoop(muzaiten::native::EventLoop *ownerLoop,
 
         // Obtain untouched original raw bytes off the display path.
         std::vector<std::uint8_t> rawBytes;
+        std::uint32_t embeddedPicture = 0;
         if (job.origin == ArtworkSignJob::Origin::Extension) {
             rawBytes = std::move(job.rawBytes);
         } else {
             const auto srcKind = (job.origin == ArtworkSignJob::Origin::LocalEmbedded)
                 ? muzaiten::artwork::LocalArtSourceKind::Embedded
                 : muzaiten::artwork::LocalArtSourceKind::Sidecar;
-            rawBytes = muzaiten::artwork::ArtworkStore::readLocalArtworkSourceBytes(srcKind, job.localSourcePath);
+            rawBytes = muzaiten::artwork::ArtworkStore::readLocalArtworkSourceBytes(
+                srcKind, job.localSourcePath, &embeddedPicture);
         }
         if (rawBytes.empty()) {
             postReleaseKey(job.dedupKey, false);
@@ -4430,8 +4440,8 @@ void RuntimeIpcV2::artworkSignWorkerLoop(muzaiten::native::EventLoop *ownerLoop,
                 signer = std::move(created);
             }
             auto result = signer->sign(rawBytes);
-            if (!result.ok || result.sha256Hex != job.expectedSha256Hex
-                || result.placeholder.empty() || result.palette.empty()) {
+            if (!result.refused && (!result.ok || result.sha256Hex != job.expectedSha256Hex
+                || result.placeholder.empty() || result.palette.empty())) {
                 signer->shutdown();
                 {
                     std::scoped_lock lock(m_artworkSignMutex);
@@ -4445,6 +4455,11 @@ void RuntimeIpcV2::artworkSignWorkerLoop(muzaiten::native::EventLoop *ownerLoop,
             measured = measurements.object(measurement);
         }
         const auto &signedArt = *measured;
+        if (signedArt.refused) {
+            // Settle the key. The image has no signature to wait for.
+            postReleaseKey(job.dedupKey, true);
+            continue;
+        }
 
         muzaiten::domain::AdmitArtworkObservation obs;
         obs.recording = heldRecording;
@@ -4465,7 +4480,7 @@ void RuntimeIpcV2::artworkSignWorkerLoop(muzaiten::native::EventLoop *ownerLoop,
             if (!heldFile.empty()) {
                 obs.sourceKind = muzaiten::domain::AdmitArtworkObservation::SourceKind::Embedded;
                 obs.embeddedFile = heldFile;
-                obs.embeddedPicture = 0;
+                obs.embeddedPicture = embeddedPicture;
                 sourceValid = true;
             }
             break;

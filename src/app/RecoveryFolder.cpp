@@ -41,16 +41,24 @@ namespace fs = std::filesystem;
 
 namespace {
 
+// A copy reads the whole library, however small the change is. Copies that take
+// longer than quickCopyMs are followed by a pause in proportion, so that they
+// stay a small part of the running time.
+constexpr std::int64_t quickCopyMs = 1000;
+constexpr std::int64_t pausePerCopyMs = 50;
+constexpr std::int64_t maximumPauseMs = 600000;
+
 constexpr std::int64_t quietMs = 2000;
 constexpr std::int64_t startupDelayMs = 15000;
 constexpr std::int64_t maximumDelayMs = 60000;
 constexpr std::int64_t retryDelayMs = 30000;
 
-bool isTransientResourceRefusal(const CoreError &error)
+// A full disk, a drive that stops answering and a busy store can all recover
+// without a new choice from the listener. A full disk and an exceeded limit
+// both arrive as ResourceRefused.
+bool isTemporaryFailure(const CoreError &error)
 {
-    if (error.code != CoreErrorCode::ResourceRefused) return false;
-    return error.detail.find("WAL growth") != std::string::npos
-        || error.detail.find("time limit") != std::string::npos;
+    return error.code == CoreErrorCode::Storage || error.code == CoreErrorCode::ResourceRefused;
 }
 
 std::string pathOf(const Json &choice) { return nj::getString(choice, "folder"); }
@@ -145,6 +153,12 @@ std::string folderMarker(const fs::path &folder, bool create)
     const auto name = nativeName(path);
     const std::string nameStd = name;
     auto info = recoveryMarkerFile(path);
+    if (info && create && info->st_size == 0) {
+        // Its creation was interrupted before it named the folder.
+        if (::unlink(path.c_str()) != 0)
+            throw StorePaths::Refusal(nameStd, "Cannot record the recovery directory identity.");
+        info.reset();
+    }
     if (!info && create) {
         const std::string identity = muzaiten::native::randomUuidV4();
         const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
@@ -614,7 +628,7 @@ bool collectFilteredDir(int parentFd, const char *subdirName, const fs::path &pa
     return true;
 }
 
-bool rejectUnsafeUiConfigTree(int dirFd, const fs::path &dirPath, int depth, std::string *error)
+bool rejectUnsafeUiConfigTree(int dirFd, const fs::path &dirPath, int depth, bool repairModes, std::string *error)
 {
     if (depth > kMaxUiConfigTreeDepth)
         return failUiConfig(error, std::format("UI configuration snapshot directory depth limit exceeded at {}.", nativeName(dirPath)));
@@ -636,8 +650,13 @@ bool rejectUnsafeUiConfigTree(int dirFd, const fs::path &dirPath, int depth, std
             ScopedFd subFd;
             const auto opened = openSubdirNoFollow(dirFd, rawName.c_str(), nativeName(childPath), true, subFd, error);
             if (opened != DirOpenPresence::Present) return false;
-            if (!rejectUnsafeUiConfigTree(subFd.get(), childPath, depth + 1, error)) return false;
+            if (!rejectUnsafeUiConfigTree(subFd.get(), childPath, depth + 1, repairModes, error)) return false;
         } else if (S_ISREG(st.st_mode)) {
+            // A snapshot that was interrupted between the publication of a file
+            // and its permissions leaves the default mode behind.
+            if (repairModes && st.st_nlink == 1 && (st.st_mode & 077U) != 0U
+                && ::fchmodat(dirFd, rawName.c_str(), 0600U, 0) == 0)
+                continue;
             if (st.st_nlink != 1 || (st.st_mode & 077U) != 0U)
                 return failUiConfig(error, std::format("Snapshot file {} must have private 0600 permissions.", nativeName(childPath)));
         } else {
@@ -683,6 +702,21 @@ bool publishPrivateFile(int parentFd, const char *leafName, const fs::path &full
     return true;
 }
 
+// Publishes the bytes only when the file does not hold them yet. A snapshot
+// follows every checkpoint, and settings change far less often.
+bool updatePrivateFile(int parentFd, const char *leafName, const fs::path &fullPath,
+                       const std::string &bytes, std::string *error)
+{
+    std::string held;
+    if (readRegularFileAt(parentFd, leafName, nativeName(fullPath), kMaxUiConfigFileBytes, true, held, nullptr)
+            == ReadPresence::Present && held == bytes)
+        return true;
+    if (!publishPrivateFile(parentFd, leafName, fullPath, bytes, error)) return false;
+    if (::fsync(parentFd) != 0)
+        return failUiConfig(error, std::format("Cannot sync snapshot directory {}.", nativeName(fullPath.parent_path())));
+    return true;
+}
+
 bool pruneStaleUiConfig(int dirFd, const fs::path &dirPath, const std::string &relPrefix,
                         const std::set<std::string> &keepRel, int depth, std::string *error)
 {
@@ -691,6 +725,7 @@ bool pruneStaleUiConfig(int dirFd, const fs::path &dirPath, const std::string &r
     std::vector<std::string> names;
     if (!listDirectoryNames(dirFd, nativeName(dirPath), names, error)) return false;
 
+    bool removed = false;
     for (const auto &rawName : names) {
         const fs::path childPath = dirPath / rawName;
         const std::string decoded = rawName;
@@ -709,17 +744,21 @@ bool pruneStaleUiConfig(int dirFd, const fs::path &dirPath, const std::string &r
             if (opened != DirOpenPresence::Present) return false;
             if (!pruneStaleUiConfig(subFd.get(), childPath, childRel, keepRel, depth + 1, error)) return false;
             subFd.reset();
-            if (::unlinkat(dirFd, rawName.c_str(), AT_REMOVEDIR) != 0 && errno != ENOTEMPTY && errno != EEXIST
-                && errno != ENOENT)
+            if (::unlinkat(dirFd, rawName.c_str(), AT_REMOVEDIR) == 0)
+                removed = true;
+            else if (errno != ENOTEMPTY && errno != EEXIST && errno != ENOENT)
                 return failUiConfig(error, std::format("Cannot remove stale snapshot directory {}.", nativeName(childPath)));
         } else if (S_ISREG(st.st_mode)) {
-            if (!keepRel.contains(childRel) && ::unlinkat(dirFd, rawName.c_str(), 0) != 0 && errno != ENOENT)
+            if (keepRel.contains(childRel)) continue;
+            if (::unlinkat(dirFd, rawName.c_str(), 0) == 0)
+                removed = true;
+            else if (errno != ENOENT)
                 return failUiConfig(error, std::format("Cannot remove stale snapshot file {}.", nativeName(childPath)));
         } else {
             return failUiConfig(error, std::format("Refusing non-regular file at {} during cleanup.", nativeName(childPath)));
         }
     }
-    if (::fsync(dirFd) != 0)
+    if (removed && ::fsync(dirFd) != 0)
         return failUiConfig(error, std::format("Cannot sync snapshot directory {}.", nativeName(dirPath)));
     return true;
 }
@@ -1245,7 +1284,9 @@ void RecoveryFolder::start()
         return;
     }
     m_cancelled = false;
+    m_cancelRequested = false;
     m_error.clear();
+    m_startedAt = m_clock.elapsedMs();
     const auto folder = StorePaths::absolute(pathOf(m_choice));
     auto sent = checkpoint(m_owner, m_alive.token(), folder, CheckpointMode::Rollover,
         [this](auto result) { finish(std::move(result)); }, {}, {}, *selected);
@@ -1275,6 +1316,9 @@ void RecoveryFolder::finish(CoreResult<CheckpointOutcome> result)
     }
     if (result) {
         resetFailureBackoff();
+        const auto now = m_clock.elapsedMs();
+        const auto slow = std::max<std::int64_t>(0, now - m_startedAt - quickCopyMs);
+        m_retryAfter = now + std::min(slow * pausePerCopyMs, maximumPauseMs);
         m_verified = result->manifest.cut;
         m_lastPoint = pointStatus(result->manifest);
         m_choice["last"] = m_lastPoint;
@@ -1289,33 +1333,30 @@ void RecoveryFolder::finish(CoreResult<CheckpointOutcome> result)
     } else {
         const auto code = result.error().code;
         if (code == CoreErrorCode::RecoveryRequired) m_verified.reset();
-        m_cancelled = code == CoreErrorCode::Cancelled && !m_unavailable;
-        if (!m_cancelled && !m_unavailable) m_error = result.error().detail;
+        m_cancelled = code == CoreErrorCode::Cancelled && m_cancelRequested;
+        if (code != CoreErrorCode::Cancelled && !m_unavailable) m_error = result.error().detail;
         if (m_cancelled) {
             m_firstDirty.reset();
+        } else if (code == CoreErrorCode::Cancelled) {
+            // The destination went away while the job ran. A destination that
+            // is back has already asked for the next one.
         } else if (code == CoreErrorCode::Busy) {
             // Another paired reader can briefly occupy the only read lane.
             ++m_consecutiveFailures;
             const int shift = std::min(m_consecutiveFailures - 1, 3);
             m_retryAfter = m_clock.elapsedMs() + (retryDelayMs << shift);
             if (!m_firstDirty) markDirty();
-        } else if (modifiedAfterVerify || isTransientResourceRefusal(result.error())
-            || code == CoreErrorCode::Storage) {
-            // Transient resource pressure or post-verification modification uses
-            // bounded exponential backoff before pausing automatic retries.
+        } else if (modifiedAfterVerify || isTemporaryFailure(result.error())) {
+            // The last delay repeats. A copy that succeeds runs after every
+            // change, so one attempt in each interval costs less than that.
             ++m_consecutiveFailures;
             static constexpr std::array<std::int64_t, 3> backoffMs{60000, 300000, 1800000};
-            if (m_consecutiveFailures <= static_cast<int>(backoffMs.size())) {
-                m_retryAfter = m_clock.elapsedMs() + backoffMs[static_cast<std::size_t>(m_consecutiveFailures - 1)];
-                if (modifiedAfterVerify && !m_firstDirty) markDirty();
-            } else {
-                m_pausedOnFailure = true;
-                m_firstDirty.reset();
-                m_timer.stop();
-            }
+            const auto step = std::min(static_cast<std::size_t>(m_consecutiveFailures), backoffMs.size()) - 1;
+            m_retryAfter = m_clock.elapsedMs() + backoffMs[step];
+            if (!m_firstDirty) markDirty();
         } else {
-            // Deterministic structural or budget refusals repeat identically until
-            // the destination changes or the user explicitly requests a retry.
+            // Structural refusals repeat identically until the destination
+            // changes or the user explicitly requests a retry.
             m_pausedOnFailure = true;
             m_firstDirty.reset();
             m_timer.stop();
@@ -1371,7 +1412,9 @@ std::string RecoveryFolder::exportFile(const std::string &path)
 
 void RecoveryFolder::cancel()
 {
-    if (m_job) m_job->cancel();
+    if (!m_job) return;
+    m_cancelRequested = true;
+    m_job->cancel();
 }
 
 void RecoveryFolder::setBulkActivity(bool active)
@@ -1504,7 +1547,7 @@ bool RecoveryFolder::snapshotUiConfig(const AppPaths::Profile &sourceProfile, co
     ScopedFd uiConfigFd;
     if (!ensureSubdirNoFollow(folderFd.get(), kUiConfigDirName, nativeName(uiConfigPath), true, uiConfigFd, error))
         return false;
-    if (!rejectUnsafeUiConfigTree(uiConfigFd.get(), uiConfigPath, 0, error)) return false;
+    if (!rejectUnsafeUiConfigTree(uiConfigFd.get(), uiConfigPath, 0, true, error)) return false;
 
     std::set<std::string> keepRel{std::string(kUiConfigManifestName)};
     for (const auto &entry : entries) {
@@ -1521,18 +1564,14 @@ bool RecoveryFolder::snapshotUiConfig(const AppPaths::Profile &sourceProfile, co
             parentFd = stepFd.get();
         }
         const fs::path destPath = currentPath / parts.leafName;
-        if (!publishPrivateFile(parentFd, parts.leafName.c_str(), destPath, entry.bytes, error))
+        if (!updatePrivateFile(parentFd, parts.leafName.c_str(), destPath, entry.bytes, error))
             return false;
-        if (::fsync(parentFd) != 0)
-            return failUiConfig(error, std::format("Cannot sync snapshot directory {}.", nativeName(currentPath)));
         keepRel.insert(entry.rel);
     }
 
     const fs::path manifestPath = uiConfigPath / kUiConfigManifestName;
-    if (!publishPrivateFile(uiConfigFd.get(), kUiConfigManifestName, manifestPath, manifestBytes, error))
+    if (!updatePrivateFile(uiConfigFd.get(), kUiConfigManifestName, manifestPath, manifestBytes, error))
         return false;
-    if (::fsync(uiConfigFd.get()) != 0)
-        return failUiConfig(error, std::format("Cannot sync snapshot directory {}.", nativeName(uiConfigPath)));
 
     return pruneStaleUiConfig(uiConfigFd.get(), uiConfigPath, {}, keepRel, 0, error);
 }
@@ -1578,7 +1617,7 @@ bool RecoveryFolder::restoreUiConfigSnapshot(const std::string &recoveryFolder, 
     if (uiDirPresence == DirOpenPresence::Missing)
         return failUiConfig(error, std::format("UI configuration snapshot directory is missing at {}.", nativeName(uiConfigPath)));
     if (uiDirPresence != DirOpenPresence::Present) return false;
-    if (!rejectUnsafeUiConfigTree(uiConfigFd.get(), uiConfigPath, 0, error)) return false;
+    if (!rejectUnsafeUiConfigTree(uiConfigFd.get(), uiConfigPath, 0, false, error)) return false;
 
     const fs::path manifestPath = uiConfigPath / kUiConfigManifestName;
     std::string manifestBytes;

@@ -256,16 +256,77 @@ void jpegErrorExit(j_common_ptr cinfo)
 
 void jpegOutputMessage(j_common_ptr) {}
 
+// The Exif orientation (1 to 8) of a JPEG, or 1 when it has none.
+int exifOrientation(std::span<const std::uint8_t> app1) noexcept
+{
+    static constexpr std::uint8_t kExif[6] = {'E', 'x', 'i', 'f', 0, 0};
+    if (app1.size() < sizeof(kExif) + 8 || std::memcmp(app1.data(), kExif, sizeof(kExif)) != 0) return 1;
+    const auto tiff = app1.subspan(sizeof(kExif));
+    const bool little = tiff[0] == 'I' && tiff[1] == 'I';
+    if (!little && !(tiff[0] == 'M' && tiff[1] == 'M')) return 1;
+    const auto u16 = [&](std::size_t at) {
+        return little ? static_cast<std::uint32_t>(tiff[at] | (tiff[at + 1] << 8))
+                      : static_cast<std::uint32_t>((tiff[at] << 8) | tiff[at + 1]);
+    };
+    const auto u32 = [&](std::size_t at) {
+        return little ? u16(at) | (u16(at + 2) << 16U) : (u16(at) << 16U) | u16(at + 2);
+    };
+    const std::size_t directory = u32(4);
+    if (u16(2) != 42U || directory > tiff.size() - 2) return 1;
+    const std::size_t entries = u16(directory);
+    for (std::size_t i = 0; i < entries; ++i) {
+        const std::size_t at = directory + 2 + i * 12;
+        if (at + 12 > tiff.size()) return 1;
+        if (u16(at) != 0x0112U) continue;
+        const std::uint32_t value = u16(at + 8);
+        const bool isShort = u16(at + 2) == 3U && u32(at + 4) == 1U;
+        return isShort && value >= 1U && value <= 8U ? static_cast<int>(value) : 1;
+    }
+    return 1;
+}
+
+// Turns stored RGB pixels the way the Exif orientation says to show them.
+RawImage applyOrientation(RawImage image, int orientation)
+{
+    if (orientation <= 1 || orientation > 8) return image;
+    const bool swapped = orientation >= 5;
+    const int w = image.width;
+    const int h = image.height;
+    RawImage out;
+    out.width = swapped ? h : w;
+    out.height = swapped ? w : h;
+    out.format = image.format;
+    out.pixels.resize(image.pixels.size());
+    std::uint8_t *dst = out.pixels.data();
+    for (int y = 0; y < out.height; ++y) {
+        for (int x = 0; x < out.width; ++x) {
+            const int alongX = swapped ? y : x;
+            const int alongY = swapped ? x : y;
+            const bool flipX = orientation == 2 || orientation == 3 || orientation == 7 || orientation == 8;
+            const bool flipY = orientation == 3 || orientation == 4 || orientation == 6 || orientation == 7;
+            const auto sx = static_cast<std::size_t>(flipX ? w - 1 - alongX : alongX);
+            const auto sy = static_cast<std::size_t>(flipY ? h - 1 - alongY : alongY);
+            std::memcpy(dst, image.pixels.data() + (sy * static_cast<std::size_t>(w) + sx) * 3U, 3);
+            dst += 3;
+        }
+    }
+    return out;
+}
+
 bool decodeJpegPixels(jpeg_decompress_struct &cinfo, JpegErrorMgr &jerr,
                       std::span<const std::uint8_t> data, int maxHintDim,
-                      RawImage &out, std::vector<std::uint8_t> &cmykRow)
+                      RawImage &out, std::vector<std::uint8_t> &cmykRow, int &orientation)
 {
     if (setjmp(jerr.jump)) {
         return false;
     }
     jpeg_create_decompress(&cinfo);
     jpeg_mem_src(&cinfo, data.data(), static_cast<unsigned long>(data.size()));
+    jpeg_save_markers(&cinfo, JPEG_APP0 + 1, 0xFFFF);
     if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) return false;
+    for (auto *marker = cinfo.marker_list; marker != nullptr && orientation == 1; marker = marker->next) {
+        orientation = exifOrientation({marker->data, marker->data_length});
+    }
     if (cinfo.image_width == 0 || cinfo.image_height == 0
         || cinfo.image_width > static_cast<JDIMENSION>(kMaxDecodeDimension)
         || cinfo.image_height > static_cast<JDIMENSION>(kMaxDecodeDimension)) {
@@ -344,8 +405,9 @@ RawImage decodeJpeg(std::span<const std::uint8_t> data, int maxHintDim)
 
     RawImage out;
     std::vector<std::uint8_t> cmykRow;
-    if (!decodeJpegPixels(cinfo, jerr, data, maxHintDim, out, cmykRow)) return {};
-    return out;
+    int orientation = 1;
+    if (!decodeJpegPixels(cinfo, jerr, data, maxHintDim, out, cmykRow, orientation)) return {};
+    return applyOrientation(std::move(out), orientation);
 }
 
 bool encodeJpegPixels(jpeg_compress_struct &cinfo, JpegErrorMgr &jerr,
@@ -780,12 +842,18 @@ RawImage decodeTiff(std::span<const std::uint8_t> data)
     out.height = static_cast<int>(h);
     out.format = PixelFormat::Rgba8888;
     out.pixels.resize(pixelCount * 4U);
+    // libtiff multiplies colors by alpha. RawImage holds them unmultiplied.
+    const auto straight = [](std::uint32_t color, std::uint32_t alpha) {
+        if (alpha == 0U || alpha == 255U) return static_cast<std::uint8_t>(color);
+        return static_cast<std::uint8_t>(std::min(255U, (color * 255U + alpha / 2U) / alpha));
+    };
     for (std::size_t i = 0; i < pixelCount; ++i) {
         const uint32_t px = raster[i];
-        out.pixels[i * 4U + 0U] = static_cast<std::uint8_t>(TIFFGetR(px));
-        out.pixels[i * 4U + 1U] = static_cast<std::uint8_t>(TIFFGetG(px));
-        out.pixels[i * 4U + 2U] = static_cast<std::uint8_t>(TIFFGetB(px));
-        out.pixels[i * 4U + 3U] = static_cast<std::uint8_t>(TIFFGetA(px));
+        const uint32_t alpha = TIFFGetA(px);
+        out.pixels[i * 4U + 0U] = straight(TIFFGetR(px), alpha);
+        out.pixels[i * 4U + 1U] = straight(TIFFGetG(px), alpha);
+        out.pixels[i * 4U + 2U] = straight(TIFFGetB(px), alpha);
+        out.pixels[i * 4U + 3U] = static_cast<std::uint8_t>(alpha);
     }
     return out;
 }

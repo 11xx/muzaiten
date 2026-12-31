@@ -4,6 +4,7 @@
 #include "native/Utf8.h"
 
 #include <algorithm>
+#include <charconv>
 #include <string>
 #include <string_view>
 
@@ -116,4 +117,17 @@ std::string playbackProfileToJson(const PlaybackProfile &profile)
     root["autoReleaseExclusiveDevice"] = profile.autoReleaseExclusiveDevice;
     root["autoReleaseTimeoutSec"] = profile.autoReleaseTimeoutSec;
     return muzaiten::native::dumpJson(root);
+}
+
+void applyReplayGainSettings(PlaybackProfile &profile, std::string_view mode, std::string_view preampDb)
+{
+    const std::string wanted = muzaiten::native::toLowerAscii(muzaiten::native::trim(mode));
+    if (wanted == "track" || wanted == "album" || wanted == "auto") profile.replayGainMode = wanted;
+    preampDb = muzaiten::native::trim(preampDb);
+    double value = 0.0;
+    const auto [end, error] = std::from_chars(preampDb.data(), preampDb.data() + preampDb.size(), value);
+    if (!preampDb.empty() && error == std::errc{} && end == preampDb.data() + preampDb.size() && value >= -24.0
+        && value <= 24.0) {
+        profile.replayGainPreampDb = value;
+    }
 }

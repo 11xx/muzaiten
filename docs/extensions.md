@@ -75,7 +75,8 @@ looks for a new release.
 checks. To let a signed release install when the extension is idle,
 turn on **Automatically install signed updates when idle** for that
 extension too. Both options start off. A publisher key change or new
-permissions can require your approval.
+permissions can require your approval. Optional access you already
+declined stays off and does not hold an update.
 
 If the helper won't start, check its status and required player version.
 For diagnostics see the [command line](cli.md#extensions).

@@ -4426,7 +4426,8 @@ int ListenHistoryStore::importedListenCount(const std::string &source) const
     return (row && *row) ? stmt->columnInt(0) : 0;
 }
 
-std::unordered_map<std::string, ListenHistoryStore::TrackAffinityRow> ListenHistoryStore::trackAffinities() const
+std::unordered_map<std::string, ListenHistoryStore::TrackAffinityRow> ListenHistoryStore::trackAffinities(
+    ListenTracker::Policy threshold) const
 {
     MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::trackAffinities");
     std::unordered_map<std::string, TrackAffinityRow> affinities;
@@ -4436,17 +4437,23 @@ std::unordered_map<std::string, ListenHistoryStore::TrackAffinityRow> ListenHist
 
     // play_events: spins, split by outcome, plus the most recent start.
     // A "skip" only counts as a dislike signal when it happened before the
-    // scrobble threshold (half the duration, capped at 4 minutes, the same
-    // rule ListenTracker uses). A skip past that point already produced a
-    // listens row: the user heard the song and moved on, which is a listen,
-    // not a rejection ("skipped near the end" must not read as dislike).
+    // scrobble threshold, computed as ListenTracker::requiredListenMs does.
+    // A skip past that point already produced a listens row: the user heard
+    // the song and moved on, which is a listen, not a rejection ("skipped near
+    // the end" must not read as dislike).
     if (auto events = prepareChecked(m_db,
             "SELECT track_path, COUNT(*), "
             "SUM(outcome = 'finished'), "
             "SUM(outcome = 'skipped' AND played_ms < "
-            " CASE WHEN duration_ms > 0 THEN MIN(duration_ms / 2, 240000) ELSE 240000 END), "
+            " CASE WHEN duration_ms > 0"
+            "  THEN MIN(duration_ms / 100 * ?1 + duration_ms % 100 * ?1 / 100, ?2) ELSE ?2 END), "
             "MAX(started_at) "
             "FROM play_events WHERE track_path <> '' GROUP BY track_path")) {
+        if (!threshold.isValid()) {
+            threshold = ListenTracker::Policy{};
+        }
+        events->bind(1, threshold.percent);
+        events->bind(2, ListenTracker::requiredListenMs(0, threshold));
         while (true) {
             auto row = stepChecked(*events);
             if (!row || !*row) break;

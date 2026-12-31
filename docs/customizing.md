@@ -22,7 +22,8 @@ one of these presets.
 - `muzaiten gui --preset compact` hides the sidebars and puts playback
   controls along the bottom.
 
-The window remembers adjustments between sessions. Choose **View > Save
+The window remembers adjustments between sessions, separately for each
+preset and each layout file. Choose **View > Save
 layout to config...** to keep an editable `.layout` file in the
 [configuration directory](data-safety.md#storage), under `layouts/`.
 Use **View > Reset layout to base** to discard adjustments to the layout.
@@ -32,6 +33,9 @@ To make a variation, copy the saved file and open the copy with
 per level. For example, on the `tab files` line set `layout=covers` to
 start with folder artwork. Editing the file takes precedence over
 adjustments saved against its earlier contents.
+
+The `skin=` value on the first line is the name of the skin file without
+`.skin`. Write a space in the name as `%20`, for example `skin=My%20Skin`.
 
 ## Skins
 

@@ -30,7 +30,7 @@ typedef struct mzt_session_state {
     bool has_library_explorer;
     char explorer_expanded_album[128];
     char explorer_expanded_album_key[256];
-    char selected_facet[128];
+    char selected_facet[192];
     char selected_album[128];
     char selected_album_key[256];
     int selected_playlist;
@@ -93,10 +93,14 @@ void mzt_workspace_compute_base_hash(const char *base_path, mzt_preset fallback_
 /* Hash-aware workspace load:
  * 1. Loads base_path (.layout DSL or legacy JSON) if present, else fallback_preset.
  * 2. Computes current base SHA-256.
- * 3. Reads <state>/umber/workspace.state:
+ * 3. If <state>/umber/workspace.state belongs to another layout file or preset, parks it as
+ *    workspace.state.<hash> and takes back the one parked for this base, if any.
+ * 4. Reads <state>/umber/workspace.state:
  *    - If stored base_layout_sha256 MATCHES current base SHA-256 -> applies live workspace deltas.
  *    - If stored base_layout_sha256 CHANGED -> edited base .layout wins immediately, stale
  *      workspace.state is cleared, and out_res->notice is set to "Reloaded layout from config".
+ *    - If the base .layout is refused -> err holds the reason, and the last workspace.state of
+ *      that layout is applied and left alone.
  * NEVER writes to <config>/! */
 bool mzt_workspace_load(const mzt_paths *paths, const char *base_layout_path,
                         mzt_preset fallback_preset, mzt_layout_config *out_cfg,

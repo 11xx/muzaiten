@@ -4,6 +4,10 @@ from pathlib import Path
 from typing import Protocol, Sequence
 
 
+class AudioDecodeError(RuntimeError):
+    """One audio file could not be decoded; other files are unaffected."""
+
+
 class Embedder(Protocol):
     model: str
     version: str

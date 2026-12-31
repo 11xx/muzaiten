@@ -8,7 +8,7 @@ struct TransformLimits {
     std::uint64_t serializedBytes = 2ULL << 30;
     std::uint64_t stageBytes = 512ULL << 20;
     std::uint64_t outputBytes = 512ULL << 20;
-    std::size_t retainedBytes = 128ULL << 20;
+    std::size_t retainedBytes = 512ULL << 20;
     std::size_t twinLineBytes = 32ULL << 20;
 };
 

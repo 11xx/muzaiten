@@ -50,7 +50,8 @@ struct ProcessResult {
 
 // Runs a subprocess synchronously, concurrently draining stdout and stderr
 // via poll() with bounded output caps so neither pipe can deadlock.
-// timeout <= 0 disables the timeout.
+// timeout <= 0 disables the timeout. On timeout or cancellation the whole
+// process group is stopped, first with SIGTERM and then with SIGKILL.
 [[nodiscard]] ProcessResult runSync(
     const ProcessSpec &spec,
     std::chrono::milliseconds timeout = std::chrono::milliseconds{0},
@@ -89,7 +90,8 @@ public:
     bool killGroup(int sig) const noexcept;
 
     // Sends SIGTERM to the process (or process group), escalating to SIGKILL
-    // after gracePeriod if the child has not exited.
+    // after gracePeriod if the child has not exited. What is left of the group
+    // is killed once the child itself has exited.
     void terminate(std::chrono::milliseconds gracePeriod = std::chrono::milliseconds{2000});
 
     [[nodiscard]] pid_t pid() const noexcept { return pid_; }
@@ -119,6 +121,7 @@ private:
     pid_t pid_ = -1;
     bool newProcessGroup_ = true;
     bool running_ = false;
+    bool terminating_ = false;
 
     int stdinFd_ = -1;
     int stdoutFd_ = -1;

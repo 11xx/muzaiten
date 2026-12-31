@@ -423,8 +423,10 @@ release asset makes the package immediately broken.
 
    - set `_release_tag` to the GitHub release tag (`YYYY.M.D` or same-day
      iteration),
-   - set `pkgver` to the artifact `<version>` from `build-release.sh`, and
-   - set `sha256sums` to the checksum from the generated `.sha256` file.
+   - set `pkgver` to the artifact `<version>` from `build-release.sh`,
+   - set `sha256sums` to the checksum from the generated `.sha256` file, and
+   - copy `depends` from the generated development package. It lists what the
+     programs in that artifact load, which can differ from the previous release.
 
 5. Regenerate metadata and validate:
 

@@ -171,6 +171,7 @@ public:
     std::string ipcStoreGeneration() const;
     void setIpcStoreGeneration(std::string generation);
     std::uint64_t ipcIncarnation() const { return m_ipcIncarnation; }
+    void setIpcIncarnation(std::uint64_t incarnation);
     void bumpIpcIncarnation();
     void setIpcClock(std::function<std::int64_t()> clock);
     struct IpcDedupStats {
@@ -732,9 +733,24 @@ private:
     std::unordered_set<std::string> m_inFlightFlagKinds;
     std::size_t m_activeFlagSubmits = 0;
     std::function<void()> m_flagWritesDrained;
+    std::unordered_map<std::uint64_t, std::jthread> m_flagReaders;
+    std::uint64_t m_nextFlagReaderId = 0;
     void pumpFlagBatches();
+    void readFlagBatch(QueuedFlagBatch batch);
+    void submitFlagBatch(QueuedFlagBatch batch, const std::vector<std::vector<std::string>> &copies);
     void submitFlagBatchChunk(std::shared_ptr<FlagBatchRun> run);
     void finishFlagBatchRun(const std::shared_ptr<FlagBatchRun> &run, bool ok);
+
+    // Preferred copy choices, read one at a time on a worker so that they
+    // commit in the order they were asked for.
+    struct ContentPinEdit {
+        std::int64_t groupId = -1;
+        std::string path;
+        muzaiten::native::AliveToken requester;
+        std::function<void(muzaiten::domain::CoreResult<void>)> reply;
+    };
+    std::deque<ContentPinEdit> m_contentPinEdits;
+    void startNextContentPinEdit();
 
     std::deque<muzaiten::domain::CatalogueItem> m_pendingRatingContextRecords;
     bool m_ratingContextInFlight = false;
@@ -817,6 +833,8 @@ private:
     void updateExtensionArtwork(const std::string &subjectUri, const std::string &extensionId,
                                 const std::string &connectionId, ExtensionArtworkUpdate update);
     void loadExtensionMetadataCache();
+    // Saves on a worker, at most every few seconds. `force` writes before it
+    // returns.
     void saveExtensionMetadataCache(bool force = false);
     void pumpExtensionQueueBackfill();
 
@@ -966,6 +984,11 @@ private:
     std::unordered_map<std::string, CachedExtensionAlbumMeta> m_extensionAlbumMetaCache;
     bool m_extensionMetaCacheDirty = false;
     std::int64_t m_extensionMetaLastSavedMs = 0;
+    std::atomic<bool> m_extensionMetaSaving{false};
+    std::jthread m_extensionMetaSaver;
+    static void writeExtensionMetadataCache(const std::string &target,
+        const std::unordered_map<std::string, CachedExtensionTrackMeta> &tracks,
+        const std::unordered_map<std::string, CachedExtensionAlbumMeta> &albums);
     std::unordered_set<std::string> m_extensionBackfillAttempted;
     std::unordered_set<std::string> m_extensionBackfillInFlightKeys;
     std::unordered_map<std::string, int> m_extensionBackfillFailCounts;
@@ -1058,11 +1081,23 @@ private:
     std::size_t       m_ipcDedupTotalBytes = 0;
     std::uint64_t     m_ipcEffectWatermark = 0;
     bool              m_inIpcCommand = false;
+    // Set while unplayable songs are skipped in one go, until the event loop
+    // turns again. Each delta carries the full status, and only the last of
+    // such a run is worth building. Domain and changed keys of the ones held.
+    bool              m_ipcSkipRun = false;
+    std::vector<std::pair<std::string, std::vector<std::string>>> m_ipcHeldDeltas;
+    void              holdIpcDeltasForSkipRun();
     bool              m_inCurrentTrackChanged = false;
     std::uint64_t     m_ipcActiveCommandId = 0;
     std::string       m_ipcActiveActorId;
     std::string       m_ipcMintedPlayInstanceId;
-    std::function<muzaiten::native::Json(muzaiten::native::Json)> m_ipcDeferredFinalizer;
+    struct IpcRunningCommand {
+        std::string payloadHash;
+        std::vector<std::function<void(muzaiten::native::Json)>> repeats;
+    };
+    // Commands with an ID that have not been answered yet, by actor, generation and ID.
+    std::unordered_map<std::string, IpcRunningCommand> m_ipcRunningCommands;
+    void endIpcCommand(const std::string &runningKey, const muzaiten::native::Json *reply);
     struct IpcDedupGlobalRef {
         std::string dedupKey;
         std::uint64_t commandId = 0;

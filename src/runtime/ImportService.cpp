@@ -39,6 +39,15 @@ struct ImportService::MpdWriterReply {
     }
 };
 
+// Ends the wait of the transport thread when a step is dropped unanswered.
+struct ImportService::MpdWriterGuard {
+    std::shared_ptr<MpdWriterReply> reply;
+    ~MpdWriterGuard()
+    {
+        if (reply) reply->abort();
+    }
+};
+
 struct ImportService::DropRunner {
     muzaiten::native::EventLoop loop;
     std::unique_ptr<PlaylistDropImportWorker> worker;
@@ -67,6 +76,26 @@ void ImportService::wakeActiveMpdReply()
         active = m_activeMpdReply.lock();
     }
     if (active) active->abort();
+}
+void ImportService::submitMpdStep(std::shared_ptr<MpdWriterGuard> guard, std::shared_ptr<const MpdCatalogue::Step> step,
+                                  std::shared_ptr<const std::atomic_bool> cancelled)
+{
+    using namespace muzaiten::domain;
+    if (m_stopping || !m_mpdOwner || (cancelled && cancelled->load(std::memory_order_acquire))) return;
+    const auto admitted = m_mpdOwner->submitMpdImport(m_alive.token(), *step, cancelled,
+        [guard](CoreResult<bool> result) { guard->reply->complete(std::move(result)); });
+    if (admitted) return;
+    if (admitted.error().code != CoreErrorCode::Busy) {
+        guard->reply->complete(std::unexpected(admitted.error()));
+        return;
+    }
+    // Scans and edits share the writer. A full writer has not taken the step,
+    // so the import waits for its turn instead of failing.
+    muzaiten::native::EventLoop::requireCurrent().scheduleAfter(std::chrono::milliseconds(50),
+        [this, alive = m_alive.token(), guard = std::move(guard), step = std::move(step), cancelled = std::move(cancelled)]() mutable {
+            if (!alive.alive()) return;
+            submitMpdStep(std::move(guard), std::move(step), std::move(cancelled));
+        });
 }
 bool ImportService::mpdRunning() const { return m_mpdWorker != nullptr; }
 bool ImportService::dropRunning() const { return m_dropRunner != nullptr; }
@@ -107,33 +136,16 @@ void ImportService::importMpd(MpdImportRequest request)
                     m_activeMpdReply.reset();
                 }
             };
-            struct CompletionGuard {
-                std::shared_ptr<MpdWriterReply> reply;
-                ~CompletionGuard()
-                {
-                    if (reply) reply->abort();
-                }
-            };
-            auto guard = std::make_shared<CompletionGuard>(CompletionGuard{reply});
+            auto guard = std::make_shared<MpdWriterGuard>(reply);
             if (!alive.alive()) {
                 clearActive();
                 error = "Could not reach the selected MPD writer";
                 return false;
             }
-            ownerLoop->post([this, alive, reply, guard = std::move(guard), step = std::move(step), cancelled]() mutable {
-                if (!alive.alive() || m_stopping || !m_mpdOwner) {
-                    reply->abort();
-                    return;
-                }
-                const auto complete = [reply, guard](CoreResult<bool> result) mutable {
-                    reply->complete(std::move(result));
-                    guard.reset();
-                };
-                const auto admitted = m_mpdOwner->submitMpdImport(m_alive.token(), std::move(step), cancelled, std::move(complete));
-                if (!admitted) {
-                    reply->complete(std::unexpected(admitted.error()));
-                    guard.reset();
-                }
+            ownerLoop->post([this, alive, guard = std::move(guard),
+                             step = std::make_shared<const MpdCatalogue::Step>(std::move(step)), cancelled]() mutable {
+                if (!alive.alive()) return;
+                submitMpdStep(std::move(guard), std::move(step), std::move(cancelled));
             });
             {
                 std::unique_lock lock(reply->mutex);

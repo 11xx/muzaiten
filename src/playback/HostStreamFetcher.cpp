@@ -311,6 +311,7 @@ private:
     {
         auto *ctx = session->m_workerCtx.get();
         if (ctx == nullptr) return;
+        session->m_restReceived.store(false, std::memory_order_release);
         ++ctx->replyGeneration;
         if (ctx->stallTimerId != 0) {
             m_loop.cancelTimer(ctx->stallTimerId);
@@ -811,6 +812,7 @@ private:
                     const std::int64_t finalOffset = session->m_buffer.windowEnd() + bufferedInWorker;
                     const bool premature = ctx->transferHadError
                         || (expectedTotal > 0 && finalOffset < expectedTotal);
+                    if (!premature) session->m_restReceived.store(true, std::memory_order_release);
                     if (premature && session->m_hasReadAnyBodyBytes) {
                         const bool canRetryRange = isRanged
                             && finalOffset < session->m_request.representation.contentLength
@@ -991,6 +993,7 @@ private:
         // upstream stall.
         const std::int64_t pending = ctx->pendingBytesRemaining();
         bool stalledNow = false;
+        bool emitStall = false;
         bool tryRangeRetry = false;
         std::int64_t retryOffset = 0;
         std::optional<StreamContinuationState> stalledNotify;
@@ -999,8 +1002,16 @@ private:
             std::lock_guard lock(session->m_mutex);
             if (session->m_fatalError || session->m_rejected || session->m_buffer.eof()
                 || session->m_waitingForInitialBytes
-                || session->m_reopeningForSeek || !session->m_firstByteReceived
-                || session->m_continuationStallMarkedForCurrentHold) {
+                || session->m_reopeningForSeek || !session->m_firstByteReceived) {
+                return;
+            }
+            const bool isRanged = session->m_request.representation.mode == StreamRepresentation::Mode::Ranged;
+            const bool retriedHere = isRanged && session->m_rangeRetriesAtOffset > 0
+                && session->m_lastRetryOffset == session->m_buffer.windowEnd();
+            // A stall is reported once per hold. The retry it started can hang as
+            // well, so keep timing that one while another retry is allowed.
+            const bool reported = session->m_continuationStallMarkedForCurrentHold;
+            if (reported && (!retriedHere || session->m_rangeRetriesAtOffset >= kMaxRangeRetriesPerOffset)) {
                 return;
             }
             const bool bufferFullWithSpill =
@@ -1011,8 +1022,8 @@ private:
             if (session->m_pausedAtHighWatermark && backpressured) {
                 return;
             }
-            const bool isRanged = session->m_request.representation.mode == StreamRepresentation::Mode::Ranged;
-            const int stallThresholdMs = (isRanged && session->m_seekInFlight
+            // A repeated request needs time to connect, so only the first is hurried.
+            const int stallThresholdMs = (isRanged && !retriedHere && session->m_seekInFlight
                                           && session->m_buffer.bufferedAheadBytes() == 0)
                 ? std::min(session->m_request.continuationStallTimeoutMs, kSeekStarvationRetryMs)
                 : session->m_request.continuationStallTimeoutMs;
@@ -1025,6 +1036,7 @@ private:
                 stalledNotify = StreamContinuationState::Stalled;
             }
             stalledNow = true;
+            emitStall = !reported;
 
             if (isRanged && !session->m_pausedAtHighWatermark
                 && session->m_buffer.windowEnd() < session->m_request.representation.contentLength) {
@@ -1043,8 +1055,10 @@ private:
 
         if (!stalledNow) return;
         if (stalledNotify) session->notifyContinuationState(*stalledNotify);
-        session->emitTimingStage("fetcher-continuation-stalled", false);
-        session->notifyContinuationStalled(/*terminal=*/false);
+        if (emitStall) {
+            session->emitTimingStage("fetcher-continuation-stalled", false);
+            session->notifyContinuationStalled(/*terminal=*/false);
+        }
 
         if (tryRangeRetry) {
             if (session->isExpired() || !session->mayContinueNow()) {
@@ -2156,7 +2170,22 @@ int HostStreamSession::onAppsrcSeekData(void *, unsigned long long offset, void 
     auto *ref = static_cast<std::shared_ptr<HostStreamSession> *>(userData);
     if (ref == nullptr || !(*ref)) return FALSE;
     auto session = *ref;
-    return session->requestSeek(static_cast<std::int64_t>(offset)) ? TRUE : FALSE;
+    if (session->requestSeek(static_cast<std::int64_t>(offset))) return TRUE;
+    // An appsrc starts with a seek. When the stream failed before the appsrc
+    // had a bus, this is the first call that can report it: GStreamer stops the
+    // source without a message or a need-data call once the seek is refused.
+    bool fatal = false;
+    bool fatalPolicy = false;
+    {
+        std::lock_guard lock(session->m_mutex);
+        fatal = session->m_fatalError && !session->m_cancelled.load(std::memory_order_acquire);
+        fatalPolicy = session->m_fatalPolicyViolation;
+    }
+    if (fatal) {
+        session->postAppsrcError(fatalPolicy,
+                                 fatalPolicy ? "Media source violates the delivery policy" : "Stream playback failed");
+    }
+    return FALSE;
 }
 
 void HostStreamSession::destroyCallbackRef(void *userData)

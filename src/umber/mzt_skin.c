@@ -122,33 +122,33 @@ void mzt_skin_init_defaults(mzt_skin *skin) {
     };
 }
 
+/* Some tokens stand for several colors that are not all alike in the built-in themes.
+ * The others follow only when the token changes the main one, so an unchanged value
+ * keeps the look of the theme. */
 static bool apply_theme_token(mzt_theme *th, const char *key, const char *prop, uint32_t col) {
     if (strcasecmp(key, "accent") == 0 && (strcasecmp(prop, "bg") == 0 || strcasecmp(prop, "fg") == 0)) {
+        if (th->accent != col) th->accent_hover = th->accent_pressed = th->folder_blue = col;
         th->accent = col;
-        th->accent_hover = col;
-        th->accent_pressed = col;
-        th->folder_blue = col;
         return true;
     }
     if (strcasecmp(key, "chrome") == 0 && strcasecmp(prop, "bg") == 0) {
+        if (th->window_base != col) th->status_bg = th->chrome_elev = col;
         th->window_base = col;
-        th->status_bg = col;
-        th->chrome_elev = col;
         return true;
     }
     if (strcasecmp(key, "popup") == 0 && strcasecmp(prop, "bg") == 0) {
+        if (th->popup_bg != col) th->surface_mid = col;
         th->popup_bg = col;
-        th->surface_mid = col;
         return true;
     }
     if (strcasecmp(key, "surface") == 0 && strcasecmp(prop, "bg") == 0) {
+        if (th->surface_content != col) th->input_bg = col;
         th->surface_content = col;
-        th->input_bg = col;
         return true;
     }
     if (strcasecmp(key, "header") == 0 && strcasecmp(prop, "bg") == 0) {
+        if (th->table_header_bg != col) th->recessed_dark = col;
         th->table_header_bg = col;
-        th->recessed_dark = col;
         return true;
     }
     if (strcasecmp(key, "row") == 0 && strcasecmp(prop, "alt") == 0) {
@@ -160,8 +160,8 @@ static bool apply_theme_token(mzt_theme *th, const char *key, const char *prop, 
         return true;
     }
     if (strcasecmp(key, "row") == 0 && strcasecmp(prop, "selected") == 0) {
+        if (th->row_selected != col) th->album_card_selected = col;
         th->row_selected = col;
-        th->album_card_selected = col;
         return true;
     }
     if (strcasecmp(key, "row") == 0 && strcasecmp(prop, "playing") == 0) {
@@ -181,8 +181,8 @@ static bool apply_theme_token(mzt_theme *th, const char *key, const char *prop, 
         return true;
     }
     if (strcasecmp(key, "text") == 0 && strcasecmp(prop, "primary") == 0) {
+        if (th->text_primary != col) th->tab_active_text = col;
         th->text_primary = col;
-        th->tab_active_text = col;
         return true;
     }
     if (strcasecmp(key, "text") == 0 && strcasecmp(prop, "secondary") == 0) {
@@ -492,34 +492,34 @@ size_t mzt_skin_format(const mzt_skin *skin, char *out, size_t cap) {
     emit_theme_sec(&b, "dark", &skin->dark);
 
     sb_printf(&b, "[geometry]\n");
-    sb_printf(&b, "menu height %.0f\n", (double)skin->geometry.menu_height);
-    sb_printf(&b, "player height %.0f\n", (double)skin->geometry.player_height);
-    sb_printf(&b, "nav height %.0f\n", (double)skin->geometry.nav_height);
-    sb_printf(&b, "header height %.0f\n", (double)skin->geometry.header_height);
-    sb_printf(&b, "splitter grip %.0f\n\n", (double)skin->geometry.splitter_grip);
+    sb_printf(&b, "menu height %.6g\n", (double)skin->geometry.menu_height);
+    sb_printf(&b, "player height %.6g\n", (double)skin->geometry.player_height);
+    sb_printf(&b, "nav height %.6g\n", (double)skin->geometry.nav_height);
+    sb_printf(&b, "header height %.6g\n", (double)skin->geometry.header_height);
+    sb_printf(&b, "splitter grip %.6g\n\n", (double)skin->geometry.splitter_grip);
 
     sb_printf(&b, "[type]\n");
-    sb_printf(&b, "body size %.1f\n", (double)skin->type.body_size);
-    sb_printf(&b, "small size %.1f\n", (double)skin->type.small_size);
-    sb_printf(&b, "mono size %.1f\n", (double)skin->type.mono_size);
-    sb_printf(&b, "caption size %.1f\n\n", (double)skin->type.caption_size);
+    sb_printf(&b, "body size %.6g\n", (double)skin->type.body_size);
+    sb_printf(&b, "small size %.6g\n", (double)skin->type.small_size);
+    sb_printf(&b, "mono size %.6g\n", (double)skin->type.mono_size);
+    sb_printf(&b, "caption size %.6g\n\n", (double)skin->type.caption_size);
 
     sb_printf(&b, "[radius]\n");
-    sb_printf(&b, "control r %.1f\n", (double)skin->radius.control_r);
-    sb_printf(&b, "card r %.1f\n", (double)skin->radius.card_r);
-    sb_printf(&b, "sheet r %.1f\n\n", (double)skin->radius.sheet_r);
+    sb_printf(&b, "control r %.6g\n", (double)skin->radius.control_r);
+    sb_printf(&b, "card r %.6g\n", (double)skin->radius.card_r);
+    sb_printf(&b, "sheet r %.6g\n\n", (double)skin->radius.sheet_r);
 
     sb_printf(&b, "[border]\n");
-    sb_printf(&b, "hairline w %.1f\n", (double)skin->border.hairline_w);
-    sb_printf(&b, "focus w %.1f\n\n", (double)skin->border.focus_w);
+    sb_printf(&b, "hairline w %.6g\n", (double)skin->border.hairline_w);
+    sb_printf(&b, "focus w %.6g\n\n", (double)skin->border.focus_w);
 
     sb_printf(&b, "[shadow]\n");
-    sb_printf(&b, "popup blur %.1f\n", (double)skin->shadow.popup_blur);
-    sb_printf(&b, "sheet blur %.1f\n\n", (double)skin->shadow.sheet_blur);
+    sb_printf(&b, "popup blur %.6g\n", (double)skin->shadow.popup_blur);
+    sb_printf(&b, "sheet blur %.6g\n\n", (double)skin->shadow.sheet_blur);
 
     sb_printf(&b, "[motion]\n");
-    sb_printf(&b, "scroll friction %.1f\n", skin->motion.scroll_friction);
-    sb_printf(&b, "scroll stop %.2f\n", skin->motion.scroll_stop_sec);
+    sb_printf(&b, "scroll friction %.6g\n", skin->motion.scroll_friction);
+    sb_printf(&b, "scroll stop %.6g\n", skin->motion.scroll_stop_sec);
 
     return b.overflow ? 0U : b.len;
 }

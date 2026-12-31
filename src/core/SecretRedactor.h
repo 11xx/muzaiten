@@ -21,6 +21,9 @@ namespace muzaiten {
 //   2. Pattern scrubbing of embedded credentials (Bearer/Basic headers, OAuth
 //      tokens, cookies, API keys, JWTs, PEM keys, URL userinfo).
 //   3. Structural scrubbing of sensitive JSON keys and protected-field objects.
+// JSON fields that carry titles, names and paths skip layer 2 unless the value
+// is a URL: an album called "Cookie: ..." or a folder with "Disk-..." in its
+// name is not a credential, and clients send paths back to select a track.
 class SecretRedactor final {
 public:
     class ScopedSecret final {
@@ -86,6 +89,8 @@ private:
     static void wipeEntry(RegisteredSecret &entry);
     void rebuildTokenSnapshotLocked();
     bool mightRedactString(std::string_view text) const noexcept;
+    bool redactLiveSecretsInPlace(std::string &text) const;
+    void redactFieldInPlace(native::Json &value, int depth, bool libraryText) const;
 
     mutable std::mutex m_mutex;
     std::uint64_t m_nextHandle = 0;

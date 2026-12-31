@@ -348,6 +348,8 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
     {
         PlaybackProfile profile = playbackProfileFromJson(
             m_database->setting("playback.profile"));
+        applyReplayGainSettings(profile, m_database->setting("playback.replayGainMode"),
+                                m_database->setting("playback.replayGainPreampDb"));
         if (m_directDevices != nullptr && profile.mode == "bit-perfect" && !profile.deviceId.empty()) {
             const AudioDeviceControl::DirectTarget target = m_directDevices->resolve(profile.deviceId, profile.device);
             if (target.status == AudioDeviceControl::DirectTarget::Status::Resolved) {
@@ -980,8 +982,11 @@ void AppCore::restoreQueueSession()
         m_queueSession->setCoreSourceDirectories(std::vector<ScanRoot>(roots.begin(), roots.end()));
     }
     StartupTiming::mark("queue_restore_start");
-    if (!m_queueSession->loadQueueState()) return;
+    const bool loaded = m_queueSession->loadQueueState();
+    // Volume and modes are settings of their own. Without them the next song
+    // would start at full volume.
     restorePlaybackModes();
+    if (!loaded) return;
     if (m_player->queueIndex() >= 0) {
         m_player->presentTrack(m_player->queue()[static_cast<std::size_t>(m_player->queueIndex())]);
         m_player->armBootPrefetchForRestoredCurrent();
@@ -2493,6 +2498,7 @@ void AppCore::setupMprisWiring()
 
     m_nativeConns.push_back(m_player->repeatModeChanged.connectScoped(alive, [this](RepeatMode mode) {
         m_mpris->setRepeatMode(mode);
+        updateMprisCapabilities();
         m_state->setSetting("playback.repeatMode", repeatModeToString(mode));
         if (!m_inIpcCommand && m_ipc) {
             ++m_ipcEffectWatermark;
@@ -2501,6 +2507,7 @@ void AppCore::setupMprisWiring()
     }));
     m_nativeConns.push_back(m_player->shuffleModeChanged.connectScoped(alive, [this](ShuffleMode mode) {
         m_mpris->setShuffleMode(mode);
+        updateMprisCapabilities();
         m_state->setSetting("playback.shuffleMode", shuffleModeToString(mode));
         if (!m_inIpcCommand && m_ipc) {
             ++m_ipcEffectWatermark;
@@ -2683,6 +2690,7 @@ void AppCore::setupMprisWiring()
         }
     }));
     m_nativeConns.push_back(m_player->radioActiveChanged.connectScoped(alive, [this](bool active) {
+        updateMprisCapabilities();
         if (active) {
             discardPendingRadioStart(/*emitEvent=*/true);
             clearDynamicQueueContinuation();
@@ -3022,7 +3030,7 @@ void AppCore::setupScrobbleWiring()
         // interruptions alike (they all shape mood continuity).
         if (!radioShuffleResynced && m_radioSession
             && (m_player->radioActive() || m_radioShuffleSessionActive)) {
-            m_radioSession->notePlayed(track);
+            m_radioSession->notePlayed(m_selectedHistory ? track : radioSources().withReleaseGroup(track));
             ++m_radioSessionRevision;
             saveRadioSessionState();
             reconcileRadioPendingState();
@@ -3284,8 +3292,30 @@ bool AppCore::saveActivePlaybackProfile(const PlaybackProfile &profile)
 
 void AppCore::updateMprisCapabilities()
 {
-    m_mpris->setQueueCapabilities(m_player->queueIndex() > 0,
-                                  m_player->queueIndex() >= 0 && m_player->queueIndex() + 1 < static_cast<int>(m_player->queue().size()),
+    const int row = m_player->queueIndex();
+    const int rows = static_cast<int>(m_player->queue().size());
+    // The same choices PlayerCore::next() has: Radio extends the queue,
+    // Repeat all starts it over, and shuffle draws a row not heard yet or, in
+    // its library modes, a song from outside the queue.
+    bool canGoNext = row >= 0 && row < rows
+        && (m_player->radioActive() || m_player->repeatMode() == RepeatMode::All);
+    if (row >= 0 && !canGoNext) {
+        switch (m_player->shuffleMode()) {
+        case ShuffleMode::Off:
+            canGoNext = row + 1 < rows;
+            break;
+        case ShuffleMode::Queue:
+            canGoNext = m_player->shuffleHasPendingRows();
+            break;
+        case ShuffleMode::Library:
+            canGoNext = m_player->shuffleHasPendingRows() || m_player->libraryShufflePercent() > 0;
+            break;
+        case ShuffleMode::Radio:
+            canGoNext = m_player->shuffleHasPendingRows() || m_player->radioShufflePercent() > 0;
+            break;
+        }
+    }
+    m_mpris->setQueueCapabilities(row > 0, canGoNext,
                                   m_playback->hasSource() || !m_player->queue().empty());
 }
 

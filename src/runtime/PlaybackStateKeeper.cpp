@@ -215,20 +215,8 @@ void PlaybackStateKeeper::save(bool force)
     m_lastListenPolicy = listenPolicy;
 }
 
-void PlaybackStateKeeper::restore()
+std::optional<ListenTracker::ResumeState> PlaybackStateKeeper::savedListenState(const muzaiten::native::Json &root)
 {
-    if (m_stopping) return;
-    m_restored = true;
-    if (!m_restoreState) return;
-    const auto parsedRoot = muzaiten::native::parseJson(m_state.setting("playback.state"));
-    const auto root = (parsedRoot && parsedRoot->is_object()) ? *parsedRoot : muzaiten::native::Json::object();
-    const int index = muzaiten::native::getInt(root, "queueIndex", -1);
-    const std::string path = muzaiten::native::getString(root, "trackPath");
-    const std::string state = muzaiten::native::getString(root, "state");
-    if (index < 0 || index >= static_cast<int>(m_player.queue().size()) || path.empty()
-        || m_player.queue()[static_cast<std::size_t>(index)].path != path
-        || (state != "playing" && state != "paused")) return;
-    const bool playing = state == "playing" && !m_player.queue()[static_cast<std::size_t>(index)].hasServiceSource();
     std::optional<ListenTracker::ResumeState> listenState;
     const auto *reachedVal = muzaiten::native::findField(root, "listenReached");
     int savedPct = 0;
@@ -247,8 +235,25 @@ void PlaybackStateKeeper::restore()
         }
         listenState = parsed;
     }
+    return listenState;
+}
+
+void PlaybackStateKeeper::restore()
+{
+    if (m_stopping) return;
+    m_restored = true;
+    if (!m_restoreState) return;
+    const auto parsedRoot = muzaiten::native::parseJson(m_state.setting("playback.state"));
+    const auto root = (parsedRoot && parsedRoot->is_object()) ? *parsedRoot : muzaiten::native::Json::object();
+    const int index = muzaiten::native::getInt(root, "queueIndex", -1);
+    const std::string path = muzaiten::native::getString(root, "trackPath");
+    const std::string state = muzaiten::native::getString(root, "state");
+    if (index < 0 || index >= static_cast<int>(m_player.queue().size()) || path.empty()
+        || m_player.queue()[static_cast<std::size_t>(index)].path != path
+        || (state != "playing" && state != "paused")) return;
+    const bool playing = state == "playing" && !m_player.queue()[static_cast<std::size_t>(index)].hasServiceSource();
     resumeAtWithListenState(index, parsePositionMs(muzaiten::native::getString(root, "positionMs")),
-                            playing, 250, listenState);
+                            playing, 250, savedListenState(root));
 }
 
 void PlaybackStateKeeper::invalidateResume() { ++m_resumeGeneration; m_resume.reset(); }
@@ -267,9 +272,10 @@ bool PlaybackStateKeeper::resumeOccurrenceStillActive() const
         && m_player.currentTrack().queueOccurrenceId == m_resume->occurrenceId;
 }
 
-void PlaybackStateKeeper::resumeAt(int queueIndex, std::int64_t positionMs, bool playing, int settleDelayMs)
+void PlaybackStateKeeper::resumeAt(int queueIndex, std::int64_t positionMs, bool playing, int settleDelayMs,
+                                   std::optional<ListenTracker::ResumeState> listenState)
 {
-    resumeAtWithListenState(queueIndex, positionMs, playing, settleDelayMs, std::nullopt);
+    resumeAtWithListenState(queueIndex, positionMs, playing, settleDelayMs, listenState);
 }
 
 void PlaybackStateKeeper::resumeAtWithListenState(int queueIndex, std::int64_t positionMs, bool playing, int settleDelayMs,

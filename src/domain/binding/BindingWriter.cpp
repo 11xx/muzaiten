@@ -772,6 +772,24 @@ bool retireScannerMembership(const Database &db, RowId file, const LinkKey &key,
     return false;
 }
 
+// A new copy can be scanned before the folder it left. Content matching decides
+// about copies that a scan saw side by side, so a move takes over an earlier
+// copy only where no such decision exists.
+bool comparedCopies(const Database &db, const std::string &former, RowId candidate, GraphBudget &budget)
+{
+    Query capture(db, "SELECT recording FROM ops_file_capture WHERE file_rid=?1", candidate);
+    if (!capture.next() || !hasTable(db, "ops_binding_content_work")) return true;
+    const std::string recording(capture.text(0));
+    if (recording == former) return true;
+    const LinkKey link{std::min(former, recording), "same-as", EntityTarget{std::max(former, recording)}};
+    if (exactLinkKey(db, link)) return true;
+    const auto key = currentContentKey(db, candidate);
+    return !key || Query(db, R"(SELECT 1 FROM ops_binding_content_work WHERE content_key=?1
+            AND reason IN ('conflicting-metadata','standing-negative','silence'))", *key).next()
+        || std::ranges::contains(
+            readCanonical(db, AliasRelation::SameAs, former, GraphTrust{}, budget).members, recording);
+}
+
 std::string_view planMove(const Database &db, RowId former, const ApplyFileBindings &command, RootCoverage &coverage, GraphBudget &budget,
     std::vector<Action> &actions, std::vector<VerifiedSource> &sources)
 {
@@ -830,7 +848,10 @@ std::string_view planMove(const Database &db, RowId former, const ApplyFileBindi
             if (candidates.null(13) || candidates.null(16)
                 || !muzaiten::fs_identity::deviceStringsMatchPersisted(candidates.text(14), candidates.text(16))
                 || !coverage.complete(candidates.integer(13))
-                || !currentRoot(candidates.text(5), candidates.text(14), candidates.text(15)) || candidates.integer(1) < old.integer(2) || !corroborates(old.bytes(7), candidates.bytes(3), exact)
+                || !currentRoot(candidates.text(5), candidates.text(14), candidates.text(15))
+                || (candidates.integer(1) < old.integer(2)
+                    && (!command.localContentMatch || comparedCopies(db, std::string(old.text(10)), file, budget)))
+                || !corroborates(old.bytes(7), candidates.bytes(3), exact)
                 || std::max(old.integer(8), duration) - std::min(old.integer(8), duration)
                     > std::max<RowId>(3000, std::min(old.integer(8), duration) / 50)
                 || !unchanged(locator(candidates.text(5), candidates.text(6)), candidates.text(9), candidates.text(10),
@@ -998,39 +1019,89 @@ std::string_view planMove(const Database &db, RowId former, const ApplyFileBindi
     return movedAny ? (deferred ? "independent-support" : "qualified") : "source-unverified";
 }
 
-void planMoves(const Database &db, const ApplyFileBindings &command, RootCoverage &coverage, GraphBudget &budget,
+// Another departed file with the same content can claim the same new copy.
+// Rivals are found by content because their moves can settle in a later commit.
+bool contestedMove(const Database &db, RowId former, RowId destination, const ApplyFileBindings &command,
+    RootCoverage &coverage, GraphBudget &budget)
+{
+    Query rivals(db, hasTable(db, "ops_binding_audio_proof")
+        ? R"(SELECT l.file_rid FROM ops_binding_content d JOIN ops_binding_content w ON w.whole=d.whole
+                JOIN ops_binding_loss l ON l.file_rid=w.file_rid
+                WHERE d.file_rid=?1 AND l.file_rid<>?2 AND l.reason<>'qualified'
+            UNION SELECT l.file_rid FROM ops_binding_content d JOIN ops_binding_content w
+                ON w.pcm=d.pcm AND w.rate=d.rate AND w.frames=d.frames
+                JOIN ops_binding_loss l ON l.file_rid=w.file_rid
+                WHERE d.file_rid=?1 AND l.file_rid<>?2 AND l.reason<>'qualified'
+            UNION SELECT l.file_rid FROM ops_binding_audio_proof d JOIN ops_binding_audio_proof w
+                ON w.audio_basis=d.audio_basis AND w.audio_digest=d.audio_digest AND w.rate=d.rate
+                    AND w.frames=d.frames AND w.channels=d.channels AND w.bit_depth=d.bit_depth
+                JOIN ops_binding_loss l ON l.file_rid=w.file_rid
+                WHERE d.file_rid=?1 AND l.file_rid<>?2 AND l.reason<>'qualified' LIMIT ?3)"
+        : R"(SELECT l.file_rid FROM ops_binding_content d JOIN ops_binding_content w ON w.whole=d.whole
+                JOIN ops_binding_loss l ON l.file_rid=w.file_rid
+                WHERE d.file_rid=?1 AND l.file_rid<>?2 AND l.reason<>'qualified'
+            UNION SELECT l.file_rid FROM ops_binding_content d JOIN ops_binding_content w
+                ON w.pcm=d.pcm AND w.rate=d.rate AND w.frames=d.frames
+                JOIN ops_binding_loss l ON l.file_rid=w.file_rid
+                WHERE d.file_rid=?1 AND l.file_rid<>?2 AND l.reason<>'qualified' LIMIT ?3)",
+        destination, former, static_cast<RowId>(maxLocalBindingChanges + 1));
+    std::size_t scanned = 0;
+    while (rivals.next()) {
+        if (++scanned > maxLocalBindingChanges) return true;
+        std::vector<Action> actions;
+        std::vector<VerifiedSource> sources;
+        planMove(db, rivals.integer(0), command, coverage, budget, actions, sources);
+        if (std::ranges::contains(sources, destination, &VerifiedSource::file)) return true;
+    }
+    return false;
+}
+
+// Each commit settles the moves that fit its limit. The rest stay pending for
+// the next commit, so a large folder settles without a larger transaction.
+WorkOutcome planMoves(const Database &db, const ApplyFileBindings &command, RootCoverage &coverage, GraphBudget &budget,
     std::vector<Action> &actions, std::vector<VerifiedSource> &sources)
 {
-    if (!command.localMoves || command.roots.empty()) return;
+    if (!command.localMoves || command.roots.empty()) return {};
     Query pending(db, "SELECT file_rid FROM ops_binding_loss WHERE reason='pending' ORDER BY file_rid LIMIT ?1",
         static_cast<RowId>(maxLocalBindingChanges + 1));
     std::vector<RowId> files;
     while (pending.next()) files.push_back(pending.integer(0));
-    if (files.size() > maxLocalBindingChanges) {
-        write(db, "UPDATE ops_binding_loss SET reason='input-limit' WHERE reason='pending'");
-        return;
-    }
-    std::vector<std::string_view> reasons;
-    const auto previous = actions.size();
-    for (auto file : files) reasons.push_back(planMove(db, file, command, coverage, budget, actions, sources));
-    std::map<RowId, RowId> byDestination;
-    const auto published = std::ranges::count(sources, true, &VerifiedSource::published);
-    const bool competingFormer = std::ranges::any_of(sources, [&](const VerifiedSource &source) {
-        return byDestination.try_emplace(source.file, source.former).first->second != source.former;
-    });
-    if (competingFormer || actions.size() - previous > command.changeLimit || sources.size() - static_cast<std::size_t>(published) > command.changeLimit) {
-        actions.resize(previous);
-        sources.clear();
-        for (auto file : files)
-            write(db, "UPDATE ops_binding_loss SET reason=?2 WHERE file_rid=?1", file,
-                competingFormer ? "ambiguous-former" : "change-limit");
-        return;
-    }
-    for (std::size_t i = 0; i < files.size(); ++i) {
-        write(db, "UPDATE ops_binding_loss SET reason=?2 WHERE file_rid=?1 AND reason<>?2", files[i], reasons[i]);
-    }
-}
+    WorkOutcome result{.more = files.size() > maxLocalBindingChanges};
+    if (result.more) files.resize(maxLocalBindingChanges);
 
+    const auto firstAction = actions.size();
+    std::size_t newSources = 0;
+    std::vector<std::pair<RowId, std::string_view>> settled;
+    for (const auto file : files) {
+        const auto actionStart = actions.size();
+        const auto sourceStart = sources.size();
+        auto reason = planMove(db, file, command, coverage, budget, actions, sources);
+        const auto moved = std::span(sources).subspan(sourceStart);
+        const auto added = static_cast<std::size_t>(std::ranges::count(moved, false, &VerifiedSource::published));
+        const auto withdraw = [&] {
+            actions.resize(actionStart);
+            sources.resize(sourceStart);
+        };
+        if (!moved.empty() && contestedMove(db, file, moved.front().file, command, coverage, budget)) {
+            withdraw();
+            reason = "ambiguous-former";
+        } else if (actions.size() - firstAction > command.changeLimit || newSources + added > command.changeLimit) {
+            withdraw();
+            if (actionStart != firstAction || newSources != 0) {
+                result.more = true;
+                break;
+            }
+            result.limited = true;
+            reason = "change-limit";
+        } else {
+            newSources += added;
+        }
+        settled.emplace_back(file, reason);
+    }
+    for (const auto &[file, reason] : settled)
+        write(db, "UPDATE ops_binding_loss SET reason=?2 WHERE file_rid=?1 AND reason<>?2", file, reason);
+    return result;
+}
 
 void planRestores(const Database &db, const ApplyFileBindings &command, RootCoverage &coverage, GraphBudget &budget,
     std::vector<Action> &actions, std::vector<VerifiedSource> &sources)
@@ -1197,10 +1268,13 @@ WorkOutcome planContentMatches(const Database &db, const ApplyFileBindings &comm
     if (more) keys.resize(bindingWorkPage);
     if (keys.empty()) return {};
 
+    // The limit bounds one commit. Keys that do not fit stay queued for the
+    // next one, and only a key over the limit by itself is withheld.
     const auto startActions = actions.size();
     std::vector<std::pair<std::string, std::string_view>> evaluated;
     evaluated.reserve(keys.size());
     bool limited = false;
+    bool full = false;
     const auto cap = static_cast<RowId>(maxBucketEntries + 1);
 
     for (const auto &contentKey : keys) {
@@ -1343,6 +1417,8 @@ WorkOutcome planContentMatches(const Database &db, const ApplyFileBindings &comm
             if (!placed) clusters.push_back({&copy});
         }
 
+        const auto keyActions = actions.size();
+        bool overLimit = false;
         bool linkedAny = false;
         bool blockedByConflict = false;
         for (const auto &cluster : clusters) {
@@ -1362,32 +1438,36 @@ WorkOutcome planContentMatches(const Database &db, const ApplyFileBindings &comm
                     actions.push_back(std::move(*change));
                     linkedAny = true;
                     if (actions.size() - startActions > command.changeLimit) {
-                        limited = true;
+                        overLimit = true;
                         break;
                     }
                 } else {
                     blockedByConflict = true;
                 }
             }
-            if (limited) break;
+            if (overLimit) break;
         }
-        if (limited) break;
+        if (overLimit) {
+            actions.resize(keyActions);
+            if (keyActions != startActions) {
+                full = true;
+                break;
+            }
+            limited = true;
+            evaluated.emplace_back(contentKey, "change-limit");
+            continue;
+        }
         evaluated.emplace_back(contentKey, linkedAny ? "qualified"
             : (blockedByConflict ? "standing-negative" : "conflicting-metadata"));
     }
 
-    if (limited) {
-        actions.resize(startActions);
-        for (const auto &key : keys)
-            write(db, "UPDATE ops_binding_content_work SET pending=3,reason='change-limit' WHERE content_key=?1", key);
-        return {.more = more, .limited = true};
-    }
     for (const auto &[key, reason] : evaluated) {
-        const Work state = (reason == "incomplete" || reason == "input-limit") ? Work::Withheld : Work::Settled;
+        const Work state = reason == "incomplete" || reason == "input-limit" || reason == "change-limit"
+            ? Work::Withheld : Work::Settled;
         write(db, "UPDATE ops_binding_content_work SET pending=?2,reason=?3 WHERE content_key=?1",
             key, static_cast<RowId>(state), reason);
     }
-    return {.more = more, .limited = false};
+    return {.more = more || full, .limited = limited};
 }
 
 }
@@ -1711,6 +1791,23 @@ void saveBindingContent(const Database &db, RowId file, RowId version, const Com
     if (newContentKey) enqueueContentKey(db, *newContentKey);
 }
 
+void advanceBindingMoves(const Database &db, RowId file, std::string_view priorEvidence, std::string_view evidence)
+{
+    // Settling a published rating looks for the move under the capture that the
+    // rating was authorized for, and advances it itself.
+    if (Query(db, R"(SELECT 1 FROM ops_rating_intent i JOIN ops_rating_publication p ON p.intent=i.intent
+            WHERE i.file_rid=?1 AND p.settled=0 LIMIT 1)", file).next())
+        return;
+    write(db, hasTable(db, "ops_binding_audio_proof")
+        ? R"(UPDATE ops_binding_source SET capture_evidence=?3,
+            digest=COALESCE((SELECT w.whole FROM ops_binding_content w WHERE w.file_rid=?1),
+                (SELECT ap.audio_basis||':'||ap.audio_digest FROM ops_binding_audio_proof ap WHERE ap.file_rid=?1),digest)
+            WHERE file_rid=?1 AND capture_evidence=?2 AND rule=?4)"
+        : R"(UPDATE ops_binding_source SET capture_evidence=?3,
+            digest=COALESCE((SELECT w.whole FROM ops_binding_content w WHERE w.file_rid=?1),digest)
+            WHERE file_rid=?1 AND capture_evidence=?2 AND rule=?4)", file, priorEvidence, evidence, localMoveRule);
+}
+
 void recordBindingWalk(const Database &db, const FinishFileScan &command)
 {
     if (!command.succeeded || !command.walk) {
@@ -1877,7 +1974,7 @@ void wakeBindingRoot(const Database &db, RowId root)
         WHERE scope='recording' AND pending<>1 AND reason='incomplete'
         AND subject IN (SELECT key FROM ops_binding_blocked_root WHERE root=?1))", root);
     if (hasTable(db, "ops_binding_content_work"))
-        write(db, "UPDATE ops_binding_content_work SET pending=1,reason='pending' WHERE reason='incomplete'");
+        write(db, "UPDATE ops_binding_content_work SET pending=1,reason='pending' WHERE reason IN ('incomplete','change-limit')");
 }
 
 void queueBindingFile(const Database &db, std::string_view file)
@@ -1936,6 +2033,8 @@ CoreCommandOutcome applyFileBindings(const Database &db, std::string_view id, co
         write(db, "UPDATE ops_binding_work SET pending=1,reason='pending' WHERE pending<>1");
         write(db, "UPDATE ops_binding_loss SET reason='pending' WHERE reason NOT IN ('pending','qualified')");
         write(db, "UPDATE ops_binding_restore SET status='pending' WHERE status='candidate'");
+        if (hasTable(db, "ops_binding_content_work"))
+            write(db, "UPDATE ops_binding_content_work SET pending=1,reason='pending' WHERE reason='change-limit'");
     }
     GraphBudget budget(cancelled);
     RootCoverage coverage(db);
@@ -1949,13 +2048,13 @@ CoreCommandOutcome applyFileBindings(const Database &db, std::string_view id, co
         recordings = planWork(db, bucketJob, command.changeLimit, selection ? &selection->recordingKeys : nullptr,
             [&](const auto &key, auto &planned) { return planBucket(db, key, coverage, budget, planned, cancelled); }, actions);
     std::vector<VerifiedSource> sources;
-    WorkOutcome contentMatches;
+    WorkOutcome moves, contentMatches;
     bool more = tags.more || recordings.more;
     if (!more && !selection) {
-        planMoves(db, command, coverage, budget, actions, sources);
+        moves = planMoves(db, command, coverage, budget, actions, sources);
         planRestores(db, command, coverage, budget, actions, sources);
         contentMatches = planContentMatches(db, command, coverage, budget, actions);
-        more |= contentMatches.more;
+        more |= moves.more || contentMatches.more;
     }
     auto revisions = emitActions(db, id, actions, cancelled, commit);
     std::size_t newSources = 0;
@@ -1995,7 +2094,7 @@ CoreCommandOutcome applyFileBindings(const Database &db, std::string_view id, co
         UNION ALL SELECT 1 FROM ops_binding_restore WHERE status<>'qualified' LIMIT 1)").next();
     CoreCommandOutcome result{commit.frontier, commit.changed || newSources != 0, false, std::move(revisions)};
     result.bindings = BindingRunOutcome{command.scanRun, count, actions.size() - count, newSources,
-        pending, more, tags.limited || recordings.limited || contentMatches.limited};
+        pending, more, tags.limited || recordings.limited || moves.limited || contentMatches.limited};
     return result;
 }
 

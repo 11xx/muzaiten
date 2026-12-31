@@ -20,6 +20,7 @@
 #include "native/Xml.h"
 
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
@@ -35,16 +36,37 @@
 #include <vector>
 
 #include <arpa/inet.h>
+#include <dlfcn.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/epoll.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
 using namespace muzaiten::native;
+
+namespace {
+
+constexpr const char *kTwoAddressHost = "two-addresses.test";
+
+} // namespace
+
+// Stands in for a name with two addresses, 127.0.0.2 and then 127.0.0.1.
+extern "C" int getaddrinfo(const char *node, const char *service, const addrinfo *hints, addrinfo **res)
+{
+    static const auto real = reinterpret_cast<decltype(&::getaddrinfo)>(::dlsym(RTLD_NEXT, "getaddrinfo"));
+    if (node == nullptr || std::strcmp(node, kTwoAddressHost) != 0
+        || (hints != nullptr && (hints->ai_flags & AI_NUMERICHOST) != 0)) {
+        return real(node, service, hints, res);
+    }
+    const int first = real("127.0.0.2", service, hints, res);
+    return first != 0 ? first : real("127.0.0.1", service, hints, &(*res)->ai_next);
+}
 
 namespace {
 
@@ -153,6 +175,38 @@ void testEventLoopTimersAndPost()
     });
     loop.run();
     CHECK(secondRunWorked);
+}
+
+// Several timers can fall due before the loop gets to run. Cancelling one from
+// the callback of another must still stop it.
+void testEventLoopCancelsTimerOfSameBatch()
+{
+    EventLoop loop;
+    bool cancelled = false;
+    bool cancelledFired = false;
+    bool laterFired = false;
+    EventLoop::TimerId victim = 0;
+
+    loop.scheduleAfter(std::chrono::milliseconds(1), [&]() { cancelled = loop.cancelTimer(victim); });
+    victim = loop.scheduleAfter(std::chrono::milliseconds(2), [&]() { cancelledFired = true; });
+    loop.scheduleAfter(std::chrono::milliseconds(3), [&]() { laterFired = true; });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+    while (loop.runOnce(0)) {
+    }
+    CHECK(cancelled);
+    CHECK(!cancelledFired);
+    CHECK(laterFired);
+    CHECK(!loop.cancelTimer(victim));
+    CHECK(loop.timerHeapSize() == 0);
+
+    // A one-shot timer is no longer pending while its own callback runs.
+    EventLoop::TimerId self = 0;
+    bool selfCancelled = true;
+    self = loop.scheduleAfter(std::chrono::milliseconds(0), [&]() { selfCancelled = loop.cancelTimer(self); });
+    while (loop.runOnce(0)) {
+    }
+    CHECK(!selfCancelled);
 }
 
 void testEventLoopFdWatchAndAliveGuard()
@@ -1093,6 +1147,61 @@ void testHttpClient()
     }
 }
 
+// Cancelling a transfer from the callback of another one has to end it at once,
+// not when its server next sends something.
+void testHttpCancelFromCallbackOfOtherTransfer()
+{
+    std::atomic<bool> release{false};
+    LocalHttpServer server([&](const LocalHttpServer::IncomingRequest &req, int fd) {
+        if (req.target == "/silent") {
+            for (int i = 0; i < 300 && !release.load(); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        }
+        LocalHttpServer::sendAll(fd, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+    });
+
+    EventLoop loop;
+    HttpClient client(loop);
+    std::optional<HttpResponse> silent;
+    std::optional<HttpResponse> talking;
+    const auto done = [&]() {
+        if (silent && talking) {
+            loop.quit();
+        }
+    };
+
+    HttpRequest silentRequest;
+    silentRequest.url = server.baseUrl() + "/silent";
+    silentRequest.bypassProxy = true;
+    const auto silentId = client.send(std::move(silentRequest), [&](HttpResponse response) {
+        silent = std::move(response);
+        done();
+    });
+    HttpRequest talkingRequest;
+    talkingRequest.url = server.baseUrl() + "/talking";
+    talkingRequest.bypassProxy = true;
+    client.sendStream(
+        std::move(talkingRequest),
+        {},
+        [&](std::span<const uint8_t>) {
+            client.cancel(silentId);
+            return ChunkAction::Continue;
+        },
+        [&](HttpResponse response) {
+            talking = std::move(response);
+            done();
+        });
+    loop.scheduleAfter(std::chrono::milliseconds(1000), [&]() { loop.quit(); });
+    loop.run();
+    release.store(true);
+
+    CHECK(talking.has_value() && talking->ok());
+    CHECK_MSG(silent.has_value(), "the cancelled request was still waiting after a second");
+    CHECK(silent->cancelled);
+    CHECK(client.activeCount() == 0);
+}
+
 // ---------------------------------------------------------------------------
 // 5. Process tests
 // ---------------------------------------------------------------------------
@@ -1217,6 +1326,70 @@ void testProcess()
 // ---------------------------------------------------------------------------
 // 6. Json tests
 // ---------------------------------------------------------------------------
+
+// Reports whether pid is gone. A zombie waiting for its new parent counts too.
+bool processEnds(pid_t pid, std::chrono::milliseconds limit)
+{
+    const auto deadline = std::chrono::steady_clock::now() + limit;
+    do {
+        const auto stat = readFileText("/proc/" + std::to_string(pid) + "/stat", 4096);
+        const size_t paren = stat ? stat->rfind(')') : std::string::npos;
+        if (paren == std::string::npos || paren + 2 >= stat->size() || (*stat)[paren + 2] == 'Z') {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    } while (std::chrono::steady_clock::now() < deadline);
+    return false;
+}
+
+// Stopping a helper has to stop what the helper started, even when that ignores
+// SIGTERM and the helper itself does not.
+void testProcessStopEndsWholeGroup()
+{
+    ProcessSpec spec;
+    spec.executable = "/bin/sh";
+    spec.args = {"-c", "(trap '' TERM; exec sleep 60) >/dev/null 2>&1 & echo $!; exec sleep 60"};
+
+    const auto timedOut = runSync(spec, std::chrono::milliseconds(400));
+    CHECK(timedOut.timedOut);
+    CHECK(timedOut.termSignal == SIGTERM);
+    const pid_t first = static_cast<pid_t>(std::atoi(timedOut.stdoutData.c_str()));
+    CHECK(first > 0);
+    const bool firstEnded = processEnds(first, std::chrono::milliseconds(1000));
+    if (!firstEnded) {
+        ::kill(first, SIGKILL);
+    }
+
+    EventLoop loop;
+    std::string output;
+    int exitSignal = 0;
+    std::unique_ptr<AsyncProcess> process;
+    AsyncProcess::Callbacks callbacks;
+    callbacks.onStdout = [&](std::span<const uint8_t> data) {
+        output.append(reinterpret_cast<const char *>(data.data()), data.size());
+        // The child sets its trap right after this line. Give it the time.
+        loop.scheduleAfter(std::chrono::milliseconds(200), [&]() { process->terminate(); });
+    };
+    callbacks.onExit = [&](int, int signal) {
+        exitSignal = signal;
+        loop.quit();
+    };
+    auto started = AsyncProcess::start(loop, spec, std::move(callbacks));
+    CHECK_MSG(started.has_value(), started.error());
+    process = std::move(*started);
+    loop.run();
+    process.reset();
+    CHECK(exitSignal == SIGTERM);
+    const pid_t second = static_cast<pid_t>(std::atoi(output.c_str()));
+    CHECK(second > 0);
+    const bool secondEnded = processEnds(second, std::chrono::milliseconds(1000));
+    if (!secondEnded) {
+        ::kill(second, SIGKILL);
+    }
+
+    CHECK_MSG(firstEnded, "runSync left a process of the group running");
+    CHECK_MSG(secondEnded, "AsyncProcess left a process of the group running");
+}
 
 void testJson()
 {
@@ -1511,6 +1684,41 @@ void testUtf8()
     CHECK(foldForContains("Cafe\xCC\x81") == foldForContains("CAF\xC3\x89"));
 }
 
+// A program killed while it creates a lock leaves an empty or partial record.
+// It must not block the lock for good, whatever the setting for other computers.
+void testLockFileRecoversUnfinishedRecord()
+{
+    TempDir temp;
+    const auto path = temp.path / "unfinished.lock";
+    const auto leave = [&](std::string_view record, std::chrono::seconds age) {
+        CHECK(atomicWriteFile(path, record).has_value());
+        std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now() - age);
+    };
+    const auto acquires = [&]() {
+        LockFile lock(path);
+        lock.setStaleLockTimeMs(0);
+        return lock.tryLock();
+    };
+    for (const std::string_view record : {"", "4711\nmuzai"}) {
+        leave(record, std::chrono::seconds(5));
+        CHECK_MSG(!acquires(), "took a fresh record of " + std::to_string(record.size()) + " bytes");
+        leave(record, std::chrono::seconds(60));
+        CHECK_MSG(acquires(), "an old record of " + std::to_string(record.size()) + " bytes blocks the lock");
+    }
+
+    // A complete record of another computer stays protected at any age.
+    leave("4711\nmuzaiten\nother-computer\nother-machine\nother-boot\n", std::chrono::hours(24));
+    CHECK(!acquires());
+
+    // So does an unfinished record that its creator still holds.
+    leave("", std::chrono::seconds(60));
+    const int held = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
+    CHECK(held >= 0 && ::flock(held, LOCK_EX | LOCK_NB) == 0);
+    const bool stolen = acquires();
+    ::close(held);
+    CHECK(!stolen);
+}
+
 // ---------------------------------------------------------------------------
 // 8. Crypto tests
 // ---------------------------------------------------------------------------
@@ -1655,6 +1863,43 @@ void testFs()
 // 11. NetAddr tests
 // ---------------------------------------------------------------------------
 
+// Two programs that start together race to create the lock file. One of them has
+// to win: the loser's look at the new file must not make the creator give up.
+void testLockFileRaceHasOneWinner()
+{
+    TempDir temp;
+    const auto path = temp.path / "race.lock";
+    constexpr int kRounds = 10000;
+    std::barrier start(2);
+    std::barrier stop(2);
+    std::atomic<int> winners{0};
+    std::atomic<int> withoutWinner{0};
+    std::atomic<int> withTwoWinners{0};
+
+    const auto race = [&](bool judge) {
+        for (int round = 0; round < kRounds; ++round) {
+            LockFile lock(path);
+            start.arrive_and_wait();
+            if (lock.tryLock()) {
+                winners.fetch_add(1);
+            }
+            stop.arrive_and_wait();
+            if (judge) {
+                const int count = winners.exchange(0);
+                withoutWinner.fetch_add(count == 0 ? 1 : 0);
+                withTwoWinners.fetch_add(count > 1 ? 1 : 0);
+            }
+            stop.arrive_and_wait();
+        }
+    };
+    std::jthread rival([&]() { race(false); });
+    race(true);
+    rival.join();
+
+    CHECK_MSG(withTwoWinners.load() == 0, std::to_string(withTwoWinners.load()));
+    CHECK_MSG(withoutWinner.load() == 0, std::to_string(withoutWinner.load()) + " rounds without a winner");
+}
+
 void testNetAddr()
 {
     // IPv4 literals & loopback
@@ -1712,6 +1957,22 @@ void testNetAddr()
     CHECK(!isIpLiteral("127.0.0.1:8080"));
     CHECK(!isIpLiteral("fe80::1%"));
     CHECK(!isIpLiteral(std::string_view("127.0.0.1\0x", 11)));
+}
+
+void testAtomicWriteOfLongestFileName()
+{
+    TempDir temp;
+    const std::string name = std::string(250, 'n') + ".json";
+    const auto path = temp.path / name;
+    const auto written = atomicWriteFile(path, std::string_view("first"));
+    CHECK_MSG(written.has_value(), written.error());
+    CHECK(atomicWriteFile(path, std::string_view("second")).has_value());
+    CHECK(readFileText(path).value_or("") == "second");
+    size_t entries = 0;
+    for ([[maybe_unused]] const auto &entry : std::filesystem::directory_iterator(temp.path)) {
+        ++entries;
+    }
+    CHECK(entries == 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -1854,6 +2115,50 @@ void testSockets()
 // 13. Signal, NativeTimer, EventLoop additions, ScopeGuard, Deadline,
 //     LruCache, BinaryStream, Log
 // ---------------------------------------------------------------------------
+
+// A reply arrives as one long line in small pieces. Reading it has to take time
+// in proportion to its length, not to the square of it.
+void testSocketReadsLongLineInOnePass()
+{
+    constexpr size_t kLineBytes = 48 * 1024 * 1024;
+    TempDir temp;
+    const std::string path = (temp.path / "long.sock").string();
+    UnixServerSocket server;
+    CHECK(server.listen(path));
+    UnixClientSocket client;
+    CHECK(client.connect(path, 1000));
+    const int peer = server.acceptNonBlocking();
+    CHECK(peer >= 0);
+
+    std::jthread writer([peer]() {
+        const std::string piece(64 * 1024, 'x');
+        size_t left = kLineBytes;
+        while (left > 0) {
+            const ssize_t n = ::send(peer, piece.data(), std::min(left, piece.size()), MSG_NOSIGNAL);
+            if (n > 0) {
+                left -= static_cast<size_t>(n);
+                continue;
+            }
+            if (errno != EAGAIN && errno != EINTR) {
+                break;
+            }
+            pollfd pfd{peer, POLLOUT, 0};
+            (void)::poll(&pfd, 1, 100);
+        }
+        (void)::send(peer, "\nnext\n", 6, MSG_NOSIGNAL);
+    });
+    const auto started = std::chrono::steady_clock::now();
+    const auto line = client.readLine(kLineBytes, 60000);
+    const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - started).count();
+    const auto next = client.readLine(64, 5000);
+    writer.join();
+    ::close(peer);
+
+    CHECK(line.has_value() && line->size() == kLineBytes);
+    CHECK(next.has_value() && *next == "next");
+    CHECK_MSG(took < 3000, std::to_string(took) + " ms");
+}
 
 void testSignal()
 {
@@ -2567,6 +2872,46 @@ void testNativeRuntimeHardening()
     }
 }
 
+// An address that never answers must leave time for the next one.
+void testTcpConnectReachesSecondAddress()
+{
+    const auto listenOn = [](const char *address, std::uint16_t port) {
+        const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        ::inet_pton(AF_INET, address, &addr.sin_addr);
+        if (::bind(fd, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)) != 0 || ::listen(fd, 0) != 0) {
+            ::close(fd);
+            return -1;
+        }
+        return fd;
+    };
+    const int answering = listenOn("127.0.0.1", 0);
+    CHECK(answering >= 0);
+    const auto closeAnswering = makeScopeGuard([&]() { ::close(answering); });
+    sockaddr_in addr{};
+    socklen_t len = sizeof(addr);
+    CHECK(::getsockname(answering, reinterpret_cast<sockaddr *>(&addr), &len) == 0);
+    const int silent = listenOn("127.0.0.2", ntohs(addr.sin_port));
+    CHECK(silent >= 0);
+    const auto closeSilent = makeScopeGuard([&]() { ::close(silent); });
+
+    // A full accept queue makes the kernel drop further connection attempts.
+    ::inet_pton(AF_INET, "127.0.0.2", &addr.sin_addr);
+    std::vector<int> fillers;
+    const auto closeFillers = makeScopeGuard([&]() { for (const int fd : fillers) ::close(fd); });
+    for (int i = 0; i < 4; ++i) {
+        fillers.push_back(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
+        (void)::connect(fillers.back(), reinterpret_cast<const sockaddr *>(&addr), sizeof(addr));
+    }
+    pollfd last{.fd = fillers.back(), .events = POLLOUT, .revents = 0};
+    CHECK(::poll(&last, 1, 100) == 0);
+
+    TcpClientSocket client;
+    CHECK_MSG(client.connect(kTwoAddressHost, ntohs(addr.sin_port), 2000), client.lastErrorString());
+}
+
 } // namespace
 
 int main()
@@ -2578,18 +2923,26 @@ int main()
 
     const TestCase cases[] = {
         {"EventLoop timers and cross-thread post", &testEventLoopTimersAndPost},
+        {"EventLoop cancels a timer of the same batch", &testEventLoopCancelsTimerOfSameBatch},
         {"EventLoop FD watch and AliveGuard", &testEventLoopFdWatchAndAliveGuard},
         {"ThreadPool", &testThreadPool},
         {"SqliteDb", &testSqliteDb},
         {"HttpClient", &testHttpClient},
+        {"HttpClient cancels another transfer from a callback", &testHttpCancelFromCallbackOfOtherTransfer},
         {"Process", &testProcess},
+        {"Process stop ends the whole group", &testProcessStopEndsWholeGroup},
         {"Json", &testJson},
         {"Utf8", &testUtf8},
+        {"LockFile recovers an unfinished record", &testLockFileRecoversUnfinishedRecord},
         {"Crypto", &testCrypto},
         {"Fs", &testFs},
+        {"LockFile race has one winner", &testLockFileRaceHasOneWinner},
         {"NetAddr", &testNetAddr},
+        {"Atomic write of the longest file name", &testAtomicWriteOfLongestFileName},
         {"Sockets", &testSockets},
+        {"Socket reads a long line in one pass", &testSocketReadsLongLineInOnePass},
         {"Signal", &testSignal},
+        {"TCP connect reaches the second address", &testTcpConnectReachesSecondAddress},
         {"EventLoop additions and NativeTimer", &testEventLoopAdditionsAndNativeTimer},
         {"ScopeGuard and Deadline", &testScopeGuardAndDeadline},
         {"LruCache, BinaryStream, and Log", &testLruCacheAndBinaryStreamAndLog},

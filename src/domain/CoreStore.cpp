@@ -34,6 +34,7 @@
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
 #include "mpd/MpdCatalogueSql.h"
+#include "native/Crypto.h"
 #include "native/Fs.h"
 #include "scanner/DirectoryExclusion.h"
 #include "scanner/FileTagObservation.h"
@@ -143,6 +144,9 @@ Database::Database(const std::filesystem::path &file, DatabaseAccess access,
     handle.reset(connection);
     check(status);
     check(sqlite3_busy_timeout(get(), 1500));
+    // Plans do not depend on bound values. Otherwise binding a value that the
+    // planner looked at, such as a LIMIT, makes the next step compile again.
+    check(sqlite3_db_config(get(), SQLITE_DBCONFIG_ENABLE_QPSG, 1, nullptr));
     const auto effective = profile.value_or(writable ? CacheProfile::WritableOwner : CacheProfile::TransientReader);
     const char *cachePragma = "PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA cache_size=-2048";
     const char *mmapPragma = "PRAGMA mmap_size=0";
@@ -264,6 +268,27 @@ std::string joinUnitSeparated(const std::vector<std::string> &items)
     return out;
 }
 } // namespace
+
+SourceProof sourceProof(const std::optional<std::string> &whole, const std::optional<binding::ContentMatch> &audio)
+{
+    return {whole, audio ? std::optional(std::string(binding::audioBasisName(audio->basis)) + ':' + audio->sha256)
+                         : std::nullopt};
+}
+
+SourceProof currentSourceProof(const Database &db, RowId file)
+{
+    SourceProof proof;
+    Query whole(db, R"(SELECT w.whole FROM ops_file_capture c
+        JOIN ops_binding_content w ON w.file_rid=c.file_rid AND w.version=c.version WHERE c.file_rid=?1)", file);
+    if (!whole.next()) return proof;
+    if (!whole.null(0)) proof.whole = std::string(whole.text(0));
+    if (!Query(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ops_binding_audio_proof'").next())
+        return proof;
+    Query audio(db, R"(SELECT p.audio_basis||':'||p.audio_digest FROM ops_file_capture c
+        JOIN ops_binding_audio_proof p ON p.file_rid=c.file_rid AND p.version=c.version WHERE c.file_rid=?1)", file);
+    if (audio.next()) proof.audio = std::string(audio.text(0));
+    return proof;
+}
 
 void upsertFileSummary(const Database &db, RowId fileRid, RowId version, std::string_view nativePath,
     std::int64_t durationMs, musicdata::ByteView archive, std::int64_t archiveSize)
@@ -4499,11 +4524,15 @@ bool hasInterveningCapture(const Database &db, std::string_view fileId, RowId au
     return false;
 }
 
+struct PendingSourceProof {
+    std::string_view evidence;
+    SourceProof content;
+};
+
 bool hasRestoredLineage(const Database &db, RowId fileRid,
     const std::function<bool(std::string_view)> &inRecordingGroup,
-    std::string_view currentEvidence, const std::optional<std::string> &currentWhole,
-    std::optional<std::pair<std::string_view, std::string_view>> pendingSourceProof,
-    GraphBudget &budget)
+    std::string_view currentEvidence, const SourceProof &currentProof,
+    const std::optional<PendingSourceProof> &pendingSourceProof, GraphBudget &budget)
 {
     Query rows(db, R"(SELECT source.rule,source.target,previous.recording,
             source.capture_evidence,source.digest
@@ -4522,11 +4551,10 @@ bool hasRestoredLineage(const Database &db, RowId fileRid,
         const auto target = rows.text(1);
         const auto evidence = rows.text(3);
         const auto digest = rows.text(4);
-        const bool matchesCurrent = !currentEvidence.empty() && currentWhole
-            && evidence == currentEvidence && digest == *currentWhole;
-        const bool matchesPending = pendingSourceProof
-            && !pendingSourceProof->first.empty() && !pendingSourceProof->second.empty()
-            && evidence == pendingSourceProof->first && digest == pendingSourceProof->second;
+        const bool matchesCurrent = !currentEvidence.empty()
+            && evidence == currentEvidence && currentProof.matches(digest);
+        const bool matchesPending = pendingSourceProof && !pendingSourceProof->evidence.empty()
+            && evidence == pendingSourceProof->evidence && pendingSourceProof->content.matches(digest);
         if (!matchesCurrent && !matchesPending) continue;
         if (rule == binding::restoredBindingRule) {
             if (rows.null(2)) continue;
@@ -4564,8 +4592,8 @@ bool hasRestoredLineage(const Database &db, RowId fileRid,
 
 bool intentTargetsAccepted(const Database &db, RowId fileRid, std::span<const AuthorizedBindingTarget> targets,
     std::span<const std::string> authorizedRecordings, std::span<const std::string> liveRecordings,
-    std::string_view currentEvidence, const std::optional<std::string> &currentWhole,
-    std::optional<std::pair<std::string_view, std::string_view>> pendingSourceProof = {})
+    std::string_view currentEvidence, const SourceProof &currentProof,
+    const std::optional<PendingSourceProof> &pendingSourceProof = {})
 {
     if (targets.empty() || authorizedRecordings.empty() || liveRecordings.empty()) return false;
     const auto inRecordingGroup = [&](std::string_view recording) {
@@ -4580,7 +4608,7 @@ bool intentTargetsAccepted(const Database &db, RowId fileRid, std::span<const Au
     const std::optional<std::string_view> capTrackView = capTrack
         ? std::optional<std::string_view>(*capTrack) : std::nullopt;
     const bool restored = hasRestoredLineage(db, fileRid, inRecordingGroup,
-        currentEvidence, currentWhole, pendingSourceProof, budget);
+        currentEvidence, currentProof, pendingSourceProof, budget);
     const auto isProvisionalRecording = [&](std::string_view target) {
         return restored && !capRecording.empty() && target == capRecording
             && provisionalScannerRecording(db, fileRid, target, capTrackView);
@@ -4693,22 +4721,23 @@ bool intentTargetsAccepted(const Database &db, RowId fileRid, std::span<const Au
 
 bool intentLineageCurrent(const Database &db, RowId fileRid, std::span<const AuthorizedBindingTarget> targets,
     std::span<const std::string> authorizedRecordings, std::span<const std::string> liveRecordings,
-    std::string_view currentEvidence, const std::optional<std::string> &currentWhole)
+    std::string_view currentEvidence, const SourceProof &currentProof)
 {
     if (!intentTargetsAccepted(db, fileRid, targets, authorizedRecordings, liveRecordings,
-            currentEvidence, currentWhole))
+            currentEvidence, currentProof))
         return false;
     for (const auto &binding : targets) {
         if (Query(db, R"(SELECT 1 FROM ops_binding_source s
                 JOIN link_key k ON k.from_rid=s.file_rid AND k.relation='file-of' AND k.to_term=s.target
                 WHERE s.file_rid=?1 AND s.target=?2
-                  AND NOT (s.capture_evidence=?3 AND ?4 IS NOT NULL AND s.digest=?4)
+                  AND NOT (s.capture_evidence=?3 AND (s.digest IS ?4 OR s.digest IS ?5))
                   AND NOT EXISTS (
                       SELECT 1 FROM link_head h JOIN link l ON l.rid=h.rid
                       WHERE h.k=k.k AND l.state='accepted'
                         AND NOT EXISTS (SELECT 1 FROM ops_binding_revision own WHERE own.revision=h.rid)
                   )
-                LIMIT 1)", fileRid, binding.target, currentEvidence, currentWhole).next())
+                LIMIT 1)", fileRid, binding.target, currentEvidence,
+                currentProof.whole, currentProof.audio).next())
             return false;
     }
     return true;
@@ -4985,7 +5014,7 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
             if (capWhole && *capWhole != beforeHex)
                 fail(CoreErrorCode::StaleRevision, "Matching rating capture content no longer matches the file");
             if (!intentLineageCurrent(db->sql, fileRid, intentTargets, authorizedRecordings, liveRecordings,
-                    capEvidence, capWhole))
+                    capEvidence, currentSourceProof(db->sql, fileRid)))
                 fail(CoreErrorCode::StaleRevision, "Matching rating binding is no longer eligible");
         }
         if (state == RatingIntentState::Published) {
@@ -5044,10 +5073,13 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
                     const bool hasFailure = Query(db->sql,
                         "SELECT 1 FROM ops_file_failure WHERE file_rid=?1 AND version=?2",
                         fileRid, placementVersion).next();
+                    // A rating changes the tags of a file and leaves its audio alone.
+                    const auto publishedAudio = published->content ? published->content->audio() : std::nullopt;
+                    const auto beforeProof = sourceProof(beforeHex, publishedAudio);
                     const bool hasMatchingSource = proof && !intentEvidence.empty()
                         && Query(db->sql, R"(SELECT 1 FROM ops_binding_source
-                            WHERE file_rid=?1 AND capture_evidence=?2 AND digest=?3 LIMIT 1)",
-                            fileRid, intentEvidence, beforeHex).next();
+                            WHERE file_rid=?1 AND capture_evidence=?2 AND (digest=?3 OR digest IS ?4) LIMIT 1)",
+                            fileRid, intentEvidence, beforeHex, beforeProof.audio).next();
                     const auto priorCapture = !intentEvidence.empty()
                         ? resolvePriorCapture(db->sql, fileRid, fileId, intentEvidence, intentTargets)
                         : std::nullopt;
@@ -5068,6 +5100,7 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
                         : ScanFileSignature{};
                     const auto capWitness = hasCap && !cap.null(5) ? readNativeCapture(cap, 6, capSig) : std::nullopt;
                     const auto capWhole = hasCap && !cap.null(10) ? std::optional(std::string(cap.text(10))) : std::nullopt;
+                    const auto capProof = currentSourceProof(db->sql, fileRid);
                     const auto capRootDevice = hasCap && !cap.null(11) ? std::optional(std::string(cap.text(11))) : std::nullopt;
                     const auto capRootInode = hasCap && !cap.null(12) ? std::optional(std::string(cap.text(12))) : std::nullopt;
                     const std::string capRecording = hasCap ? std::string(cap.text(13)) : std::string{};
@@ -5086,8 +5119,7 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
                         && capSig == published->witness.signature
                         && (!capWhole || *capWhole == outputHex);
                     const auto pendingSourceProof = hasMatchingSource
-                        ? std::optional<std::pair<std::string_view, std::string_view>>({intentEvidence, beforeHex})
-                        : std::nullopt;
+                        ? std::optional(PendingSourceProof{intentEvidence, beforeProof}) : std::nullopt;
                     const bool cleanCaptureHistory = !priorCapture || !priorCapture->evidenceRid
                         || !hasInterveningCapture(db->sql, fileId, *priorCapture->evidenceRid, capEvidence);
                     const bool scannerAdmittedPublished = placementPresent && !placementPending && !hasFailure
@@ -5095,7 +5127,7 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
                         && scannerCapturedSameObject && capVersion == placementVersion
                         && scanWitnessMatchesPersisted(*capWitness, published->witness)
                         && intentTargetsAccepted(db->sql, fileRid, intentTargets, authorizedRecordings, liveRecordings,
-                            capEvidence, capWhole, pendingSourceProof);
+                            capEvidence, capProof, pendingSourceProof);
                     const bool canAdmitNow = hasAuthorizedCapture
                         && (proof.has_value()
                             || (!hasCap && placementPresent && placementVersion == intentVersion && !placementPending)
@@ -5117,9 +5149,9 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
                             bool advancedSource = false;
                             if (hasMatchingSource && published->content->whole()) {
                                 write(db->sql, R"(UPDATE ops_binding_source SET capture_evidence=?4,digest=?5
-                                    WHERE file_rid=?1 AND capture_evidence=?2 AND digest=?3)",
+                                    WHERE file_rid=?1 AND capture_evidence=?2 AND (digest=?3 OR digest IS ?6))",
                                     fileRid, intentEvidence, beforeHex,
-                                    capEvidence, published->content->whole()->sha256);
+                                    capEvidence, published->content->whole()->sha256, beforeProof.audio);
                                 advancedSource = sqlite3_changes(db->sql.get()) > 0;
                             }
                             if (needsProof || advancedSource) {
@@ -5129,10 +5161,10 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
                                 reconciled = true;
                             }
                         }
-                        const auto finalWhole = published->content && published->content->whole()
-                            ? std::optional(published->content->whole()->sha256) : capWhole;
+                        const auto finalProof = published->content && published->content->whole()
+                            ? sourceProof(published->content->whole()->sha256, publishedAudio) : capProof;
                         if (intentLineageCurrent(db->sql, fileRid, intentTargets, authorizedRecordings, liveRecordings,
-                                capEvidence, finalWhole))
+                                capEvidence, finalProof))
                             captureCurrent = true;
                     } else if (canAdmitNow) {
                         std::optional<FilePlacementHandle> handle;
@@ -5153,21 +5185,21 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
                             if (published->content && published->content->whole()) {
                                 if (hasMatchingSource) {
                                     write(db->sql, R"(UPDATE ops_binding_source SET capture_evidence=?4,digest=?5
-                                        WHERE file_rid=?1 AND capture_evidence=?2 AND digest=?3)",
+                                        WHERE file_rid=?1 AND capture_evidence=?2 AND (digest=?3 OR digest IS ?6))",
                                         fileRid, intentEvidence, beforeHex,
-                                        admitted.evidence, published->content->whole()->sha256);
-                                } else if (!proof && hasCap && capWhole) {
+                                        admitted.evidence, published->content->whole()->sha256, beforeProof.audio);
+                                } else if (!proof && hasCap && (capProof.whole || capProof.audio)) {
                                     write(db->sql, R"(UPDATE ops_binding_source SET capture_evidence=?4,digest=?5
-                                        WHERE file_rid=?1 AND capture_evidence=?2 AND digest=?3)",
-                                        fileRid, capEvidence, *capWhole,
-                                        admitted.evidence, published->content->whole()->sha256);
+                                        WHERE file_rid=?1 AND capture_evidence=?2 AND (digest IS ?3 OR digest IS ?6))",
+                                        fileRid, capEvidence, capProof.whole,
+                                        admitted.evidence, published->content->whole()->sha256, capProof.audio);
                                 }
                             }
-                            const auto finalWhole = published->content && published->content->whole()
-                                ? std::optional(published->content->whole()->sha256)
-                                : (hasCap && capWitness && scanWitnessMatchesPersisted(*capWitness, published->witness) ? capWhole : std::nullopt);
+                            const auto finalProof = published->content && published->content->whole()
+                                ? sourceProof(published->content->whole()->sha256, publishedAudio)
+                                : (hasCap && capWitness && scanWitnessMatchesPersisted(*capWitness, published->witness) ? capProof : SourceProof{});
                             if (intentLineageCurrent(db->sql, fileRid, intentTargets, authorizedRecordings, liveRecordings,
-                                    admitted.evidence, finalWhole)) {
+                                    admitted.evidence, finalProof)) {
                                 if (priorCapture) {
                                     if (const auto refreshed = refreshReconciledIntentBinding(db->sql, fileRid, fileId,
                                             intentBindingBytes, *priorCapture, captureChange.invalidation)) {
@@ -6173,7 +6205,9 @@ ActiveRating decodeSingleRatingHead(musicdata::ByteView bodyBytes)
         if (const auto *number = musicdata::get<std::uint64_t>(value))
             score = static_cast<unsigned>(*number);
     }
-    return ActiveRating{state, score, std::string(musicdata::textMember(body, "id")), RatingReason::Causal};
+    const auto at = musicdata::ViewTime::read(musicdata::member(body, "at"));
+    return ActiveRating{state, score, std::string(musicdata::textMember(body, "id")), RatingReason::Causal,
+        at.nonnegative ? at.order : 0};
 }
 
 ActivePreference decodeSinglePreferenceHead(musicdata::ByteView bodyBytes)
@@ -6426,8 +6460,29 @@ CoreResult<std::vector<ActivePreference>> CoreStore::activePreferences(std::stri
     });
 }
 
+CoreResult<CoreStore::LegacyAlbumRatings> CoreStore::legacyAlbumRatings() const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        LegacyAlbumRatings ratings;
+        Query rows(db->sql, R"(SELECT r.body FROM evidence e JOIN record r ON r.rid=e.rid
+            WHERE e.subject_rid=(SELECT rid FROM identity WHERE public_id=?1) AND e.kind=?2
+            AND EXISTS(SELECT 1 FROM principal_trust t WHERE t.origin_rid=e.origin_rid AND t.basis='predecessor')
+            ORDER BY e.rid)", readInstallation(db->sql).listener, legacyAlbumRatingKind);
+        while (rows.next()) {
+            const auto body = musicdata::decodeRecord(rows.bytes(0));
+            const auto *fact = musicdata::member(body, "value");
+            const auto *score = fact ? musicdata::get<std::uint64_t>(musicdata::member(*fact, "rating")) : nullptr;
+            if (!score || *score > 100) continue;
+            ratings.insert_or_assign({std::string(musicdata::textMember(*fact, "album_artist")), std::string(musicdata::textMember(*fact, "album"))},
+                static_cast<unsigned>(*score));
+        }
+        return ratings;
+    });
+}
+
 CoreResult<std::map<std::string, ActiveRating, std::less<>>> CoreStore::allActiveRatings(std::string_view listener,
-    const ActiveRatingPolicy &selection, const CoreViewOptions &options) const
+    const ActiveRatingPolicy &selection, const CoreViewOptions &options, std::string_view subjectKind) const
 {
     return storeResult([&] {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
@@ -6455,6 +6510,10 @@ CoreResult<std::map<std::string, ActiveRating, std::less<>>> CoreStore::allActiv
             return *fallbackView;
         };
 
+        const auto wanted = [&](std::string_view subject) {
+            const auto kind = musicdata::prefix(subject);
+            return coreCatalogueOwnerKind(kind) && (subjectKind.empty() || kind == subjectKind);
+        };
         if (options.trust.scope != AssertionTrust::Scope::Installation) {
             Query subjects(db->sql, R"(SELECT DISTINCT s.public_id
                 FROM annotation_key k JOIN identity s ON s.rid=k.subject_rid
@@ -6463,7 +6522,7 @@ CoreResult<std::map<std::string, ActiveRating, std::less<>>> CoreStore::allActiv
             while (subjects.next()) {
                 cancel.check();
                 const std::string id(subjects.text(0));
-                if (!coreCatalogueOwnerKind(musicdata::prefix(id)) || seen.contains(id)) continue;
+                if (!wanted(id) || seen.contains(id)) continue;
                 auto &view = ensureView();
                 const auto group = readCanonical(db->sql, AliasRelation::SameAs, id, GraphTrust(options.trust), view.budget);
                 for (const auto &member : group.members) seen.insert(member);
@@ -6506,7 +6565,7 @@ CoreResult<std::map<std::string, ActiveRating, std::less<>>> CoreStore::allActiv
             while (scan.next()) {
                 cancel.check();
                 const auto subjectId = scan.text(2);
-                if (!coreCatalogueOwnerKind(musicdata::prefix(subjectId))) continue;
+                if (!wanted(subjectId)) continue;
                 const RowId keyId = scan.integer(0);
                 const RowId subjectRid = scan.integer(1);
                 const bool hasAlias = !scan.null(3);
@@ -6696,16 +6755,20 @@ CoreResult<std::string> CoreStore::sameAsAliasStamp(const std::function<bool()> 
 {
     return storeResult([&] {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
-        if (db->version < assertionSchemaVersion) return std::string("0:0:0:0:0");
+        if (db->version < assertionSchemaVersion) return std::string("0");
         DirectoryReadCancellation cancel(db->sql, cancelled);
         cancel.check();
-        Query row(db->sql, R"(SELECT COUNT(*), COALESCE(SUM(member_rid),0), COALESCE(SUM(canon_rid),0),
-            COALESCE(MAX(member_rid),0), COALESCE(MAX(canon_rid),0)
-            FROM alias WHERE relation='same-as' AND member_rid<>canon_rid)");
-        if (!row.next()) return std::string("0:0:0:0:0");
-        return std::to_string(row.integer(0)) + ':' + std::to_string(row.integer(1)) + ':'
-            + std::to_string(row.integer(2)) + ':' + std::to_string(row.integer(3)) + ':'
-            + std::to_string(row.integer(4));
+        // Sums and maxima cannot tell two groups that exchanged a member apart.
+        musicdata::Sha256 pairs;
+        RowId count = 0;
+        Query rows(db->sql, R"(SELECT member_rid,canon_rid FROM alias
+            WHERE relation='same-as' AND member_rid<>canon_rid ORDER BY member_rid)");
+        for (; rows.next(); ++count) {
+            cancel.check();
+            pairs.addIndex(static_cast<std::uint64_t>(rows.integer(0)));
+            pairs.addIndex(static_cast<std::uint64_t>(rows.integer(1)));
+        }
+        return std::to_string(count) + ':' + native::toHex(pairs.finish());
     });
 }
 

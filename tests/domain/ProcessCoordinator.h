@@ -8,7 +8,7 @@
 
 namespace muzaiten::test {
 
-// Standalone callers must keep the event loop running until all three lanes have closed,
+// Standalone callers must keep the event loop running until every lane has closed,
 // including when a refused operation unwinds the caller.
 struct CloseProcessCoordinator {
     void operator()(domain::DomainCoordinator *owner) const

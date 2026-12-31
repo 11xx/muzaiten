@@ -560,6 +560,35 @@ void RatingSyncService::editPersonalAnnotationInternal(std::string subject, cons
     }
 }
 
+void RatingSyncService::rateReleases(std::vector<std::string> releases, int rating,
+    std::function<void(std::string, std::string)> reply)
+{
+    using namespace muzaiten::domain;
+    if (!hasCoreOwner() || m_stopping) return reply({}, "Core annotations are unavailable");
+    const auto core = CoreStore::open(m_coreOwner->ratingCorePath());
+    const auto installation = core ? core->installation() : std::unexpected(core.error());
+    if (!installation) return reply({}, "Core recordings are unavailable");
+    if (rating > 100) return reply({}, "Invalid album rating");
+    const auto id = muzaiten::musicdata::TypeId::mint("edit").format();
+    RateReleases edit{installation->listener, std::move(releases), nowEpochMs(),
+        {rating >= 0 ? std::optional(static_cast<unsigned>(rating)) : std::nullopt}};
+    ++m_activeCoreCommits;
+    const auto sent = m_coreOwner->submit(m_alive.token(), CoreCommand{id, std::move(edit)},
+        [this, reply, id](CoreResult<CoreCommandOutcome> saved) {
+            assert(m_activeCoreCommits > 0);
+            --m_activeCoreCommits;
+            reply(id, saved ? std::string() : saved.error().detail);
+            pumpFlushQueue();
+            maybeEmitStopped();
+        });
+    if (!sent) {
+        assert(m_activeCoreCommits > 0);
+        --m_activeCoreCommits;
+        reply({}, sent.error().detail);
+        maybeEmitStopped();
+    }
+}
+
 void RatingSyncService::projectPersonalRating(const std::string &subject, int rating,
     const std::optional<ExtensionTrackOwnerKey> &ownerKey)
 {

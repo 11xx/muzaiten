@@ -168,8 +168,10 @@ std::optional<std::string> readLineImpl(int fd, std::string &readBuf, size_t max
     const bool infinite = timeoutMs < 0;
     const auto deadline = SteadyClock::now() + std::chrono::milliseconds(std::max(0, timeoutMs));
 
+    // Bytes already searched stay searched, so a long line costs one pass.
+    size_t searched = 0;
     for (;;) {
-        if (const size_t nl = readBuf.find('\n'); nl != std::string::npos) {
+        if (const size_t nl = readBuf.find('\n', searched); nl != std::string::npos) {
             if (nl > maxBytes) {
                 lastError = SocketError::LineTooLong;
                 lastErrorString = "Socket response line exceeds maximum size";
@@ -184,6 +186,7 @@ std::optional<std::string> readLineImpl(int fd, std::string &readBuf, size_t max
             lastErrorString.clear();
             return line;
         }
+        searched = readBuf.size();
         if (readBuf.size() > maxBytes) {
             lastError = SocketError::LineTooLong;
             lastErrorString = "Socket response line exceeds maximum size";
@@ -624,12 +627,20 @@ bool TcpClientSocket::connect(std::string_view host, uint16_t port, int timeoutM
         return false;
     }
 
-    for (addrinfo *ai = res; ai != nullptr; ai = ai->ai_next) {
+    int addressesLeft = 0;
+    for (const addrinfo *ai = res; ai != nullptr; ai = ai->ai_next) {
+        ++addressesLeft;
+    }
+    for (addrinfo *ai = res; ai != nullptr; ai = ai->ai_next, --addressesLeft) {
         if (isCancelled()) {
             lastError_ = SocketError::Cancelled;
             lastErrorString_ = "TCP connect cancelled";
             break;
         }
+        // An address that never answers may use only its share of the time, so
+        // that the addresses after it get their turn.
+        const auto now = SteadyClock::now();
+        const auto addressDeadline = deadline > now ? now + (deadline - now) / addressesLeft : deadline;
         const int fd = ::socket(ai->ai_family, ai->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC, ai->ai_protocol);
         if (fd < 0) {
             const int err = errno;
@@ -655,7 +666,7 @@ bool TcpClientSocket::connect(std::string_view host, uint16_t port, int timeoutM
 
         const int err = errno;
         if (err == EINPROGRESS) {
-            const int pollRc = pollInterruptible(fd, POLLOUT, deadline, infinite, cancelFlag_);
+            const int pollRc = pollInterruptible(fd, POLLOUT, addressDeadline, infinite, cancelFlag_);
             if (pollRc > 0) {
                 auto [soErr, soMsg] = finishNonBlockingConnect(fd);
                 if (soErr == SocketError::None) {
@@ -676,7 +687,7 @@ bool TcpClientSocket::connect(std::string_view host, uint16_t port, int timeoutM
             if (pollRc == 0) {
                 lastError_ = SocketError::Timeout;
                 lastErrorString_ = "Timed out connecting to TCP host";
-                break;
+                continue;
             }
             const int perr = errno;
             if (perr == ECANCELED) {

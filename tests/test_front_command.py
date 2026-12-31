@@ -41,6 +41,18 @@ class FrontCommandTest(unittest.TestCase):
         return subprocess.run([str(self.front), *args], env=self.env,
                               text=True, capture_output=True, timeout=10)
 
+    def test_wrong_arguments_are_named(self):
+        for command, code, reason in (
+            (("ui",), 2, "ui needs the subcommand state"),
+            (("ui", "stat"), 2, "ui needs the subcommand state"),
+            (("identity", "matches", "--state", "accept"), 1,
+             "--state requires candidate, accepted, rejected, retracted, or all"),
+        ):
+            with self.subTest(command=command):
+                result = self.run_front(*command)
+                self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                 (code, "", f"muzaiten: {reason}\n"))
+
     def test_bare_command_uses_display_selection_and_exec(self):
         self.stub()
         bare = self.run_front()
@@ -54,6 +66,14 @@ class FrontCommandTest(unittest.TestCase):
         output, error = process.communicate(timeout=10)
         self.assertEqual((process.returncode, output, error), (0, "desktop launched\n", ""))
         self.assertEqual(json.loads(self.record.read_text()), {"pid": process.pid, "args": []})
+
+    def test_lost_output_is_an_error(self):
+        for command in (("--version",), ("--json", "radio-weights", "list")):
+            with self.subTest(command=command), open("/dev/full", "w") as full:
+                result = subprocess.run([str(self.front), *command], env=self.env, text=True,
+                                        stdout=full, stderr=subprocess.PIPE, timeout=10)
+                self.assertEqual((result.returncode, result.stderr),
+                                 (1, "muzaiten: Could not write the output\n"))
 
     def test_gui_help_and_graphical_version_do_not_start_host(self):
         self.stub()
@@ -141,12 +161,49 @@ class FrontCommandTest(unittest.TestCase):
                 self.assertEqual(client.returncode, 0, (output, error))
                 self.assertEqual(json.loads(output)["pid"], 42)
 
+    def test_older_storage_is_named_in_requests(self):
+        profile = self.root / "older"
+        identity = hashlib.sha1(str(profile / "state").encode()).hexdigest()[:8]
+        endpoint = Path(self.env["XDG_RUNTIME_DIR"]) / f"muzaiten-{identity}.sock"
+        self.env["MUZAITEN_STORE_GENERATION"] = "legacy"
+        with socket.socket(socket.AF_UNIX) as server:
+            server.bind(str(endpoint))
+            self.addCleanup(endpoint.unlink)
+            server.settimeout(5)
+            server.listen(1)
+            with subprocess.Popen([self.front, "--state-root", profile, "--json", "rate", "3"], env=self.env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as client:
+                connection, _ = server.accept()
+                with connection:
+                    connection.settimeout(5)
+                    with connection.makefile("rb") as stream:
+                        request = json.loads(stream.readline())
+                    connection.sendall(b'{"ok":false,"error":"refused"}\n')
+                client.communicate(timeout=5)
+        # A player on Core compares this with its own name and refuses the rating.
+        self.assertEqual(request["args"].get("store_generation"), "")
+
     def test_state_root_selects_cli_socket(self):
         profile = self.root / "isolated-profile"
         result = self.run_front("--state-root", str(profile), "status", "--json")
         self.assertEqual(result.returncode, 1)
         socket_id = hashlib.sha1(str(profile / "state").encode()).hexdigest()[:8]
-        self.assertIn(f"muzaiten-{socket_id}.sock", result.stderr)
+        self.assertIn(f"muzaiten-{socket_id}.sock", json.loads(result.stdout)["error"])
+
+    def test_json_errors_are_json(self):
+        profile = str(self.root / "json-errors")
+        for command, status in ((("rate", "abc"), 1), (("seek",), 1), (("search", "--limit", "0"), 1),
+                                (("radio-weights", "get", "extra"), 1), (("checkpoint", "survivor"), 1),
+                                (("status",), 1)):
+            with self.subTest(command=command):
+                plain = self.run_front("--state-root", profile, *command)
+                self.assertEqual((plain.returncode, plain.stdout), (status, ""))
+                self.assertTrue(plain.stderr.startswith("muzaiten: "), plain.stderr)
+                for arguments in (("--json", *command), (*command, "--json")):
+                    result = self.run_front("--state-root", profile, *arguments)
+                    self.assertEqual((result.returncode, result.stderr), (status, ""))
+                    self.assertEqual(json.loads(result.stdout),
+                                     {"ok": False, "error": plain.stderr[len("muzaiten: "):-1]})
 
 
 if __name__ == "__main__":

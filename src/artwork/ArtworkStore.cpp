@@ -29,6 +29,8 @@ namespace muzaiten::artwork {
 namespace {
 
 constexpr int kSweepBatch = 128;
+// Room for the covers on screen. A smaller pool evicts each one as the next arrives.
+constexpr std::int64_t kWorkingSetBytes = 32LL * 1024 * 1024;
 constexpr std::int64_t kThirtyDaysSeconds = 30LL * 24 * 60 * 60;
 
 struct StmtGuard {
@@ -163,6 +165,25 @@ std::string fileExtensionLower(std::string_view fileName)
     return toLowerAscii(fileName.substr(dot + 1));
 }
 
+// True for "back", "scans", "booklet 02" or "backcover". Longer words such as
+// "mobile" do not count, and neither do the words of the album's own name.
+bool namesOtherSleevePart(std::string name, std::string_view albumHint)
+{
+    if (!albumHint.empty()) {
+        const std::size_t at = (" " + name + " ").find(" " + std::string(albumHint) + " ");
+        if (at != std::string::npos) name.replace(at, albumHint.size(), " ");
+    }
+    std::istringstream words(name);
+    for (std::string word; words >> word;) {
+        for (const std::string_view part : {"back", "booklet", "obi", "insert", "scan"}) {
+            if (!word.starts_with(part)) continue;
+            const std::string_view rest = std::string_view(word).substr(part.size());
+            if (rest == "s" || rest == "cover" || rest.find_first_not_of("0123456789") == rest.npos) return true;
+        }
+    }
+    return false;
+}
+
 // Normalizes an art filename stem: strips bracketed tags, lowercases ASCII,
 // replaces non-alphanumeric separators with single spaces.
 std::string normalizedArtName(std::string_view fileName, bool stripExt = true)
@@ -202,6 +223,13 @@ std::string normalizedArtName(std::string_view fileName, bool stripExt = true)
     return out;
 }
 
+// macOS stores a file's extra attributes beside it on network and exFAT
+// drives. "._cover.jpg" has the name of an image and none of its content.
+bool isAppleDoubleName(std::string_view fileName) noexcept
+{
+    return fileName.starts_with("._");
+}
+
 int artCandidateScore(std::string_view fileName, std::string_view albumHint)
 {
     const std::string name = normalizedArtName(fileName, true);
@@ -224,11 +252,7 @@ int artCandidateScore(std::string_view fileName, std::string_view albumHint)
             || albumHint.find(name) != std::string::npos)) {
         score += 20;
     }
-    if (name.find("back") != std::string::npos
-        || name.find("booklet") != std::string::npos
-        || name.find("obi") != std::string::npos
-        || name.find("insert") != std::string::npos
-        || name.find("scan") != std::string::npos) {
+    if (namesOtherSleevePart(name, albumHint)) {
         score -= 25;
     }
     return std::max(1, score);
@@ -252,7 +276,8 @@ std::string joinPath(const std::string &dir, std::string_view child)
     return dir + "/" + std::string(child);
 }
 
-std::string bestImageInDir(const std::string &dirPath, std::string_view albumHint)
+// Readable images in one directory, best first.
+std::vector<std::string> rankedImagesInDir(const std::string &dirPath, std::string_view albumHint)
 {
     DIR *d = ::opendir(dirPath.c_str());
     if (!d) return {};
@@ -260,7 +285,7 @@ std::string bestImageInDir(const std::string &dirPath, std::string_view albumHin
     std::vector<std::string> names;
     while (struct dirent *ent = ::readdir(d)) {
         const std::string_view n(ent->d_name);
-        if (n == "." || n == "..") continue;
+        if (n == "." || n == ".." || isAppleDoubleName(n)) continue;
         if (!isSupportedImageExtension(fileExtensionLower(n))) continue;
         names.emplace_back(n);
     }
@@ -268,8 +293,7 @@ std::string bestImageInDir(const std::string &dirPath, std::string_view albumHin
 
     std::sort(names.begin(), names.end());
 
-    std::string bestPath;
-    int bestScore = 0;
+    std::vector<std::pair<int, std::string>> scored;
     for (const std::string &name : names) {
         const std::string full = joinPath(dirPath, name);
         struct stat st{};
@@ -277,12 +301,19 @@ std::string bestImageInDir(const std::string &dirPath, std::string_view albumHin
             continue;
         }
         const int score = artCandidateScore(name, albumHint);
-        if (score > bestScore) {
-            bestScore = score;
-            bestPath = full;
-        }
+        if (score > 0) scored.emplace_back(score, full);
     }
-    return bestScore > 0 ? bestPath : std::string{};
+    std::ranges::stable_sort(scored, std::ranges::greater{}, &std::pair<int, std::string>::first);
+    std::vector<std::string> paths;
+    paths.reserve(scored.size());
+    for (auto &[score, path] : scored) paths.push_back(std::move(path));
+    return paths;
+}
+
+std::string bestImageInDir(const std::string &dirPath, std::string_view albumHint)
+{
+    auto ranked = rankedImagesInDir(dirPath, albumHint);
+    return ranked.empty() ? std::string{} : std::move(ranked.front());
 }
 
 std::string sourceIdentitySuffix(const struct stat &st)
@@ -298,6 +329,25 @@ std::string sourceIdentity(const std::string &path, const struct stat &st)
         ? muzaiten::fs_identity::filesystemIdForPath(path.c_str())
         : 0;
     return muzaiten::fs_identity::stableVolumeToken(dev, fsid) + sourceIdentitySuffix(st);
+}
+
+// Fixing a file's permissions does not touch its folder, so a folder with such
+// an image must be looked at again.
+bool hasUnreadableImage(const std::string &dirPath)
+{
+    DIR *d = ::opendir(dirPath.c_str());
+    if (!d) return false;
+    bool found = false;
+    while (!found) {
+        const struct dirent *ent = ::readdir(d);
+        if (ent == nullptr) break;
+        if (!isSupportedImageExtension(fileExtensionLower(ent->d_name))) continue;
+        const std::string full = joinPath(dirPath, ent->d_name);
+        struct stat st{};
+        found = ::stat(full.c_str(), &st) == 0 && S_ISREG(st.st_mode) && ::access(full.c_str(), R_OK) != 0;
+    }
+    ::closedir(d);
+    return found;
 }
 
 std::string directoryIdentity(const std::string &path, const struct stat &st)
@@ -426,14 +476,32 @@ bool verifySubdirsDigestLive(const std::string &dirPath, std::string_view subdir
     return true;
 }
 
-std::vector<std::uint8_t> extractEmbeddedPictureBytes(const std::string &filePath)
+// Taggers add file icons, back covers and artist photos in any order. Prefer
+// the front cover, then the first picture that is not an icon.
+std::uint32_t coverPictureIndex(const TagLib::List<TagLib::VariantMap> &pictures)
+{
+    std::optional<std::uint32_t> notIcon;
+    std::uint32_t index = 0;
+    for (const auto &picture : pictures) {
+        const TagLib::String type = picture.value("pictureType").value<TagLib::String>();
+        if (type == "Front Cover") return index;
+        if (!notIcon && type != "File Icon" && type != "Other File Icon") notIcon = index;
+        ++index;
+    }
+    return notIcon.value_or(0);
+}
+
+std::vector<std::uint8_t> extractEmbeddedPictureBytes(const std::string &filePath,
+                                                      std::uint32_t *pictureIndex = nullptr)
 {
     if (filePath.empty()) return {};
     TagLib::FileRef file(filePath.c_str(), false);
     if (file.isNull()) return {};
     const auto pictures = file.complexProperties("PICTURE");
     if (pictures.isEmpty()) return {};
-    const TagLib::VariantMap picture = pictures.front();
+    const std::uint32_t index = coverPictureIndex(pictures);
+    if (pictureIndex != nullptr) *pictureIndex = index;
+    const TagLib::VariantMap picture = pictures[index];
     const TagLib::ByteVector data = picture.value("data").value<TagLib::ByteVector>();
     if (data.isEmpty() || static_cast<std::uint64_t>(data.size()) > kMaxEncodedFileBytes) return {};
     std::vector<std::uint8_t> out(data.size());
@@ -643,7 +711,20 @@ void ArtworkStore::initializeDb()
 bool ArtworkStore::openDbLocked()
 {
     if (db_ != nullptr) return persistent_;
+    int rc = openIndexLocked();
+    if (rc == SQLITE_NOTADB || rc == SQLITE_CORRUPT) {
+        // Everything in the index can be derived again from the music files and
+        // services. The startup sweep collects the files it no longer names.
+        for (const char *suffix : {"", "-wal", "-shm", "-journal"}) {
+            ::unlink((dbPath_ + suffix).c_str());
+        }
+        rc = openIndexLocked();
+    }
+    return rc == SQLITE_OK;
+}
 
+int ArtworkStore::openIndexLocked()
+{
     // Pre-create DB file with 0600 permissions so SQLite sidecars inherit them.
     const int created = ::open(dbPath_.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (created >= 0) ::close(created);
@@ -656,14 +737,15 @@ bool ArtworkStore::openDbLocked()
             db_ = nullptr;
         }
         persistent_ = false;
-        return false;
+        return rc != SQLITE_OK ? rc : SQLITE_NOMEM;
     }
 
+    int lastResult = SQLITE_OK;
     auto execSql = [&](const char *sql) -> bool {
         char *err = nullptr;
-        const int r = sqlite3_exec(db_, sql, nullptr, nullptr, &err);
+        lastResult = sqlite3_exec(db_, sql, nullptr, nullptr, &err);
         if (err != nullptr) sqlite3_free(err);
-        return r == SQLITE_OK;
+        return lastResult == SQLITE_OK;
     };
 
     int currentVersion = 0;
@@ -755,35 +837,36 @@ bool ArtworkStore::openDbLocked()
             "PRAGMA user_version=3;"
             "COMMIT;"));
 
-    if (!ok) {
+    persistent_ = ok;
+    // The totals read every rendition row, so damage beyond the schema shows here.
+    if (ok) lastResult = reloadPoolTotalsLocked();
+    if (!ok || lastResult == SQLITE_NOTADB || lastResult == SQLITE_CORRUPT) {
         sqlite3_close(db_);
         db_ = nullptr;
         persistent_ = false;
-        return false;
+        return lastResult != SQLITE_OK ? lastResult : SQLITE_ERROR;
     }
-
-    persistent_ = true;
-    reloadPoolTotalsLocked();
-    return true;
+    return SQLITE_OK;
 }
 
-void ArtworkStore::reloadPoolTotalsLocked()
+int ArtworkStore::reloadPoolTotalsLocked()
 {
     poolBytes_ = 0;
     entryCount_ = 0;
-    if (!persistent_ || db_ == nullptr) return;
+    if (!persistent_ || db_ == nullptr) return SQLITE_MISUSE;
 
     StmtGuard st;
-    if (sqlite3_prepare_v2(
-            db_,
-            "SELECT COUNT(*), COALESCE(SUM(bytes), 0), COALESCE(MAX(last_access), 0) FROM renditions",
-            -1, &st.stmt, nullptr) == SQLITE_OK) {
-        if (sqlite3_step(st.stmt) == SQLITE_ROW) {
-            entryCount_ = sqlite3_column_int64(st.stmt, 0);
-            poolBytes_ = sqlite3_column_int64(st.stmt, 1);
-            lastAccessCounter_ = std::max<std::int64_t>(lastAccessCounter_, sqlite3_column_int64(st.stmt, 2));
-        }
-    }
+    int rc = sqlite3_prepare_v2(
+        db_,
+        "SELECT COUNT(*), COALESCE(SUM(bytes), 0), COALESCE(MAX(last_access), 0) FROM renditions",
+        -1, &st.stmt, nullptr);
+    if (rc != SQLITE_OK) return rc;
+    rc = sqlite3_step(st.stmt);
+    if (rc != SQLITE_ROW) return rc;
+    entryCount_ = sqlite3_column_int64(st.stmt, 0);
+    poolBytes_ = sqlite3_column_int64(st.stmt, 1);
+    lastAccessCounter_ = std::max<std::int64_t>(lastAccessCounter_, sqlite3_column_int64(st.stmt, 2));
+    return SQLITE_OK;
 }
 
 std::int64_t ArtworkStore::recentExtensionBytesLocked(std::int64_t nowSec) const
@@ -831,7 +914,16 @@ ArtworkSizing::PoolBudgetResult ArtworkStore::computeBudgetLocked(std::int64_t n
     in.autoFloorBytes = config_.autoFloorBytes;
     in.minFixedBudgetBytes = config_.minFixedBudgetBytes;
     in.minFreeReserveBytes = config_.minFreeReserveBytes;
-    return ArtworkSizing::computePoolBudget(in);
+    auto budget = ArtworkSizing::computePoolBudget(in);
+    if (budget.limitedByFreeSpace && budget.effectiveBudgetBytes < kWorkingSetBytes) {
+        // The reserve grows with the volume, so a large disk can fall below it
+        // with plenty of room left. Scale down only with the space that remains.
+        const std::int64_t available = std::max<std::int64_t>(0, space.freeBytes) + poolBytes_;
+        const std::int64_t floor = std::min<std::int64_t>(kWorkingSetBytes, available / ArtworkSizing::kFreeSpaceDivisor);
+        budget.effectiveBudgetBytes = std::max<std::int64_t>(budget.effectiveBudgetBytes, floor);
+        if (!budget.isFixed) budget.autoCeilingBytes = budget.effectiveBudgetBytes;
+    }
+    return budget;
 }
 
 StoreStatus ArtworkStore::buildStatusLocked() const
@@ -1388,7 +1480,8 @@ std::string ArtworkStore::resolveFolderArtPath(
                 return {};
             }
             struct stat fileSt{};
-            if (::stat(cached->resolvedPath.c_str(), &fileSt) == 0 && S_ISREG(fileSt.st_mode)
+            if (!isAppleDoubleName(std::filesystem::path(cached->resolvedPath).filename().native())
+                && ::stat(cached->resolvedPath.c_str(), &fileSt) == 0 && S_ISREG(fileSt.st_mode)
                 && ::access(cached->resolvedPath.c_str(), R_OK) == 0) {
                 std::scoped_lock slock(statsMutex_);
                 ++stats_.folderProbeCacheHits;
@@ -1402,6 +1495,7 @@ std::string ArtworkStore::resolveFolderArtPath(
         ++stats_.folderProbeCount;
     }
     auto [resolvedPath, subdirsDigest] = probeFolderArtOnDisk(dirPath, watch);
+    if (resolvedPath.empty() && hasUnreadableImage(dirPath)) return {};
     {
         std::scoped_lock lock(dbMutex_);
         upsertFolderProbeLocked(dirPath, dirMtimeNs, prefix + subdirsDigest, resolvedPath, nowEpochSeconds());
@@ -1472,12 +1566,16 @@ ResolveResult ArtworkStore::materializeOrHitContent(const std::string &contentId
     if (!isValidSha256Hex(contentId)) {
         return {};
     }
+    // The image exists. Failing to store a rendition says nothing about it.
+    ResolveResult notStored;
+    notStored.status = ResolveStatus::TransientMissing;
 
     // 1. Check which canonical tiers (<= requestedTier) are missing.
     std::vector<int> missingTiers;
     std::optional<RenditionRow> existingRequested;
     {
         std::scoped_lock lock(dbMutex_);
+        if (!persistent_) return notStored;
         existingRequested = findRenditionLocked(contentId, requestedTier);
         if (existingRequested && !fileExistsNonEmpty(joinPath(storeDir_, existingRequested->relPath))) {
             existingRequested.reset();
@@ -1551,7 +1649,7 @@ ResolveResult ArtworkStore::materializeOrHitContent(const std::string &contentId
         return sup;
     }
 
-    if (written.empty()) return {};
+    if (written.empty()) return notStored;
 
     // 5. Commit metadata rows and enforce unified pool budget via LRU eviction.
     std::optional<RenditionRow> finalRow;
@@ -1582,7 +1680,7 @@ ResolveResult ArtworkStore::materializeOrHitContent(const std::string &contentId
         }
         return makeReadyResult(*finalRow, newlyMaterialized, readBytes);
     }
-    return {};
+    return notStored;
 }
 
 void ArtworkStore::executeLocalResolve(const Job &job, ResolveResult &out)
@@ -1679,6 +1777,15 @@ void ArtworkStore::readLocalSource(const Job &job, const std::string &dir, Resol
             }
         }
 
+        // A file that cannot be opened right now, with too many files open or a
+        // network drive away, says nothing about its cover.
+        const int fd = ::open(fsPath.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0 && errno != EACCES && errno != EPERM) {
+            out.status = ResolveStatus::TransientMissing;
+            return true;
+        }
+        if (fd >= 0) ::close(fd);
+
         // Cold path (or missing higher tier): read original bytes and hash SHA-256.
         std::vector<std::uint8_t> raw = isEmbedded
             ? extractEmbeddedPictureBytes(fsPath)
@@ -1707,7 +1814,7 @@ void ArtworkStore::readLocalSource(const Job &job, const std::string &dir, Resol
 
         ResolveResult res = materializeOrHitContent(
             contentId, raw, tier, /*isExtensionDelivery=*/false, job.clearEpoch, job.readBytes);
-        if (res.status == ResolveStatus::Ready || res.status == ResolveStatus::Superseded) {
+        if (res.status != ResolveStatus::DefinitiveMissing) {
             if (res.status == ResolveStatus::Ready) {
                 res.localSourceKind = isEmbedded ? LocalArtSourceKind::Embedded : LocalArtSourceKind::Sidecar;
                 res.localSourcePath = fsPath;
@@ -1719,8 +1826,9 @@ void ArtworkStore::readLocalSource(const Job &job, const std::string &dir, Resol
     };
 
     // 1. Folder art first (preferred, shared across all tracks in album dir).
+    std::string folderImg;
     if (!dir.empty()) {
-        const std::string folderImg = resolveFolderArtPath(dir, job.forceCheck, watch);
+        folderImg = resolveFolderArtPath(dir, job.forceCheck, watch);
         if (!folderImg.empty() && trySource("file:" + folderImg, folderImg, /*isEmbedded=*/false)) {
             return;
         }
@@ -1728,12 +1836,26 @@ void ArtworkStore::readLocalSource(const Job &job, const std::string &dir, Resol
 
     // 2. Embedded art fallback (TagLib PICTURE).
     if (!job.filePath.empty()) {
-        if (trySource("embedded:" + job.filePath, job.filePath, /*isEmbedded=*/true)) {
+        // The key names the selection rule, so a row can never answer for another rule's choice.
+        if (trySource("embedded-cover:" + job.filePath, job.filePath, /*isEmbedded=*/true)) {
             return;
         }
     }
 
-    // 3. Classify miss: definitive if target file/dir exists and is readable, transient otherwise.
+    // 3. The chosen image is empty or damaged. Another one beside it may be fine.
+    if (!folderImg.empty()) {
+        constexpr std::size_t kMaxAlternatives = 8;
+        const std::filesystem::path chosen(folderImg);
+        const auto hint = normalizedArtName(std::filesystem::path(dir).filename().string(), false);
+        auto alternatives = rankedImagesInDir(chosen.parent_path().string(), hint);
+        std::erase(alternatives, folderImg);
+        if (alternatives.size() > kMaxAlternatives) alternatives.resize(kMaxAlternatives);
+        for (const std::string &image : alternatives) {
+            if (trySource("file:" + image, image, /*isEmbedded=*/false)) return;
+        }
+    }
+
+    // 4. Classify miss: definitive if target file/dir exists and is readable, transient otherwise.
     struct stat fSt{}, dSt{};
     const bool hasFile = !job.filePath.empty();
     const bool hasDir = !dir.empty();
@@ -1741,7 +1863,8 @@ void ArtworkStore::readLocalSource(const Job &job, const std::string &dir, Resol
     const bool dirPresent = hasDir && ::stat(dir.c_str(), &dSt) == 0 && S_ISDIR(dSt.st_mode);
     const bool fileOk = !hasFile || (filePresent && ::access(job.filePath.c_str(), R_OK) == 0);
     const bool dirOk = !hasDir || (dirPresent && ::access(dir.c_str(), R_OK | X_OK) == 0);
-    const bool definitive = (filePresent || dirPresent) && fileOk && dirOk;
+    const bool definitive = (filePresent || dirPresent) && fileOk && dirOk
+        && !(hasDir && hasUnreadableImage(dir));
 
     out = {};
     out.status = definitive ? ResolveStatus::DefinitiveMissing : ResolveStatus::TransientMissing;
@@ -1913,6 +2036,7 @@ void ArtworkStore::executeStartupSweep()
     std::uint64_t stale = 0;
     std::uint64_t batches = 0;
     while (cursor < through) {
+        if (abandonSweep_.load(std::memory_order_relaxed)) return;
         std::vector<Entry> entries;
         {
             std::scoped_lock lock(dbMutex_);
@@ -1967,6 +2091,7 @@ void ArtworkStore::executeStartupSweep()
 
     std::array<PruneCursor, 4> cursors{};
     for (;;) {
+        if (abandonSweep_.load(std::memory_order_relaxed)) return;
         std::scoped_lock lock(dbMutex_);
         if (!pruneAliasesLocked(cursors)) break;
     }
@@ -1985,6 +2110,7 @@ void ArtworkStore::executeStartupSweep()
     for (const auto &shard : std::filesystem::directory_iterator(storeDir_, ec)) {
         if (!shard.is_directory(ec) || shard.is_symlink(ec)) continue;
         for (const auto &file : std::filesystem::directory_iterator(shard.path(), ec)) {
+            if (abandonSweep_.load(std::memory_order_relaxed)) return;
             if (!file.is_regular_file(ec)) continue;
             const auto name = file.path().filename().string();
             if (name.starts_with(".tmp.")) {
@@ -2487,14 +2613,14 @@ ProbeResult ArtworkStore::probeByContentId(std::string_view sha256Hex,
 }
 
 std::vector<std::uint8_t> ArtworkStore::readLocalArtworkSourceBytes(
-    LocalArtSourceKind kind, const std::string &sourcePath)
+    LocalArtSourceKind kind, const std::string &sourcePath, std::uint32_t *embeddedPicture)
 {
     if (sourcePath.empty()) return {};
     switch (kind) {
     case LocalArtSourceKind::Sidecar:
         return readRegularFileBytes(sourcePath, kMaxEncodedFileBytes);
     case LocalArtSourceKind::Embedded:
-        return extractEmbeddedPictureBytes(sourcePath);
+        return extractEmbeddedPictureBytes(sourcePath, embeddedPicture);
     case LocalArtSourceKind::None:
         return {};
     }
@@ -2887,6 +3013,7 @@ void ArtworkStore::shutdown()
         std::scoped_lock lock(queueMutex_);
         if (stopping_ && workers_.empty()) return;
         stopping_ = true;
+        abandonSweep_.store(true, std::memory_order_relaxed);
         for (Job &job : pendingJobs_) {
             for (auto &w : job.waiters) {
                 if (w.callback) canceledCallbacks.push_back(std::move(w.callback));

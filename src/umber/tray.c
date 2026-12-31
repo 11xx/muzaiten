@@ -1,8 +1,14 @@
 #include "tray.h"
+#include "p6/p6_utf8.h"
+#include "ui_internal.h"
 
 #include <png.h>
 #include <stdio.h>
 #include <string.h>
+#if MUZAITEN_HAVE_SDBUS
+#include <systemd/sd-bus.h>
+#include <unistd.h>
+#endif
 
 static SDL_Surface *desktop_icon(void) {
     static const unsigned char png[] = {
@@ -61,6 +67,23 @@ void mzt_tray_set_owner(mzt_tray *tray, bool owns_runtime) {
     if (tray->item) set_menu(tray, tray->showing);
 }
 
+/* Player text can end inside a character, and the bus refuses malformed text
+ * together with every other property. Append the whole characters that fit. */
+static void append_text(char *out, size_t cap, const char *text) {
+    size_t used = strlen(out), len = strlen(text), next;
+    uint32_t cp;
+    for (size_t i = 0; i < len; i = next) {
+        if (!p6_utf8_decode_next(text, len, i, &cp, &next)) {
+            next = i + 1;
+            continue;
+        }
+        if (next - i >= cap - used) break;
+        memcpy(out + used, text + i, next - i);
+        used += next - i;
+    }
+    out[used] = '\0';
+}
+
 void mzt_tray_update(mzt_tray *tray, bool showing, bool always_visible, bool playing,
                      const char *artist, const char *title) {
     if (!tray || !tray->item) return;
@@ -76,8 +99,11 @@ void mzt_tray_update(mzt_tray *tray, bool showing, bool always_visible, bool pla
     char detail[512] = "";
     if (title && title[0]) {
         heading = playing ? "muzaiten (Playing)" : "muzaiten (Paused)";
-        if (artist && artist[0]) snprintf(detail, sizeof(detail), "%s - %s", artist, title);
-        else snprintf(detail, sizeof(detail), "%s", title);
+        if (artist && artist[0]) {
+            append_text(detail, sizeof(detail), artist);
+            append_text(detail, sizeof(detail), " - ");
+        }
+        append_text(detail, sizeof(detail), title);
     }
     if (!tray->tooltip_set || strcmp(tray->last_heading, heading) != 0 ||
         strcmp(tray->last_detail, detail) != 0) {
@@ -87,6 +113,93 @@ void mzt_tray_update(mzt_tray *tray, bool showing, bool always_visible, bool pla
             snprintf(tray->last_detail, sizeof(tray->last_detail), "%s", detail);
         }
     }
+}
+
+#if MUZAITEN_HAVE_SDBUS
+/* Microseconds left, or 0 when the time is up. */
+static uint64_t time_left(Uint64 end) {
+    const Uint64 now = SDL_GetTicks();
+    return now < end ? (end - now) * 1000U : 0U;
+}
+
+static sd_bus_message *ask(sd_bus *bus, Uint64 end, const char *to, const char *path, const char *face,
+                           const char *method, const char *a, const char *b) {
+    sd_bus_message *call = NULL, *reply = NULL;
+    const uint64_t limit = time_left(end);
+    /* A limit of 0 would mean the default of 25 seconds. */
+    if (limit && sd_bus_message_new_method_call(bus, &call, to, path, face, method) >= 0 &&
+        sd_bus_message_append(call, b ? "ss" : "s", a, b) >= 0)
+        (void)sd_bus_call(bus, call, limit, NULL, &reply);
+    sd_bus_message_unref(call);
+    return reply;
+}
+
+static bool is_own_item(sd_bus *bus, Uint64 end, const char *item) {
+    char name[256];
+    uint32_t pid = 0;
+    snprintf(name, sizeof(name), "%.*s", (int)strcspn(item, "/"), item);
+    sd_bus_message *reply = ask(bus, end, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                                "GetConnectionUnixProcessID", name, NULL);
+    const bool own = reply && sd_bus_message_read(reply, "u", &pid) > 0 && pid == (uint32_t)getpid();
+    sd_bus_message_unref(reply);
+    return own;
+}
+
+/* A tray shows icons, and its list has the one of this process. */
+static bool ask_shown(void) {
+    static const char watcher[] = "org.kde.StatusNotifierWatcher", path[] = "/StatusNotifierWatcher",
+                      props[] = "org.freedesktop.DBus.Properties";
+    const Uint64 end = SDL_GetTicks() + 2000;
+    sd_bus *bus = NULL;
+    int owned = 0, host = 0;
+    bool own = false;
+    if (sd_bus_open_user(&bus) < 0) return false;
+    /* Asking the watcher itself could start one. */
+    sd_bus_message *reply = ask(bus, end, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                                "NameHasOwner", watcher, NULL);
+    if (reply) (void)sd_bus_message_read(reply, "b", &owned);
+    sd_bus_message_unref(reply);
+    reply = owned ? ask(bus, end, watcher, path, props, "Get", watcher, "IsStatusNotifierHostRegistered") : NULL;
+    if (reply) (void)sd_bus_message_read(reply, "v", "b", &host);
+    sd_bus_message_unref(reply);
+    reply = host ? ask(bus, end, watcher, path, props, "Get", watcher, "RegisteredStatusNotifierItems") : NULL;
+    const char *item = NULL;
+    if (reply && sd_bus_message_enter_container(reply, 'v', "as") > 0 &&
+        sd_bus_message_enter_container(reply, 'a', "s") > 0)
+        while (!own && sd_bus_message_read(reply, "s", &item) > 0) own = is_own_item(bus, end, item);
+    sd_bus_message_unref(reply);
+    sd_bus_flush_close_unref(bus);
+    return own;
+}
+#else
+static bool ask_shown(void) { return false; }
+#endif
+
+bool mzt_tray_shown(mzt_tray *tray) {
+    if (!tray || !tray->item) return false;
+    if (ush_tray_is_available(tray->item)) return true;
+    /* The tray item stops waiting after a quarter of a second and never asks
+     * again, so a tray that was busy at the start counts as missing. Ask it
+     * here, and again now and then, because the item does not tell when such
+     * a tray goes away. */
+    if (SDL_GetTicks() >= tray->asked_until) {
+        tray->asked_shown = ask_shown();
+        tray->asked_until = SDL_GetTicks() + (tray->asked_shown ? 5000 : 1000);
+    }
+    return tray->asked_shown;
+}
+
+double mzt_tray_volume(mzt_tray *tray, double reported, int delta, double now_ms) {
+    double from = now_ms < tray->volume_until_ms ? tray->volume : reported;
+    tray->volume = SDL_clamp(from + (double)delta, 0.0, 100.0);
+    tray->volume_until_ms = now_ms + 500.0;
+    return tray->volume;
+}
+
+void mzt_tray_scroll(mzt_tray *tray, mzt_ipc *ipc, int delta, double now_ms) {
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    if (delta == 0 || !mzt_ui_shows_player_volume(st)) return;
+    (void)mzt_ipc_volume(ipc, mzt_tray_volume(tray, st->volume_percent, delta, now_ms));
 }
 
 mzt_tray_action mzt_tray_poll(mzt_tray *tray, int *volume_delta) {
@@ -104,7 +217,8 @@ mzt_tray_action mzt_tray_poll(mzt_tray *tray, int *volume_delta) {
                 return MZT_TRAY_ACT_DETACH_QUIT;
             break;
         case USH_TRAY_EVENT_SCROLL:
-            if (volume_delta && event.scroll_delta != 0) *volume_delta += event.scroll_delta > 0 ? 5 : -5;
+            if (volume_delta && !event.scroll_horizontal && event.scroll_delta != 0)
+                *volume_delta += event.scroll_delta > 0 ? 5 : -5;
             break;
         case USH_TRAY_EVENT_NONE: break;
         }

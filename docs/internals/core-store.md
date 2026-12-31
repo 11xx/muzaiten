@@ -327,6 +327,11 @@ limit. Over-budget groups stay pending until the input, selection or
 limit changes. Scan the selected source directories to apply updated
 controls and reacquire missing proof.
 
+Identical copies settle by content key. For this policy the revision limit
+bounds one commit, and keys that do not fit follow in further commits of the
+same scan. A single key over the limit is withheld until a selected root is
+scanned again or the limit changes.
+
 Recording membership is indexed from the particular successful capture,
 including an affirmative retag that removes or replaces a key. The
 writer checks the committed walk and filesystem identity of each root
@@ -349,6 +354,13 @@ session across changed captures and never decodes unchanged files in an
 ordinary scan. Missing proof, walk overflow, multiple copies and
 unsupported evidence leave the proposed source pending.
 
+Moves settle in the order of their file identities. For this policy the
+revision limit bounds one commit, and moves that do not fit follow in further
+commits of the same scan. A single move over the limit stays unsettled. Before
+a move settles, the writer looks for other departed files whose content
+matches the destination. Two verified claims to one destination leave both
+unsettled.
+
 The private writer identifies ownership by the locally emitted revision
 and its recorded policy and command. A verified move can retire an
 ordinary recording or slot membership through the scanner's own ledger.
@@ -359,6 +371,16 @@ and replay returns the same revision IDs and counts.
 File assignments and prior observations stay resolvable. An accepted
 replacement source carries the specific recording or edition binding
 and is published with its current capture and content proof.
+
+The destination of a move can be captured before the walk that finds the
+former file gone, for example when the new directory is scanned first. Such a
+copy qualifies only while content matching is enabled and has made no decision
+about the two copies. Copies that a scan compared side by side keep that
+decision when one of them is deleted.
+A FLAC file that the session did not read completely is matched by the
+audio checksum in its header. The accepted source stores that checksum, and
+readers compare it with the one of the current capture. Writing a rating
+into the file replaces it with the SHA-256 of the new complete file.
 
 ## Personal and catalogue views
 
@@ -490,6 +512,20 @@ and continues reading metadata for files it observed. Previously indexed
 files outside the readable part retain their presence and history. A later
 complete scan can determine which files are missing.
 
+A recovery point holds file records and their links, but no placements. A
+scan can therefore find an unplaced file record from a predecessor origin
+that names the path of a scanned file. The capture compares the two. They are
+the same song if their durations differ by at most 50 ms and they name the
+same MusicBrainz recording. Without one on both sides, the titles have to be
+equal. Two files without a title need the same size and stream. A first
+capture then uses the recording, edition and artists of the restored record.
+A file that already has its own capture keeps its recording, and an accepted
+same-as link with the rule `org.muzaiten.restored-file/1` joins the two. In
+both cases the capture retracts the `file-of` links of the unplaced record. A
+file that was captured before its restored record was known receives one more
+reading in the next ordinary scan. A record that describes another song stays
+unplaced, and each later capture at its path compares it again.
+
 Playing a pending file prioritizes metadata for that exact path. The player
 can use the first completed capture of the selected placement if its file ID
 and native observation still match. The window reports a refusal if the file
@@ -502,8 +538,7 @@ selected Core generation for local browsing. The sidebar follows accepted
 artist aliases for album credits. Edition rows retain the original held
 release and slot IDs. A single-file scanner observation can share a display
 album with compatible observations from the same directory. The display
-album does not supply a shared release, same-as assertion or album rating
-target. Independent memberships and held editions keep their own rows. The source projection supplies the accepted
+album does not supply a shared release or a same-as assertion. Independent memberships and held editions keep their own rows. The source projection supplies the accepted
 file-to-slot and slot-to-recording evidence. A file with no unambiguous
 slot stays selectable through its own observation and can appear in a display
 album based on the captured album credit. The displayed title,
@@ -547,9 +582,13 @@ mirroring.
 The catalogue dispatches exact files to the active player. Durable queue and
 playlist identity, release rating edits, preference writes and radio depend
 on their Core services. Track stars can display the rating observed in the
-selected file and the active listener rating on its recording. Core panels
-decline release-wide rating actions until a release rating service can
-authorize the edit. MPD, the legacy library and the separate Library Explorer keep their own read routes.
+selected file and the active listener rating on its recording. An album
+rating writes the same act to the release of every song that the display
+album holds, in one command. It claims no shared release. The newest act
+among those releases is the rating of the album, so it stays with the songs
+when their tags or the grouping change. MPD, the legacy library and the separate Library Explorer keep their own read routes.
+when their tags or the grouping change. A moved file has a release of its
+own, and takes the act of its former release along. MPD, the legacy library and the separate Library Explorer keep their own read routes.
 
 ## Completed file tag observations
 
@@ -642,8 +681,8 @@ A current Core file capture exposes the raw presence and ordered text values
 of `RATING` and `FMPS_RATING`. The native header read preserves blanks and
 repeats. Historical property-map archives and unqualified headers retain
 whatever TagLib reported with unsupported coverage. A fresh qualified read
-can establish the fields. Opus captures identify the inspected stream by its
-Ogg serial. A walk of at most 8,192 audio page headers checks continuity and
+can establish the fields. Opus and Vorbis captures identify the inspected
+stream by its Ogg serial. A walk of at most 8,192 audio page headers checks continuity and
 requires the stream to end at the physical end of the file. It reads up to
 282 bytes per page, skipping packet payloads without hashing, decoding or
 checking their CRC. A chain, multiplexed stream, incomplete walk or older
@@ -683,17 +722,22 @@ padding and the tag length to vary for offset-independent frames. A tag with
 chapters, seek positions or unclassified frames uses the existing space.
 The verifier checks its audio start offset as well as frame contents. Opus preserves the identification and
 audio pages, comment vendor, unrelated comments and comment packet suffix.
-Comment page checksums and the final comment page's lacing can vary. The
-source and stage receipts record native identity, stat signature, rating
+Comment page checksums and the final comment page's lacing can vary. Vorbis
+preserves the identification page, the setup packet, the audio pages, the
+number of header pages, comment vendor, unrelated comments and comment packet
+suffix. Its comment and setup packets share pages, so the division of the two
+over those pages can vary. The source and stage receipts record native identity, stat signature, rating
 fields and digests for the whole file, non-rating header and the tail.
 
 Staging qualifies FLAC with one native comment block, MP3 with a plain
 ID3v2.3 or ID3v2.4 header and directly interpretable rating text frames, and
-single-stream Opus with isolated comment pages. Opus edits that require
+single-stream Opus with isolated comment pages and single-stream Vorbis whose
+audio starts on a new page. Opus edits that require
 changing the comment page count or redistributing data across page boundaries
-can be refused. Other containers, alternate rating layouts and headers
+can be refused, and so can Vorbis edits that no longer fit the same number of
+header pages. Other containers, alternate rating layouts and headers
 beyond the resource limits can yield a refused staging result. Native reads
-remain bounded to tag headers and the Opus page-header walk. Explicit
+remain bounded to tag headers and the Ogg page-header walk. Explicit
 staging and verification stream the
 tail without decoding it. Creating a stage leaves source publication and
 any durable intent to the caller.
@@ -747,9 +791,15 @@ Create, header edit, retire, append, occurrence edit, remove, reorder and
 restore run through `DomainCoordinator`. Each request has a client command ID
 and can fence on the Core frontier. A replay returns the original IDs and
 frontier. Successful mutations notify playlist readers and leave the local
-catalogue revision intact. Order history opens with a snapshot. Revision
+catalogue revision intact. Order history opens with a snapshot. For a
+playlist imported without history, the first edit saves the imported order
+as that snapshot. Revision
 orders refer to the current and former occurrences. Undo restores an earlier
 order using those same IDs.
+
+A playlist imported with its full history keeps its versions, traces and
+baseline. An edit adds one revision. A song that leaves closes the open
+episode in its trace, and a song that joins or returns opens a new one.
 
 A resolved occurrence names a recording and can prefer a bound file. Readers
 use the installation's accepted recording group, current captures, enabled

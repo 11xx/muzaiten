@@ -847,6 +847,22 @@ Json RuntimeIpcV2::handleScrobblerAdd(const Json &args)
     const std::string username = muzaiten::native::trimUnicode(nj::getString(args, "username"));
     const bool enabled = nj::getBool(args, "enabled", false);
 
+    // Check the token before anything is saved, so a refused request leaves no
+    // destination behind.
+    const std::string trimmedToken = muzaiten::native::trimUnicode(rawToken);
+    std::string tokenCopy = trimmedToken;
+    const auto wipeCopy = muzaiten::native::makeScopeGuard([&tokenCopy] { wipeString(tokenCopy); });
+    wipeString(rawToken);
+    const bool hasToken = !tokenCopy.empty();
+    std::string tokenStd = tokenCopy;
+    const auto wipeTokenStd = muzaiten::native::makeScopeGuard([&tokenStd] { ExtensionSecrets::wipe(tokenStd); });
+    wipeString(tokenCopy);
+    auto secretVal = ScrobbleSessions::secret(std::move(tokenStd));
+    if (hasToken && !secretVal) {
+        return makeError("Enter a valid single-line token of up to 16 KiB.",
+                         "invalid-request");
+    }
+
     ScrobbleDestinationSet minted;
     const std::string idStd = minted.addCustom(nameArg.empty() ? normalized.apiRoot : nameArg, normalized.apiRoot, enabled);
     const ScrobbleDestination *created = minted.find(idStd);
@@ -864,12 +880,7 @@ Json RuntimeIpcV2::handleScrobblerAdd(const Json &args)
         m_core.scrobbleSettings().setSetting("scrobble.destination." + idStd + ".username", username);
     }
 
-    const std::string trimmedToken = muzaiten::native::trimUnicode(rawToken);
-    std::string tokenCopy = trimmedToken;
-    const auto wipeCopy = muzaiten::native::makeScopeGuard([&tokenCopy] { wipeString(tokenCopy); });
-    wipeString(rawToken);
-
-    if (tokenCopy.empty()) {
+    if (!hasToken) {
         publishDomainEvent("scrobble", {"destinations"}, Json{
             {"id", id},
         });
@@ -877,15 +888,6 @@ Json RuntimeIpcV2::handleScrobblerAdd(const Json &args)
             {"id", id},
             {"destination", serializeScrobbleDestination(dest, 0, 0, m_core.scrobbleOffline())},
         };
-    }
-
-    std::string tokenStd = tokenCopy;
-    const auto wipeTokenStd = muzaiten::native::makeScopeGuard([&tokenStd] { ExtensionSecrets::wipe(tokenStd); });
-    wipeString(tokenCopy);
-    auto secretVal = ScrobbleSessions::secret(std::move(tokenStd));
-    if (!secretVal) {
-        return makeError("Enter a valid single-line token of up to 16 KiB.",
-                         "invalid-request");
     }
 
     auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
@@ -1118,6 +1120,30 @@ Json RuntimeIpcV2::handleScrobblerCredentialsSet(const Json &args)
             destModified = true;
         }
     }
+    // Check the token before anything is saved, so a refused request changes
+    // nothing.
+    const bool storesToken = hasToken && !clearToken;
+    std::optional<ExtensionSecretBackend> explicitBackend;
+    if (storesToken && nj::hasField(args, "backend") && !muzaiten::native::trimUnicode(nj::getString(args, "backend")).empty()) {
+        explicitBackend = parseVaultBackend(nj::getString(args, "backend"));
+        if (!explicitBackend) {
+            return makeError("Invalid credential storage backend; expected keyring, passphrase, or memory",
+                             "invalid-request");
+        }
+    }
+
+    std::string trimmedToken = muzaiten::native::trimUnicode(rawToken);
+    const auto wipeTrimmed = muzaiten::native::makeScopeGuard([&trimmedToken] { wipeString(trimmedToken); });
+    wipeString(rawToken);
+    std::string tokenStd = trimmedToken;
+    const auto wipeTokenStd = muzaiten::native::makeScopeGuard([&tokenStd] { ExtensionSecrets::wipe(tokenStd); });
+    wipeString(trimmedToken);
+    auto secretVal = ScrobbleSessions::secret(std::move(tokenStd));
+    if (storesToken && !secretVal) {
+        return makeError("Enter a valid single-line token of up to 16 KiB.",
+                         "invalid-request");
+    }
+
     if (destModified) {
         m_core.saveScrobbleDestination(updated, /*newDestination=*/false);
     }
@@ -1158,27 +1184,6 @@ Json RuntimeIpcV2::handleScrobblerCredentialsSet(const Json &args)
             {"id", id},
             {"token_set", tokenSet},
         };
-    }
-
-    std::optional<ExtensionSecretBackend> explicitBackend;
-    if (nj::hasField(args, "backend") && !muzaiten::native::trimUnicode(nj::getString(args, "backend")).empty()) {
-        explicitBackend = parseVaultBackend(nj::getString(args, "backend"));
-        if (!explicitBackend) {
-            return makeError("Invalid credential storage backend; expected keyring, passphrase, or memory",
-                             "invalid-request");
-        }
-    }
-
-    std::string trimmedToken = muzaiten::native::trimUnicode(rawToken);
-    const auto wipeTrimmed = muzaiten::native::makeScopeGuard([&trimmedToken] { wipeString(trimmedToken); });
-    wipeString(rawToken);
-    std::string tokenStd = trimmedToken;
-    const auto wipeTokenStd = muzaiten::native::makeScopeGuard([&tokenStd] { ExtensionSecrets::wipe(tokenStd); });
-    wipeString(trimmedToken);
-    auto secretVal = ScrobbleSessions::secret(std::move(tokenStd));
-    if (!secretVal) {
-        return makeError("Enter a valid single-line token of up to 16 KiB.",
-                         "invalid-request");
     }
 
     auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};

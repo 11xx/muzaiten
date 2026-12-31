@@ -106,7 +106,7 @@ effective flag behavior after grouping to the consuming port. The completion
 witness is supplied by the synthetic fixture, independently of the absence of
 a pending row. A product bridge still needs an admissible source for that
 witness. Raw MusicBee values are read from the copied media. Other decoded tag
-scales and album ratings require separate mappings.
+scales require separate mappings.
 
 ## MusicBrainz authority
 
@@ -266,8 +266,11 @@ and radio flags. The selected catalogue carries the legacy scan, missing,
 and error states, dates, stated identifiers, and captured genre and media
 tags. [Carried files](#carried-files) serve playback before a scan. Album ratings and aggregate playcount baselines
 remain private evidence. The facts reader shows their original keys and
-values alongside any same-spelling candidate editions. A candidate has
-no assigned album rating. Baselines remain separate from listen events.
+values alongside any same-spelling candidate editions. A legacy album rating
+belongs to an album artist and a title, so a listing shows it on every album
+with exactly these names. It becomes no annotation of a release and is never
+shared. A rating or a clear given in the adopted library replaces it for that
+album. An album whose names change no longer shows it. Baselines remain separate from listen events.
 MPD catalogue rows are rebuildable and omitted from the pair. The report
 counts published and unpublished batches separately.
 Source playlist web locators remain in the legacy profile.
