@@ -59,8 +59,9 @@ struct PlaybackProfile {
     std::string device;
     bool softwareVolume = true;
     bool replayGain = false;
-    // "track", "album" or "auto". Automatic takes the album gain where a song
-    // has one. Every mode uses the other gain of a song that lacks its own.
+    // "track", "album" or "auto". Automatic takes the album gain while an album
+    // plays in its order and the track gain otherwise. Every mode uses the
+    // other gain of a song that lacks its own.
     std::string replayGainMode = "track";
     double replayGainPreampDb = 0.0;
     bool allowResample = false;

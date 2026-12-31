@@ -549,6 +549,8 @@ private:
     bool sourceUsable(const PlayableSource &source) const;
     void skipCurrentTrack(const std::string &excludePath = {});
     void collapsePlayNextIfStale();
+    // Whether the row follows, or is followed by, its neighbour on the album.
+    bool playsInAlbumOrder(int index) const;
     void scheduleStopAfterDeadlineWakeup();
     void handleStopAfterDeadlineWakeup();
     bool consumeNaturalCompletion();

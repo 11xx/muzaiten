@@ -307,6 +307,7 @@ public:
         NT_CASE(zeroPositionPrerollErrorIsReportedAsItsPipelineError)
         NT_CASE(nativeRestoreRetargetedToZeroSeeksToZero)
         NT_CASE(transportsNameEndpointsTheirOwnWay)
+        NT_CASE(automaticReplayGainFollowsTheQueue)
         NT_CASE(outputStatusIsHonestAboutDestinations)
         NT_CASE(directOpenWaitsForItsCard)
         NT_DATA_CASE(exclusiveSourceReplacement)
@@ -1840,6 +1841,62 @@ public:
             NT_VERIFY(GStreamerPlaybackBackend::sharedSinkFactory("pipewire").empty());
             NT_VERIFY(autoFactory != "pipewiresink");
         }
+    }
+
+    void automaticReplayGainFollowsTheQueue()
+    {
+        auto *backend = new GStreamerPlaybackBackend;
+        PlayerCore player(backend);
+        for (const char *plugin : {"rgvolume", "taginject", "flacenc"}) {
+            GstElementFactory *factory = gst_element_factory_find(plugin);
+            if (factory == nullptr) return;
+            gst_object_unref(factory);
+        }
+        nt::TempDir dir;
+        // Each song is 9 dB too loud by itself, its album 3 dB.
+        const auto song = [&](const std::string &name, const std::string &album, int number) {
+            Track track;
+            track.path = dir.filePathString(name);
+            track.title = name;
+            track.albumTitle = album;
+            track.trackNumber = number;
+            const std::string description = "audiotestsrc num-buffers=40 ! taginject tags=\"replaygain-track-gain=(double)-9,"
+                "replaygain-album-gain=(double)-3\" ! flacenc ! filesink location=" + track.path;
+            GstElement *writer = gst_parse_launch(description.c_str(), nullptr);
+            gst_element_set_state(writer, GST_STATE_PLAYING);
+            GstBus *bus = gst_element_get_bus(writer);
+            GstMessage *end = gst_bus_timed_pop_filtered(bus, 5 * GST_SECOND,
+                static_cast<GstMessageType>(GST_MESSAGE_EOS | GST_MESSAGE_ERROR));
+            if (end != nullptr) gst_message_unref(end);
+            gst_object_unref(bus);
+            gst_element_set_state(writer, GST_STATE_NULL);
+            gst_object_unref(writer);
+            return track;
+        };
+        PlaybackProfile profile;
+        profile.replayGain = true;
+        profile.replayGainMode = "auto";
+        backend->setProfile(profile);
+        player.resetQueue({song("one.flac", "Album", 1), song("two.flac", "Album", 2), song("three.flac", "Other", 7)});
+        std::vector<double> gains;
+        const auto gain = [&] {
+            GstElement *filter = nullptr;
+            g_object_get(G_OBJECT(backend->m_playbin), "audio-filter", &filter, nullptr);
+            double value = 0.0;
+            g_object_get(G_OBJECT(filter), "target-gain", &value, nullptr);
+            gst_object_unref(filter);
+            return value;
+        };
+        player.trackFinished.connect([&](const Track &) { gains.push_back(gain()); });
+        player.playAt(0);
+        NT_TRY_COMPARE_WITH_TIMEOUT(gains.size(), std::size_t{2}, 10000);
+        // The signal for a song comes when its gapless successor has begun.
+        NT_COMPARE(gains, (std::vector<double>{-3.0, -9.0}));
+
+        player.setShuffleMode(ShuffleMode::Queue);
+        player.playAt(0);
+        NT_TRY_COMPARE_WITH_TIMEOUT(backend->state(), PlaybackBackend::State::Playing, 3000);
+        NT_TRY_COMPARE_WITH_TIMEOUT(gain(), -9.0, 3000);
     }
 
     void outputStatusIsHonestAboutDestinations()

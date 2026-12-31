@@ -54,6 +54,14 @@ public:
     // cannot distinguish the two; backends that can should override.
     virtual void loadPaused(const std::string &url) { play(url); pause(); }
     virtual void prepareNext(const std::string &url) = 0;
+    // Says how loud a song should be next to its neighbours. A song that plays
+    // in the order of its album keeps the differences between the album's songs.
+    // Any other song is brought to the common loudness by itself.
+    virtual void setAlbumLoudness(const std::string &resolvedUrl, bool keepsAlbumDifferences)
+    {
+        (void)resolvedUrl;
+        (void)keepsAlbumDifferences;
+    }
     // Registers an ephemeral resolved address for diagnostic redaction and
     // identifies service sources whose opens require the owner's authority.
     virtual void setSourceIdentity(const std::string &stableMediaUri, const std::string &resolvedUrl)

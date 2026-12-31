@@ -1856,6 +1856,7 @@ void PlayerCore::resumeCurrentAfterOutputSwitch(int index, std::int64_t position
                              toStd(plan.device));
     const std::string url = localFileUrl(playbackPath);
     m_activeSource = localSource(url);
+    m_backend->setAlbumLoudness(toStd(url), playsInAlbumOrder(index));
     m_backend->setSourceIdentity(toStd(track.path), toStd(url));
     if (playing) m_backend->play(toStd(url));
     else m_backend->loadPaused(toStd(url));
@@ -2863,6 +2864,7 @@ void PlayerCore::startResolvedTrack(Track track, PlayableSource source, bool not
     }
     m_backend->setTimingAttempt(m_activeSource.timingAttempt);
     m_backend->setSourceIdentity(toStd(m_currentTrack.path), toStd(m_activeSource.url));
+    m_backend->setAlbumLoudness(toStd(m_activeSource.url), playsInAlbumOrder(m_queueIndex));
     if (m_currentTrack.hasServiceSource()) {
         m_backend->setServiceStreamInfo(
             toStd(m_activeSource.url),
@@ -6214,11 +6216,27 @@ void PlayerCore::prepareNext()
     }
     m_preparedSource = localSource(localFileUrl(nextPath));
     m_backend->setSourceIdentity(toStd(candidate.path), toStd(m_preparedSource.url));
+    m_backend->setAlbumLoudness(toStd(m_preparedSource.url), playsInAlbumOrder(target.index));
     const std::string preparedUrl = stopGapless || nextPath.empty()
         ? std::string()
         : localFileUrl(nextPath);
     m_backendGaplessCleared = preparedUrl.empty();
     m_backend->prepareNext(toStd(preparedUrl));
+}
+
+bool PlayerCore::playsInAlbumOrder(int index) const
+{
+    if (m_shuffleMode != ShuffleMode::Off || index < 0 || index >= std::ssize(m_queue)) return false;
+    const auto follows = [this](int first) {
+        if (first < 0 || first + 1 >= std::ssize(m_queue)) return false;
+        const Track &a = m_queue.at(first);
+        const Track &b = m_queue.at(first + 1);
+        if (a.albumTitle.empty() || a.albumTitle != b.albumTitle || a.albumArtistName != b.albumArtistName) return false;
+        if (a.trackNumber <= 0) return false;
+        return a.discNumber == b.discNumber ? b.trackNumber == a.trackNumber + 1
+                                            : b.discNumber == a.discNumber + 1 && b.trackNumber == 1;
+    };
+    return follows(index - 1) || follows(index);
 }
 
 void PlayerCore::collapsePlayNextIfStale()
