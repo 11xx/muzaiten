@@ -3108,20 +3108,20 @@ Json AppCore::dispatchIpcCommand(const std::string &command, const Json &args,
             return Json::object();
         }
         const auto oldRating = m_database->trackRatingSnapshot(rated.path);
-        bool ok = false;
-        if (rating >= 0) {
-            ok = m_database->setUserTrackRating(rated.path, rating);
-            if (ok) {
-                m_database->setPendingTrackRatingWrite(rated.path, rating, "pending");
-            }
-        } else {
-            ok = m_database->clearUserTrackRating(rated.path);
-            if (ok) {
-                m_database->clearPendingTrackRatingWrite(rated.path);
-            }
-        }
-        if (!ok) {
+        // One transaction: a rating counts only together with its pending file
+        // write, and a cleared one only once that write is gone.
+        if (!m_database->beginImmediateTransaction()) {
             return error(std::format("rate failed: {}", m_database->lastError()));
+        }
+        const bool saved = rating >= 0
+            ? m_database->setUserTrackRating(rated.path, rating)
+                && m_database->setPendingTrackRatingWrite(rated.path, rating, "pending")
+            : m_database->clearUserTrackRating(rated.path)
+                && m_database->clearPendingTrackRatingWrite(rated.path);
+        if (!saved || !m_database->commitTransaction()) {
+            const std::string reason = m_database->lastError();
+            m_database->rollbackTransaction();
+            return error(std::format("rate failed: {}", reason));
         }
         Track eventTrack = rated;
         if (eventTrack.musicBrainz.recordingId.empty()) {
