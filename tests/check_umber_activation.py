@@ -38,7 +38,7 @@ def isolated():
                    MUZAITEN_STATE_ROOT=str(base / "profile"), MUZAITEN_AUDIO_SINK="fakesink",
                    MUZAITEN_DEMO_SILENT_AUDIO="1", QT_QPA_PLATFORM="offscreen",
                    SDL_VIDEO_DRIVER="x11", SDL_RENDER_DRIVER="software", SDL_AUDIO_DRIVER="dummy", LIBGL_ALWAYS_SOFTWARE="1")
-        sp.run(["xvfb-run", "-a", "-s", "-screen 0 1600x1000x24 -nolisten tcp",
+        sp.run(["xvfb-run", "-a", "-s", "-screen 0 1600x1000x24 -nolisten tcp -extension GLX",
                 "dbus-run-session", "--", sys.executable, str(Path(__file__).absolute()),
                 "--private", *binaries], cwd=base, env=env, check=True)
 
