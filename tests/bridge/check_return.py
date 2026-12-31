@@ -474,8 +474,12 @@ class LegacyReturnEdits(unittest.TestCase):
                 ok(request("library-scan-start"))
                 delivery.wait_for(lambda: request("library-scan-status")["idle"])
                 shown = {row["path"]: row.get("effective_rating") for row in ok(request("library-tracks"))["tracks"]}
-            self.assertEqual(shown[same], 80)
-            self.assertNotIn("replaced_files", case.go_back()["stays"])
+            # The scan tells another song from new contents of the same one. An edit
+            # whose song is gone stays in the archive and is listed.
+            self.assertEqual([shown[path] for path in (other, same, fresh)], [None, 80, None])
+            stays = case.go_back()["stays"]
+            self.assertEqual(stays["replaced_files"], {"count": 1, "names": ["Fixture Artist - Título 0"]})
+            self.assertEqual(stays["ratings_without_a_file"]["count"], 1)
             found = older_ratings(case)
             self.assertEqual([found.get(path) for path in (other, same, fresh)],
                              [stars(shown[path]) for path in (other, same, fresh)])
