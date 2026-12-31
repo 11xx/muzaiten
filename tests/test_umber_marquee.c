@@ -190,10 +190,17 @@ static void boundaries(void) {
     build(90200);
     assert(copies(title, state->current_title) == box(title).x);
     const uint64_t lap_ms = 3000 + (uint64_t)(width + 24) * 30;
-    build(90200 + lap_ms * 3 + 500);
+    build(90200 + lap_ms + 500);
     assert(copies(title, state->current_title) == box(title).x);
-    build(90200 + lap_ms * 3 + 4000);
+    build(90200 + lap_ms + 4000);
     assert(copies(title, state->current_title) < box(title).x);
+    build(90200 + lap_ms * 40);
+    for (int i = 0; i < 6; ++i) assert(!line(title + i, 1));
+    assert(!mzt_ui_is_animating(ui) && !ui->marquees.deadline_ns);
+    strcpy(state->current_occurrence_id, "after a rest");
+    build(90200 + lap_ms * 40 + 100);
+    build(90200 + lap_ms * 40 + 4000);
+    assert(mzt_ui_is_animating(ui) && copies(title, state->current_title) < box(title).x);
 }
 
 static void engaged(void) {
