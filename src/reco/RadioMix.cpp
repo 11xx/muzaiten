@@ -27,7 +27,7 @@ constexpr int kDeepCutsRejectRatingBelow = 40;
 
 int rediscoverySignal(const TrackScorer::Affinity &affinity)
 {
-    return affinity.listenCount + affinity.baselineMax + affinity.finished;
+    return TrackScorer::timesHeard(affinity);
 }
 
 int artistAffinitySignal(const TrackScorer::Affinity &affinity)
@@ -37,7 +37,7 @@ int artistAffinitySignal(const TrackScorer::Affinity &affinity)
 
 int ownPlaySignal(const TrackScorer::Affinity &affinity)
 {
-    return affinity.listenCount + affinity.baselineMax + affinity.finished;
+    return TrackScorer::timesHeard(affinity);
 }
 
 std::int64_t secondsForDays(int days)

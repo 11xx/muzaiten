@@ -268,6 +268,7 @@ public:
         NT_CASE(skipPenaltyScalesWithSkipRate)
         NT_CASE(recencyPenaltyDecaysWithTime)
         NT_CASE(noveltyAtZeroHistoryScalesWithExploration)
+        NT_CASE(oneListenIsCountedOnce)
         NT_CASE(decayInactiveBeforeThreshold)
         NT_CASE(linearDecayProgression)
         NT_CASE(exponentialDecayProgression)
@@ -421,6 +422,7 @@ public:
     void skipPenaltyScalesWithSkipRate();
     void recencyPenaltyDecaysWithTime();
     void noveltyAtZeroHistoryScalesWithExploration();
+    void oneListenIsCountedOnce();
     void decayInactiveBeforeThreshold();
     void linearDecayProgression();
     void exponentialDecayProgression();
@@ -1693,6 +1695,47 @@ void RadioTest::noveltyAtZeroHistoryScalesWithExploration()
     const TrackScorer::Scored scored =
         TrackScorer::score(makeCandidate(std::string("/a"), std::string("a"), {}), heard, exploratory);
     NT_VERIFY(!hasComponent(scored, std::string("novelty")));
+}
+
+void RadioTest::oneListenIsCountedOnce()
+{
+    // A finished play is stored as a play event and as a listen.
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    ListenHistoryStore store(dir.filePathString("history.sqlite"));
+    NT_VERIFY(store.isOpen());
+    Track track;
+    track.path = "/music/song.flac";
+    track.title = "Song";
+    track.artistName = "Artist";
+    for (int i = 0; i < 2; ++i) {
+        ListenHistoryStore::PlayEvent event;
+        event.track = track;
+        event.startedAtSecs = 1000 + 1000 * i;
+        event.durationMs = 240000;
+        event.playedMs = 240000;
+        event.outcome = "finished";
+        event.source = "queue_auto";
+        event.sessionId = "s1";
+        NT_VERIFY(store.recordPlayEvent(event) > 0);
+        NT_VERIFY(store.recordListen(track, event.startedAtSecs, {}) > 0);
+    }
+    const auto row = store.trackAffinities().at(track.path);
+    const TrackScorer::Affinity twice = makeAffinity(row.playEvents, row.finished, row.skipped,
+                                                     row.lastPlayedAtSecs, row.listenCount, row.baselineMax);
+    NT_COMPARE(twice.finished, 2);
+    NT_COMPARE(twice.listenCount, 2);
+
+    const TrackScorer::Candidate song = makeCandidate(track.path, std::string("liked-artist"), {});
+    const TrackScorer::Scored scored = TrackScorer::score(song, twice, {});
+    NT_VERIFY(nt::fuzzyCompare(componentValue(scored, std::string("history")), std::log1p(2) / std::log1p(50.0)));
+    NT_VERIFY(nt::fuzzyCompare(componentValue(scored, std::string("novelty")), 0.8 * (1.0 - 2.0 / 10.0) * 0.8));
+
+    // Two listens is the most a deep cut may have.
+    const std::vector<TrackScorer::Candidate> filtered = RadioMix::filterCandidates(
+        RadioMix::Mode::DeepCuts, {makeCandidate(std::string("/hit"), std::string("liked-artist"), {}), song},
+        {{"/hit", makeAffinity(0, 0, 0, 100, 20, 0)}, {track.path, twice}}, 1'000'000);
+    NT_VERIFY(containsCandidatePath(filtered, track.path));
 }
 
 void RadioTest::decayInactiveBeforeThreshold()
