@@ -9028,7 +9028,7 @@ static bool handle_floating_popups_click(mzt_ui *ui, float mx, float my, uint8_t
         gishur_box mb = {0};
         if (ui->has_gframe && mzt_find_box(&ui->last_gframe, ID_MENU_STRIP, &mb) &&
             mzt_point_in_box(mx, my, &mb)) {
-            if (ui->menu_compact_menu) {
+            if (ui->menu_collapsed) {
                 mzt_popup_scroll_reset(ui, MZT_POPUP_SCROLL_COMPACT_MENU);
                 ui->compact_menu_open = false;
                 mzt_popup_scroll_reset(ui, MZT_POPUP_SCROLL_MENU);
@@ -10303,7 +10303,7 @@ static void navigate_menu(mzt_ui *ui, uint64_t owner, ush_key_event event, mzt_i
 
 static void open_keyboard_menu(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win) {
     mzt_kb_cancel_chord(&ui->kb);
-    if (ui->menu_compact_menu || !ui->layout.show_menu_bar) {
+    if (ui->menu_compact_menu || ui->menu_collapsed || !ui->layout.show_menu_bar) {
         ui->compact_menu_open = true;
         navigate_menu(ui, MZT_OVERLAY_COMPACT_MENU, (ush_key_event){.key=USH_KEY_HOME}, ipc, win);
     } else {
@@ -12985,7 +12985,7 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                 ui->open_menu_idx = row;
             }
         } else if (ui->menu_cursor.owner == 0 && ui->active_sheet == MZT_SHEET_NONE && ui->open_menu_idx >= 0 &&
-                   !ui->menu_compact_menu && ui->has_gframe) {
+                   !ui->menu_collapsed && ui->has_gframe) {
             for (int i = 0; i < 10; ++i) {
                 gishur_box mb = {0};
                 if (mzt_find_box(&ui->last_gframe, (uint64_t)(ID_MENU_ITEM_BASE + i), &mb) &&
@@ -13807,7 +13807,7 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
 
         /* Interactive 10-menu top bar (or compact Menu picker button) */
         if (hit_id >= ID_MENU_ITEM_BASE && hit_id < ID_MENU_ITEM_BASE + 10U) {
-            if (ui->menu_compact_menu) {
+            if (ui->menu_collapsed) {
                 bool was_open = ui->compact_menu_open;
                 mzt_close_all_popups(ui);
                 ui->compact_menu_open = !was_open;

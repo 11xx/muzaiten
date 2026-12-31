@@ -1697,6 +1697,9 @@ struct mzt_ui {
     bool diff_include_ephemeral;
     bool menu_show_guessed_meta;
     bool menu_compact_menu;
+    bool menu_collapsed;    /* Drawn as one button: by choice, or because the window is narrow. */
+    float player_room;      /* Width between the player's buttons, before its cover. */
+    bool nav_icons_only;    /* The window is too narrow for the names of the tabs. */
     bool menu_tray_icon;
     bool menu_adventurous;
     mzt_ctx_menu ctx_menu;

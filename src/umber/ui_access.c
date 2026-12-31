@@ -793,7 +793,7 @@ static void files_explorer(mzt_access *a, const char *parent) {
 static void workspace(mzt_access *a, const char *root) {
     mzt_ui *u = a->ui;
     const char *menu = node(a, root, box(a, ID_MENU_STRIP), "frame/menubar", "menu", "Main menu", "", ENABLED, 0);
-    if (u->menu_compact_menu) button(a, menu, box(a, ID_MENU_ITEM_BASE), "frame/compact-menu", "Menu");
+    if (u->menu_collapsed) button(a, menu, box(a, ID_MENU_ITEM_BASE), "frame/compact-menu", "Menu");
     else for (int i = 0; i < 10; ++i)
         node(a, menu, box(a, ID_MENU_ITEM_BASE + (uint64_t)i), format(a, "frame/menu[%d]", i),
              "menuitem", MZT_MENU_ITEMS[i], "", ENABLED, ACT);

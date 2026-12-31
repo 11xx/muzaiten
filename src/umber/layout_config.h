@@ -184,6 +184,9 @@ typedef struct mzt_layout_config {
     bool col_album;
     bool col_rating;
     bool col_duration;
+
+    /* Set for each frame of a narrow window and never saved. */
+    bool right_sidebar_folded;
 } mzt_layout_config;
 
 void mzt_layout_apply_preset(mzt_layout_config *cfg, mzt_preset preset);

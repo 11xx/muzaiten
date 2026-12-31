@@ -2812,6 +2812,9 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
     }
 }
 
+/* Title, stars and timeline keep this much before the cover gives way. */
+#define PLAYER_CENTER_W 220.0f
+
 static bool player_bar_shows_mini_art(const mzt_ui *ui) {
     /* Mirrors real Qt Muzaiten: HIDDEN on LibraryPanels & LibraryMusicExplorer when right sidebar art is shown;
      * VISIBLE on Queue, Playlists, Search, Files, History, Extensions. */
@@ -2819,7 +2822,7 @@ static bool player_bar_shows_mini_art(const mzt_ui *ui) {
         ui->layout.show_right_album_art) {
         return false;
     }
-    return true;
+    return ui->player_room - 60.0f >= PLAYER_CENTER_W;
 }
 
 mzt_art_fallback_kind emit_cover_art_fit(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t elem,
@@ -3057,7 +3060,7 @@ static void push_player_bar_nodes(mzt_ui *ui, const mzt_ipc_state *ipc, gishur_n
     gishur_decl ctr = gishur_decl_default(gishur_id_make(ID_PB_CENTER), n_pb);
     ctr.axis = GISHUR_AXIS_VERTICAL;
     ctr.cross_align = GISHUR_ALIGN_STRETCH;
-    ctr.width = gishur_size_grow(220.0f, 0.0f);
+    ctr.width = gishur_size_grow(fmaxf(100.0f, fminf(PLAYER_CENTER_W, ui->player_room)), 0.0f);
     ctr.height = gishur_size_fixed(52.0f);
     ctr.padding = gishur_edges_xy(12.0f, 0.0f);
     ctr.gap = 4.0f;
@@ -3074,15 +3077,17 @@ static void push_player_bar_nodes(mzt_ui *ui, const mzt_ipc_state *ipc, gishur_n
     gishur_decl tgrp = gishur_decl_default(gishur_id_make(ID_PB_TITLE_GRP), n_mr);
     tgrp.axis = GISHUR_AXIS_VERTICAL;
     tgrp.cross_align = GISHUR_ALIGN_STRETCH;
-    tgrp.width = gishur_size_grow(100.0f, 0.0f);
+    tgrp.width = gishur_size_grow(40.0f, 0.0f);
     tgrp.height = gishur_size_fixed(30.0f);
     mzt_push_node(ui->gctx, &tgrp);
 
     /* 100x22 interactive 10-zone half-star RatingStrip */
-    gishur_decl rst = gishur_decl_default(gishur_id_make(ID_PB_RATING_STRIP), n_mr);
-    rst.width = gishur_size_fixed(100.0f);
-    rst.height = gishur_size_fixed(22.0f);
-    mzt_push_node(ui->gctx, &rst);
+    if (ui->player_room >= PLAYER_CENTER_W - 20.0f) {
+        gishur_decl rst = gishur_decl_default(gishur_id_make(ID_PB_RATING_STRIP), n_mr);
+        rst.width = gishur_size_fixed(100.0f);
+        rst.height = gishur_size_fixed(22.0f);
+        mzt_push_node(ui->gctx, &rst);
+    }
 
     /* Personal provider controls (Heart / Dislike): hidden unless a personal provider is active. */
     if (mzt_ui_is_personal_provider_active(ipc)) {
@@ -3113,14 +3118,16 @@ static void push_player_bar_nodes(mzt_ui *ui, const mzt_ipc_state *ipc, gishur_n
     mzt_push_node(ui->gctx, &tel);
 
     gishur_decl sk = gishur_decl_default(gishur_id_make(ID_SEEK_TRACK), n_tl);
-    sk.width = gishur_size_grow(80.0f, 0.0f);
+    sk.width = gishur_size_grow(ui->player_room < PLAYER_CENTER_W ? 20.0f : 80.0f, 0.0f);
     sk.height = gishur_size_fixed(16.0f);
     mzt_push_node(ui->gctx, &sk);
 
-    gishur_decl ttot = gishur_decl_default(gishur_id_make(ID_TIME_TOTAL), n_tl);
-    ttot.width = gishur_size_fixed(36.0f);
-    ttot.height = gishur_size_fixed(15.0f);
-    mzt_push_node(ui->gctx, &ttot);
+    if (ui->player_room >= 140.0f) {
+        gishur_decl ttot = gishur_decl_default(gishur_id_make(ID_TIME_TOTAL), n_tl);
+        ttot.width = gishur_size_fixed(36.0f);
+        ttot.height = gishur_size_fixed(15.0f);
+        mzt_push_node(ui->gctx, &ttot);
+    }
 
     /* Right controls: Volume, Repeat, Shuffle (34x34 each) + conditional Radio active badge */
     gishur_decl rt = gishur_decl_default(gishur_id_make(ID_PB_RIGHT), n_pb);
@@ -5328,7 +5335,7 @@ static void emit_floating_popovers(mzt_ui *ui, const gishur_frame *gf,
     if (ui->open_menu_idx >= 0 && ui->open_menu_idx < 10 &&
         (compact_picker_drawn ||
          mzt_find_box_ui(ui, gf, (uint64_t)(ID_MENU_ITEM_BASE + ui->open_menu_idx), &anchor) ||
-         (ui->menu_compact_menu && mzt_find_box_ui(ui, gf, ID_MENU_ITEM_BASE, &anchor)))) {
+         (ui->menu_collapsed && mzt_find_box_ui(ui, gf, ID_MENU_ITEM_BASE, &anchor)))) {
         const mzt_menu_def *md = mzt_visible_menu_def(ui->open_menu_idx, ipc);
         if (ui->open_menu_idx == 7) mzt_build_top_extension_items(ui, ipc);
         size_t dynamic_count = ui->open_menu_idx == 7 ? ui->top_extension_count : 0U;
@@ -6989,6 +6996,36 @@ static void files_pane_widths(int layout, float body_w, float *side, float *prev
     if (layout == MZT_FILES_LAYOUT_PLACES && body_w >= 900.0f) *preview = 248.0f;
 }
 
+/* Fold the menu bar, the names of the tabs and the right sidebar when the window
+ * is too narrow for them, so that nothing is out of reach. Settings stay as they are. */
+static void fit_chrome(mzt_ui *ui, const mzt_ipc_state *ipc, float vw) {
+    float menus = 8.0f;
+    for (int i = 0; i < 10; ++i) menus += mzt_measure_text_w(ui, MZT_MENU_ITEMS[i], STYLE_SMALL_MEDIUM) + 18.0f;
+    ui->menu_collapsed = ui->menu_compact_menu || menus > vw;
+
+    const mzt_layout_config *cfg = &ui->layout;
+    const mzt_ext_info *ext = mzt_pick_browsable_ext(ipc);
+    float tabs = 20.0f;
+    for (int i = 0; i < MZT_NAV_TAB_COUNT; ++i) {
+        mzt_view v = cfg->tab_order[i];
+        if ((int)v < 0 || (int)v >= MZT_NAV_TAB_COUNT || !cfg->tab_visible[(int)v]) continue;
+        const bool extensions = v == MZT_VIEW_EXTENSIONS;
+        const char *name = extensions && ext != NULL && ext->name[0] != '\0' ? ext->name :
+                           extensions ? "Extensions" : mzt_view_label(v);
+        tabs += mzt_measure_text_w(ui, name, STYLE_SMALL_BOLD) + (extensions ? 69.0f : 38.0f);
+    }
+    ui->nav_icons_only = tabs > vw;
+
+    const float left = cfg->show_artist_sidebar && ui->view == MZT_VIEW_LIBRARY ? cfg->artist_sidebar_width : 0.0f;
+    ui->layout.right_sidebar_folded = vw - left - cfg->right_sidebar_width < 280.0f;
+
+    /* What the player's buttons leave for its middle, without the cover. */
+    int buttons = 5 + mzt_ui_shows_player_volume(ipc) + (ui->shuffle_select.selected_index == 3U || ipc->radio_active) +
+                  ui->autoplay_enabled;
+    ui->player_room = vw - 38.0f - 36.0f * (float)buttons - (ipc->stop_after_active ? 110.0f : 0.0f) -
+                      (mzt_ui_is_personal_provider_active(ipc) ? ui->track_preference < 0 ? 90.0f : 56.0f : 0.0f);
+}
+
 bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
                         const mzt_ipc_state *ipc,
                         const mzt_renderer *renderer,
@@ -7074,6 +7111,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
     }
     mzt_refresh_active_theme(ui);
     mzt_icon_bank_begin_frame(&ui->icon_bank);
+    fit_chrome(ui, ipc, vw);
 
     if (ui->renderer_mut != NULL) {
         umber *mc = mzt_renderer_measure_core(ui->renderer_mut);
@@ -7707,7 +7745,8 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                                   ui->view == MZT_VIEW_QUEUE ||
                                   ui->view == MZT_VIEW_SEARCH);
     uint32_t gsc_flags = 0U;
-    if (ui->menu_compact_menu) gsc_flags |= (1U << 0);
+    if (ui->menu_collapsed) gsc_flags |= (1U << 0);
+    if (ui->nav_icons_only) gsc_flags |= (1U << 30);
     if (show_status_bar) gsc_flags |= (1U << 1);
     if (ui->psb_open) gsc_flags |= (1U << 2);
     if (ui->library_music_explorer) gsc_flags |= (1U << 3);
@@ -7859,7 +7898,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
         ms.gap = 0.0f;
         gishur_node_idx n_ms = mzt_push_node(ui->gctx, &ms);
 
-        if (ui->menu_compact_menu) {
+        if (ui->menu_collapsed) {
             gishur_decl mi = gishur_decl_default(gishur_id_make(ID_MENU_ITEM_BASE), n_ms);
             mi.width = gishur_size_fixed(64.0f);
             mi.height = gishur_size_fixed(menu_h);
@@ -7905,7 +7944,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 ? ((active_ext != NULL && active_ext->name[0] != '\0') ? active_ext->name : "Extensions")
                 : mzt_view_label(tv);
             float extra = (tv == MZT_VIEW_EXTENSIONS) ? 52.0f : 36.0f;
-            float tw = mzt_measure_text_w(ui, lbl, STYLE_SMALL_BOLD) + extra;
+            float tw = ui->nav_icons_only ? extra - 2.0f : mzt_measure_text_w(ui, lbl, STYLE_SMALL_BOLD) + extra;
             gishur_decl tb = gishur_decl_default(gishur_id_make((uint64_t)(ID_NAV_TAB_BASE + (int)tv)), n_nb);
             tb.width = gishur_size_fixed(tw);
             tb.height = gishur_size_fixed(30.0f);
@@ -8230,7 +8269,8 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
         }
 
         gishur_decl sum = gishur_decl_default(gishur_id_make(ID_TOOLBAR_SUMMARY), n_tb);
-        sum.width = gishur_size_fixed(280.0f);
+        /* The count gives way before the search box pushes the list out of the window. */
+        sum.width = gishur_size_fixed(fmaxf(1.0f, fminf(280.0f, vw - 224.0f)));
         sum.height = gishur_size_fixed(20.0f);
         mzt_push_node(ui->gctx, &sum);
 
@@ -8823,7 +8863,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
     /* 1. Top Menu Strip */
     if (cfg->show_menu_bar && mzt_find_box_ui(ui, &gf, ID_MENU_STRIP, &b)) {
         mzt_emit_fill(ui, ID_MENU_STRIP, &b, 0.0f, th->chrome_elev, 0U);
-        if (ui->menu_compact_menu) {
+        if (ui->menu_collapsed) {
             if (mzt_find_box_ui(ui, &gf, ID_MENU_ITEM_BASE, &b)) {
                 bool is_open = ui->compact_menu_open || ui->open_menu_idx >= 0;
                 bool hov = allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b);
@@ -8898,8 +8938,10 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 : mzt_view_label(tv);
             float right_pad = (tv == MZT_VIEW_EXTENSIONS) ? 48.0f : 30.0f;
             gishur_box lbl_b = {b.x + 28.0f, b.y, b.width - right_pad, b.height, gishur_attach_idx_invalid(), 0U};
-            mzt_emit_text(ui, (uint32_t)tid, &lbl_b, lbl,
-                          active ? STYLE_SMALL_BOLD : STYLE_SMALL_MEDIUM, fg, false, false, 0U);
+            if (!ui->nav_icons_only) {
+                mzt_emit_text(ui, (uint32_t)tid, &lbl_b, lbl,
+                              active ? STYLE_SMALL_BOLD : STYLE_SMALL_MEDIUM, fg, false, false, 0U);
+            } else if (mzt_hover_hit(ui, &b, allow_hover)) ui->hover_text = lbl;
             if (tv == MZT_VIEW_EXTENSIONS) {
                 if (active || hov || ui->ext_dropdown_open) {
                     mzt_emit_fill_xywh(ui, (uint32_t)tid, b.x + b.width - 20.0f, b.y + 5.0f,

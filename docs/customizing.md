@@ -33,6 +33,10 @@ per level. For example, on the `tab files` line set `layout=covers` to
 start with folder artwork. Editing the file takes precedence over
 adjustments saved against its earlier contents.
 
+In a narrow window the menu bar becomes one **Menu** button, the tabs show
+only their icons and the right sidebar steps aside. All of them return when
+the window is wide enough. Your layout is not changed.
+
 ## Skins
 
 Choose **Settings > Theme: Light**, **Theme: Dark** or **Theme: System

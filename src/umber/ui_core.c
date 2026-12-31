@@ -10816,7 +10816,7 @@ bool mzt_ui_open_dialog_by_name(mzt_ui *ui, const char *name, mzt_ipc *ipc, SDL_
 /* ==================== Active Columns & Shell Pre-Solve ==================== */
 
 bool mzt_right_sidebar_active(const mzt_layout_config *cfg, mzt_view view) {
-    if (cfg == NULL || !cfg->show_right_sidebar) return false;
+    if (cfg == NULL || !cfg->show_right_sidebar || cfg->right_sidebar_folded) return false;
     if (view == MZT_VIEW_LIBRARY) {
         return cfg->show_right_queue || cfg->show_right_track_info || cfg->show_right_album_art;
     }
