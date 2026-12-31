@@ -43,7 +43,7 @@ static const mzt_theme THEME_LIGHT = {
     .text_primary        = MZT_RGBA(36, 36, 36, 255),    /* #242424 */
     .text_on_accent      = MZT_RGBA(255, 255, 255, 255), /* #ffffff */
     .text_secondary      = MZT_RGBA(94, 92, 100, 255),   /* #5e5c64 */
-    .text_muted          = MZT_RGBA(138, 138, 138, 255), /* #8a8a8a */
+    .text_muted          = MZT_RGBA(108, 108, 108, 255), /* #6c6c6c */
     /* Guaranteed >= 6.5:1 contrast on #c6dffc selection tint (fixes Qt Search card defect) */
     .text_on_sel_secondary = MZT_RGBA(38, 56, 78, 255),  /* #26384e */
 
@@ -57,11 +57,11 @@ static const mzt_theme THEME_LIGHT = {
     .star_empty          = MZT_RGBA(36, 36, 36, 48),     /* #242424 @ alpha 48 */
     .folder_blue         = MZT_RGBA(53, 132, 228, 255),  /* #3584e4 */
 
-    .ok_green            = MZT_RGBA(63, 160, 95, 255),   /* #3fa05f status_good */
+    .ok_green            = MZT_RGBA(30, 120, 66, 255),   /* #1e7842 status_good */
     .ok_bg               = MZT_RGBA(224, 245, 234, 255),
     .ok_text             = MZT_RGBA(26, 98, 64, 255),
-    .status_warn         = MZT_RGBA(201, 138, 43, 255),  /* #c98a2b status_warn */
-    .err_red             = MZT_RGBA(198, 75, 75, 255),   /* #c64b4b status_bad */
+    .status_warn         = MZT_RGBA(150, 92, 10, 255),   /* #965c0a status_warn */
+    .err_red             = MZT_RGBA(190, 58, 58, 255),   /* #be3a3a status_bad */
     .err_bg              = MZT_RGBA(252, 232, 232, 255),
     .err_text            = MZT_RGBA(144, 34, 34, 255),
     .info_bg             = MZT_RGBA(226, 238, 252, 255),
@@ -116,7 +116,7 @@ static const mzt_theme THEME_DARK = {
     .text_primary        = MZT_RGBA(235, 235, 235, 255), /* #ebebeb */
     .text_on_accent      = MZT_RGBA(255, 255, 255, 255),
     .text_secondary      = MZT_RGBA(181, 181, 181, 255), /* #b5b5b5 */
-    .text_muted          = MZT_RGBA(128, 128, 128, 255), /* #808080 */
+    .text_muted          = MZT_RGBA(156, 156, 156, 255), /* #9c9c9c */
     /* Guaranteed >= 7.0:1 contrast on #2c4e7a selection tint */
     .text_on_sel_secondary = MZT_RGBA(214, 228, 246, 255),
 
@@ -130,11 +130,11 @@ static const mzt_theme THEME_DARK = {
     .star_empty          = MZT_RGBA(255, 255, 255, 42),  /* #ffffff @ alpha 42 */
     .folder_blue         = MZT_RGBA(98, 160, 234, 255),
 
-    .ok_green            = MZT_RGBA(63, 160, 95, 255),   /* #3fa05f */
+    .ok_green            = MZT_RGBA(82, 180, 115, 255),  /* #52b473 */
     .ok_bg               = MZT_RGBA(36, 56, 46, 255),
     .ok_text             = MZT_RGBA(212, 248, 228, 255),
-    .status_warn         = MZT_RGBA(201, 138, 43, 255),  /* #c98a2b */
-    .err_red             = MZT_RGBA(198, 75, 75, 255),   /* #c64b4b */
+    .status_warn         = MZT_RGBA(214, 152, 58, 255),  /* #d6983a */
+    .err_red             = MZT_RGBA(234, 126, 126, 255), /* #ea7e7e */
     .err_bg              = MZT_RGBA(64, 38, 40, 255),
     .err_text            = MZT_RGBA(246, 206, 208, 255),
     .info_bg             = MZT_RGBA(38, 52, 70, 255),
