@@ -679,6 +679,10 @@ TasteProfile withAliases(const TasteProfile &profile,
             share /= retained;
         }
     }
+    // Adding hundredths can end one rounding step above a whole share.
+    for (auto &[k, share] : canonical.genres) {
+        share = std::min(share, 1.0);
+    }
     return canonical;
 }
 
