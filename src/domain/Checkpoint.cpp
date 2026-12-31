@@ -1163,6 +1163,10 @@ struct Publication {
     CheckpointProgress progress;
     CheckpointOutcome outcome;
     std::unique_ptr<CheckpointInventory> inventory;
+    std::optional<Descriptor> lock;
+    std::optional<CheckpointManifest> prior, priorDraft;
+    Clock::duration priorVerify{};
+    bool unchanged = false;
 };
 
 auto checkpointFileVersions(const fs::path &directory, const CheckpointManifest &manifest)
@@ -1178,56 +1182,124 @@ auto checkpointFileVersions(const fs::path &directory, const CheckpointManifest 
     return files;
 }
 
-void writeCheckpoint(Publication &work, const PairedCut &cut, const std::function<bool()> &stop)
+bool rollsOver(const Publication &work)
 {
-    auto &next = work.outcome.manifest;
-    auto &metrics = work.outcome.metrics;
+    // A chain whose queue hints are too large to restore is replaced by a new
+    // root, because every later point would keep the segment that holds them.
+    return work.mode == CheckpointMode::Rollover && work.prior
+        && (work.prior->segments.size() == maxSegments || work.inventory->previousHintsExceedRestore());
+}
+
+void readPrior(Publication &work, const fs::path &directory, const std::function<bool()> &stop)
+{
+    auto &prior = work.prior;
+    const auto settings = readerSettings(work.limits, stop);
+    try {
+        work.outcome.verifiedFiles = checkpointFileVersions(directory, *prior);
+        TransformContext previous(settings);
+        if (work.unchanged) {
+            prior->localListener = verifyChain(directory, *prior, previous);
+        } else {
+            work.inventory->replay([&](auto &observer) {
+                prior->localListener = verifyChain(directory, *prior, previous, nullptr, &observer);
+            });
+        }
+        if (checkpointFileVersions(directory, *prior) != work.outcome.verifiedFiles)
+            fail(CoreErrorCode::RecoveryRequired, "Checkpoint files changed during verification");
+        if (!prior->localListener.empty() && prior->localListener != work.outcome.manifest.localListener)
+            fail(CoreErrorCode::RecoveryRequired, "The published checkpoint belongs to a different listener");
+    } catch (const Failure &failure) {
+        if (failure.error.code != CoreErrorCode::RecoveryRequired
+            || failure.error.detail.find("DRAFT-MISMATCH") == std::string::npos)
+            throw;
+        if (work.mode == CheckpointMode::Compact)
+            fail(CoreErrorCode::RecoveryRequired,
+                "Published recovery checkpoint uses an incompatible draft format and cannot be compacted; advance to start a fresh checkpoint.");
+        work.priorDraft = std::move(prior);
+        prior.reset();
+        work.inventory->resetPrevious();
+        work.outcome.verifiedFiles.clear();
+    }
+    // A point from an older root does not name its listener and is written again.
+    if (work.unchanged && (!prior || prior->localListener.empty())) {
+        work.unchanged = false;
+        if (prior) readPrior(work, directory, stop);
+    }
+}
+
+// Opens the destination and reads the published point. Everything that can
+// refuse a copy without the stores is found here.
+void openDestination(Publication &work, const PairedCut &cut, const std::function<bool()> &stop)
+{
     requireDirectory(work.root, work.rootIdentity);
-    const auto directory = namespaceFor(work.root, next.lineage);
+    const auto directory = namespaceFor(work.root, work.outcome.manifest.lineage);
     makeNamespace(work.root, directory);
-    const Descriptor lock(::open((directory / ".writer").c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600));
-    if (lock.fd < 0) ioFailure("Cannot open checkpoint writer lock");
+    work.lock.emplace(::open((directory / ".writer").c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600));
+    if (work.lock->fd < 0) ioFailure("Cannot open checkpoint writer lock");
     struct stat lockInfo{};
-    if (::fstat(lock.fd, &lockInfo) != 0 || !S_ISREG(lockInfo.st_mode) || lockInfo.st_uid != geteuid()
+    if (::fstat(work.lock->fd, &lockInfo) != 0 || !S_ISREG(lockInfo.st_mode) || lockInfo.st_uid != geteuid()
         || (lockInfo.st_mode & 077))
         fail(CoreErrorCode::UnsafePath, "Invalid checkpoint writer lock");
-    if (::flock(lock.fd, LOCK_EX | LOCK_NB) != 0)
+    if (::flock(work.lock->fd, LOCK_EX | LOCK_NB) != 0)
         fail(CoreErrorCode::Busy, "Another writer is publishing this checkpoint lineage");
 
     // A retry may encounter a verified manifest whose final sync was
     // uncertain. Establish directory durability before reusing that point.
     if (!syncDirectory(directory)) ioFailure("Cannot sync checkpoint namespace");
-    auto prior = readManifest(directory / manifestName, next.lineage);
-    std::optional<CheckpointManifest> priorDraftManifest;
-    const auto settings = readerSettings(work.limits, stop);
-    auto &inventory = *work.inventory;
-    const auto verifyStart = Clock::now();
-    if (prior) {
+    work.prior = readManifest(directory / manifestName, work.outcome.manifest.lineage);
+    if (!work.prior) return;
+    if (rollsOver(work) && !work.inventory->keepsEveryBody()) throw CheckpointInventory::BodyNeeded{};
+    const auto start = Clock::now();
+    // An automatic copy of a point that is already published has nothing to add.
+    work.unchanged = work.mode == CheckpointMode::Rollover && !advanced(cut, work.prior->cut);
+    readPrior(work, directory, stop);
+    work.priorVerify = Clock::now() - start;
+}
+
+void captureCheckpoint(Publication &work, const PairedRead &read, const std::function<bool()> &stop)
+{
+    auto &manifest = work.outcome.manifest;
+    manifest.capturedAtMs = now();
+    CheckpointInventory::identify(read, manifest);
+    if (work.mode != CheckpointMode::Compact && work.progress) work.progress(CheckpointPhase::Pinned);
+    const auto attempt = [&](bool everyBody) {
+        work.lock.reset();
+        work.prior.reset();
+        work.priorDraft.reset();
+        work.inventory = std::make_unique<CheckpointInventory>(work.limits.scratchBytes, everyBody);
+        // Compaction reads the published chain only, after the stores are released.
+        if (work.mode == CheckpointMode::Compact) return;
+        openDestination(work, read.cut, stop);
+        if (work.unchanged) return;
+        if (!everyBody && rollsOver(work)) throw CheckpointInventory::BodyNeeded{};
+        work.inventory->capture(read, work.limits, work.outcome.metrics, stop);
+    };
+    try {
         try {
-            work.outcome.verifiedFiles = checkpointFileVersions(directory, *prior);
-            TransformContext previous(settings);
-            inventory.replay([&](auto &observer) {
-                prior->localListener = verifyChain(directory, *prior, previous, nullptr, &observer);
-            });
-            if (checkpointFileVersions(directory, *prior) != work.outcome.verifiedFiles)
-                fail(CoreErrorCode::RecoveryRequired, "Checkpoint files changed during verification");
-            if (!prior->localListener.empty() && prior->localListener != next.localListener)
-                fail(CoreErrorCode::RecoveryRequired, "The published checkpoint belongs to a different listener");
-        } catch (const Failure &failure) {
-            if (failure.error.code != CoreErrorCode::RecoveryRequired
-                || failure.error.detail.find("DRAFT-MISMATCH") == std::string::npos)
-                throw;
-            if (work.mode == CheckpointMode::Compact)
-                fail(CoreErrorCode::RecoveryRequired,
-                    "Published recovery checkpoint uses an incompatible draft format and cannot be compacted; advance to start a fresh checkpoint.");
-            priorDraftManifest = std::move(prior);
-            prior.reset();
-            inventory.resetPrevious();
-            work.outcome.verifiedFiles.clear();
+            attempt(work.mode == CheckpointMode::Compact);
+        } catch (const CheckpointInventory::BodyNeeded &) {
+            attempt(true);
         }
+    } catch (...) {
+        InventoryReleaseGuard release{work.inventory};
+        work.lock.reset();
+        throw;
     }
+}
+
+void writeCheckpoint(Publication &work, const PairedCut &cut, const std::function<bool()> &stop)
+{
+    auto &next = work.outcome.manifest;
+    auto &metrics = work.outcome.metrics;
+    const bool compact = work.mode == CheckpointMode::Compact;
+    if (compact) openDestination(work, cut, stop);
+    requireDirectory(work.root, work.rootIdentity);
+    const auto directory = namespaceFor(work.root, next.lineage);
+    auto &prior = work.prior;
+    auto &inventory = *work.inventory;
+    const auto settings = readerSettings(work.limits, stop);
     PendingPublication pending(directory);
-    const auto &manifestOnDisk = prior ? prior : priorDraftManifest;
+    const auto &manifestOnDisk = prior ? prior : work.priorDraft;
     const auto reclaimedInodes = pending.reclaim(manifestOnDisk);
     if (prior && !reclaimedInodes.empty()) {
         // Reclaiming leftover staging hard links after an interrupted publish
@@ -1243,12 +1315,11 @@ void writeCheckpoint(Publication &work, const PairedCut &cut, const std::functio
             version = *updated;
         }
     }
-    const auto priorVerify = Clock::now() - verifyStart;
-    const bool compact = work.mode == CheckpointMode::Compact;
-    // A chain whose queue hints are too large to restore is replaced by a new
-    // root, because every later point would keep the segment that holds them.
-    const bool rollover = work.mode == CheckpointMode::Rollover && prior
-        && (prior->segments.size() == maxSegments || inventory.previousHintsExceedRestore());
+    if (work.unchanged) {
+        next = *prior;
+        return;
+    }
+    const bool rollover = rollsOver(work);
     if (compact && !prior) fail(CoreErrorCode::Unopened, "There is no published checkpoint to compact");
     if (compact) {
         // Compaction preserves the published cut and takes its installation's
@@ -1335,7 +1406,7 @@ void writeCheckpoint(Publication &work, const PairedCut &cut, const std::functio
     } else {
         std::tie(stage, verifiedStage) = stageAndVerify(false);
     }
-    metrics.verify = std::chrono::duration_cast<std::chrono::milliseconds>(priorVerify + (Clock::now() - candidateVerify));
+    metrics.verify = std::chrono::duration_cast<std::chrono::milliseconds>(work.priorVerify + (Clock::now() - candidateVerify));
     metrics.serializedBytes = stageContext->report.stagedBytes;
     const auto &tip = next.segments.back();
     if (verifiedStage.bytes != metrics.serializedBytes)
@@ -1426,18 +1497,7 @@ CoreResult<DomainRequest> checkpoint(DomainCoordinator &owner, muzaiten::native:
     const auto work = *initialized;
     return owner.readPair(requester,
         [work](const PairedRead &read, const auto &stop) {
-            return result([&] {
-                work->outcome.manifest.capturedAtMs = now();
-                if (work->mode != CheckpointMode::Compact && work->progress)
-                    work->progress(CheckpointPhase::Pinned);
-                work->inventory = std::make_unique<CheckpointInventory>(work->limits.scratchBytes);
-                try {
-                    work->inventory->capture(read, work->outcome.manifest, work->mode, work->limits, work->outcome.metrics, stop);
-                } catch (...) {
-                    InventoryReleaseGuard release{work->inventory};
-                    throw;
-                }
-            });
+            return result([&] { captureCheckpoint(*work, read, stop); });
         },
         [work, reply = std::move(reply)](CoreResult<PairedCut> cut) {
             if (!reply) return;
@@ -1448,6 +1508,7 @@ CoreResult<DomainRequest> checkpoint(DomainCoordinator &owner, muzaiten::native:
             return result([&] {
                 InventoryReleaseGuard release{work->inventory};
                 writeCheckpoint(*work, cut, stop);
+                work->lock.reset();
             });
         }, mode == CheckpointMode::Compact ? PairReadAccounting::Timing : PairReadAccounting::WalGrowth);
 }
@@ -1476,10 +1537,10 @@ CoreResult<DomainRequest> exportCheckpointFile(DomainCoordinator &owner, muzaite
         [work, limits](const PairedRead &read, const auto &stop) {
             return result([&] {
                 work->outcome.manifest.capturedAtMs = now();
+                CheckpointInventory::identify(read, work->outcome.manifest);
                 work->inventory = std::make_unique<CheckpointInventory>(limits.scratchBytes);
                 try {
-                    work->inventory->capture(read, work->outcome.manifest, CheckpointMode::Advance, limits,
-                        work->outcome.metrics, stop);
+                    work->inventory->capture(read, limits, work->outcome.metrics, stop);
                 } catch (...) {
                     InventoryReleaseGuard release{work->inventory};
                     throw;

@@ -265,6 +265,8 @@ RowId integerField(const Value &map, std::string_view key, CoreErrorCode errorCo
     fail(errorCode, "Invalid checkpoint recovery integer");
 }
 
+constexpr RowId withheldBody = 0;
+
 // Identifies a body, so that the bodies of a fact on both sides can be compared
 // without reading either of them again.
 Bytes factDigest(ByteView raw)
@@ -809,8 +811,8 @@ std::vector<ProtectedHistoricalSection> collectProtectedHistoricalSections(const
     return selected;
 }
 
-CheckpointInventory::CheckpointInventory(std::uint64_t budget)
-    : db(openCheckpointScratch())
+CheckpointInventory::CheckpointInventory(std::uint64_t budget, bool everyBody)
+    : db(openCheckpointScratch()), everyBody(everyBody)
 {
     if (budget < 64 * 1024) fail(CoreErrorCode::ResourceRefused, "Checkpoint scratch limit is too small");
     const auto cacheKiB = std::clamp<std::uint64_t>(budget / 4096, 2048, 65536);
@@ -944,11 +946,16 @@ std::optional<CheckpointInventory::FactBody> CheckpointInventory::findFact(Side 
 // The same fact shares one body between both sides exactly when its bytes agree.
 // Only the other side of this fact is looked at. A search for equal bytes among
 // all facts would read the scratch file in a random order.
+//
+// A body that the last point holds is only read again to merge a repeated record,
+// for a new root, or for the place of a listen. The first two ask for every body.
 CheckpointInventory::FactBody CheckpointInventory::factBody(Side side, RecordKind kind, std::string_view key,
     ByteView raw, Bytes digest)
 {
     if (auto other = findFact(side == Held ? Previous : Held, kind, key); other && other->digest == digest)
         return std::move(*other);
+    if (side == Previous && !everyBody && kind != Listen && kind != Ext) return {withheldBody, std::move(digest)};
+    ++bodies;
     QueryResetGuard guard{*stmtInsertFactBlob};
     stmtInsertFactBlob->bindBytes(1, raw);
     if (stmtInsertFactBlob->next()) fail(CoreErrorCode::Storage, "Unexpected result from domain store write");
@@ -990,6 +997,7 @@ void CheckpointInventory::upsertFact(Side side, RecordKind kind, std::string_vie
         fail(CoreErrorCode::Rejected, "Core and History disagree about the same holding");
     if (policy == ConflictPolicy::Overwrite) return replaceFact(side, kind, key, raw);
 
+    if (existing->blob == withheldBody) throw BodyNeeded{};
     Value earlier;
     {
         QueryResetGuard guard{*stmtSelectBlob};
@@ -1691,8 +1699,7 @@ void CheckpointInventory::collectTrust(const Database &core, const Check &check)
     shared(Held, Ext, data, raw);
 }
 
-void CheckpointInventory::capture(const PairedRead &read, CheckpointManifest &manifest, CheckpointMode mode, const CheckpointLimits &limits,
-    CheckpointMetrics &metrics, const std::function<bool()> &cancelled)
+void CheckpointInventory::identify(const PairedRead &read, CheckpointManifest &manifest)
 {
     if (!read.cut.complete()) {
         const auto &cut = read.cut;
@@ -1707,7 +1714,12 @@ void CheckpointInventory::capture(const PairedRead &read, CheckpointManifest &ma
     if (coreInstallation.listener != historyInstallation.listener)
         fail(CoreErrorCode::RecoveryRequired, "Paired stores disagree about the local listener");
     manifest.localListener = coreInstallation.listener;
-    if (mode == CheckpointMode::Compact) return;
+}
+
+void CheckpointInventory::capture(const PairedRead &read, const CheckpointLimits &limits,
+    CheckpointMetrics &metrics, const std::function<bool()> &cancelled)
+{
+    const auto coreOrigin = checkedResult(read.core.installation()).writerOrigin;
     const auto &core = PairProtocol::sql(read.core);
     const auto &history = PairProtocol::sql(read.history);
     const std::string coreWal = std::string(sqlite3_db_filename(core.get(), "main")) + "-wal";
@@ -1771,7 +1783,7 @@ void CheckpointInventory::capture(const PairedRead &read, CheckpointManifest &ma
                 write(db, "INSERT OR IGNORE INTO held_track VALUES(?1)", allTracks.text(0));
             }
         }
-        collectPortable(core, manifest.lineage.coreOrigin, check);
+        collectPortable(core, coreOrigin, check);
         Query tracks(core, R"(SELECT DISTINCT i.public_id FROM ext_about a JOIN track t ON t.track_rid=a.target_rid
             JOIN identity i ON i.rid=t.track_rid)");
         while (tracks.next()) {
@@ -1784,6 +1796,7 @@ void CheckpointInventory::capture(const PairedRead &read, CheckpointManifest &ma
         collectRuntime(history, check);
         tx.commit();
         metrics.scratchBytes = bytes();
+        metrics.storedBodies = bodies;
         check();
     } catch (...) {
         if (coreProgress.failure) std::rethrow_exception(coreProgress.failure);
@@ -2686,14 +2699,15 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
 {
     // All shared ordering is by primary key or the partial extension index.
     // Section rows use their own current/former and revision coordinates.
+    // A changed record without a body is an error, never a gap in the document.
     constexpr auto sharedRows = R"(SELECT cur.kind,b.raw FROM fact cur
-        JOIN fact_blob b ON b.blob_id=cur.blob_id
+        LEFT JOIN fact_blob b ON b.blob_id=cur.blob_id
         WHERE cur.side=?1 AND cur.kind<18 AND (NOT ?2 OR NOT EXISTS
             (SELECT 1 FROM fact old WHERE old.side=1 AND old.kind=cur.kind AND old.key=cur.key AND old.digest=cur.digest))
         ORDER BY cur.kind,cur.key)";
     constexpr auto extensions = R"(SELECT kind,raw FROM (
         SELECT cur.kind AS kind,cur.ext AS ext,b.raw AS raw FROM fact cur
-            JOIN fact_blob b ON b.blob_id=cur.blob_id
+            LEFT JOIN fact_blob b ON b.blob_id=cur.blob_id
             WHERE cur.side=?1 AND cur.kind=18 AND (NOT ?2 OR NOT EXISTS
                 (SELECT 1 FROM fact old WHERE old.side=1 AND old.kind=cur.kind AND old.key=cur.key AND old.digest=cur.digest))
         UNION ALL
@@ -3578,13 +3592,14 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
                     "Cannot compact checkpoint losslessly. An extension targets a section record absent from the checkpoint");
         }
         constexpr auto inventoryRows = R"(SELECT cur.kind,b.raw FROM fact cur
-            JOIN fact_blob b ON b.blob_id=cur.blob_id
+            LEFT JOIN fact_blob b ON b.blob_id=cur.blob_id
             WHERE cur.side=?1 AND cur.kind IN (?3,?4,?5,?6) AND (NOT ?2 OR NOT EXISTS
                 (SELECT 1 FROM fact old WHERE old.side=1 AND old.kind=cur.kind AND old.key=cur.key AND old.digest=cur.digest))
             ORDER BY cur.kind,cur.key)";
         Query rows(db, inventoryRows, side, delta, rank(History), rank(Annotation), rank(Link), rank(Collection));
         while (rows.next()) {
             cancel(cancelled);
+            if (rows.null(1)) fail(CoreErrorCode::Storage, "A changed checkpoint record has no body");
             const auto kind = static_cast<RecordKind>(rows.integer(0));
             const auto rawBytes = rows.bytes(1);
             if (kind == Link && !containsBytes(rawBytes, "same-listener")) continue;
@@ -3647,6 +3662,7 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
         Query rows(db, sql, side, delta);
         while (rows.next()) {
             cancel(cancelled);
+            if (rows.null(1)) fail(CoreErrorCode::Storage, "A changed checkpoint record has no body");
             writer.add(static_cast<RecordKind>(rows.integer(0)), rows.bytes(1));
         }
     }

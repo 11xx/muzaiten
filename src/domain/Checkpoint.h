@@ -31,7 +31,9 @@ enum class CheckpointPhase { Pinned, BeforeSegment, SegmentDurable, BeforeManife
 using CheckpointProgress = std::function<void(CheckpointPhase)>;
 
 struct CheckpointLimits {
-    std::chrono::milliseconds pinnedTime = std::chrono::seconds(180);
+    // Time depends on what else the machine does. The growth of the WAL files is
+    // what a pinned read costs, and has its own limit.
+    std::chrono::milliseconds pinnedTime = std::chrono::hours(3);
     std::uint64_t walGrowthBytes = 512ULL << 20;
     std::uint64_t scratchBytes = 8ULL << 30;
     std::uint64_t decodedBytes = 8ULL << 30;
@@ -42,6 +44,8 @@ struct CheckpointLimits {
 struct CheckpointMetrics {
     std::chrono::milliseconds drain{}, pin{}, snapshot{}, materialize{}, verify{};
     std::uint64_t walGrowthBytes = 0, scratchBytes = 0, decodedBytes = 0, serializedBytes = 0;
+    // Record bodies that the capture wrote to its scratch database.
+    std::uint64_t storedBodies = 0;
 };
 
 struct CheckpointOutcome {

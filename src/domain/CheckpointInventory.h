@@ -81,10 +81,17 @@ std::vector<ProtectedHistoricalSection> collectProtectedHistoricalSections(const
 class CheckpointInventory final : public musicdata::RecordVisitor {
 public:
     enum Side : RowId { Held, Previous };
-    explicit CheckpointInventory(std::uint64_t budget);
+    // A record of the previous point whose body was not kept has to be read.
+    // The whole inventory is then made again with every body.
+    struct BodyNeeded {};
+
+    explicit CheckpointInventory(std::uint64_t budget, bool everyBody = true);
     ~CheckpointInventory() override;
 
-    void capture(const PairedRead &read, CheckpointManifest &manifest, CheckpointMode mode, const CheckpointLimits &limits,
+    static void identify(const PairedRead &read, CheckpointManifest &manifest);
+    // A previous point that is already replayed keeps the bodies of unchanged
+    // records out of the scratch database.
+    void capture(const PairedRead &read, const CheckpointLimits &limits,
         CheckpointMetrics &metrics, const std::function<bool()> &cancelled);
 
     void replay(const std::function<void(musicdata::RecordVisitor &)> &read);
@@ -99,6 +106,7 @@ public:
     musicdata::Digest writeDocument(std::ostream &output, Side side, const CheckpointManifest &manifest,
         const musicdata::BundleRecoveryPoint *base, CheckpointMetrics &metrics, const std::function<bool()> &cancelled);
     std::uint64_t bytes() const;
+    bool keepsEveryBody() const { return everyBody; }
     bool requiresOccurrenceAncestor() const;
     bool previousHintsExceedRestore() const { return previousHintsOversized; }
     void pruneExtensions(const std::function<bool()> &cancelled);
@@ -133,6 +141,8 @@ private:
     void collectTrust(const Database &core, const std::function<void()> &check);
 
     Database db;
+    const bool everyBody;
+    std::uint64_t bodies = 0;
     std::unique_ptr<Query> stmtFindFact;
     std::unique_ptr<Query> stmtInsertFactBlob;
     std::unique_ptr<Query> stmtInsertFact;
