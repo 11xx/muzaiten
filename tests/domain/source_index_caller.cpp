@@ -604,8 +604,7 @@ int instrument(sqlite3 *db, char **, const sqlite3_api_routines *)
             captureInTransaction = true;
             if (denyCoreCommit) projectedForFault = true;
         }
-        if (sql.starts_with("UPDATE tracks SET missing") || sql.starts_with("UPDATE scan_roots SET last_scanned_at")
-            || sql.starts_with("INSERT INTO tracks("))
+        if (sql.starts_with("UPDATE tracks SET missing") || sql.starts_with("INSERT INTO tracks("))
             ++legacyScanWrites;
         if (sql.starts_with("SELECT k,from_rid,to_rid,to_term,state")
             && sql.find("WHERE to_rid") != std::string_view::npos) {
@@ -12031,8 +12030,10 @@ int qualifyScan()
     const auto &shadow = *legacy.value;
     std::cout << "Legacy tripwire rows/configured/stamps/writes=" << shadow.tracks << '/' << shadow.configured
               << '/' << shadow.rootStamps << '/' << legacyScanWrites << '\n';
-    require(shadow.tracks == 0 && shadow.configured == 1 && shadow.rootStamps == 0 && legacyScanWrites == 0,
+    require(shadow.tracks == 0 && shadow.configured == 1 && legacyScanWrites == 0,
         "Isolated scans wrote through the legacy scan store");
+    // The list of source directories is kept there for both storages, with the last scan of each.
+    require(shadow.rootStamps == 1, "Isolated scans did not record the last scan of their folder");
     run.stop();
 
     owner = open(path, d::DomainOpen::ExistingPair);
