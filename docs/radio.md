@@ -28,6 +28,10 @@ In **Radio > Radio customization...**, raise **Exploration** to hear
 more unfamiliar music. For just this session, try **Radio > Adventurous
 (this session)**. Use **Refresh** in the customization window for new picks.
 
+**Same artist penalty** takes points from songs by the last 12 artists that
+Radio chose or played, so they come back less often. The artist you started
+from keeps its points. Set it to 0 to turn this off.
+
 **Batch size** sets how many songs Radio adds at a time. **Refill threshold**
 sets how many can be left when it starts looking for more. If your next
 song takes a while to appear, raise the threshold.

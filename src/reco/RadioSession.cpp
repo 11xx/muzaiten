@@ -50,6 +50,7 @@ std::unordered_set<std::string> recentArtistTokens(const std::vector<std::string
 // Hard sequencing throttles (enforced before scoring, not as score terms).
 constexpr int kThrottleArtists = 3;   // no artist within the last 3 picks/plays
 constexpr int kAlbumCap = 2;          // at most 2 tracks per album per session
+constexpr int kPenaltyArtists = 12;   // artists of the last 12 picks/plays lose points
 // Caps failed resolver lookups per nextTracks() call so an unresolvable pool
 // cannot stall the runtime thread with unbounded work.
 constexpr int kMaxFailedResolutionsPerCall = 64;
@@ -787,6 +788,24 @@ std::vector<std::string> RadioSession::pendingArtists() const
     return artists;
 }
 
+std::unordered_set<std::string> RadioSession::penalizedArtists() const
+{
+    if (m_weights.sameArtistPenalty == 0.0) {
+        return {};
+    }
+    std::unordered_set<std::string> tokens = recentArtistTokens(m_artistTrail);
+    const auto keep = [&tokens](const TrackScorer::Candidate &start) {
+        for (const std::string &token : FoldKey::artistTokens(start.artistFolded)) {
+            tokens.erase(token);
+        }
+    };
+    keep(m_seed);
+    for (const TrackScorer::Candidate &anchor : m_anchors) {
+        keep(anchor);
+    }
+    return tokens;
+}
+
 bool RadioSession::anchorExcluded(const TrackScorer::Candidate &candidate) const
 {
     if (!m_vectorAnchorSession) {
@@ -1031,6 +1050,7 @@ void RadioSession::recordPick(const TrackScorer::Candidate &candidate, const Tra
         m_usedSongKeys.insert(candidate.songKey);
     }
     m_albumCounts[candidate.albumKey] += 1;
+    pushRecentArtist(m_artistTrail, candidate.artistFolded, kPenaltyArtists);
     m_pickReasons[candidate.path] = scored.components;
     if (reasonPath != candidate.path) {
         m_pickReasons[reasonPath] = scored.components;
@@ -1232,8 +1252,20 @@ std::vector<Track> RadioSession::nextTracks(int count, const std::unordered_set<
             std::vector<ScoredEntry> topWindow;
             topWindow.reserve(static_cast<std::size_t>(effectiveTopK));
             std::size_t scanPos = 0;
+            const std::unordered_set<std::string> penalized = penalizedArtists();
+            // Songs that lost points wait here until no better one is left. The
+            // penalty only lowers a score, so the rest of `order` keeps its rank.
+            std::vector<ScoredEntry> lowered;
             const auto refillWindow = [&]() {
-                while (static_cast<int>(topWindow.size()) < effectiveTopK && scanPos < order.size()) {
+                while (static_cast<int>(topWindow.size()) < effectiveTopK
+                       && (scanPos < order.size() || !lowered.empty())) {
+                    if (!lowered.empty()
+                        && (scanPos >= order.size() || worseCandidate(batchScored[order[scanPos]], lowered.front()))) {
+                        std::pop_heap(lowered.begin(), lowered.end(), worseCandidate);
+                        topWindow.push_back(std::move(lowered.back()));
+                        lowered.pop_back();
+                        continue;
+                    }
                     const ScoredEntry &entry = batchScored[order[scanPos++]];
                     const TrackScorer::Candidate &candidate = *entry.second;
                     if (m_usedPaths.contains(candidate.path) || failedPaths.contains(candidate.path)) {
@@ -1247,6 +1279,12 @@ std::vector<Track> RadioSession::nextTracks(int count, const std::unordered_set<
                         continue;
                     }
                     if (lookupCount(m_albumCounts, candidate.albumKey) >= kAlbumCap) {
+                        continue;
+                    }
+                    if (FoldKey::artistsOverlap(candidate.artistFolded, penalized)) {
+                        lowered.push_back(entry);
+                        TrackScorer::addSameArtistPenalty(lowered.back().first, m_weights);
+                        std::push_heap(lowered.begin(), lowered.end(), worseCandidate);
                         continue;
                     }
                     topWindow.push_back(entry);
@@ -1329,6 +1367,8 @@ std::vector<Track> RadioSession::nextTracks(int count, const std::unordered_set<
         std::make_heap(scored.begin(), scored.end(), worseCandidate);
         std::vector<ScoredEntry> topWindow;
         topWindow.reserve(static_cast<std::size_t>(effectiveTopK));
+        const std::unordered_set<std::string> penalized = penalizedArtists();
+        std::unordered_set<const TrackScorer::Candidate *> lowered;
         const auto refillWindow = [&]() {
             while (static_cast<int>(topWindow.size()) < effectiveTopK && !scored.empty()) {
                 std::pop_heap(scored.begin(), scored.end(), worseCandidate);
@@ -1339,6 +1379,15 @@ std::vector<Track> RadioSession::nextTracks(int count, const std::unordered_set<
                 }
                 if (!next.second->artistFolded.empty()
                     && FoldKey::artistsOverlap(next.second->artistFolded, throttled)) {
+                    continue;
+                }
+                // A song that loses points goes back and comes up again at its new rank.
+                if (!lowered.contains(next.second)
+                    && FoldKey::artistsOverlap(next.second->artistFolded, penalized)) {
+                    lowered.insert(next.second);
+                    TrackScorer::addSameArtistPenalty(next.first, m_weights);
+                    scored.push_back(std::move(next));
+                    std::push_heap(scored.begin(), scored.end(), worseCandidate);
                     continue;
                 }
                 topWindow.push_back(std::move(next));
@@ -1550,11 +1599,12 @@ void RadioSession::notePlayed(const Track &track)
         m_playedContentGroups.erase(m_playedContentGroups.begin());
     }
 
-    // Count the album only once: a radio pick already tallied it at pick time;
+    // Count the album and artist only once: a radio pick already tallied them at pick time;
     // the seed and user-queued interruptions get counted here (first sighting).
     if (!m_usedPaths.contains(track.path)) {
         m_usedPaths.insert(track.path);
         m_albumCounts[albumKey] += 1;
+        pushRecentArtist(m_artistTrail, FoldKey::fold(display.artistName), kPenaltyArtists);
     }
     if (!songKey.empty()) {
         m_usedSongKeys.insert(songKey);
@@ -1636,6 +1686,7 @@ Json RadioSession::constraintState() const
         {"usedPaths", stringSetToJson(m_usedPaths)},
         {"albumGroupCounts", std::move(albumCounts)},
         {"recentArtists", stringListToJson(m_recentArtists)},
+        {"artistTrail", stringListToJson(m_artistTrail)},
         {"playedGenres", std::move(playedGenres)},
         {"playedScalars", std::move(playedScalars)},
         {"playedContentGroups", groupListToJson(m_playedContentGroups)},
@@ -1735,6 +1786,12 @@ void RadioSession::restoreConstraintState(const Json &stateObj)
         m_recentArtists = stringListFromJson(v);
         while (static_cast<int>(m_recentArtists.size()) > kThrottleArtists) {
             m_recentArtists.erase(m_recentArtists.begin());
+        }
+    }
+    if (const Json *v = muzaiten::native::findField(state, "artistTrail")) {
+        m_artistTrail = stringListFromJson(v);
+        while (static_cast<int>(m_artistTrail.size()) > kPenaltyArtists) {
+            m_artistTrail.erase(m_artistTrail.begin());
         }
     }
     if (const Json *groups = muzaiten::native::findField(state, "playedGenres")) {
