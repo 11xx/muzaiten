@@ -509,7 +509,7 @@ af8c4f6d3540801757982f36496c36395c08f8d4a3260d03c3ff63fda28124d4  pool/main/p/pc
 481791474536cc1ab0c5992eea5e55d52b7c04449d28be4d0d3f3c0d05c8d7b6  pool/main/p/perl/perl-modules-5.42_5.42.3-1ubuntu0.2_all.deb
 d586a6315ab048734af8d638774e18f6a1a54d22734072e3f7c428c2789cc184  pool/main/p/perl/perl_5.42.3-1ubuntu0.2_amd64.deb
 2cad4b0ce18da27cce19199a8ab7a0adf2880f055380f22a610c9f81807a5ff6  pool/main/p/pinentry/pinentry-gnome3_1.3.3-2ubuntu1_amd64.deb
-8f2fdd8a16025f19e6f9df016e1d74cb7e78734c42a81b3cd823ba96100846bd  pool/main/p/pipewire/gstreamer1.0-pipewire_1.6.8-1ubuntu4.26.10.1_amd64.deb
+4c3df6e130462a8a661e4ed85d4a42d80a694c3e8d9dcf5401ea26b4c8c674f2  pool/main/p/pipewire/gstreamer1.0-pipewire_1.0.5-1ubuntu3.3_amd64.deb
 abd993c29a0355eab9b186f93778f43709b15f4f1d27c6e86a76a3d718addf61  pool/main/p/pipewire/libpipewire-0.3-0t64_1.6.8-1ubuntu4.26.10.1_amd64.deb
 8e0961fbc5f951b5f7022ac1e989422aa64e26c0d5ebfc34baf634abd3d25f74  pool/main/p/pipewire/libpipewire-0.3-dev_1.6.8-1ubuntu4.26.10.1_amd64.deb
 65e507ea920fe20abda3d9a3c7fcc88dd94f7cc3e01b7fe7d8c19fa1685be5a4  pool/main/p/pipewire/libpipewire-0.3-modules_1.6.8-1ubuntu4.26.10.1_amd64.deb
