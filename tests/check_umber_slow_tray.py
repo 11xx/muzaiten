@@ -17,14 +17,12 @@ PROPS = "org.freedesktop.DBus.Properties"
 
 class Tray(dbus.service.Object):
     """A tray that is late with some answers, or never gives them (None)."""
-    registered = False
     showing = True
     listing = True
 
     def start(self, host=0, register=0):
         self.delays = {"host": host, "register": register}
         self.items = []
-        self.registered = False
         self.showing = self.listing = True
 
     def late(self, kind, reply, *value):
@@ -42,10 +40,10 @@ class Tray(dbus.service.Object):
         else:
             self.late("host", reply, dbus.Boolean(self.showing))
 
-    @dbus.service.method(link.WATCHER, in_signature="s", async_callbacks=("reply", "error"))
-    def RegisterStatusNotifierItem(self, item, reply, error):
+    @dbus.service.method(link.WATCHER, in_signature="s", async_callbacks=("reply", "error"), sender_keyword="sender")
+    def RegisterStatusNotifierItem(self, item, reply, error, sender=None):
         self.items.append(item + "/StatusNotifierItem")
-        self.registered = True
+        self.owners.add(link.owner(self.connection, sender))
         self.late("register", reply)
 
 
