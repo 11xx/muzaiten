@@ -1298,7 +1298,8 @@ static const char *link_notice(mzt_link_state link, bool may_start) {
 }
 
 /* The CLI owns detached startup and profile selection. An explicitly started
- * service survives desktop exit, unlike a child owned by the desktop. */
+ * service survives desktop exit, unlike a child owned by the desktop. A first
+ * start can be slow, so only a request to quit ends the wait. */
 static bool start_standalone_runtime(const mzt_paths_cli *profile) {
     char cli[PATH_MAX];
     const char *base = SDL_GetBasePath();
@@ -1315,14 +1316,17 @@ static bool start_standalone_runtime(const mzt_paths_cli *profile) {
     }
     if (profile->dev_state) args[n++] = "--dev-state";
     args[n] = NULL;
-    SDL_Process *process = SDL_CreateProcess(args, true);
+    SDL_PropertiesID props = SDL_CreateProperties();
+    SDL_SetPointerProperty(props, SDL_PROP_PROCESS_CREATE_ARGS_POINTER, (void *)args);
+    SDL_SetNumberProperty(props, SDL_PROP_PROCESS_CREATE_STDOUT_NUMBER, SDL_PROCESS_STDIO_NULL);
+    SDL_Process *process = SDL_CreateProcessWithProperties(props);
+    SDL_DestroyProperties(props);
     if (!process) return false;
     int code = -1;
-    size_t size = 0;
-    char *reply = SDL_ReadProcess(process, &size, &code);
+    bool ended = false;
+    while (!g_sig_quit && !(ended = SDL_WaitProcess(process, false, &code))) SDL_Delay(20);
     SDL_DestroyProcess(process);
-    SDL_free(reply);
-    return code == 0;
+    return ended && code == 0;
 }
 
 /* Distinguish synthetic motion from real, pen and touch pointer traffic. */
