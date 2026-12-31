@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <string>
 
 namespace {
@@ -43,7 +44,7 @@ bool parseStrictIntegralRange(const muzaiten::native::Json &obj, std::string_vie
 ListenTracker::ListenTracker(muzaiten::native::EventLoop *loop)
     : m_progressTimer(loop != nullptr ? *loop : muzaiten::native::EventLoop::requireCurrent())
 {
-    m_progressTimer.setInterval(1000);
+    m_progressTimer.setSingleShot(true);
     m_progressTimer.onTimeout([this]() { checkListenProgress(); });
 }
 
@@ -138,7 +139,7 @@ void ListenTracker::trackStarted(const Track &track)
     m_requiredMs = requiredListenMs(track, m_activePolicy);
     m_accumulatedMs = 0;
     m_segmentTimer.restart();
-    m_progressTimer.start();
+    scheduleCheck();
 }
 
 void ListenTracker::resumeTrack(const Track &track, std::int64_t elapsedMs, bool playing)
@@ -186,12 +187,7 @@ void ListenTracker::resumePlay(const Track &track, std::int64_t elapsedMs, bool 
         m_startedAtSecs = currentWallSecs() - m_accumulatedMs / 1000;
     }
     m_segmentTimer.restart();
-
-    if (m_playing && !m_listenReached) {
-        m_progressTimer.start();
-    } else {
-        m_progressTimer.stop();
-    }
+    scheduleCheck();
 }
 
 void ListenTracker::playbackStateChanged(bool playing)
@@ -200,18 +196,15 @@ void ListenTracker::playbackStateChanged(bool playing)
         return;
     }
 
-    if (!playing && m_segmentTimer.isValid()) {
-        m_accumulatedMs += m_segmentTimer.elapsedMs();
-    } else if (playing) {
+    if (playing) {
         m_segmentTimer.restart();
+    } else {
+        checkListenProgress();
+        m_accumulatedMs = playedMs();
     }
 
     m_playing = playing;
-    if (m_playing && !m_listenReached) {
-        m_progressTimer.start();
-    } else {
-        m_progressTimer.stop();
-    }
+    scheduleCheck();
 }
 
 void ListenTracker::updateDuration(std::int64_t durationMs, bool accountProvenance,
@@ -246,7 +239,19 @@ void ListenTracker::checkListenProgress()
         m_listenReached = true;
         m_progressTimer.stop();
         listenReached(m_currentTrack, m_startedAtSecs);
+    } else {
+        scheduleCheck();
     }
+}
+
+void ListenTracker::scheduleCheck()
+{
+    if (!m_playing || m_listenReached) {
+        m_progressTimer.stop();
+        return;
+    }
+    const std::int64_t remainingMs = std::max<std::int64_t>(0, m_requiredMs - playedMs());
+    m_progressTimer.start(static_cast<int>(std::min<std::int64_t>(remainingMs, std::numeric_limits<int>::max())));
 }
 
 std::int64_t ListenTracker::requiredListenMs(const Track &track, Policy policy) const

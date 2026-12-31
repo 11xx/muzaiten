@@ -84,6 +84,9 @@ public:
 private:
     void resumePlay(const Track &track, std::int64_t elapsedMs, bool playing, const ResumeState &state,
                     bool stateKnown);
+    // Checks again at the moment the listen is due, so that a song left right
+    // after it still counts.
+    void scheduleCheck();
     std::int64_t requiredListenMs(const Track &track, Policy policy) const;
     std::int64_t playedMs() const;
 
