@@ -732,7 +732,11 @@ private:
     std::unordered_set<std::string> m_inFlightFlagKinds;
     std::size_t m_activeFlagSubmits = 0;
     std::function<void()> m_flagWritesDrained;
+    std::unordered_map<std::uint64_t, std::jthread> m_flagReaders;
+    std::uint64_t m_nextFlagReaderId = 0;
     void pumpFlagBatches();
+    void readFlagBatch(QueuedFlagBatch batch);
+    void submitFlagBatch(QueuedFlagBatch batch, const std::vector<std::vector<std::string>> &copies);
     void submitFlagBatchChunk(std::shared_ptr<FlagBatchRun> run);
     void finishFlagBatchRun(const std::shared_ptr<FlagBatchRun> &run, bool ok);
 
