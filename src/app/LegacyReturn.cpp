@@ -472,6 +472,10 @@ Json goBackChecked(const StoreGeneration &generation, bool preview, const std::f
         stage(layout, opened, result);
         step("staged");
         opened.source->recheck();
+        // The newer library stays in use while the older databases move away, which only a settled adoption allows.
+        LegacySource::settleAdoption(generation);
+        if (StoreGeneration::legacyAdoption(profile) != StoreGeneration::LegacyAdoption::Settled)
+            refuse(layout.data, "The upgraded library still needs the older databases");
         if (stopped && stopped()) refuse(layout.data, "Going back was cancelled");
     } catch (const std::exception &) {
         removeStaging(layout);

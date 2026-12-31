@@ -955,8 +955,7 @@ class LegacyReturnExchange(unittest.TestCase):
             (other / "muzaiten/state.sqlite").chmod(0o600)
             reply = case.fixture.run_cli(prep.CTL, "--json", "legacy-bridge", "go-back",
                                          env=dict(case.unset, XDG_STATE_HOME=str(other)), expected=2)
-            self.assertRegex(json.loads(reply.stdout)["issues"][0]["error"],
-                             f"{re.escape(str(case.state))}|belongs to another legacy installation")
+            self.assertIn(str(case.state), json.loads(reply.stdout)["issues"][0]["error"])
             self.assertEqual(tree(case.root), before)
             # A main file that is nowhere to be found keeps the record too.
             original, = case.state.glob("go-back-*/originals/state.sqlite")

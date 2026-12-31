@@ -584,7 +584,9 @@ holds no report, so its size does not depend on the library:
 
 1. The checked copies are saved and synced in `go-back-DATE/updated`, and the
    report in `go-back-DATE/report.json`.
-2. The journal is written with `complete: false`.
+2. The adoption is settled, so the pair opens without the originals in place. A
+   refusal to settle ends the return here. Then the journal is written with
+   `complete: false`.
 3. Each original moves to `go-back-DATE/originals` with its SQLite companions,
    and its copy takes its place. `state.sqlite` uses a folder of the same name
    in the state directory.
