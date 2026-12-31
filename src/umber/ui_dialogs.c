@@ -986,6 +986,9 @@ static int radio_anchor_from_str(const char *mode) {
     return 0;
 }
 
+/* The player adds at most this many songs at a time and stores a larger number as this one. */
+enum { RADIO_BATCH_MAX = 100 };
+
 static void radio_sync_tuning_fields(mzt_dialog_state *d, const mzt_radio_config *rc) {
     d->radio_exploration = rc->exploration;
     d->radio_batch_size = rc->batch_size > 0 ? rc->batch_size : 20;
@@ -2273,7 +2276,7 @@ static bool radio_commit_tuning(mzt_ui *ui, mzt_ipc *ipc, int expl, int batch, i
     mzt_dialog_state *d = &ui->dlg;
     const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
     expl = SDL_clamp(expl, 0, 100);
-    batch = SDL_clamp(batch, 1, 200);
+    batch = SDL_clamp(batch, 1, RADIO_BATCH_MAX);
     refill = SDL_clamp(refill, 1, 100);
     anchor_idx = SDL_clamp(anchor_idx, 0, ANCHOR_COUNT - 1);
     d->radio_delete_pending = false;
