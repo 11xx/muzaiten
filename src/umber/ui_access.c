@@ -5,6 +5,7 @@
 #include "sha256.h"
 
 #include <assert.h>
+#include <ctype.h>
 #include <inttypes.h>
 #include <math.h>
 #include <stdarg.h>
@@ -37,6 +38,7 @@ struct mzt_access {
     uint64_t signature;
     mzt_ui *ui;
     const mzt_ipc_state *st;
+    const umber_frame *frame;
 };
 
 mzt_access *mzt_access_create(void) { return calloc(1, sizeof(mzt_access)); }
@@ -1556,6 +1558,181 @@ static void overlay(mzt_access *a, const char *root, uint64_t owner) {
     else menus(a, root, owner);
 }
 
+/* What a listener reads on the screen and no node says yet. Controls and rows
+ * get it as their description. Anything else becomes a label in its panel. */
+typedef struct drawn_label {
+    size_t parent;
+    const char *role, *text;
+    float x, y, w, h, size;
+    uint32_t colour;
+} drawn_label;
+
+static bool readable(const char *s) {
+    for (; *s; ++s) {
+        if ((unsigned char)*s < 0x80 ? isalnum((unsigned char)*s) : (unsigned char)*s >= 0xC3 &&
+            (unsigned char)*s != 0xE2 && (unsigned char)*s != 0xEE && (unsigned char)*s != 0xEF) return true;
+    }
+    return false;
+}
+
+static bool says(const ush_access_node *n, const char *text) {
+    return strstr(n->name, text) || strstr(n->value, text) || strstr(n->description, text);
+}
+
+/* A fitted text ends in an ellipsis that no name has. */
+static void trim(char *s) {
+    size_t n = strlen(s);
+    if (n >= 3 && (!strcmp(s + n - 3, "\xE2\x80\xA6") || !strcmp(s + n - 3, "..."))) s[n -= 3] = '\0';
+    while (n && s[n - 1] == ' ') s[--n] = '\0';
+}
+
+static bool holds(const ush_access_node *n, float x, float y) {
+    return x >= (float)n->x && y >= (float)n->y && x < (float)(n->x + n->width) && y < (float)(n->y + n->height);
+}
+
+/* A panel groups controls and a leaf is one. */
+static bool groups(const ush_access_node *n) {
+    static const char *const roles[] = {"window", "panel", "list", "dialog", "menu", "label", "status", "separator"};
+    for (size_t i = 0; i < COUNT(roles); ++i) if (!strcmp(n->role, roles[i])) return true;
+    return false;
+}
+
+static const char *drawn_role(uint32_t element) {
+    return element == ID_TOAST_BUBBLE || element == ID_S3D_DSD || element == ID_S3D_OUTPUT ||
+           element == ID_S3D_STALL || element == ID_S3D_CATALOGUE ||
+           (element > ID_S3D_READ_BASE && element < ID_S3D_READ_BASE + MZT_READ_SCOPE_COUNT) ? "status" : "label";
+}
+
+typedef struct drawn_labels {
+    drawn_label *items;
+    size_t count, cap;
+} drawn_labels;
+
+/* Attach one drawn text to what it belongs to. The first OWN nodes are described
+ * controls and FRONT says that a window owns the screen. */
+static void attach(mzt_access *a, drawn_labels *labels, size_t own, bool front, char *text, drawn_label l) {
+    const float px = l.x + 1, py = l.y + l.h / 2;
+    trim(text);
+    if (!readable(text)) return;
+    size_t at = own;
+    while (at > 0 && !holds(&a->nodes[at - 1], px, py)) --at;
+    if (!at-- || (front && !at)) return;
+    /* A message lies over the view and belongs to the window. */
+    if (!strcmp(l.role, "status")) at = front;
+    ush_access_node *n = &a->nodes[at];
+    if ((n->flags & PRIVATE) || ((n->flags & USH_ACCESS_EDITABLE) && *n->value) || says(n, text)) return;
+    if (!groups(n)) {
+        n->description = *n->description ? format(a, "%s, %s", n->description, text) : copy(a, text);
+        return;
+    }
+    /* The name of a switch or a field stands beside it. */
+    for (size_t j = 0; j < own; ++j) {
+        const ush_access_node *o = &a->nodes[j];
+        if (py >= (float)o->y && py < (float)(o->y + o->height) && !groups(o) && strstr(o->name, text)) return;
+    }
+    drawn_label *last = labels->count ? &labels->items[labels->count - 1] : NULL;
+    if (last && last->parent == at && last->role == l.role && last->colour == l.colour && last->size == l.size &&
+        fabsf(last->x - l.x) < 1 && l.y > last->y && l.y - (last->y + last->h) < l.h * 0.75f) {
+        /* The next line of one paragraph. */
+        last->text = format(a, "%s %s", last->text, text);
+        last->w = fmaxf(last->w, l.w);
+        last->h = l.y + l.h - last->y;
+        return;
+    }
+    if (labels->count == labels->cap) {
+        size_t cap = labels->cap ? labels->cap * 2 : 64;
+        drawn_label *items = realloc(labels->items, cap * sizeof(*items));
+        if (!items) { a->failed = true; return; }
+        labels->items = items;
+        labels->cap = cap;
+    }
+    l.parent = at;
+    l.text = copy(a, text);
+    labels->items[labels->count++] = l;
+}
+
+/* Labels stand before the controls of their panel, so a control keeps the
+ * points that it shares with one. */
+static void insert(mzt_access *a, const drawn_labels *labels, size_t own) {
+    ush_access_node *nodes = malloc((own + labels->count) * sizeof(*nodes));
+    if (!nodes) { a->failed = true; return; }
+    size_t to = 0;
+    for (size_t i = 0; i < own; ++i) {
+        const ush_access_node *p = &a->nodes[i];
+        nodes[to++] = *p;
+        for (size_t j = 0; j < labels->count; ++j) {
+            const drawn_label *l = &labels->items[j];
+            if (l->parent != i) continue;
+            const gishur_box b = intersect((gishur_box){.x = l->x, .y = l->y, .width = l->w, .height = l->h},
+                (gishur_box){.x = (float)p->x, .y = (float)p->y, .width = (float)p->width, .height = (float)p->height});
+            if (b.width < 1 || b.height < 1) continue;
+            /* The place names a label, so a text that changes is the same label with a new name. */
+            nodes[to++] = (ush_access_node){
+                format(a, "%s/text[%d,%d]", p->id, (int)l->x - p->x, (int)l->y - p->y), p->id, l->role, l->text, "", "",
+                (int32_t)b.x, (int32_t)b.y, (int32_t)b.width, (int32_t)b.height, ENABLED, 0};
+        }
+    }
+    a->cap = own + labels->count;
+    free(a->nodes);
+    a->nodes = nodes;
+    a->tree.count = to;
+}
+
+static void drawn_text(mzt_access *a, const umber_frame *f, uint64_t owner) {
+    mzt_ui *u = a->ui;
+    if (!f || !f->commands || a->failed || mzt_ui_surface_is_sensitive(u)) return;
+    const size_t own = a->tree.count;
+    /* The native bridge has no place for values. */
+    for (size_t i = 0; i < own; ++i) {
+        ush_access_node *n = &a->nodes[i];
+        if (*n->value && !(n->flags & (PRIVATE | USH_ACCESS_EDITABLE)) && !strstr(n->description, n->value))
+            n->description = *n->description ? format(a, "%s, %s", n->value, n->description) : n->value;
+    }
+    const float sx = u->scale_x > 0 ? u->scale_x : 1, sy = u->scale_y > 0 ? u->scale_y : 1;
+    const ush_access_node *front = owner && own > 1 ? &a->nodes[1] : NULL;
+    uint32_t from = 0;
+    /* The fill of the front window hides what was drawn before it. */
+    for (uint32_t i = 0; front && i < f->count; ++i) {
+        const umber_command *c = &f->commands[i];
+        if (c->kind == UMBER_FILL && fabsf(c->x / sx - (float)front->x) < 3 && fabsf(c->y / sy - (float)front->y) < 3 &&
+            fabsf(c->w / sx - (float)front->width) < 4 && fabsf(c->h / sy - (float)front->height) < 4) from = i;
+    }
+    drawn_labels labels = {0};
+    for (uint32_t i = from; i < f->count && !a->failed; ++i) {
+        const umber_command *c = &f->commands[i];
+        if (c->kind != UMBER_TEXT || !c->text || !c->length || c->length > 1024 || c->element == ID_S3D_TOOLTIP) continue;
+        if (c->clip && c->clip <= f->clip_count) {
+            const int32_t *clip = &f->clips[(size_t)(c->clip - 1) * 4];
+            const float px = c->x + sx, py = c->y + c->h / 2;
+            if (px < (float)clip[0] || py < (float)clip[1] || px >= (float)(clip[0] + clip[2]) ||
+                py >= (float)(clip[1] + clip[3])) continue;
+        }
+        char text[1025];
+        memcpy(text, c->text, c->length);
+        text[c->length] = '\0';
+        sanitize_utf8(text, strlen(text));
+        attach(a, &labels, own, front != NULL, text,
+               (drawn_label){.role = drawn_role(c->element), .x = c->x / sx, .y = c->y / sy, .w = c->w / sx,
+                             .h = c->h / sy, .size = c->p[0], .colour = c->colour});
+    }
+    /* Rows of stars are pictures. */
+    for (int i = 0; i < u->drawn_star_count && !a->failed; ++i) {
+        const mzt_drawn_stars *s = &u->drawn_stars[i];
+        if (s->command < from || s->rating < 10) continue;
+        char text[32];
+        const double stars = fmin(10, s->rating / 10) / 2.0;   /* Drawn in half stars, rounded down. */
+        snprintf(text, sizeof(text), "%g %s", stars, stars == 1.0 ? "star" : "stars");
+        attach(a, &labels, own, front != NULL, text,
+               (drawn_label){.role = "label", .x = s->x, .y = s->y - 8, .w = 80, .h = 16});
+    }
+    if (labels.count && !a->failed) insert(a, &labels, own);
+    free(labels.items);
+}
+
+void mzt_access_use_frame(mzt_access *a, const umber_frame *frame) {
+    if (a) a->frame = frame;
+}
+
 /* Ignore paint-only changes such as caret blinking. Comparing public values
  * also keeps secret edits out of the observable revision. */
 static uint64_t mix(uint64_t h, const char *s) {
@@ -1600,6 +1777,8 @@ static bool finish(mzt_access *a) {
 const ush_access_tree *mzt_access_build(mzt_access *a, mzt_ui *ui, const mzt_ipc_state *state,
                                        int width, int height, bool at_rest) {
     if (!a) return NULL;
+    const umber_frame *frame = a->frame;
+    a->frame = NULL;
     a->tree = (ush_access_tree){.revision=a->tree.revision, .width=width, .height=height,
                                .application="Muzaiten", .at_rest=at_rest};
     if (!ui || !state || !ui->has_gframe || width <= 0 || height <= 0 ||
@@ -1618,6 +1797,7 @@ const ush_access_tree *mzt_access_build(mzt_access *a, mzt_ui *ui, const mzt_ipc
     uint64_t owner = mzt_visible_overlay(ui);
     if (owner) overlay(a, root, owner);
     else workspace(a, root);
+    drawn_text(a, frame, owner);
     if (a->failed || (owner && a->tree.count < 2) || !finish(a)) {
         a->tree.count = 0;
         return NULL;

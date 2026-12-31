@@ -24,7 +24,8 @@ bool mzt_access_host_open(mzt_access_host *host, mzt_ui *ui, mzt_ipc *ipc, SDL_W
                           const char *protocol_path);
 void mzt_access_host_close(mzt_access_host *host);
 void mzt_access_host_publish(mzt_access_host *host, const mzt_ipc_state *state,
-                             int width, int height, int offset_x, int offset_y, bool at_rest);
+                             int width, int height, int offset_x, int offset_y, bool at_rest,
+                             const umber_frame *frame);
 void mzt_access_host_withdraw(mzt_access_host *host);
 bool mzt_access_host_pump(mzt_access_host *host);
 int mzt_access_host_wait_ms(const mzt_access_host *host, int wait_ms);

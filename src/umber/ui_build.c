@@ -7022,6 +7022,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
     ui->marquees.deadline_ns = 0;
     ui->marquees.frame = false;
     ui->cmd_count = 0U;
+    ui->drawn_star_count = 0;
     ui->clip_count = 0U;
     ui->text_used = 0U;
     ui->hover_text = NULL;
