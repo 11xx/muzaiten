@@ -4619,7 +4619,7 @@ static void emit_active_modal(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, fl
     } else if (mk == MZT_MODAL_ADD_TO_PLAYLIST) {
         emit_add_pl_modal(ui, ipc, vw, vh);
     } else if (mk == MZT_MODAL_QUEUE_DIFF) {
-        float mw = 560.0f;
+        float mw = 640.0f;
         if (mw > vw - 36.0f) mw = vw - 36.0f;
         float mh = 420.0f;
         if (mh > vh - 40.0f) mh = vh - 40.0f;
@@ -4655,7 +4655,9 @@ static void emit_active_modal(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, fl
             mzt_emit_kv_button(ui, ID_ROOT, &push, "Review upstream...", false, false,
                                mzt_point_in_box(ui->mouse_x, ui->mouse_y, &push), 0U);
         }
-        float list_h = mh - 148.0f;
+        const bool can_fork = ipc != NULL && !ipc->diff_loading && ipc->diff_token[0] != '\0';
+        const bool fork_inline = mw >= 630.0f; /* four buttons side by side */
+        float list_h = mh - 148.0f - (can_fork && !fork_inline ? 34.0f : 0.0f);
         if (list_h < 80.0f) list_h = 80.0f;
         gishur_box list_b = {mx + 16.0f, my + 92.0f, mw - 32.0f, list_h, gishur_attach_idx_invalid(), 0U};
         ui->popup_diff_list_rect = (mzt_popup_rect){list_b.x, list_b.y, list_b.width, list_b.height, true};
@@ -4731,8 +4733,9 @@ static void emit_active_modal(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, fl
                               false, false, diff_actionable,
                               diff_actionable && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &rbtn), 0U);
 
-        if (ipc != NULL && !ipc->diff_loading && ipc->diff_token[0] && mw > 560.0f) {
-            gishur_box fork = {mx + 380.0f, by_btn, 156.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
+        if (can_fork) {
+            gishur_box fork = {mx + (fork_inline ? 380.0f : 16.0f), by_btn - (fork_inline ? 0.0f : 34.0f),
+                               156.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
             ui->popup_diff_fork_rect = (mzt_popup_rect){fork.x, fork.y, fork.width, fork.height, true};
             mzt_emit_kv_button(ui, ID_ROOT, &fork, "Fork as New Playlist...", false, false,
                                mzt_point_in_box(ui->mouse_x, ui->mouse_y, &fork), 0U);
