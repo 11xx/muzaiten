@@ -434,6 +434,8 @@ void printUsage()
         "  duplicate-groups [--min-size N]  inspect features.sqlite duplicate groups\n"
         "  pin-copy <group-id> <path> | unpin-copy <group-id>\n"
         "                          prefer one library copy for radio playback\n"
+        "  legacy-bridge upgrade [--check]  move a closed old library to the new storage\n"
+        "      --check               report what would happen and the space needed, change nothing\n"
         "  legacy-bridge inspect [--scratch DIRECTORY]  inspect a closed legacy profile\n"
         "  legacy-bridge prepare WORKSPACE OPERATION DIGEST [--media-root DIRECTORY]\n"
         "  legacy-bridge confirm|rollback|resume WORKSPACE OPERATION SOURCE_DIGEST PREPARATION_DIGEST --prior legacy [--media-root DIRECTORY]\n"

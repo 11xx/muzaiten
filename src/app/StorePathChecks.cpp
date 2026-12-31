@@ -70,6 +70,11 @@ Refusal::Refusal(std::string location, std::string message)
 {
 }
 
+fs::path upgradeArea(std::string_view dataDirectory)
+{
+    return resolvedPath(dataDirectory) / "legacy-upgrade";
+}
+
 fs::path ordinaryDataRoot(const AppPaths::Profile &profile)
 {
     const auto ordinary = AppPaths::ordinaryProfile();
@@ -105,6 +110,7 @@ fs::path isolatedRoot(const AppPaths::Profile &profile)
     const auto ordinary = AppPaths::ordinaryProfile();
     for (const auto &path : {xdg.data, xdg.state, xdg.cache, xdg.config,
                              ordinary.data, ordinary.state, ordinary.cache}) {
+        if ((path == xdg.data || path == ordinary.data) && within(root, upgradeArea(path))) continue;
         const auto target = resolvedPath(path);
         if (within(root, target) || within(target, root)) {
             throw Refusal(profile.root, "The isolated state root overlaps the ordinary profile");

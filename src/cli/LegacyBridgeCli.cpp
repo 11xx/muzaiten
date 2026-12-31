@@ -3,10 +3,9 @@
 #include "app/LegacyConversion.h"
 #include "app/LegacyReturn.h"
 #include "app/LegacySource.h"
+#include "app/LegacyUpgrade.h"
 #include "app/StoreGeneration.h"
 #include "core/ConsoleWriter.h"
-#include "db/Database.h"
-#include "db/SettingsStore.h"
 #include "domain/HistoryStore.h"
 #include "native/Crypto.h"
 #include "native/Json.h"
@@ -207,6 +206,50 @@ int runReconcileIdentities(const std::vector<std::string> &arguments, bool json,
     return 0;
 }
 
+int runUpgrade(const std::vector<std::string> &arguments, bool json)
+{
+    LegacyUpgrade::Options options;
+    options.profile = AppPaths::resolveProfile();
+    options.checkOnly = !arguments.empty();
+    options.requested = true;
+    options.stopped = [] { return cancelled != 0; };
+    const bool live = !json && !options.checkOnly && ::isatty(STDERR_FILENO);
+    if (live) {
+        options.progress = [last = std::string()](LegacyUpgrade::Phase phase, std::uint64_t done, std::uint64_t total) mutable {
+            auto line = std::string(LegacyUpgrade::phaseName(phase));
+            if (total) line += " " + std::to_string(done * 100 / total) + "%";
+            if (line == last) return;
+            last = line;
+            muzaiten::core::ConsoleWriter err(stderr);
+            err << "\r\033[K" << line;
+        };
+    }
+    const auto outcome = LegacyUpgrade::run(options);
+    if (live) {
+        muzaiten::core::ConsoleWriter err(stderr);
+        err << "\r\033[K";
+    }
+    using enum LegacyUpgrade::Status;
+    const bool good = outcome.status == Upgraded || outcome.status == AlreadyOnCore
+        || outcome.status == NothingToUpgrade || outcome.status == Ready;
+    muzaiten::core::ConsoleWriter out(good || json ? stdout : stderr);
+    if (json) {
+        out << nj::dumpJson(outcome.json()) << '\n';
+    } else {
+        out << outcome.detail << '\n';
+        if (outcome.spaceNeeded && options.checkOnly)
+            out << "Free space: needs " << ((outcome.spaceNeeded + (1U << 20) - 1) >> 20) << " MB, finds "
+                << (outcome.spaceAvailable >> 20) << " MB\n";
+        for (const auto &store : outcome.stores)
+            if (options.checkOnly && store.present && store.version < store.newest)
+                out << "Older schema: " << store.name << ' ' << store.version << ", converted from a private copy\n";
+        for (const auto &folder : outcome.absentFolders)
+            out << "Folder not present, its rating tags are not read: " << folder << '\n';
+    }
+    if (outcome.status == Stopped) return 130;
+    return good ? 0 : 1;
+}
+
 } // namespace
 
 int runLegacyBridge(std::vector<std::string> arguments, bool json)
@@ -233,6 +276,7 @@ int runLegacyBridge(std::vector<std::string> arguments, bool json)
     if (verb == "recover-matches") action = LegacyCutover::RecoverMatches;
     if (verb == "rollback") action = LegacyCutover::Rollback;
     if (verb == "resume") action = LegacyCutover::Resume;
+    const bool upgrading = verb == "upgrade" && (arguments.empty() || (arguments.size() == 1 && arguments[0] == "--check"));
     const std::size_t required = preparing ? 3 : 6;
     const bool inspecting = verb == "inspect" && arguments.empty();
     std::string media, resumedDigest;
@@ -244,10 +288,11 @@ int runLegacyBridge(std::vector<std::string> arguments, bool json)
             resumedDigest = arguments[i + 1];
         else { badOptions = true; break; }
     }
-    if (!relinking && !reconciling && !readingFacts && !inspecting && !returning && ((!preparing && !action) || arguments.size() < required || badOptions ||
+    if (!upgrading && !relinking && !reconciling && !readingFacts && !inspecting && !returning && ((!preparing && !action) || arguments.size() < required || badOptions ||
             (action && (arguments[4] != "--prior" || arguments[5] != "legacy")))) {
         muzaiten::core::ConsoleWriter err(stderr);
-        err << "Usage: muzaiten [--json] legacy-bridge inspect [--scratch DIRECTORY]\n"
+        err << "Usage: muzaiten [--json] legacy-bridge upgrade [--check]\n"
+            << "       muzaiten [--json] legacy-bridge inspect [--scratch DIRECTORY]\n"
             << "       muzaiten [--json] legacy-bridge prepare WORKSPACE OPERATION SOURCE_DIGEST [--media-root DIRECTORY]\n"
             << "       muzaiten [--json] legacy-bridge confirm|rollback|resume|recover-matches WORKSPACE OPERATION SOURCE_DIGEST PREPARATION_DIGEST --prior legacy [--media-root DIRECTORY]\n"
             << "       resume also accepts --current-source INSPECTED_SHA256 after reviewing the current legacy library\n"
@@ -263,6 +308,7 @@ int runLegacyBridge(std::vector<std::string> arguments, bool json)
     std::signal(SIGTERM, interrupt);
     options.stopped = [] { return cancelled != 0; };
     try {
+        if (upgrading) return runUpgrade(arguments, json);
         if (relinking) return runRelink(verb, std::move(arguments), json, options.stopped);
         if (reconciling) return runReconcileIdentities(arguments, json, options.stopped);
         const auto generation = StoreGeneration::process({}, readingFacts ? StoreGeneration::DomainSelection::Enabled
@@ -342,36 +388,13 @@ int runLegacyBridge(std::vector<std::string> arguments, bool json)
             }
             const LegacyPreparation command{directory, operation,
                 source->originIdentity(), digest, media, profile};
-            const LegacyPairFence fence = [&](const HistoryPath &path, const auto &use) {
-                const auto &core = path.corePath();
-                const auto pairDir = std::filesystem::path(core.profilePaths().data)
-                    / "generations" / core.generationId().text();
-                LegacySource::withPairSeal((pairDir / "core.sqlite").string(),
-                    (pairDir / "history.sqlite").string(), options,
-                    [&](const std::string &seal) { use(seal); });
-            };
+            const auto fence = LegacyUpgrade::pairFence(options);
             const auto recheck = [&](const std::string &mediaDigest) {
                 source->recheck();
                 if (!mediaDigest.empty()) LegacySource::verifyMedia(command, mediaDigest, options);
             };
             const auto initialize = [&](const AppPaths::Profile &runtime) {
-                const std::string libraryPath = (std::filesystem::path(runtime.data) / "library.sqlite").string();
-                const std::string statePath = (std::filesystem::path(runtime.state) / "state.sqlite").string();
-                const auto root = StorePaths::absolute(runtime.root);
-                StorePaths::checkDatabase(libraryPath, root, true);
-                StorePaths::checkDatabase(statePath, root, true);
-                {
-                    Database library("legacy-cutover-" + muzaiten::native::randomUuidV4());
-                    if (!library.open(libraryPath))
-                        StartupStorage::fail("bridge runtime", libraryPath, library.lastError());
-                }
-                LegacySource::copyLibraryScope(*source, libraryPath, profile.root.empty(), options);
-                const std::string deliveryStd = (std::filesystem::path(runtime.state) / "scrobble-delivery.sqlite").string();
-                StorePaths::checkDatabase(deliveryStd, root, true);
-                LegacySource::stageDeliveryContinuity(*source, command, libraryPath, generation.inputFile(deliveryStd), options);
-                SettingsStore settings(statePath);
-                if (!settings.isOpen()) StartupStorage::fail("bridge runtime", statePath, settings.lastError());
-                if (profile.root.empty()) LegacySource::copyInstallationSettings(*source, statePath, options);
+                LegacyUpgrade::initializeRuntime(*source, command, runtime, profile.root.empty(), options);
             };
             const auto libParent = std::filesystem::absolute(
                 std::filesystem::path(source->path(LegacySource::Store::Library))).parent_path();

@@ -3,10 +3,13 @@
 #include "app/StartupStorage.h"
 #include "app/StoreGeneration.h"
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <vector>
 
 namespace LegacySource {
 
@@ -21,11 +24,42 @@ std::unordered_map<std::string, std::string> readSettledScrobbleSettings(
 // databases. The caller owns the profile lock. Throws when it cannot.
 void settleAdoption(const StoreGeneration &generation);
 
+// The reason given for a store that another program holds open.
+inline constexpr std::string_view storeInUse = "An active SQLite connection owns the source";
+
 struct CaptureOptions {
     std::string scratchParent;
     std::function<bool()> stopped;
     bool retainOwners = false;
+    // The scratch directory is the private upgrade workspace inside the data directory.
+    bool scratchInProfile = false;
+    // Bring the private copy of an older schema to the version this build writes.
+    bool migrateCopies = false;
+    // Create a store that is absent, empty, as the player does when it opens the profile.
+    bool createMissing = false;
+    // The caller owns the profile's instance lock for the whole call.
+    bool instanceOwned = false;
+    // Units handled since the previous call: copied bytes, then converted source rows.
+    std::function<void(std::uint64_t)> advanced = {};
 };
+
+// What one original database holds, read without changing or copying the profile.
+struct StoreSurvey {
+    Store store = Store::Library;
+    std::string path;
+    bool present = false;
+    std::int64_t bytes = 0;
+    int version = 0; // 0 for an empty database.
+    std::int64_t rows = 0; // Rows that conversion carries one by one.
+    std::vector<std::string> folders = {}; // Enabled library folders, from the library.
+};
+std::string_view storeName(Store store);
+// The newest schema this build reads for the store.
+int newestVersion(Store store);
+// Throws the refusals of capture() for a busy, unsafe or damaged store. Older
+// and newer schemas are reported by version instead. scratchParent receives a
+// private copy only of a database whose WAL holds uncheckpointed changes.
+std::vector<StoreSurvey> survey(const StoreGeneration &generation, const CaptureOptions &options);
 
 class Capture {
 public:

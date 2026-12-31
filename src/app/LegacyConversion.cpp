@@ -391,14 +391,24 @@ std::string mediaDigest(const Database &registry, const LegacyPreparation &reque
     return hex(hash.finish());
 }
 
+// Private files of a conversion grow with the captured databases. The factor
+// leaves ample room above what dense rows need, so that a limit only stops a
+// runaway conversion. Free space is the caller's concern.
+std::uint64_t growingLimit(const Capture &source, std::uint64_t floor)
+{
+    const auto captured = nj::getInt64(source.preview(), "copy_bytes", 0);
+    return std::max(floor, 16 * static_cast<std::uint64_t>(std::max<std::int64_t>(captured, 0)));
+}
+
 class Assignments {
 public:
-    Assignments(const std::filesystem::path &root, const std::filesystem::path &scratch)
+    Assignments(const std::filesystem::path &root, const std::filesystem::path &scratch, std::uint64_t limit)
         : db(open(root, scratch))
     {
+        const auto pages = std::to_string(limit / static_cast<std::uint64_t>(pragma(db, "PRAGMA page_size")));
+        db.exec(("PRAGMA max_page_count=" + pages + "; PRAGMA temp.max_page_count=" + pages).c_str());
         db.exec(R"sql(
             PRAGMA cache_size=-8192; PRAGMA temp_store=FILE; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;
-            PRAGMA max_page_count=131072; PRAGMA temp.max_page_count=131072;
             CREATE TABLE IF NOT EXISTS legacy_source(singleton INTEGER PRIMARY KEY CHECK(singleton=1), identity TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS preparation(operation TEXT PRIMARY KEY, digest TEXT NOT NULL,
                 media_root TEXT NOT NULL) WITHOUT ROWID;
@@ -507,9 +517,10 @@ struct HoldingIds {
 
 class Converter {
 public:
-    Converter(const Capture &capture, const LegacyPreparation &command, const PortableStop &cancelled)
-        : source(capture), request(command), stop(cancelled),
-          assignments(command.workspace, native(capture, Store::Library).parent_path()),
+    Converter(const Capture &capture, const LegacyPreparation &command, const CaptureOptions &options)
+        : source(capture), request(command), stop(options.stopped), advanced(options.advanced),
+          assignments(command.workspace, native(capture, Store::Library).parent_path(),
+              growingLimit(capture, 512ULL << 20)),
           library(native(capture, Store::Library), false), playlists(native(capture, Store::Playlists), false),
           history(native(capture, Store::History), false), state(native(capture, Store::State), false)
     {
@@ -522,6 +533,15 @@ public:
         if (!request.mediaRoot.empty() && !Query(library,
                 "SELECT 1 FROM scan_roots WHERE path=?1 AND library_enabled=1", request.mediaRoot).next())
             fail(CoreErrorCode::UnsafePath, "Media root is not an admitted legacy library root");
+        if (!request.mediaRoot.empty()) mediaRoots.emplace_back(request.mediaRoot);
+        if (request.unattended) {
+            Query roots(library, "SELECT path FROM scan_roots WHERE library_enabled=1 ORDER BY id");
+            while (roots.next()) {
+                const auto root = localPath(roots.text(0));
+                std::error_code absent;
+                if (!root.empty() && std::filesystem::is_directory(root, absent)) mediaRoots.emplace_back(root);
+            }
+        }
     }
 
     LegacyPreparedRecords run();
@@ -600,6 +620,20 @@ private:
             {"rule", text("org.muzaiten.legacy-bridge/1")}}), true);
     }
 
+    // One captured row of the tables whose rows are carried one by one.
+    void step() const
+    {
+        checkCancelled(stop);
+        if (advanced) advanced(1);
+    }
+
+    bool readableMedia(const std::filesystem::path &path) const
+    {
+        return std::ranges::any_of(mediaRoots, [&](const std::filesystem::path &root) {
+            return path != root && StorePaths::within(path, root);
+        });
+    }
+
     HoldingIds lookup(std::string_view path) const
     {
         Query found(assignments.db, "SELECT recording,file FROM sources WHERE path=?1", path);
@@ -642,6 +676,8 @@ private:
     const Capture &source;
     const LegacyPreparation &request;
     const PortableStop &stop;
+    const std::function<void(std::uint64_t)> &advanced;
+    std::vector<std::filesystem::path> mediaRoots;
     Assignments assignments;
     const Database library, playlists, history, state;
     RecordVisitor *visitor = nullptr;
@@ -686,7 +722,7 @@ LegacyPreparedRecords Converter::run()
         queueRows();
         sink.finish(valueDigest(text(request.sourceDigest)));
         visitor = nullptr;
-    }, CheckpointLimits{}.scratchBytes, scratch);
+    }, growingLimit(source, CheckpointLimits{}.scratchBytes), scratch);
     const auto media = mediaDigest(assignments.db, request, stop, false);
     registry.commit();
     std::vector<std::string> enabledRoots;
@@ -719,7 +755,7 @@ void Converter::trackRows()
         FROM tracks t LEFT JOIN albums a ON a.id=t.album_id
         LEFT JOIN track_metadata m ON m.track_id=t.id ORDER BY t.id)");
     while (rows.next()) {
-        checkCancelled(stop);
+        step();
         const auto path = localPath(rows.text(0));
         if (path.empty()) {
             note("non_local_track", coordinate("track", rows.integer(13)));
@@ -835,7 +871,7 @@ void Converter::ratings()
     Query events(history, R"(SELECT id,track_path,occurred_at,old_user_rating,old_effective_rating,new_rating,
         source_surface,playing_track_path,playing_source,radio_active FROM rating_events ORDER BY id)");
     while (events.next()) {
-        checkCancelled(stop);
+        step();
         const auto raw = events.text(1);
         const auto subject = heldSubject(raw);
         const auto native = localPath(raw);
@@ -862,6 +898,7 @@ void Converter::ratings()
 
     Query snapshots(library, "SELECT track_path,rating_0_100,updated_at FROM user_track_ratings ORDER BY track_path");
     while (snapshots.next()) {
+        step();
         const auto raw = snapshots.text(0);
         const auto native = localPath(raw);
         const auto path = native.empty() ? unavailable(raw) : native;
@@ -920,7 +957,7 @@ void Converter::ratings()
         LEFT JOIN user_track_ratings u ON u.track_path=t.path
         LEFT JOIN pending_track_rating_writes p ON p.track_path=t.path ORDER BY t.id)");
     while (tracks.next()) {
-        checkCancelled(stop);
+        step();
         const auto path = localPath(tracks.text(0));
         const auto held = lookup(path);
         if (held.file.empty()) continue;
@@ -950,9 +987,7 @@ void Converter::ratings()
             auto archive = MetadataBlob::decodeChecked(raw, tracks.integer(6), metadataBytes);
             if (archive) { metadata = std::move(*archive); observed = metadata.rawRatingFields; }
         }
-        const auto root = std::filesystem::path(request.mediaRoot);
-        if (!observed && (scanned || headCount || hasMirror) && !root.empty() && tracks.text(5).empty() &&
-            StorePaths::within(std::filesystem::path(path), root) && path != request.mediaRoot) {
+        if (!observed && (scanned || headCount || hasMirror) && tracks.text(5).empty() && readableMedia(path)) {
             const auto stamp = scanPathWitness(path);
             if (stamp && stamp->signature.size > 0 && stamp->signature.size == tracks.integer(3)
                 && stamp->signature.mtimeSeconds == tracks.integer(4)) {
@@ -1037,6 +1072,7 @@ void Converter::playlistRows()
             ',' + playlistMatchColumns + " FROM playlist_items WHERE playlist_id=?1 ORDER BY ordinal,id", lists.integer(0));
         std::optional<RowId> previous;
         while (items.next()) {
+            step();
             if (previous && *previous == items.integer(1))
                 fail(CoreErrorCode::Rejected, "Legacy playlist has duplicate ordinals");
             previous = items.integer(1);
@@ -1196,6 +1232,7 @@ void Converter::historyRows()
     const auto stream = entity(History, "listens", fields({{"listener", text(listener)}, {"kind", text("bridge")}}));
     Query local(history, "SELECT id,listened_at,title,artist,album,path,duration_ms FROM listens ORDER BY id");
     while (local.next()) {
+        step();
         auto display = show(local, 2);
         if (local.integer(6) > 0) setMember(display, "duration_ms", number(local.integer(6)));
         auto body = fields({{"history", text(stream)}, {"origin", text(origin)}, {"witness", text("bridge")},
@@ -1227,6 +1264,7 @@ void Converter::historyRows()
                 hasCoordinates ? " AND provider_account IS NULL" : "") + " ORDER BY id", provider);
         if (qualified) rows.bindText(2, account);
         while (rows.next()) {
+            step();
             if (qualified == rows.null(8) || (!qualified && !rows.null(9)))
                 fail(CoreErrorCode::Rejected, "Imported History provider attribution is incomplete");
             auto body = fields({{"history", text(imported)}, {"origin", text(origin)},
@@ -1278,6 +1316,7 @@ void Converter::playEvents()
         CASE WHEN completion IS NOT NULL THEN printf('%!.26g',completion) END,outcome,
         user_initiated,source,shuffle_mode,track_path,previous_track_path,session_id,track_json FROM play_events ORDER BY id)");
     while (plays.next()) {
+        step();
         auto track = jsonObject(plays.text(13));
         track["path"] = localPath(plays.text(10));
         track.erase("recording");
@@ -1634,7 +1673,13 @@ muzaiten::domain::LegacyPreparedRecords convert(const Capture &source,
     const muzaiten::domain::LegacyPreparation &request, const CaptureOptions &options)
 {
     checkCancelled(options.stopped);
-    return Converter(source, request, options.stopped).run();
+    return Converter(source, request, options).run();
+}
+
+std::string subjectCoordinate(std::string_view original)
+{
+    auto path = localPath(original);
+    return path.empty() ? unavailable(original) : path;
 }
 
 void visitPlaylistMatches(const Capture &source, const LegacyPreparation &request, const CaptureOptions &options,
@@ -1697,6 +1742,41 @@ void copyLibraryScope(const Capture &source, const std::string &runtimeLibrary, 
             " VALUES(?1,?2,?6,?3,?4,?5)", path, name, roots.integer(2), roots.text(3), updated,
             ordinaryInstallation ? roots.integer(5) : 0);
     }
+    transaction.commit();
+}
+
+bool carriesLibrarySetting(std::string_view key)
+{
+    const auto name = nj::toLowerAscii(key);
+    for (const auto *owned : {"scrobble.destinations", "scrobble.offline", "scrobble.threshold", "lastfm.enabled",
+             "listenbrainz.enabled", "queue.state", "queue.snapshots"})
+        if (name == owned) return false;
+    for (const auto *old : {"startup.", "core."})
+        if (name.starts_with(old)) return false;
+    for (const auto *secret : {"token", "secret", "password", "passphrase", "credential", "apikey", "api_key",
+             "sessionkey", "session_key", "cookie"})
+        if (name.contains(secret)) return false;
+    return true;
+}
+
+void copyLibrarySettings(const Capture &source, const std::string &runtimeLibrary, const CaptureOptions &options)
+{
+    const Database original(StorePaths::absolute(source.path(Store::Library)), false);
+    const Database runtime(StorePaths::absolute(runtimeLibrary), true);
+    Transaction transaction(runtime);
+    Query settings(original, "SELECT key,value,updated_at FROM app_settings");
+    while (settings.next()) {
+        checkCancelled(options.stopped);
+        if (!carriesLibrarySetting(settings.text(0))) continue;
+        write(runtime, "INSERT INTO app_settings(key,value,updated_at) VALUES(?1,?2,?3)"
+            " ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+            settings.text(0), settings.text(1), settings.text(2));
+    }
+    Query profiles(original, "SELECT name,weights_json,updated_at FROM radio_weight_profiles");
+    while (profiles.next())
+        write(runtime, "INSERT INTO radio_weight_profiles(name,weights_json,updated_at) VALUES(?1,?2,?3)"
+            " ON CONFLICT(name) DO UPDATE SET weights_json=excluded.weights_json, updated_at=excluded.updated_at",
+            profiles.text(0), profiles.text(1), profiles.text(2));
     transaction.commit();
 }
 

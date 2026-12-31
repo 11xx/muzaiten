@@ -51,7 +51,9 @@ retained CTest inventory. `make test-release` runs the publication-labelled
 checks, including installed CLI behavior, package notices, Last.fm build-input
 isolation (`test_lastfm_build_inputs`), the draft corpus, the two focused
 legacy-migration witnesses (`test_legacy_source` and
-`test_legacy_migration_e2e`), and the multi-format file-publication matrix.
+`test_legacy_migration_e2e`), the legacy upgrade with its fault runs
+(`test_legacy_upgrade` and the tests that start with that name), and the
+multi-format file-publication matrix.
 
 The `test_local_catalogue_browse_scale` specialist check reads artists and
 albums from synthetic Core placements without audio-file scan setup.

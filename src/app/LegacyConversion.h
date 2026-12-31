@@ -40,6 +40,9 @@ struct LegacyIdentityReconciliationPlan {
 
 muzaiten::domain::LegacyPreparedRecords convert(const Capture &source,
     const muzaiten::domain::LegacyPreparation &request, const CaptureOptions &options);
+// The coordinate under which the lineage registry holds the recording and file
+// of an original song reference: its cleaned local path, or a digest otherwise.
+std::string subjectCoordinate(std::string_view original);
 void visitPlaylistMatches(const Capture &source, const muzaiten::domain::LegacyPreparation &request,
     const CaptureOptions &options, std::string_view origin, std::string_view sourceGeneration,
     const muzaiten::domain::LegacyMatchVisitor &visit);
@@ -47,6 +50,13 @@ void verifyMedia(const muzaiten::domain::LegacyPreparation &request, const std::
     const CaptureOptions &options);
 void copyLibraryScope(const Capture &source, const std::string &runtimeLibrary, bool ordinaryInstallation,
     const CaptureOptions &options);
+// Settings that the library database holds: how the player plays, how the radio
+// chooses, and the like. Genre aliases and ignored genres live in Core.
+void copyLibrarySettings(const Capture &source, const std::string &runtimeLibrary, const CaptureOptions &options);
+// Whether copyLibrarySettings() carries the key. It leaves out secrets, which
+// the retained sign-ins own, keys that describe the old store, and the scrobbling
+// choices that stageDeliveryContinuity() writes.
+bool carriesLibrarySetting(std::string_view key);
 void copyInstallationSettings(const Capture &source, const std::string &runtimeState, const CaptureOptions &options);
 // Keeps what an active pair reads from the old databases: playback witnesses
 // and scrobbler sign-ins.

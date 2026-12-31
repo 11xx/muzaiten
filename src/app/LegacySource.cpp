@@ -2,15 +2,21 @@
 
 #include "app/StoreGeneration.h"
 #include "core/FileIdentity.h"
+#include "db/Database.h"
+#include "db/PlaylistDatabase.h"
+#include "db/Schema.h"
+#include "db/SettingsStore.h"
 #include "domain/LegacyPreparation.h"
 #include "domain/SqliteWalHeader.h"
 #include "ipc/IpcSocket.h"
 #include "native/BinaryStream.h"
 #include "native/Crypto.h"
+#include "native/EventLoop.h"
 #include "native/Fs.h"
 #include "native/Json.h"
 #include "native/Log.h"
 #include "native/Utf8.h"
+#include "scrobble/ListenHistoryStore.h"
 
 #include <sqlite3.h>
 
@@ -25,6 +31,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <format>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -48,6 +55,8 @@ namespace {
 constexpr off_t pendingByte = 0x40000000;
 constexpr off_t shmLocks = 120;
 constexpr std::int64_t maxCopyBytes = 16LL * 1024 * 1024 * 1024;
+// A converted pair is several times larger than its source.
+constexpr std::int64_t maxPairBytes = 16 * maxCopyBytes;
 constexpr std::int64_t freeReserve = 64LL * 1024 * 1024;
 constexpr std::ptrdiff_t chunkBytes = 256 * 1024;
 constexpr std::array stores{Store::Library, Store::Playlists, Store::History, Store::State};
@@ -192,8 +201,7 @@ public:
         // Open-file-description locks conflict with SQLite's POSIX locks and
         // survive opening and closing another descriptor for the same inode.
         if (::fcntl(m_fd.get(), F_OFD_SETLK, &range) != 0)
-            fail(errno == EAGAIN || errno == EACCES ? "An active SQLite connection owns the source"
-                                                  : "Cannot acquire the SQLite source lock");
+            fail(errno == EAGAIN || errno == EACCES ? std::string(storeInUse) : "Cannot acquire the SQLite source lock");
     }
 
     void readAt(char *destination, std::ptrdiff_t length, std::int64_t offset) const
@@ -298,6 +306,7 @@ public:
             }
             hash.update(std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(buffer.data()), static_cast<size_t>(count)));
             offset += count;
+            if (options.advanced) options.advanced(static_cast<std::uint64_t>(count));
         }
         return hash.finalizeHex();
     }
@@ -383,9 +392,9 @@ struct LockedStore {
         if (shm) shm->checkUnchanged();
     }
 
-    std::int64_t bytes() const
+    std::int64_t bytes(std::int64_t limit = maxCopyBytes) const
     {
-        if (main.size() > maxCopyBytes || (wal && wal->size() > maxCopyBytes))
+        if (main.size() > limit || (wal && wal->size() > limit))
             main.fail("The source exceeds the private copy size limit");
         return main.size() + (wal ? wal->size() : 0);
     }
@@ -678,6 +687,7 @@ public:
             fail("The SQLite copy did not pass its quick integrity check");
     }
 
+    int storedVersion(bool allowEmpty) const;
     int version(bool allowEmpty, bool legacyStores = true) const;
     muzaiten::native::Json counts(int version) const;
 
@@ -690,7 +700,7 @@ private:
     std::unique_ptr<sqlite3, decltype(&sqlite3_close_v2)> m_db{nullptr, sqlite3_close_v2};
 };
 
-int ReadStore::version(bool allowEmpty, bool legacyStores) const
+int ReadStore::storedVersion(bool allowEmpty) const
 {
     if (allowEmpty && !next(prepare("SELECT 1 FROM sqlite_master LIMIT 1"))) return 0;
     const bool migrations = m_store == Store::Library || m_store == Store::Playlists;
@@ -713,8 +723,13 @@ int ReadStore::version(bool allowEmpty, bool legacyStores) const
     if (!valid || (type != SQLITE_TEXT && type != SQLITE_INTEGER) ||
         (migrations && type != SQLITE_INTEGER) || std::to_string(value) != textView || next(query))
         fail("Invalid schema version metadata");
-    query.reset();
+    return static_cast<int>(std::clamp<std::int64_t>(value, 0, std::numeric_limits<int>::max()));
+}
 
+int ReadStore::version(bool allowEmpty, bool legacyStores) const
+{
+    const int value = storedVersion(allowEmpty);
+    if (allowEmpty && value == 0 && !next(prepare("SELECT 1 FROM sqlite_master LIMIT 1"))) return 0;
     if (m_store == Store::Library && value == 18)
         fail("Library schema 18 requires a preparatory release. Open a verified copy with Muzaiten 2026.10.11 and close it cleanly.");
     const bool supported = [&] {
@@ -865,7 +880,7 @@ int ReadStore::version(bool allowEmpty, bool legacyStores) const
         table("settings", "key, value, updated_at");
         break;
     }
-    return static_cast<int>(value);
+    return value;
 }
 
 muzaiten::native::Json ReadStore::counts(int version) const
@@ -914,7 +929,185 @@ muzaiten::native::Json ReadStore::counts(int version) const
     return result;
 }
 
+// Opens the file with the class that owns its schema, which creates an empty
+// store or migrates an older one, and closes it again.
+void openWithOwner(Store store, const std::string &file, const std::string &source)
+{
+    // The library's settings mirror binds to the calling thread's event loop.
+    muzaiten::native::EventLoop loop;
+    const muzaiten::native::EventLoopScope scope(&loop);
+    std::string error;
+    switch (store) {
+    case Store::Library: {
+        Database library("legacy-copy-" + muzaiten::native::randomUuidV4());
+        if (!library.open(file, false)) error = library.lastError();
+        break;
+    }
+    case Store::Playlists: {
+        PlaylistDatabase playlists("legacy-copy-" + muzaiten::native::randomUuidV4());
+        if (!playlists.open(file)) error = playlists.lastError();
+        break;
+    }
+    case Store::History: {
+        const ListenHistoryStore history(file);
+        if (!history.isOpen()) error = history.lastError();
+        break;
+    }
+    case Store::State: {
+        const auto settings = SettingsStore::openStorage(file);
+        if (!settings.ready) error = settings.lastError;
+        break;
+    }
+    }
+    if (!error.empty()) refuse(store, source, "Cannot bring the older database to the current schema: " + error);
+}
+
+int oldestVersion(Store store)
+{
+    switch (store) {
+    case Store::Library: return 19;
+    case Store::Playlists: return 4;
+    case Store::History: return 8;
+    case Store::State: return 1;
+    }
+    std::abort();
+}
+
+void migrateCopy(Store store, const std::string &file, const std::string &source, const CaptureOptions &options)
+{
+    // Schemas the converter reads directly stay exactly as they were captured.
+    if (ReadStore(store, source, file, false, options).storedVersion(true) >= oldestVersion(store)) return;
+    openWithOwner(store, file, source);
+    checkCancel(options);
+}
+
+void syncPath(Store store, const std::string &path, int flags)
+{
+    const Fd fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | flags));
+    if (fd.get() < 0 || ::fsync(fd.get()) != 0) refuse(store, path, "Cannot store the new empty database safely");
+}
+
+// An empty store appears under its name complete or not at all.
+void createEmpty(Store store, const std::string &path)
+{
+    for (const auto *suffix : {"-wal", "-shm", "-journal"})
+        if (exists(path + suffix)) refuse(store, path, "The database is missing but its journal is present");
+    const auto directory = std::filesystem::path(path).parent_path().string();
+    const auto staged = pathIn(directory, "." + mainName(store) + ".new");
+    for (const auto *suffix : {"", "-wal", "-shm", "-journal"}) {
+        const auto stale = staged + suffix;
+        if (::unlink(stale.c_str()) != 0 && errno != ENOENT)
+            refuse(store, stale, "Cannot clear an unfinished empty database");
+    }
+    openWithOwner(store, staged, path);
+    // SQLite keeps the WAL when a failed checkpoint left the main file behind it.
+    if (exists(staged + "-wal")) refuse(store, path, "Cannot complete the new empty database");
+    if (::chmod(staged.c_str(), 0600) != 0) refuse(store, staged, "Cannot make the new empty database private");
+    syncPath(store, staged, 0);
+    if (::renameat2(AT_FDCWD, staged.c_str(), AT_FDCWD, path.c_str(), RENAME_NOREPLACE) != 0)
+        refuse(store, path, "Cannot create the missing database");
+    syncPath(store, directory, O_DIRECTORY);
+}
+
+struct OwnedProfile {
+    Fd lease;
+    std::unique_ptr<muzaiten::native::LockFile> instance;
+};
+
+OwnedProfile ownProfile(const StoreGeneration &generation, const CaptureOptions &options)
+{
+    const std::string stateDir = AppPaths::stateDir(generation.profile(), false);
+    if (!exists(stateDir))
+        refuse(Store::State, sourcePath(generation, Store::State), "The legacy source database is missing");
+    const std::string instancePath = IpcSocket::lockPath(stateDir);
+    OwnedProfile owned{exclusiveDirectoryLock(stateDir), nullptr};
+    if (options.instanceOwned) return owned;
+    if (exists(instancePath)) {
+        struct stat info{};
+        if (::lstat(instancePath.c_str(), &info) != 0 ||
+            !S_ISREG(info.st_mode) || info.st_nlink != 1 || info.st_uid != ::geteuid())
+            refuse("profile", instancePath, "The runtime ownership file is unsafe");
+    }
+    owned.instance = std::make_unique<muzaiten::native::LockFile>(std::filesystem::path(instancePath));
+    owned.instance->setKernelOwnership();
+    if (!owned.instance->tryLock())
+        refuse("profile", instancePath, "Muzaiten or an offline owner holds the profile lock");
+    return owned;
+}
+
 } // namespace
+
+std::string_view storeName(Store store)
+{
+    switch (store) {
+    case Store::Library: return "library";
+    case Store::Playlists: return "playlists";
+    case Store::History: return "history";
+    case Store::State: return "state";
+    }
+    std::abort();
+}
+
+int newestVersion(Store store)
+{
+    switch (store) {
+    case Store::Library: return Schema::currentVersion;
+    case Store::Playlists: return PlaylistDatabase::currentSchemaVersion;
+    case Store::History: return ListenHistoryStore::currentSchemaVersion;
+    case Store::State: return SettingsStore::currentSchemaVersion;
+    }
+    std::abort();
+}
+
+std::vector<StoreSurvey> survey(const StoreGeneration &generation, const CaptureOptions &options)
+{
+    std::vector<StoreSurvey> result;
+    for (Store store : stores) {
+        const auto path = sourcePath(generation, store);
+        result.push_back({store, path, exists(path)});
+    }
+    if (std::ranges::none_of(result, &StoreSurvey::present)) return result;
+    std::optional<OwnedProfile> owned;
+    if (exists(AppPaths::stateDir(generation.profile(), false)))
+        owned = ownProfile(generation, options);
+    for (auto &found : result) {
+        checkCancel(options);
+        if (!found.present) continue;
+        const LockedStore source(found.store, found.path);
+        found.bytes = source.bytes();
+        const auto read = [&](const std::string &file, bool immutable) {
+            const ReadStore db(found.store, found.path, file, immutable, options);
+            found.version = db.storedVersion(true);
+            const auto tables = [&] {
+                switch (found.store) {
+                case Store::Library: return std::vector{"tracks", "tracks", "user_track_ratings"};
+                case Store::Playlists: return std::vector{"playlist_items"};
+                case Store::History: return std::vector{"listens", "imported_listens", "play_events", "rating_events"};
+                case Store::State: return std::vector<const char *>{};
+                }
+                std::abort();
+            }();
+            for (const auto *table : tables)
+                if (db.object("table", table)) found.rows += db.count(std::string("SELECT count(*) FROM ") + table);
+            if (found.store != Store::Library || !db.object("table", "scan_roots")) return;
+            // Schemas before 5 have no switch for a folder.
+            const auto folders = db.prepare(found.version < 5 ? "SELECT path FROM scan_roots ORDER BY id"
+                : "SELECT path FROM scan_roots WHERE library_enabled=1 ORDER BY id");
+            while (db.next(folders))
+                if (const auto *folder = reinterpret_cast<const char *>(sqlite3_column_text(folders.get(), 0)))
+                    found.folders.emplace_back(folder);
+        };
+        if (source.walPresent && source.wal->size()) {
+            const Scratch scratch(options.scratchParent, "legacy-survey", source.bytes());
+            source.copy(scratch.path(found.store), options, false);
+            read(scratch.path(found.store), false);
+        } else {
+            read(found.path, true);
+        }
+        source.checkUnchanged();
+    }
+    return result;
+}
 
 void inspectForStartup(Store store, const std::string &path, const std::string &scratchParent, bool legacyStores)
 {
@@ -930,8 +1123,7 @@ void inspectForStartup(Store store, const std::string &path, const std::string &
 }
 
 struct Capture::Data {
-    Fd lease;
-    std::unique_ptr<muzaiten::native::LockFile> instance;
+    OwnedProfile owned;
     std::vector<LockedStore> locked;
     std::unique_ptr<Scratch> scratch;
     muzaiten::native::Json preview = muzaiten::native::Json::object();
@@ -952,30 +1144,18 @@ void Capture::recheck() const
 std::unique_ptr<Capture> capture(const StoreGeneration &generation, const CaptureOptions &options)
 {
     checkCancel(options);
-    const std::string stateDirStd = AppPaths::stateDir(generation.profile(), false);
-    const std::string stateDir = stateDirStd;
-    if (!exists(stateDir))
-        refuse(Store::State, sourcePath(generation, Store::State), "The legacy source database is missing");
-    const std::string instancePathStd = IpcSocket::lockPath(stateDirStd);
-    const std::string instancePath = instancePathStd;
-    auto lease = exclusiveDirectoryLock(stateDir);
-    if (exists(instancePath)) {
-        struct stat info{};
-        if (::lstat(instancePathStd.c_str(), &info) != 0 ||
-            !S_ISREG(info.st_mode) || info.st_nlink != 1 || info.st_uid != ::geteuid())
-            refuse("profile", instancePath, "The runtime ownership file is unsafe");
-    }
-    auto instance = std::make_unique<muzaiten::native::LockFile>(std::filesystem::path(instancePathStd));
-    instance->setKernelOwnership();
-    if (!instance->tryLock())
-        refuse("profile", instancePath, "Muzaiten or an offline owner holds the profile lock");
+    if (options.createMissing) (void)AppPaths::stateDir(generation.profile(), true);
+    auto owned = ownProfile(generation, options);
 
     std::vector<LockedStore> locked;
     locked.reserve(stores.size());
     std::int64_t bytes = 0;
     for (Store store : stores) {
         const auto path = sourcePath(generation, store);
-        if (!exists(path)) refuse(store, path, "The legacy source database is missing");
+        if (!exists(path)) {
+            if (!options.createMissing) refuse(store, path, "The legacy source database is missing");
+            createEmpty(store, path);
+        }
         locked.emplace_back(store, path);
         bytes += locked.back().bytes();
     }
@@ -986,6 +1166,7 @@ std::unique_ptr<Capture> capture(const StoreGeneration &generation, const Captur
         : options.scratchParent;
     const auto scratchPath = StorePaths::resolvedPath(pathIn(parent, "legacy-bridge"));
     for (const auto &dir : {generation.profile().state, generation.profile().data}) {
+        if (options.scratchInProfile) continue;
         const auto sourceDir = StorePaths::resolvedPath(dir);
         if (StorePaths::within(scratchPath, sourceDir) || StorePaths::within(sourceDir, scratchPath))
             refuse("scratch", parent, "Choose scratch space outside the source data and state directories");
@@ -1011,8 +1192,7 @@ std::unique_ptr<Capture> capture(const StoreGeneration &generation, const Captur
     }
     for (const auto &store : locked) store.checkUnchanged();
     if (options.retainOwners) {
-        cut->m_data->lease = std::move(lease);
-        cut->m_data->instance = std::move(instance);
+        cut->m_data->owned = std::move(owned);
         cut->m_data->locked = std::move(locked);
     } else locked.clear();
 
@@ -1020,6 +1200,7 @@ std::unique_ptr<Capture> capture(const StoreGeneration &generation, const Captur
     auto counts = muzaiten::native::Json::object();
     for (Store store : stores) {
         checkCancel(options);
+        if (options.migrateCopies) migrateCopy(store, cut->path(store), sourcePath(generation, store), options);
         ReadStore db(store, sourcePath(generation, store), cut->path(store), false, options);
         const auto version = db.version(false);
         db.checkIntegrity();
@@ -1047,7 +1228,7 @@ void withPairSeal(const std::string &core, const std::string &history, const Cap
 {
     const LockedStore coreStore(Store::Library, core);
     const LockedStore historyStore(Store::History, history);
-    if (coreStore.bytes() + historyStore.bytes() > maxCopyBytes)
+    if (coreStore.bytes(maxPairBytes) + historyStore.bytes(maxPairBytes) > maxPairBytes)
         refuse("prepared", core, "The prepared pair exceeds the sealing size limit");
     muzaiten::native::Sha256Hasher hash;
     for (const auto *held : {&coreStore, &historyStore}) {

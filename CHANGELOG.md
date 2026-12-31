@@ -9,6 +9,13 @@
   settings and songs they refer to. `--preview` lists by kind what goes back and
   what stays, such as likes and dislikes, without writing anything. The older
   databases as they were at the upgrade and the newer library are both kept.
+- `muzaiten legacy-bridge upgrade` moves an old library to the new storage in
+  one step and reads the databases of every earlier release. `--check` reports
+  what would happen, the free space needed and the reason for a refusal
+  without changing the profile. The old databases stay as they are, and an
+  interrupted upgrade continues or starts again with the next one.
+- Moving to the new storage keeps the playback, radio, search ranking and
+  recovery folder settings and the saved radio weight profiles.
 - Search finds Japanese names written in kanji by how they are read, without a
   sort name in the tags: `sakamoto` finds 坂本龍一, and `yonezu` finds 米津玄師.
   Arabic and Cyrillic names are found under more of their usual Latin

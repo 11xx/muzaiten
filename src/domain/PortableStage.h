@@ -21,6 +21,8 @@ public:
     const Database &rows() const { return staging; }
     musicdata::Carrier carrier() const { return format; }
     const musicdata::Digest &digest() const { return tip; }
+    // Reports staged records as they enter the destination pair.
+    std::function<void(std::uint64_t done, std::uint64_t total)> onAdmitted;
 
 private:
     void begin(musicdata::Carrier carrier) override;

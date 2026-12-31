@@ -74,3 +74,42 @@ if(MUZAITEN_SANITIZERS)
     set_tests_properties(test_legacy_migration_e2e PROPERTIES
         ENVIRONMENT "MUZAITEN_TEST_TIMEOUT_SCALE=${MUZAITEN_SANITIZER_TIMEOUT_SCALE}")
 endif()
+
+muzaiten_add_native_helper(
+    TARGET test_legacy_upgrade_library
+    SOURCES upgrade_library.cpp
+    LIBS testlib::runtime testlib::domain testlib::db
+)
+
+muzaiten_add_native_helper(
+    TARGET test_legacy_upgrade_caller
+    SOURCES upgrade_caller.cpp
+    LIBS testlib::runtime testlib::domain testlib::db
+)
+
+add_library(test_legacy_upgrade_faults MODULE upgrade_faults.c)
+target_link_libraries(test_legacy_upgrade_faults PRIVATE ${CMAKE_DL_LIBS})
+
+add_test(NAME test_legacy_upgrade
+    COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_upgrade.py"
+        "$<TARGET_FILE:muzaiten>" "${MUZAITEN_RUNTIME_SYMLINK}" "${MUZAITEN_MUSICDATA_CONTRACT}"
+        "$<TARGET_FILE:test_legacy_upgrade_caller>"
+        "$<TARGET_FILE:test_legacy_upgrade_faults>")
+# The fault library must be preloaded, which a sanitizer runtime refuses.
+set_tests_properties(test_legacy_upgrade PROPERTIES TIMEOUT 240 LABELS "publication;no-sanitizer")
+
+# Each part spoils a third of the disk operations, about a minute of work.
+foreach(kind IN ITEMS kill error)
+    foreach(part RANGE 1 3)
+        add_test(NAME test_legacy_upgrade_${kind}_${part}
+            COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_upgrade_faults.py"
+                "$<TARGET_FILE:test_legacy_upgrade_caller>" "$<TARGET_FILE:test_legacy_upgrade_faults>"
+                ${kind} ${part}/3)
+        list(APPEND upgrade_fault_tests test_legacy_upgrade_${kind}_${part})
+    endforeach()
+endforeach()
+add_test(NAME test_legacy_upgrade_full_disk
+    COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_upgrade_faults.py"
+        "$<TARGET_FILE:test_legacy_upgrade_caller>" "$<TARGET_FILE:test_legacy_upgrade_faults>" full)
+set_tests_properties(${upgrade_fault_tests} test_legacy_upgrade_full_disk PROPERTIES
+    TIMEOUT 300 PROCESSORS 4 LABELS "publication;no-sanitizer")

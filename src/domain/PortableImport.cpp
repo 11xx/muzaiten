@@ -160,6 +160,9 @@ void admitRows(const Database &db, const PortableStage &stage, const PortableSto
 {
     GraphBudget graph(stop, 4'000'000);
     std::set<std::string> listenIds;
+    const auto total = stage.onAdmitted
+        ? static_cast<std::uint64_t>(pragma(stage.rows(), "SELECT count(*) FROM incoming")) : 0;
+    std::uint64_t admitted = 0;
     for (const auto kind : {Artist, Work, ReleaseGroup, Release, Recording, Listing, Connection, File, Artwork, Mark,
             Collection, Member, History, Listen, Link, Annotation, Evidence, Ext}) {
         Query rows(stage.rows(), R"(SELECT s.segment,s.owner,s.body,h.body,s.position,d.digest FROM incoming s
@@ -199,6 +202,7 @@ void admitRows(const Database &db, const PortableStage &stage, const PortableSto
         };
         while (rows.next()) {
             checkCancelled(stop);
+            if (stage.onAdmitted && ++admitted % 1024 == 0) stage.onAdmitted(admitted, total);
             const auto raw = rows.bytes(2);
             if (rows.integer(0) != segment || coreBodies.size() + historyBodies.size() == CatalogueBatch::maxRecords
                 || raw.size() > CatalogueBatch::maxBytes - bytes) flush();

@@ -1343,6 +1343,18 @@ void writeReceipt(const fs::path &root, const CheckpointRestoreOutcome &record)
     sync(dirFd.fd);
 }
 
+// The integrity check visits pages in the order of each index. Reading the file
+// from end to end first leaves it in the page cache. Closing the descriptor drops
+// this process's locks on the file, so no connection to it may be open.
+void readThrough(const fs::path &file, const PortableStop &stop)
+{
+    const Descriptor source(::open(file.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+    if (source.fd < 0) return; // The check that follows reports it.
+    (void)::posix_fadvise(source.fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+    std::vector<char> buffer(1 << 20);
+    while (::read(source.fd, buffer.data(), buffer.size()) > 0) checkCancelled(stop);
+}
+
 std::pair<CoreInstallation, HistoryInstallation> reopen(const HistoryPath &path, bool checkPages)
 {
     const auto core = checkedResult(CoreStore::open(path.corePath()));
@@ -3030,7 +3042,7 @@ CheckpointActivationOutcome activate(const ActivateCheckpointRestore &command, C
 
 native::Json legacyInput(const LegacyPreparation &command, int workspaceFd, const struct stat &workspace)
 {
-    return {
+    native::Json input{
         {"operation", command.operation},
         {"source_identity", command.sourceIdentity},
         {"source_digest", command.sourceDigest},
@@ -3038,6 +3050,20 @@ native::Json legacyInput(const LegacyPreparation &command, int workspaceFd, cons
         {"home", command.home.installationPath()},
         {"workspace_identity", directoryIdentity(workspaceFd, workspace)},
     };
+    if (command.unattended) input["unattended"] = true;
+    return input;
+}
+
+// The destination of an unattended upgrade lies in the upgrade area of the
+// profile it converts, apart from everything else that profile owns.
+void checkUpgradeDestination(const fs::path &target, const AppPaths::Profile &home)
+{
+    if (target.native() != StorePaths::resolvedPath(decodeNativePath(target)).native()
+        || !StorePaths::within(target, StorePaths::upgradeArea(home.data)))
+        fail(CoreErrorCode::UnsafePath, "The upgrade must work in the profile's own upgrade area");
+    for (const auto &path : {home.state, home.cache, home.config})
+        if (!path.empty() && overlaps(target, StorePaths::resolvedPath(path)))
+            fail(CoreErrorCode::UnsafePath, "The upgrade area overlaps another directory of the profile");
 }
 
 std::string legacyJson(const native::Json &body)
@@ -4011,7 +4037,8 @@ CoreResult<native::Json> prepareLegacyPair(const LegacyPreparation &command,
     return storeResult([&] {
         checkOperationId(command.operation);
         const auto destination = command.workspace / ("prepared-" + command.operation);
-        checkIsolatedDestination(destination, command.workspace / ".legacy-lineage.sqlite", false);
+        if (command.unattended) checkUpgradeDestination(destination, command.home);
+        else checkIsolatedDestination(destination, command.workspace / ".legacy-lineage.sqlite", false);
         const Descriptor parent(::open(command.workspace.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
         const auto workspaceOwner = privateDirectory(parent.fd);
         if (::flock(parent.fd, LOCK_EX | LOCK_NB) != 0)
@@ -4025,6 +4052,10 @@ CoreResult<native::Json> prepareLegacyPair(const LegacyPreparation &command,
             return digest;
         };
         const auto complete = [&](const HistoryPath &path, native::Json result) {
+            const auto &corePath = path.corePath();
+            const auto pair = fs::path(corePath.profilePaths().data) / "generations" / corePath.generationId().text();
+            readThrough(pair / "core.sqlite", stop);
+            readThrough(pair / "history.sqlite", stop);
             PairProtocol::verifyWritable(path, stop);
             const auto [core, history] = reopen(path, true);
             if (core.listener != native::getString(result, "listener") || core.listener != history.listener ||
@@ -4117,9 +4148,14 @@ CoreResult<native::Json> prepareLegacyPair(const LegacyPreparation &command,
         OwnedFreshStage staging(parent.fd, command.workspace, leaf, generation, command.operation);
         const auto &root = staging.path();
         const auto path = checkedResult(HistoryPath::forFreshStaging(profileAt(root), generation));
+        if (command.progress)
+            converted.stage->onAdmitted = [&](std::uint64_t done, std::uint64_t total) {
+                command.progress(LegacyStep::Write, done, total);
+            };
         PairProtocol::restoreFresh(path, *converted.stage, {converted.listener, converted.origin}, stop);
         converted.stage.reset();
         PairProtocol::carryLegacyFiles(path, converted.enabledRoots, stop);
+        if (command.progress) command.progress(LegacyStep::Verify, 0, 0);
         const auto [core, history] = reopen(path, false);
         native::Json receipt{
             {"schema", "muzaiten-legacy-preparation/2"},

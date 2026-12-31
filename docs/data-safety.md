@@ -52,6 +52,13 @@ directory. Back up the whole tree. Under state, `umber/session.state`
 remembers your window and selection, `umber/files.state` remembers folders
 and `umber/workspace.state` holds adjustments to your [layout](customizing.md).
 
+### After an upgrade of the library
+
+`muzaiten legacy-bridge upgrade` writes the new library to
+`~/.local/share/muzaiten/generations` and keeps a record of the move in
+`~/.local/share/muzaiten/legacy-upgrade`. The databases of the old library stay
+beside them, unchanged. See [the command](cli.md#upgrade-an-old-library).
+
 ### Artwork cache
 
 Use **View > Artwork cache...** to set a disk budget and **View > Retry

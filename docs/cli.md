@@ -244,6 +244,34 @@ individual locations. A state-only override puts keybindings under
 `umber/` there unless you also set a configuration directory or combined
 root. The sound model has its own XDG cache. See [storage](data-safety.md#storage).
 
+## Upgrade an old library
+
+Close Muzaiten, then move its library to the new storage:
+
+```sh
+muzaiten legacy-bridge upgrade --check
+muzaiten legacy-bridge upgrade
+```
+
+`--check` changes nothing. It reports whether the upgrade can start, the free
+space it needs and any library folder that is not present. Rating tags in an
+absent folder are not read, and its songs, ratings and playlists are carried
+over all the same.
+
+The upgrade reads databases from every earlier release. It copies them, so the
+old files stay as they are. Muzaiten 2026.05.25 and older kept the library in a
+folder that no later release opens, and the upgrade does not look there. Before
+switching it compares both sides: files,
+ratings, songs kept out of the radio, playlists, queues, listens, settings and
+scrobbles still to be sent. A difference stops it and names the number or the
+setting, and the old library stays in use.
+
+Press `Ctrl+C` to stop. Run the command again after an interruption. It
+finishes a switch that had begun and starts again otherwise. Exit 0 means the
+library is on the new storage, or that there is no old library. Exit 1 means it
+was refused or failed, with the reason. Add `--json` before `legacy-bridge` for
+the full report.
+
 ## Diagnostics
 
 With the player closed, use `muzaiten gui --check-storage`. Exit 0 includes

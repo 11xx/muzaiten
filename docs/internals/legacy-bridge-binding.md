@@ -290,6 +290,59 @@ namespace. Locked routes wait for unlock, disconnected routes stay
 disconnected, and session-memory credentials expire at restart. Portable
 copies carry observations and cannot start delivery in another installation.
 
+## Upgrade without a review
+
+`legacy-bridge upgrade` runs capture, preparation, comparison and confirmation
+in one call. The code is `LegacyUpgrade::run`. It has no console: it takes a
+profile, a progress callback and a stop callback, returns a typed outcome, and
+may run on any thread. The caller must not hold a `StoreGeneration` opened for
+library use. A caller that already owns the instance lock says so with
+`instanceOwned`.
+
+The steps, receipts and generation layout are those of the reviewed commands,
+with these differences:
+
+- The workspace is `legacy-upgrade/workspace` in the profile's data directory,
+  so publishing the pair is a rename. The receipt's `input` carries
+  `"unattended": true`, and the operation starts with `upgrade-`.
+- Older schemas are migrated on the private copy by the classes that own them.
+  A schema newer than the build is refused by name. The digest and the
+  delivery lineage describe the originals as they were captured.
+- A database the profile never had is created empty first, complete under its
+  final name or absent.
+- Rating tags are read below every enabled library folder that is present. A
+  file that changes after it was read does not stop the switch.
+- Free space is compared with an estimate from the size and row counts of the
+  databases before anything is written.
+- Both sides are counted while the originals are locked: files, explicit
+  ratings, `never_radio` and `no_learn` flags, playlists, playlist places, queue
+  places, listens, settings, library settings, radio weight profiles and
+  waiting deliveries. Settings are compared by value. A difference fails the
+  upgrade with the reason `counts-differ` and names the number, or the first
+  setting that would be lost.
+
+Publishing `selected.cbor` decides which library opens. A run that finds an
+adoption receipt of its own operation without a selection finishes that
+switch from the same cut. When the cut or the evidence changed, or the finish
+fails, it moves the unselected pair back into the workspace, removes the
+receipt and converts again. A failed or stopped run does the same without
+converting. An adoption begun with `confirm` is left to that command. Any other
+interrupted run is started again from an empty workspace.
+
+`legacy-upgrade/state.json` remembers a choice for the old storage, a failure
+with the version that failed, and the number of unfinished attempts. A failure
+is tried again by another version or on request. Three unfinished attempts
+count as a failure. A refusal, such as a busy profile or missing space, is
+looked at again each time and is not recorded.
+
+After success the workspace keeps `.legacy-lineage.sqlite` and
+`prepared-OPERATION/legacy-preparation.json`. A new upgrade empties it.
+
+[`check_upgrade.py`](../../tests/bridge/check_upgrade.py) covers the outcomes and
+the schemas of every release.
+[`check_upgrade_faults.py`](../../tests/bridge/check_upgrade_faults.py) spoils one
+write, sync, rename or removal at a time.
+
 ## Inspect a legacy library
 
 **Settings > Legacy library adoption...** shows detection and adoption
@@ -323,7 +376,8 @@ reads no audio tags and performs no activation or delivery. Use
 `--scratch DIRECTORY` for an alternate local filesystem outside the source
 data and state directories. The default is the profile cache. The command
 accepts up to 16 GiB of database and WAL files, and requires free space for
-twice their combined size plus 64 MiB. A later inspection reclaims its
+twice their combined size plus 64 MiB. A prepared pair can be sixteen times
+as large as the largest accepted source. A later inspection reclaims its
 private cut after a forced process death by checking the cut's ownership
 marker. An unrecognized nonempty cut is left intact and reported.
 
@@ -364,8 +418,10 @@ library root. The root must be an absolute direct path. Preparation reads
 tags only when a rating needs evidence and the file matches the recorded
 scan signature. It leaves ambiguous ratings visible and reports missing
 evidence. Plan space for the captured database and WAL files, the private
-record stage and lineage registry, and the prepared stores. The conversion stage uses the checkpoint scratch limit of 2 GiB. The
-lineage registry has its own 512 MiB limit.
+record stage and lineage registry, and the prepared stores. The
+conversion stage may grow to 2 GiB or sixteen times the captured bytes,
+whichever is larger. The lineage registry may grow to 512 MiB or the same
+multiple.
 
 ### Confirm or roll back a prepared cut
 
@@ -461,6 +517,14 @@ On an ordinary installation, a confirmed pair lives under the normal data
 directory. Startup uses the selected generation automatically. Rollback
 returns ordinary startup to legacy. The installation retains its configured
 scan policy, view settings and extension credential namespace.
+
+The settings that the old library database holds move to the runtime library:
+playback, radio, search ranking, the recovery folder, any key the build does not
+know, and the saved radio weight profiles. Keys that name a token, password or
+other secret stay behind, because the retained sign-ins own them, and so do keys
+that describe the old store (`startup.*`, `core.*`, a queue stored as a
+setting). `carriesLibrarySetting` decides. Genre aliases and ignored genres are
+converted to Core.
 
 The adopted runtime starts with its own library and settings databases.
 Isolated rehearsals keep the visible roots and wait for an explicit scan.

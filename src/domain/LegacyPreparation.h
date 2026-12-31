@@ -9,10 +9,17 @@ namespace muzaiten::domain {
 
 class HistoryPath;
 
+enum class LegacyStep { Write, Verify };
+using LegacyProgress = std::function<void(LegacyStep step, std::uint64_t done, std::uint64_t total)>;
+
 struct LegacyPreparation {
     std::filesystem::path workspace;
     std::string operation, sourceIdentity, sourceDigest, mediaRoot;
     AppPaths::Profile home;
+    // An unattended upgrade works in the profile's own upgrade area and reads
+    // rating tags below every enabled library folder that is present.
+    bool unattended = false;
+    LegacyProgress progress = {};
 };
 
 struct LegacyPreparedRecords {

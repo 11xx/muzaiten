@@ -45,6 +45,8 @@ public:
 
     // In-process fixtures with independently managed profiles.
     static StoreGeneration select();
+    // The four original databases of a profile, whatever it has selected. Takes no lease.
+    static StoreGeneration originals(AppPaths::Profile profile) { return StoreGeneration(std::move(profile)); }
     void checkIsolatedProfile() const;
     void checkAdoptionProfile() const;
     // An active adoption opens only in place: its home path, inodes and old

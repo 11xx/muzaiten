@@ -43,6 +43,9 @@ private:
 std::filesystem::path absolute(std::string_view path);
 std::filesystem::path resolvedPath(std::string_view path);
 bool within(const std::filesystem::path &path, const std::filesystem::path &root);
+// The private area below a data directory in which an automatic upgrade works.
+// Being inside the profile keeps its last rename on one filesystem.
+std::filesystem::path upgradeArea(std::string_view dataDirectory);
 std::filesystem::path ordinaryDataRoot(const AppPaths::Profile &profile);
 std::filesystem::path isolatedRoot(const AppPaths::Profile &profile);
 std::filesystem::path contained(std::string_view path, const std::filesystem::path &root);
