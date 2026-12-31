@@ -101,7 +101,8 @@ struct Fixture {
         return std::move(*out);
     }
 
-    void scan(const domain::FileScanToken &token, const std::string &path, const std::string &title)
+    void scan(const domain::FileScanToken &token, const std::string &path, const std::string &title,
+              const std::string &album = "Night Sky")
     {
         const auto witness = scanPathWitness(path);
         NT_VERIFY(witness.has_value());
@@ -113,7 +114,7 @@ struct Fixture {
         MetadataBlob::FullMetadata metadata;
         metadata.tags.emplace("TITLE", std::vector<std::string>{title});
         metadata.tags.emplace("ARTIST", std::vector<std::string>{"Northern Lights"});
-        metadata.tags.emplace("ALBUM", std::vector<std::string>{"Night Sky"});
+        metadata.tags.emplace("ALBUM", std::vector<std::string>{album});
         metadata.rawRatingFields = true;
         const auto encoded = MetadataBlob::encode(metadata);
         Track track;

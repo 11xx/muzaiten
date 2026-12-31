@@ -1292,6 +1292,12 @@ add_test(NAME test_han_notices
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_han_notices.py)
 
 muzaiten_add_native_test(
+    TARGET test_library_rating_order
+    SOURCES test_library_rating_order.cpp
+    LIBS testlib::catalogue_search testlib::runtime testlib::domain
+)
+
+muzaiten_add_native_test(
     TARGET test_catalogue_projection
     SOURCES test_catalogue_projection.cpp
     LIBS testlib::catalogue_search
