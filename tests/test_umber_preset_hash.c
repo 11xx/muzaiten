@@ -1,0 +1,51 @@
+#include "layout_config.h"
+#include "mzt_layout_dsl.h"
+#include "mzt_paths.h"
+#include "mzt_workspace_state.h"
+
+#include <limits.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "preset hash line %d: %s\n", __LINE__, #expr); abort(); } } while (0)
+
+/* Windows without a layout file have saved their adjustments against these. A new hash
+ * discards them, so a change to a preset has to keep the old one readable. */
+static const char *const hashes[][2] = {
+    {"750babf19b733e76932b49f188d998d936397f76e700348aac07224d853d057b",
+     "7075a545f9270016b3fb63675196d7190fe051af6143ad809ec2461f46577dc5"},
+    {"8f6c0e5f2c58661bf86f311b4924c91ccfe0831e0ac0915acbfbd5f3bd6aac5c",
+     "2620f014b3f04bef0810170b4216a77a1a1ae20cbde80c3e349599560eb1ee54"},
+    {"a41e572e2133427c9aed9c3b0be3d63f8689ea8a0b1a7ce45d5c3187e3069e68",
+     "83b28b3602f17b0cb41132d88f16eeb2273561e92ed924baadbcbccac8f23e02"},
+};
+
+int main(void) {
+    mzt_paths paths;
+    char base[PATH_MAX], err[256] = "";
+    CHECK(getenv("MUZAITEN_STATE_ROOT") && mzt_paths_resolve(&(mzt_paths_cli){0}, &paths));
+    mzt_paths_layout_file(&paths, base, sizeof(base));
+
+    for (int preset = MZT_PRESET_CLASSIC; preset <= MZT_PRESET_COMPACT; ++preset) {
+        for (int age = 0; age < 2; ++age) {
+            mzt_layout_config saved, loaded;
+            mzt_workspace_load_result res;
+            mzt_layout_apply_preset(&saved, (mzt_preset)preset);
+            saved.artist_sidebar_width += 57.0f;
+            saved.files_layout = 1;
+            CHECK(mzt_workspace_save_runtime(&paths, base, hashes[preset][age], &saved, err, sizeof(err)));
+            CHECK(mzt_workspace_load(&paths, base, (mzt_preset)preset, &loaded, &res, err, sizeof(err)));
+            if (!res.applied_workspace_state ||
+                fabsf(loaded.artist_sidebar_width - saved.artist_sidebar_width) > 0.5f) {
+                fprintf(stderr, "an update drops the adjustments of preset %s, notice \"%s\"\n",
+                        mzt_preset_name((mzt_preset)preset), res.notice);
+                abort();
+            }
+            CHECK(loaded.files_layout == 1);
+            CHECK(strcmp(res.base_layout_sha256, hashes[preset][0]) == 0);
+        }
+    }
+    return 0;
+}

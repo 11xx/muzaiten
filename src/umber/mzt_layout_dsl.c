@@ -1316,9 +1316,11 @@ static size_t layout_format(const mzt_layout_config *cfg, char *out, size_t cap,
             db_printf(&b, "    tab search icon=%s visible=%s row-pad=%d\n",
                       icon, vis, cfg->search_row_pad);
         } else if (tv == MZT_VIEW_FILES) {
-            db_printf(&b, "    tab files icon=%s visible=%s mode=%s layout=%s row-height=%d sort=%s desc=%s reverse-groups=%s\n",
+            /* Saved adjustments are tagged with the hash of the built-in text, so it must not grow. */
+            db_printf(&b, "    tab files icon=%s visible=%s mode=%s%s%s row-height=%d sort=%s desc=%s reverse-groups=%s\n",
                       icon, vis, cfg->files_system_mode ? "system" : "library",
-                      files_layout_names[clamp_i(cfg->files_layout, 0, 2)], cfg->files_row_height,
+                      builtin_base ? "" : " layout=",
+                      builtin_base ? "" : files_layout_names[clamp_i(cfg->files_layout, 0, 2)], cfg->files_row_height,
                       cfg->files_sort_field[0] ? cfg->files_sort_field : "name",
                       yesno(cfg->files_sort_desc),
                       yesno(cfg->files_sort_reverse_groups));
