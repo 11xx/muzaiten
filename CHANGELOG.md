@@ -285,6 +285,8 @@
   notes, after the song they followed. They never were in the queue, and
   **Review Diff...** listed them as removed and deleted them. To take one out,
   remove it in the playlist.
+- On the older storage too, a review that is out of date is refused. It could
+  remove a song after another window had given it a note.
 - A stop after the album or at the end of the queue, asked for by a script or an
   extension, stays correct after a skip or a change of the queue. With shuffle
   it waits until every song was heard, and Repeat One waits until it is over.

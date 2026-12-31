@@ -370,6 +370,18 @@ bool playableStatus(const PlaylistItem &item)
     return item.status == PlaylistItemStatus::Matched || item.status == PlaylistItemStatus::Approximate;
 }
 
+// The older storage gives a playlist no revision. What a listener sees of it stands for one.
+std::string playlistContents(const Playlist &playlist, const std::vector<PlaylistItem> &items)
+{
+    Json contents = Json::array({playlist.name, playlist.comment});
+    for (const auto &item : items) {
+        contents.push_back(Json::array({item.id, item.trackPath, item.comment, static_cast<int>(item.status),
+            item.titleSnapshot, item.artistSnapshot, item.albumSnapshot, item.durationMs}));
+        for (const auto &path : item.candidatePaths) contents.push_back(path);
+    }
+    return sha256HexStr(muzaiten::native::dumpJsonSafe(contents));
+}
+
 // Entries of an older playlist without a song to play. `resolved` holds the library row of each entry.
 std::unordered_set<std::string> entriesWithoutSong(const std::vector<PlaylistItem> &items, const std::vector<Track> &resolved)
 {
@@ -932,11 +944,12 @@ Json RuntimeIpcV2::handleQueuePlaylistDiff(const Json &args, const std::string &
     if (m_core.m_playlistDb == nullptr) {
         return makeError("Playlist store is unavailable");
     }
-    const Playlist pl = m_core.m_playlistDb->playlist(playlistId);
+    Playlist pl = m_core.m_playlistDb->playlist(playlistId);
     if (pl.id == 0) {
         return makeError("Playlist not found", "not-found");
     }
     const std::vector<PlaylistItem> items = m_core.m_playlistDb->items(playlistId);
+    pl.revision = playlistContents(pl, items);
     std::vector<std::string> paths;
     paths.reserve(items.size());
     for (const PlaylistItem &it : items) {

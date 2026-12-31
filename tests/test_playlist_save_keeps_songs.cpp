@@ -13,6 +13,7 @@ public:
         NT_CASE(anotherQueueKeepsAMissingSong)
         NT_CASE(aSongTakenOutOfTheQueueGoes)
         NT_CASE(aMissingSongRemovedInThePlaylistGoes)
+        NT_CASE(anOutdatedReviewIsRefused)
     NT_END_SUITE()
 
 private:
@@ -219,6 +220,30 @@ private:
                 : Json{{"item_ids", Json::array({jVal(row, "item_id")})}});
             NT_VERIFY(jBool(session.update(), "ok"));
             NT_COMPARE(session.songs(), "Finale, Prelude, Solstice");
+        }
+    }
+
+    void anOutdatedReviewIsRefused()
+    {
+        for (const bool core : {false, true}) {
+            Session session(core);
+            session.play();
+            session.ask("queue-remove", {{"rows", Json::array({1})}});
+            const Json diff = session.ask("queue-playlist-diff");
+            const auto apply = [&](const Json &token) {
+                return session.client.request("queue-playlist-edit-diff",
+                    {{"action", "apply"}, {"diff_token", token}, {"hunk_ids", Json::array({1})}});
+            };
+            JsonIpcClient other;
+            NT_VERIFY(other.connectTo(session.fx.socketPath));
+            const Json noted = other.request("playlist-edit-comment",
+                {{session.editKey, session.playlist}, {"index", 2}, {"comment", "play this last"}});
+            NT_VERIFY2(jBool(noted, "ok"), jDump(noted).c_str());
+            NT_COMPARE(jStr(apply(jVal(diff, "diff_token")), "code"), "stale-precondition");
+            NT_COMPARE(session.songs(), "Prelude, Nocturne (from the radio), Finale (play this last), Solstice");
+            // A new review shows the present playlist, and its removal is accepted.
+            NT_VERIFY(jBool(apply(jVal(session.ask("queue-playlist-diff"), "diff_token")), "ok"));
+            NT_COMPARE(session.songs(), "Prelude, Nocturne (from the radio), Solstice");
         }
     }
 };
