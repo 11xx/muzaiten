@@ -1255,6 +1255,7 @@ add_executable(muzaiten
     src/cli/ForceQuit.cpp
     src/cli/MuzaitenCtl.cpp
     src/cli/PortableCli.cpp
+    src/cli/RatingsImportCli.cpp
     src/cli/CheckpointSurvivorCli.cpp
     src/cli/LegacyBridgeCli.cpp
     src/cli/IdentityCli.cpp
