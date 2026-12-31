@@ -1640,6 +1640,7 @@
   file in place.
   A layout or skin that is a link to another file stays a link, also while that
   file is not available, and keeps its permissions.
+- Skin numbers keep their exact value when the skin is saved.
 - Deleting a saved queue and resetting **Genre Curation** ask first.
 - `Space` and `Alt+Space` in the first Library panel queue the whole group.
 - Long names, long tracks and many playlists are shown in full or can be
