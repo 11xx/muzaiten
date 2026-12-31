@@ -54,7 +54,7 @@ for fixture in test_umber_access test_umber_access_actions test_umber_artwork te
                test_umber_column_restart test_umber_extension_growth test_umber_extension_prefs \
                test_umber_layout_flush test_umber_history_refresh test_umber_refused_files test_umber_reconnect \
                test_umber_library_selection test_umber_long_artists test_umber_preset_hash test_umber_preset_trial \
-               test_umber_reset_preset test_umber_page_retry test_umber_linked_files test_umber_skin_reset \
+               test_umber_reset_preset test_umber_linked_files test_umber_skin_reset \
                test_umber_skin_names test_umber_skin_roundtrip test_umber_skin_sizes test_umber_confirm \
                test_umber_dialog_tables test_umber_genre_reset test_umber_link_roots test_umber_mpd_source \
                test_umber_dialog_notice test_umber_radio_anchor test_umber_radio_batch test_umber_radio_weight \

@@ -1356,14 +1356,6 @@ typedef struct mzt_prefetch_state {
     char queued_core_id[128];
 } mzt_prefetch_state;
 
-typedef enum mzt_live_page {
-    MZT_LIVE_PAGE_ARTISTS = 0,
-    MZT_LIVE_PAGE_ALBUMS,
-    MZT_LIVE_PAGE_TRACKS,
-    MZT_LIVE_PAGE_SEARCH,
-    MZT_LIVE_PAGE_COUNT,
-} mzt_live_page;
-
 struct mzt_ui {
     mzt_marquees marquees;
     umber *measure_core;
@@ -2172,10 +2164,6 @@ struct mzt_ui {
     bool live_search_fuzzy;
     bool live_search_fuzzy_sent;
     int live_search_req_off;
-    struct {
-        int attempts;
-        double sent_ms;
-    } live_page_sent[MZT_LIVE_PAGE_COUNT];
 
     bool live_playlists_requested;
     uint64_t live_seen_playlists_rev;
