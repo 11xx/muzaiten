@@ -6175,6 +6175,8 @@ bool mzt_ui_open_context_menu_at(mzt_ui *ui, float mx, float my, const mzt_ipc_s
     if (ui->view == MZT_VIEW_LIBRARY &&
         rhit >= ID_EXPLORER_ROW_BASE && rhit < ID_EXPLORER_ROW_BASE + (uint64_t)ui->vis_drawer_row_count) {
         int dt = (int)(rhit - ID_EXPLORER_ROW_BASE);
+        /* The drawer shows no selection. One left in the hidden table is not meant. */
+        mzt_sel_clear(ui);
         open_track_ctx_menu(ui, mx, my, &ui->vis_drawer_rows[dt], st);
         return true;
     }
