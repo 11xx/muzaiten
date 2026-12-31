@@ -587,6 +587,46 @@ std::string extractYear(std::string_view date)
     return year == "0000" ? std::string{} : year;
 }
 
+// The folder that holds a whole album. "Album/CD2" and "Album (Disc 2)" are the
+// second disc of Album, but only when the tags give the song the same disc
+// number. Without that number the songs of both discs would mix.
+std::string albumFolder(const std::string &dir, int disc)
+{
+    if (disc <= 0) return dir;
+    const std::size_t slash = dir.rfind('/');
+    const std::size_t name = slash == std::string::npos ? 0 : slash + 1;
+    const std::string lower = muzaiten::native::toLowerAscii(std::string_view(dir).substr(name));
+    const auto isLetter = [](char c) { return (c >= 'a' && c <= 'z') || static_cast<unsigned char>(c) >= 0x80u; };
+    const auto isDigit = [](char c) { return c >= '0' && c <= '9'; };
+    for (const std::string_view word : {"disc", "disk", "cd"}) {
+        for (std::size_t at = lower.find(word); at != std::string::npos; at = lower.find(word, at + 1)) {
+            if (at > 0 && (isLetter(lower[at - 1]) || isDigit(lower[at - 1]))) continue;
+            std::size_t digit = at + word.size();
+            while (digit < lower.size() && std::string_view(" _-.").contains(lower[digit])) ++digit;
+            int number = 0;
+            const std::size_t digits = digit;
+            for (; digit < lower.size() && isDigit(lower[digit]) && digit - digits < 3; ++digit) number = number * 10 + (lower[digit] - '0');
+            if (digit == digits || number != disc) continue;
+            std::size_t end = name + at;
+            while (end > name && std::string_view(" _-.,([").contains(dir[end - 1])) --end;
+            // A folder that is only the disc belongs to the folder around it.
+            if (end == name && slash != std::string::npos && slash > 0) return dir.substr(0, slash);
+            return end == name ? dir : dir.substr(0, end);
+        }
+    }
+    return dir;
+}
+
+// Whether one credit is the other with guests added, such as "A feat. B".
+bool addsGuests(std::string_view longer, std::string_view lead)
+{
+    if (!longer.starts_with(lead)) return false;
+    const std::string_view rest = longer.substr(lead.size());
+    static constexpr std::string_view additions[] = {" feat", " ft.", " ft ", " (feat", " [feat", " (ft", " with ",
+                                                     " (with ", " & ", " and ", " x ", " vs", ", ", "; ", " / "};
+    return rest.empty() || std::ranges::any_of(additions, [&](std::string_view word) { return rest.starts_with(word); });
+}
+
 struct SidebarGroup {
     std::string key;
     std::string name;
@@ -831,6 +871,25 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
     std::string prevObsDir, prevObsTitle, prevObsArtist, prevObsAlbumKey;
     Value prevObsReleaseFields;
     bool hasPrevObs = false;
+    struct OpenCredit {
+        std::string folded, label;
+        std::vector<SidebarGroup> groups;
+    };
+    std::unordered_map<std::string, std::vector<OpenCredit>> openAlbums;
+    const auto listUnder = [&](const SidebarGroup &group, const std::string &albumKey) {
+        auto &artist = result.artists[group.key];
+        if (artist.display.browseId.empty()) {
+            artist.display.browseId = group.key;
+            artist.display.name = group.name;
+            artist.display.browseDetail = group.detail;
+            budget.spend(mapNodeOverhead + static_cast<std::ptrdiff_t>(sizeof(BrowseArtist))
+                + textBytes(artist.display.browseId) + textBytes(artist.display.name) + textBytes(artist.display.browseDetail));
+        }
+        if (!artist.albums.contains(albumKey)) {
+            artist.albums.emplace(albumKey, std::vector<std::size_t>{});
+            budget.spend(mapNodeOverhead + textBytes(albumKey));
+        }
+    };
     muzaiten::native::BinaryWriter obsCoordsBuf(512);
     requireRead(core.visitLocalCatalogue(result.roots, [&](LocalCatalogueFile file) {
         if (!showPlaceholders && file.observedRecording.empty()) return;
@@ -845,7 +904,7 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
             : (lastSlash == 0 ? std::string("/") : std::string{});
         budget.spend(textBytes(path) + textBytes(fileId));
         bool hasEdition = false;
-        std::string nextObsTitle, nextObsArtist, nextObsAlbumKey;
+        std::string nextObsDir, nextObsTitle, nextObsArtist, nextObsAlbumKey;
         bool updatePrevObs = false;
         const auto add = [&](const LocalCatalogueFile::Membership *membership) {
             LocalCatalogueIdentity identity;
@@ -907,7 +966,8 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
             auto credits = edition ? edition->credits : BrowseCredits{};
             if (credits.ids.empty()) credits = browseCredits(releaseField("credits"), core, aliases);
             identity.albumArtists = credits.ids;
-            if (credits.ids.empty() && sameObservation)
+            const bool taggedAlbumArtist = !credits.ids.empty();
+            if (!taggedAlbumArtist && sameObservation)
                 credits = browseCredits(member(file.performerFields, "credits"), core, aliases);
             const auto artistLabel = cachedFold(credits.label);
             const bool scannerObservation = sameObservation && (!edition || file.scannerEdition);
@@ -915,38 +975,37 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
             identity.artistKey = albumArtistGroups.front().key;
             identity.albumKey = edition ? identity.release : "core-file-album/" + fileId;
             const auto observedTitle = browseText(releaseField("title"));
+            // Songs without an album artist share the album all the same. Whose
+            // album it is shows only after all of them have been read.
+            const bool openArtist = scannerObservation && !taggedAlbumArtist && !observedTitle.empty();
             if (scannerObservation) {
-                static constexpr std::array<const char *, 6> obsFields{
-                    "released", "original_released", "identifiers", "catalogue_numbers", "country", "labels"};
-                bool sameAsPrev = hasPrevObs && dir == prevObsDir && observedTitle == prevObsTitle
-                    && artistLabel == prevObsArtist;
-                if (sameAsPrev) {
-                    for (const auto *field : obsFields) {
-                        if (!sameOptionalCborValue(releaseField(field), member(prevObsReleaseFields, field))) {
-                            sameAsPrev = false;
-                            break;
-                        }
-                    }
-                }
+                // Dates, labels and the like often differ between the songs of
+                // one album. An identifier of the release is what tells two
+                // editions in one folder apart.
+                const std::string folder = albumFolder(dir, slot.medium);
+                const std::string keyArtist = openArtist ? std::string("\x1F") : artistLabel;
+                const auto *identifiers = releaseField("identifiers");
+                const bool sameAsPrev = hasPrevObs && folder == prevObsDir && observedTitle == prevObsTitle
+                    && keyArtist == prevObsArtist
+                    && sameOptionalCborValue(identifiers, member(prevObsReleaseFields, "identifiers"));
                 if (sameAsPrev) {
                     identity.albumKey = prevObsAlbumKey;
                 } else {
                     obsCoordsBuf.clear();
-                    writeUtf8Id(obsCoordsBuf, dir);
+                    writeUtf8Id(obsCoordsBuf, folder);
                     writeUtf8Id(obsCoordsBuf, observedTitle);
-                    writeUtf8Id(obsCoordsBuf, artistLabel);
-                    for (const auto *field : obsFields) {
-                        if (const auto *value = releaseField(field)) {
-                            const auto encoded = musicdata::encodeRecord(*value);
-                            obsCoordsBuf.writeBe32(static_cast<std::uint32_t>(encoded.size()));
-                            obsCoordsBuf.writeBytes(encoded);
-                        } else {
-                            obsCoordsBuf.writeBe32(0xFFFFFFFFu);
-                        }
+                    writeUtf8Id(obsCoordsBuf, keyArtist);
+                    if (identifiers) {
+                        const auto encoded = musicdata::encodeRecord(*identifiers);
+                        obsCoordsBuf.writeBe32(static_cast<std::uint32_t>(encoded.size()));
+                        obsCoordsBuf.writeBytes(encoded);
+                    } else {
+                        obsCoordsBuf.writeBe32(0xFFFFFFFFu);
                     }
                     identity.albumKey = "core-obs-album/" + muzaiten::native::sha256Hex(obsCoordsBuf.bytes());
+                    nextObsDir = folder;
                     nextObsTitle = observedTitle;
-                    nextObsArtist = artistLabel;
+                    nextObsArtist = keyArtist;
                     nextObsAlbumKey = identity.albumKey;
                     updatePrevObs = true;
                 }
@@ -1048,6 +1107,20 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
                     + textBytes(album.display.title) + textBytes(album.display.date) + textBytes(album.display.originalDate)
                     + textBytes(album.display.representativeDir) + textBytes(album.display.browseDetail)
                     + textBytes(album.commonAlbumArtists));
+            } else if (scannerObservation) {
+                // Songs may carry dates of their own. The album came out no earlier than its last song.
+                album.display.date = std::max(album.display.date, browseText(releaseField("released")));
+                album.display.originalDate = std::max(album.display.originalDate, browseText(releaseField("original_released")));
+            }
+            if (openArtist) {
+                auto &open = openAlbums[identity.albumKey];
+                const bool known = std::ranges::any_of(open, [&](const OpenCredit &credit) { return credit.folded == artistLabel; });
+                if (!known) {
+                    open.push_back({artistLabel, credits.label, groupMode == BrowseGroupMode::AlbumArtist
+                        || groupMode == BrowseGroupMode::AlbumArtistCombined ? groups : std::vector<SidebarGroup>{}});
+                    budget.spend(static_cast<std::ptrdiff_t>(sizeof(OpenCredit)) + textBytes(artistLabel) + textBytes(credits.label));
+                }
+                if (groupMode == BrowseGroupMode::AlbumArtist || groupMode == BrowseGroupMode::AlbumArtistCombined) groups.clear();
             }
             std::string slotId = identity.slot;
             auto evidence = packBrowseEvidence(identity, album, membership ? &membership->source : nullptr);
@@ -1061,18 +1134,7 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
                 + (capacity == 0 ? allocationOverhead : 0));
 
             for (const auto &group : groups) {
-                auto &artist = result.artists[group.key];
-                if (artist.display.browseId.empty()) {
-                    artist.display.browseId = group.key;
-                    artist.display.name = group.name;
-                    artist.display.browseDetail = group.detail;
-                    budget.spend(mapNodeOverhead + static_cast<std::ptrdiff_t>(sizeof(BrowseArtist))
-                        + textBytes(artist.display.browseId) + textBytes(artist.display.name) + textBytes(artist.display.browseDetail));
-                }
-                if (!artist.albums.contains(identity.albumKey)) {
-                    artist.albums.emplace(identity.albumKey, std::vector<std::size_t>{});
-                    budget.spend(mapNodeOverhead + textBytes(identity.albumKey));
-                }
+                listUnder(group, identity.albumKey);
                 if (trackFiltered) {
                     pendingFilteredSources[identity.albumKey][group.key].push_back(sourceOrdinal);
                 }
@@ -1102,7 +1164,7 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
                 ? &file.memberships.front() : nullptr);
         }
         if (updatePrevObs) {
-            prevObsDir = dir;
+            prevObsDir = std::move(nextObsDir);
             prevObsTitle = std::move(nextObsTitle);
             prevObsArtist = std::move(nextObsArtist);
             prevObsAlbumKey = std::move(nextObsAlbumKey);
@@ -1111,6 +1173,22 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
         }
     }, cancelled, readOptions));
     if (cancelled()) return {};
+    for (const auto &[albumKey, credits] : openAlbums) {
+        auto &album = result.albums.at(albumKey);
+        // The album of A when every song is by A, some of them with guests.
+        const auto lead = std::ranges::min_element(credits, {}, [](const OpenCredit &credit) { return credit.folded.size(); });
+        if (std::ranges::all_of(credits, [&](const OpenCredit &credit) { return addsGuests(credit.folded, lead->folded); })) {
+            album.display.albumArtistName = lead->label.empty() ? std::string("Unknown artist") : lead->label;
+            if (!lead->groups.empty()) album.artistKey = lead->groups.front().key;
+            for (const auto &group : lead->groups) listUnder(group, albumKey);
+            continue;
+        }
+        const SidebarGroup various{"core-various-artists", "Various Artists", {}};
+        album.display.albumArtistName = various.name;
+        album.artistKey = various.key;
+        if (groupMode == BrowseGroupMode::AlbumArtist || groupMode == BrowseGroupMode::AlbumArtistCombined)
+            listUnder(various, albumKey);
+    }
     for (auto &[albumKey, album] : result.albums) {
         if (cancelled()) return {};
         const auto count = album.sources.size();

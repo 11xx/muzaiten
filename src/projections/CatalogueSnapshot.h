@@ -26,7 +26,7 @@
 namespace muzaiten::projections {
 
 inline constexpr std::array<char, 8> kCatalogueMagic = {'M', 'Z', 'T', 'C', 'A', 'T', '\0', '\0'};
-inline constexpr std::uint32_t kCatalogueFormatVersion = 3;
+inline constexpr std::uint32_t kCatalogueFormatVersion = 4;
 
 enum CatalogueSectionId : std::uint32_t {
     CatSecMeta = 1,
