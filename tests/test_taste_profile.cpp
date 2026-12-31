@@ -316,6 +316,7 @@ public:
         NT_CASE(supportAndScoreBounds)
         NT_CASE(quantizedAggregates)
         NT_CASE(libraryScope)
+        NT_CASE(untaggedFilesAreSeparateSongs)
         NT_CASE(genreLabels)
         NT_CASE(strictParsing)
         NT_CASE(normalizedBound)
@@ -331,6 +332,7 @@ public:
     void supportAndScoreBounds();
     void quantizedAggregates();
     void libraryScope();
+    void untaggedFilesAreSeparateSongs();
     void genreLabels();
     void strictParsing();
     void normalizedBound();
@@ -659,6 +661,32 @@ void TasteProfileTest::libraryScope()
     NT_VERIFY(!TasteProfiles::fromLibrary(StoreFixtureFile::at(outdated.string()), {}, true, false, &profile, &error));
     NT_VERIFY2(error.contains("schema"), error);
     NT_COMPARE(readFileOrEmpty(outdated), outdatedBefore);
+}
+
+void TasteProfileTest::untaggedFilesAreSeparateSongs()
+{
+    auto temporary = makeTempDir("taste-untagged-", "untagged-");
+    NT_VERIFY(temporary.isValid());
+    const auto libraryPath = temporary.path() / "library.sqlite";
+    {
+        Database library("taste-untagged-fixture");
+        NT_VERIFY(library.open(libraryPath.string()));
+        // Six folders that each hold an untagged 01.flac.
+        for (int i = 0; i < 6; ++i) {
+            Track track = libraryTrack(temporary.path() / std::to_string(i) / "01.flac", "Jazz", "1999", i);
+            track.artistName = "[unknown artist]";
+            track.albumArtistName = track.artistName;
+            track.title = "01";
+            track.musicBrainz = {};
+            NT_VERIFY2(library.upsertTrack(track), library.lastError());
+        }
+    }
+    TasteProfile profile;
+    std::string error;
+    NT_VERIFY2(TasteProfiles::fromLibrary(StoreFixtureFile::at(libraryPath.string()),
+                                          temporary.filePath("features.sqlite").string(), true, false,
+                                          &profile, &error), error);
+    NT_VERIFY(profile.genres == (std::map<std::string, double>{{"jazz", 1.0}}));
 }
 
 void TasteProfileTest::genreLabels()
