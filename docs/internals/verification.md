@@ -56,6 +56,14 @@ legacy-migration witnesses (`test_legacy_source` and
 The `test_local_catalogue_browse_scale` specialist check reads artists and
 albums from synthetic Core placements without audio-file scan setup.
 
+`tests/check_random_sessions.py` lets a made-up listener queue, edit, save,
+rate, undo and restart in a random order, on the older storage or with `--core`
+on Core. After each step it compares the queue, the saved queues, the playlists
+and the ratings with a plain model. The test runs a short session on each
+storage. To look for new faults, run it with other values of `--seed`, a longer
+`--seconds` and `--keep-going`, which counts every kind of problem. A seed
+repeats its session.
+
 Checks that run in one `tools/test-session` share its private bus, runtime
 directory and default profile, and CTest may run them concurrently. A check
 that launches a desktop gives it a private profile root, and one that reads

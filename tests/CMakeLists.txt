@@ -1571,6 +1571,12 @@ muzaiten_add_native_helper(
 )
 endif()
 
+add_test(NAME test_random_sessions COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_random_sessions.py" "$<TARGET_FILE:muzaiten>" --steps 150)
+add_test(NAME test_random_sessions_core COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_random_sessions.py" "$<TARGET_FILE:muzaiten>" --steps 150 --core)
+set_tests_properties(test_random_sessions test_random_sessions_core PROPERTIES TIMEOUT 180)
+
 add_test(NAME test_headless_runtime_sliced_ipc
     COMMAND "${Python3_EXECUTABLE}" -IB
         "${CMAKE_CURRENT_SOURCE_DIR}/check_headless_runtime.py"
