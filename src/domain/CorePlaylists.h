@@ -89,6 +89,11 @@ void mergeRetiredHistoricalContext(const Database &db, std::int64_t playlistRow,
 void restoreArchivedOrderRow(const Database &db, std::string_view playlist, musicdata::RecordKind kind,
     std::int64_t sequence, musicdata::ByteView bytes);
 bool restoreArchivedActiveFormer(const Database &db, std::string_view playlist, musicdata::ByteView bytes);
+// Public IDs of every occurrence that a table names in any text or blob.
+std::set<std::string> occurrenceMentions(const Database &db, std::string_view table,
+    const std::function<bool()> &cancelled);
+// Queue changes and ended lists before the newest `keep` that weren't cleaned.
+std::size_t settledQueueCount(const Database &db, std::size_t keep);
 musicdata::Bytes queueFingerprint(const QueueCommand &command, std::optional<std::uint64_t> frontier);
 CoreCommandOutcome writeQueue(const Database &db, const QueueCommand &command, const std::function<bool()> &cancelled);
 void projectReplayedQueueAppend(const Database &db, CoreCommandOutcome &outcome);

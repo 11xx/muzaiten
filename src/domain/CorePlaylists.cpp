@@ -4484,6 +4484,202 @@ void trimQueue(const Database &db, std::string_view role, std::int64_t limit)
     for (const auto row : evicted) retireQueue(db, row);
 }
 
+// Automatic and radio lists that ended before the newest ?1 and still have a
+// cursor. Cleaning a list removes its cursor, so each one is looked at once.
+constexpr auto settledQueues = R"(FROM (SELECT playlist_rid,current_index FROM ops_queue_doc
+    WHERE retired=1 AND role IN ('auto','radio')
+    ORDER BY saved_at DESC,playlist_rid DESC LIMIT -1 OFFSET ?1) WHERE current_index>=0)";
+
+// Rows and public IDs of songs that left the queue.
+struct EndedSongs {
+    void add(RowId row, std::string_view id)
+    {
+        ids.emplace(row, id);
+        rows.emplace(id, row);
+    }
+
+    std::unordered_map<RowId, std::string> ids;
+    std::unordered_map<std::string, RowId> rows;
+};
+
+// The songs that anything besides their own queue refers to. References to an
+// identity are declared foreign keys, so the schema names all the columns.
+std::set<RowId> referredSongs(const Database &db, const EndedSongs &songs, const std::set<std::string> &mentioned,
+    const std::function<bool()> &cancelled)
+{
+    std::set<RowId> referred;
+    const auto name = [&](std::string_view id) {
+        if (const auto held = songs.rows.find(std::string(id)); held != songs.rows.end()) referred.insert(held->second);
+    };
+    for (const auto &id : mentioned) name(id);
+    // Records and imported documents also name occurrences in their bodies.
+    for (const auto &id : occurrenceMentions(db, "record", cancelled)) name(id);
+    std::vector<std::string> imported;
+    Query tables(db, "SELECT name FROM sqlite_master WHERE type='table' AND name GLOB 'ops_portable_*'");
+    while (tables.next()) imported.emplace_back(tables.text(0));
+    for (const auto &table : imported)
+        for (const auto &id : occurrenceMentions(db, table, cancelled)) name(id);
+
+    std::vector<std::pair<std::string, std::string>> columns;
+    Query keys(db, R"(SELECT t.name,f."from" FROM sqlite_master t JOIN pragma_foreign_key_list(t.name) f
+        WHERE t.type='table' AND f."table" IN ('identity','occurrence')
+        AND t.name NOT IN ('occurrence','ops_queue_occurrence_hint'))");
+    while (keys.next()) columns.emplace_back(keys.text(0), keys.text(1));
+    for (const auto &[table, column] : columns) {
+        Query used(db, "SELECT \"" + column + "\" FROM \"" + table + "\"");
+        for (std::size_t count = 0; used.next(); ++count) {
+            if (count % 1024 == 0 && cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Queue command cancelled");
+            if (used.type(0) == SQLITE_TEXT) name(used.text(0));
+            else if (used.type(0) == SQLITE_INTEGER && songs.ids.contains(used.integer(0))) referred.insert(used.integer(0));
+        }
+    }
+    return referred;
+}
+
+void forgetSongs(const Database &db, const std::vector<RowId> &songs)
+{
+    for (const auto song : songs) {
+        write(db, "DELETE FROM ops_queue_occurrence_hint WHERE occurrence_rid=?1", song);
+        write(db, "DELETE FROM occurrence WHERE occurrence_rid=?1", song);
+    }
+}
+
+// The current queue is one document whose history grows with every change.
+// This is the part older than its newest revisions.
+struct OldQueueHistory {
+    RowId row = 0;
+    std::vector<SavedRevision> recent;
+    std::vector<RowId> songs; // In the order they were first queued.
+};
+
+std::optional<OldQueueHistory> oldQueueHistory(const Database &db, std::size_t keep, EndedSongs &songs,
+    const std::function<bool()> &cancelled)
+{
+    Query queue(db, "SELECT playlist_rid FROM ops_queue_doc WHERE role='current' AND retired=0");
+    if (!queue.next()) return std::nullopt;
+    OldQueueHistory result;
+    result.row = queue.integer(0);
+    Order places;
+    std::map<std::string, RowId> formers;
+    Query held(db, R"(SELECT o.occurrence_rid,i.public_id,o.current FROM occurrence o JOIN identity i ON i.rid=o.occurrence_rid
+        WHERE o.playlist_rid=?1 ORDER BY o.current DESC,o.place,i.public_id)", result.row);
+    while (held.next()) {
+        places.emplace_back(held.text(1));
+        if (!held.integer(2)) formers.emplace(places.back(), held.integer(0));
+    }
+    Query rows(db, "SELECT kind,body FROM playlist_history WHERE playlist_rid=?1 ORDER BY seq", result.row);
+    while (rows.next()) {
+        if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Queue command cancelled");
+        if (rows.text(0) != "revision") return std::nullopt;
+        auto body = decodeRecord(rows.bytes(1));
+        auto order = decodeOrder(body, result.recent.empty() ? Order{} : result.recent.back().order, places);
+        result.recent.push_back({std::move(body), std::move(order)});
+    }
+    if (result.recent.size() <= keep) return std::nullopt;
+    const auto split = result.recent.end() - static_cast<std::ptrdiff_t>(keep);
+    for (auto kept = split; kept != result.recent.end(); ++kept)
+        for (const auto &id : kept->order) formers.erase(id);
+    for (auto old = result.recent.begin(); old != split; ++old) {
+        for (const auto &id : old->order) {
+            const auto former = formers.find(id);
+            if (former == formers.end()) continue;
+            songs.add(former->second, id);
+            result.songs.push_back(former->second);
+            formers.erase(former);
+        }
+    }
+    result.recent.erase(result.recent.begin(), split);
+    return result;
+}
+
+// Replaces the old part with one order that holds the songs that stay. Every
+// song has to be in some order, because a recovery copy defines only those.
+void replaceOldHistory(const Database &db, OldQueueHistory &queue, const EndedSongs &songs,
+    const std::vector<RowId> &kept, const std::function<bool()> &cancelled)
+{
+    Order opening;
+    for (const auto song : kept) opening.push_back(songs.ids.at(song));
+    auto body = object();
+    setMember(body, "id", stringValue(TypeId::mint("revision").format()));
+    setMember(body, "at", number(static_cast<std::uint64_t>(nowEpochSeconds())));
+    setMember(body, "cause", stringValue("snapshot"));
+    queue.recent.insert(queue.recent.begin(), {std::move(body), std::move(opening)});
+
+    std::map<std::string, std::size_t> places;
+    Query held(db, R"(SELECT i.public_id FROM occurrence o JOIN identity i ON i.rid=o.occurrence_rid
+        WHERE o.playlist_rid=?1 ORDER BY o.current DESC,o.place,i.public_id)", queue.row);
+    while (held.next()) places.emplace(held.text(0), places.size());
+    write(db, "DELETE FROM playlist_history WHERE playlist_rid=?1", queue.row);
+    const Order empty;
+    const Order *previous = &empty;
+    for (std::size_t seq = 0; seq < queue.recent.size(); ++seq) {
+        if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Queue command cancelled");
+        auto &saved = queue.recent[seq];
+        setMember(saved.body, "order", encodeOrder(saved.order, *previous, places));
+        checkRecordShape(RecordKind::Revision, saved.body, Carrier::Mzt, ValueProfile::Muzaiten);
+        const auto bytes = encodeRecord(saved.body);
+        write(db, "INSERT INTO playlist_history VALUES(?1,?2,'revision',?3,?4)", queue.row,
+            static_cast<RowId>(seq), textMember(saved.body, "id"), ByteView(bytes));
+        previous = &saved.order;
+    }
+}
+
+// Deletes songs that left the queue long ago and that nothing refers to. A song
+// that was played stays, because a library with a listen that names a missing
+// occurrence can't be restored. Documents and identities stay as well: recovery
+// chains protect them, and the ID of a deleted song must never name another one.
+void forgetEndedQueues(const Database &db, const ForgetEndedQueues &edit, const std::function<bool()> &cancelled)
+{
+    if (!edit.keep) fail(CoreErrorCode::Rejected, "The newest queue change has to stay");
+    EndedSongs songs;
+    std::vector<std::pair<RowId, std::vector<RowId>>> lists;
+    Query older(db, std::string("SELECT playlist_rid ") + settledQueues, static_cast<RowId>(edit.keep));
+    while (older.next()) {
+        auto &[row, held] = lists.emplace_back(older.integer(0), std::vector<RowId>{});
+        Query rows(db, R"(SELECT o.occurrence_rid,i.public_id FROM occurrence o JOIN identity i ON i.rid=o.occurrence_rid
+            WHERE o.playlist_rid=?1 ORDER BY o.current DESC,o.place,i.public_id)", row);
+        while (rows.next()) {
+            held.push_back(rows.integer(0));
+            songs.add(rows.integer(0), rows.text(1));
+        }
+    }
+    auto queue = oldQueueHistory(db, edit.keep, songs, cancelled);
+    if (lists.empty() && !queue) return;
+    const auto referred = referredSongs(db, songs, edit.mentioned, cancelled);
+    const auto split = [&](const std::vector<RowId> &held) {
+        std::pair<std::vector<RowId>, std::vector<RowId>> result;
+        for (const auto song : held) (referred.contains(song) ? result.first : result.second).push_back(song);
+        return result;
+    };
+
+    if (queue) {
+        const auto [kept, gone] = split(queue->songs);
+        forgetSongs(db, gone);
+        replaceOldHistory(db, *queue, songs, kept, cancelled);
+    }
+    for (const auto &[row, held] : lists) {
+        if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Queue command cancelled");
+        write(db, "UPDATE ops_queue_doc SET current_index=-1,play_next_index=-1 WHERE playlist_rid=?1", row);
+        const auto [kept, gone] = split(held);
+        if (gone.empty()) continue;
+        // The old order gives places to songs that are gone.
+        write(db, "DELETE FROM playlist_history WHERE playlist_rid=?1", row);
+        write(db, "UPDATE occurrence SET current=0,place=NULL WHERE playlist_rid=?1", row);
+        forgetSongs(db, gone);
+        Order order;
+        for (const auto song : kept) {
+            write(db, "UPDATE occurrence SET current=1,place=?2 WHERE occurrence_rid=?1",
+                song, static_cast<RowId>(order.size()));
+            order.push_back(songs.ids.at(song));
+        }
+        Query document(db, "SELECT header FROM playlist WHERE playlist_rid=?1", row);
+        if (!document.next()) fail(CoreErrorCode::Storage, "Queue document is unavailable");
+        auto header = decodeRecord(document.bytes(0));
+        const std::set<std::string> all(order.begin(), order.end());
+        saveRevision(db, row, header, std::move(order), {}, all, true, false, cancelled);
+    }
+}
+
 void storeQueue(const Database &db, std::string_view role, const QueueMetadata &metadata,
     const std::vector<QueueOccurrenceInput> &inputs, CoreCommandOutcome &outcome,
     const std::function<bool()> &cancelled)
@@ -4730,6 +4926,40 @@ void appendCurrentQueue(const Database &db, const AppendQueueOccurrences &edit, 
 
 } // namespace
 
+std::set<std::string> occurrenceMentions(const Database &db, std::string_view table,
+    const std::function<bool()> &cancelled)
+{
+    // A public occurrence ID is this prefix and 26 characters of base 32.
+    constexpr std::string_view prefix = "occurrence_";
+    constexpr std::size_t length = prefix.size() + 26;
+    std::set<std::string> found;
+    std::vector<std::string> columns;
+    Query fields(db, "SELECT name FROM pragma_table_info(?1)", table);
+    while (fields.next()) columns.emplace_back(fields.text(0));
+    for (const auto &column : columns) {
+        Query cells(db, "SELECT CAST(\"" + column + "\" AS BLOB) FROM \"" + std::string(table)
+            + "\" WHERE typeof(\"" + column + "\") IN ('text','blob')");
+        for (std::size_t count = 0; cells.next(); ++count) {
+            if (count % 1024 == 0 && cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Reference scan cancelled");
+            const auto cell = cells.bytes(0);
+            const std::string_view text(reinterpret_cast<const char *>(cell.data()), cell.size());
+            for (auto at = text.find(prefix); at != text.npos; at = text.find(prefix, at + prefix.size()))
+                if (text.size() - at >= length) found.emplace(text.substr(at, length));
+        }
+    }
+    return found;
+}
+
+std::size_t settledQueueCount(const Database &db, std::size_t keep)
+{
+    if (!Query(db, "SELECT 1 FROM sqlite_master WHERE name='ops_queue_doc'").next()) return 0;
+    Query lists(db, std::string("SELECT count(*) ") + settledQueues, static_cast<RowId>(keep));
+    // The opening order of a cleaned queue isn't due again.
+    Query orders(db, R"(SELECT max(0,count(*)-1-?1) FROM playlist_history JOIN ops_queue_doc USING(playlist_rid)
+        WHERE role='current' AND retired=0)", static_cast<RowId>(keep));
+    return static_cast<std::size_t>((lists.next() ? lists.integer(0) : 0) + (orders.next() ? orders.integer(0) : 0));
+}
+
 void projectReplayedQueueAppend(const Database &db, CoreCommandOutcome &outcome)
 {
     if (!outcome.playlistId) return;
@@ -4797,6 +5027,8 @@ Bytes queueFingerprint(const QueueCommand &command, std::optional<std::uint64_t>
         } else if constexpr (std::is_same_v<T, TrimQueueBacklogs>) {
             setMember(body, "limit", signedNumber(edit.regularLimit));
             setMember(body, "radio_limit", signedNumber(edit.radioLimit));
+        } else if constexpr (std::is_same_v<T, ForgetEndedQueues>) {
+            setMember(body, "keep", number(edit.keep));
         } else if constexpr (std::is_same_v<T, PushQueueBacklog>) {
             setMember(body, "limit", signedNumber(edit.limit));
             setMember(body, "radio", Value{edit.radio});
@@ -4853,6 +5085,7 @@ CoreCommandOutcome writeQueue(const Database &db, const QueueCommand &command,
         [&](const AppendQueueOccurrences &edit) {
             appendCurrentQueue(db, edit, outcome, cancelled);
         },
+        [&](const ForgetEndedQueues &edit) { forgetEndedQueues(db, edit, cancelled); },
     }, command.body);
     outcome.queueChanged = true;
     outcome.queueSnapshotsChanged = !std::holds_alternative<ReplaceCurrentQueue>(command.body)

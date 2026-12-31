@@ -2296,7 +2296,12 @@ void AppCore::pumpFileSummaryBackfill()
             m_loop->scheduleAfter(std::chrono::milliseconds(50), [this, alive = m_alive.token()] {
                 if (alive) pumpFileSummaryBackfill();
             });
+            return;
         }
+        // The check reads every table that can name a song, so it waits for a
+        // batch. A store that is busy now is cleaned at a later start.
+        constexpr std::size_t keptChanges = 100, batch = 50;
+        m_catalogueOwner->forgetEndedQueues(m_alive.token(), keptChanges, batch);
     });
 }
 

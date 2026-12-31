@@ -138,6 +138,13 @@ public:
     void flush(muzaiten::native::AliveToken requester, std::function<void(bool)> done);
     void backfillFileSummaries(muzaiten::native::AliveToken requester, unsigned limit,
         std::function<void(CoreResult<std::size_t>)> reply);
+    // Deletes songs that left the queue long ago and that neither store refers
+    // to. The newest `keep` changes stay whole, and nothing happens until at
+    // least `batch` older ones are due. Holds both writers, so no listen can
+    // start to refer to a song between the check and the delete. The reply says
+    // if it ran.
+    void forgetEndedQueues(muzaiten::native::AliveToken requester, std::size_t keep, std::size_t batch,
+        std::function<void(CoreResult<bool>)> reply = {});
     void releaseIdleMemory();
     void close(std::function<void()> done = {});
 
