@@ -15,6 +15,16 @@ override MUZAITEN_LASTFM_SHARED_SECRET := $(value MUZAITEN_LASTFM_SHARED_SECRET)
 endif
 -include .env
 
+# packaging/build-release.sh reads .env with a shell, which drops the quotes
+# around a value. Make keeps them as part of it.
+unquote = $(patsubst "%",%,$(patsubst '%',%,$(strip $(1))))
+ifeq ($(origin MUZAITEN_LASTFM_API_KEY),file)
+MUZAITEN_LASTFM_API_KEY := $(call unquote,$(MUZAITEN_LASTFM_API_KEY))
+endif
+ifeq ($(origin MUZAITEN_LASTFM_SHARED_SECRET),file)
+MUZAITEN_LASTFM_SHARED_SECRET := $(call unquote,$(MUZAITEN_LASTFM_SHARED_SECRET))
+endif
+
 .PHONY: help configure build build-release seed-build rebuild prepare-landing test test-all test-asan test-release smoke run dev install uninstall clean distclean
 
 BUILD_DIR                  ?= build
