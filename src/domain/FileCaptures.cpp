@@ -1050,6 +1050,8 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
             }
         }
         saveBindingContent(db, file.rid, version, command);
+        if (recordingPolicy == CaptureRecordingPolicy::Automatic)
+            advanceBindingMoves(db, file.rid, old.text(3), old.text(3));
         queueBindingFile(db, target.handle.file);
         commit.changedLocalFiles.push_back(target.handle.file);
         return {{target.handle.file, version}, std::string(old.text(1)), std::string(old.text(3))};
@@ -1203,6 +1205,8 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
     upsertFileSummary(db, file.rid, version, file.path, tags.duration,
         bytes(tags.archive), tags.archiveSize);
     saveBindingContent(db, file.rid, version, command);
+    if (retained && recordingPolicy == CaptureRecordingPolicy::Automatic)
+        advanceBindingMoves(db, file.rid, old.text(3), ids.recording.evidence);
     indexBindingCapture(db, file.rid);
     commit.changedLocalFiles.push_back(target.handle.file);
     return {{target.handle.file, version}, ids.recording.subject, ids.recording.evidence};
