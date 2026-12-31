@@ -3039,7 +3039,10 @@ void PlayerCore::settleTakeoverResume(PlaybackBackend::State state)
     if (state == PlaybackBackend::State::Error) m_takeoverResume.reset();
     if (state != PlaybackBackend::State::Playing && state != PlaybackBackend::State::Paused) return;
     // The backend can publish this state from inside its own message handling.
-    muzaiten::native::postGuarded(*m_loop, m_alive.token(), [this] {
+    muzaiten::native::postGuarded(*m_loop, m_alive.token(), [this, ready = *m_takeoverResume] {
+        // Another takeover since then waits for its own device.
+        if (!m_takeoverResume || m_takeoverResume->occurrenceId != ready.occurrenceId
+            || m_takeoverResume->transportRequests != ready.transportRequests) return;
         const auto resume = std::exchange(m_takeoverResume, std::nullopt);
         // A seek, stop or start made since the takeover replaces the saved position.
         if (resume && m_currentTrack.queueOccurrenceId == resume->occurrenceId
@@ -3251,9 +3254,8 @@ bool PlayerCore::rowCanStart(int index) const
 {
     if (index < 0 || index >= std::ssize(m_queue)) return false;
     const Track &row = m_queue.at(index);
-    if (!row.hasServiceSource()) return !resolvePath(row).empty();
-    const auto key = serviceSourceKey(row);
-    return !key || !m_sourceBreaker.isOpen(*key, monotonicNowMs());
+    // A request by the listener gives a service that failed another try.
+    return row.hasServiceSource() || !resolvePath(row).empty();
 }
 
 void PlayerCore::previous()
@@ -3264,14 +3266,32 @@ void PlayerCore::previous()
     if (m_queue.empty()) {
         return;
     }
+    const bool shuffled = m_shuffleMode != ShuffleMode::Off && !m_shuffleHistory.empty();
+    stepBack(shuffled ? static_cast<int>(m_shuffleHistory.size()) - 1 : std::max(0, m_queueIndex - 1),
+             attempt, ++m_previousSearch);
+}
+
+void PlayerCore::stepBack(int position, std::uint64_t attempt, std::uint64_t search)
+{
     // A row that cannot start would hand over to the row after it, which is the
-    // song the listener wants to leave.
-    if (m_shuffleMode != ShuffleMode::Off) {
-        const auto playable = std::find_if(m_shuffleHistory.rbegin(), m_shuffleHistory.rend(),
-                                           [this](int row) { return rowCanStart(row); });
-        if (playable != m_shuffleHistory.rend()) m_shuffleHistory.erase(playable.base(), m_shuffleHistory.end());
+    // song the listener wants to leave. Asking a missing library is slow, so a
+    // long search gives way to other work in between.
+    const bool shuffled = m_shuffleMode != ShuffleMode::Off && !m_shuffleHistory.empty();
+    for (int probes = 16; position >= 0; --position, --probes) {
+        if (probes == 0) {
+            muzaiten::native::postGuarded(*m_loop, m_alive.token(), [this, position, attempt, search, shuffled,
+                revision = queueRevision(), command = m_playbackCommandGeneration] {
+                if (search == m_previousSearch && revision == queueRevision() && command == m_playbackCommandGeneration
+                    && shuffled == (m_shuffleMode != ShuffleMode::Off && !m_shuffleHistory.empty()))
+                    stepBack(position, attempt, search);
+            });
+            return;
+        }
+        if (rowCanStart(shuffled ? m_shuffleHistory.at(static_cast<std::size_t>(position)) : position)) break;
     }
-    if (m_shuffleMode != ShuffleMode::Off && !m_shuffleHistory.empty()) {
+    if (position < 0) return;
+    if (shuffled) {
+        m_shuffleHistory.resize(static_cast<std::size_t>(position) + 1);
         const int previousIndex = std::clamp(m_shuffleHistory.back(), 0, static_cast<int>(m_queue.size()) - 1);
         if (blockServiceStart(m_queue.at(previousIndex), {true, false, false, attempt}, ResolvePurpose::Play,
                               false, true, RouteWait::Kind::PreviousShuffle))
@@ -3291,13 +3311,7 @@ void PlayerCore::previous()
     // region is [queueIndex+1, insertIndex), so a stale insertIndex from the
     // row we're leaving would spuriously badge that row as "play next".
     // Collapse it exactly like playShuffleJump does for the retrace path.
-    int index = std::max(0, m_queueIndex - 1);
-    for (int row = index; row >= 0; --row) {
-        if (rowCanStart(row)) {
-            index = row;
-            break;
-        }
-    }
+    const int index = position;
     if (blockServiceStart(m_queue.at(index), {true, false, false, attempt}, ResolvePurpose::Play,
                           false, true, RouteWait::Kind::PreviousLinear))
         return;
@@ -3405,6 +3419,8 @@ void PlayerCore::play()
     if (m_pendingInjectedServiceStart
         && isPendingInjectedServiceCurrent(m_startGeneration, m_pendingInjectedServiceStart->occurrence.queueOccurrenceId)) {
         m_pendingInjectedServiceStart->startPaused = false;
+        if (std::exchange(m_pendingInjectedServiceStart->startsOnPlay, false))
+            resolvePendingInjectedServiceStart(*m_pendingInjectedServiceStart);
         return;
     }
     if (m_pendingServiceStart) {
@@ -5646,7 +5662,10 @@ void PlayerCore::serviceRoutingChanged(bool approvalsSettled)
         m_routeWait.reset();
         switch (pending.kind) {
         case RouteWait::Kind::StagedAutoNext:
-            stageExistingAutoNext({index, {}});
+            // Play during the wait asks for the song to be heard.
+            if (pending.start.startPaused) stageExistingAutoNext({index, {}});
+            else applyAutoNext({index, {}}, pending.userInitiated, pending.purpose, pending.endSessionAsSkipped,
+                               pending.start.timingAttempt, /*startPaused=*/false);
             break;
         case RouteWait::Kind::AutoNext:
             applyAutoNext({index, {}}, pending.userInitiated, pending.purpose, pending.endSessionAsSkipped,
@@ -6994,6 +7013,12 @@ void PlayerCore::resolvePendingInjectedServiceStart(
             if (syncOutcome) *syncOutcome = InjectedAdmission::Skipped;
             return;
         }
+        if (pending.startPaused) {
+            m_pendingTrippedSourceKey.reset();
+            if (syncOutcome) *syncOutcome = InjectedAdmission::Declined;
+            stop();
+            return;
+        }
         if (syncOutcome) *syncOutcome = InjectedAdmission::Skipped;
         skipCurrentTrack(pending.occurrence.path);
         return;
@@ -7140,6 +7165,11 @@ void PlayerCore::resolvePendingInjectedServiceStart(
                     *liveOutcome = InjectedAdmission::Skipped;
                     return;
                 }
+                if (current.startPaused) {
+                    if (liveOutcome) *liveOutcome = InjectedAdmission::Declined;
+                    guard->stop();
+                    return;
+                }
                 if (liveOutcome) *liveOutcome = InjectedAdmission::Skipped;
                 guard->skipCurrentTrack(occurrence.path);
                 return;
@@ -7160,6 +7190,14 @@ void PlayerCore::admitPendingInjectedServiceStart(
     if (!m_mediaResolver->requiresPlaybackAdmission(pending.occurrence)) {
         const InjectedAdmission result = commitInjectedServiceTrack(pending, source, nullptr);
         if (syncOutcome) *syncOutcome = result;
+        return;
+    }
+    if (pending.startPaused) {
+        // Admitting a song records its start. A paused one starts with Play,
+        // which asks for a fresh stream then.
+        if (source.lease.valid()) m_mediaResolver->releaseLease(source.lease);
+        if (m_pendingInjectedServiceStart) m_pendingInjectedServiceStart->startsOnPlay = true;
+        if (syncOutcome) *syncOutcome = InjectedAdmission::Deferred;
         return;
     }
     m_sessionTracker->stage(pending.occurrence, source, m_startUserInitiated, ++m_playbackSessionGeneration);
@@ -7244,6 +7282,10 @@ PlayerCore::InjectedAdmission PlayerCore::commitInjectedServiceTrack(
                 m_sessionTracker->settleAdmittedStart(*durableStart, PlaybackSessionEvent::EndReason::Skipped);
             }
             m_transientExcludePaths.insert(pending.excludePaths.begin(), pending.excludePaths.end());
+            if (pending.startPaused && !m_skipInProgress) {
+                stop();
+                return InjectedAdmission::Declined;
+            }
             if (!m_skipInProgress) {
                 skipCurrentTrack(pending.occurrence.path);
             } else {
