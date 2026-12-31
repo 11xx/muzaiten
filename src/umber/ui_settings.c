@@ -600,6 +600,7 @@ static bool change_appearance(mzt_ui *ui, int action) {
     case PRESET_CLASSIC: case PRESET_QUEUE: case PRESET_COMPACT:
         mzt_layout_apply_preset(cfg, (mzt_preset)(action - PRESET_CLASSIC));
         cfg->theme = saved.theme;
+        cfg->interface_percent = saved.interface_percent;
         memcpy(cfg->skin_name, saved.skin_name, sizeof(cfg->skin_name));
         break;
     default: return false;

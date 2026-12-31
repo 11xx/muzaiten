@@ -71,6 +71,10 @@ static const mzt_menu_entry MENU_VIEW_ITEMS[] = {
     {"Column options...", NULL, false, false, false, MZT_ACT_VIEW_COLUMN_OPTIONS},
     {"Playlist metadata display...", NULL, false, false, false, MZT_ACT_VIEW_PLAYLIST_METADATA},
     {NULL, NULL, true, false, false, MZT_ACT_NONE},
+    {"Larger interface", "Ctrl+=", false, false, false, MZT_ACT_VIEW_LARGER},
+    {"Smaller interface", "Ctrl+-", false, false, false, MZT_ACT_VIEW_SMALLER},
+    {"Normal interface size", NULL, false, false, false, MZT_ACT_VIEW_NORMAL_SIZE},
+    {NULL, NULL, true, false, false, MZT_ACT_NONE},
     {"Show track information pane", NULL, false, true, false, MZT_ACT_VIEW_TRACK_INFO},
     {"Track information panel...", NULL, false, false, false, MZT_ACT_VIEW_TRACK_INFO_PANEL},
     {"Album art resolution...", NULL, false, false, false, MZT_ACT_VIEW_ART_RES},
@@ -5704,6 +5708,9 @@ bool mzt_menu_action_enabled(const mzt_ui *ui, const mzt_ipc_state *ipc, mzt_men
     switch (action_id) {
     case MZT_ACT_RETRY_ARTWORK:
         return ipc && ipc->conn == MZT_CONN_CONNECTED && !ipc->art_sync_unsupported;
+    case MZT_ACT_VIEW_LARGER: return ui != NULL && ui->layout.interface_percent < MZT_INTERFACE_MAX;
+    case MZT_ACT_VIEW_SMALLER: return ui != NULL && ui->layout.interface_percent > MZT_INTERFACE_MIN;
+    case MZT_ACT_VIEW_NORMAL_SIZE: return ui != NULL && ui->layout.interface_percent != 100;
     case MZT_ACT_LIB_STOP_SCAN:
         return ipc != NULL && ipc->scan_running;
     case MZT_ACT_LIB_SCAN:
@@ -10072,8 +10079,10 @@ void mzt_ui_apply_preset(mzt_ui *ui, mzt_preset preset, bool update_view) {
     if (ui == NULL) return;
     ui->allow_legacy_overflow = false;
     mzt_theme_id keep_theme = ui->layout.theme;
+    int keep_size = ui->layout.interface_percent;
     mzt_layout_apply_preset(&ui->layout, preset);
     ui->layout.theme = keep_theme;
+    if (keep_size >= MZT_INTERFACE_MIN) ui->layout.interface_percent = keep_size;
     mzt_refresh_active_theme(ui);
     if (update_view) {
         mzt_ui_set_view(ui, ui->layout.default_view);

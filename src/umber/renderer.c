@@ -559,6 +559,7 @@ struct mzt_renderer {
     float scale_x;
     float scale_y;
     float text_scale;
+    float interface_scale;
     float viewport_w;
     float viewport_h;
     uint64_t geometry_gen;
@@ -787,6 +788,28 @@ void mzt_renderer_size(const mzt_renderer *r, int *out_logical_w, int *out_logic
     if (out_pixel_h != NULL) *out_pixel_h = r->pixel_h;
 }
 
+void mzt_renderer_set_interface_scale(mzt_renderer *r, float scale) {
+    if (r != NULL) r->interface_scale = isfinite(scale) && scale > 0.0f ? scale : 1.0f;
+}
+
+/* The menu bar, the tabs and a dialog need about this much room. A size chosen on a large
+ * window must not lock its owner out after the window shrinks. */
+enum { INTERFACE_MIN_W = 640, INTERFACE_MIN_H = 420 };
+
+static ush_geometry_snapshot interface_geometry(const mzt_renderer *r, ush_geometry_snapshot snap) {
+    float scale = r->interface_scale;
+    if (!isfinite(snap.viewport_w) || snap.viewport_w <= 0.0f || !isfinite(snap.viewport_h) ||
+        snap.viewport_h <= 0.0f || !isfinite(snap.text_scale) || snap.text_scale <= 0.0f || scale <= 0.0f) return snap;
+    if (scale > 1.0f) {
+        scale = fminf(scale, fminf(snap.viewport_w / (float)INTERFACE_MIN_W, snap.viewport_h / (float)INTERFACE_MIN_H));
+        if (scale < 1.0f) scale = 1.0f;
+    }
+    snap.text_scale *= scale;
+    snap.viewport_w /= scale;
+    snap.viewport_h /= scale;
+    return snap;
+}
+
 ush_geometry_snapshot mzt_renderer_geometry(const mzt_renderer *r) {
     if (r == NULL) {
         return (ush_geometry_snapshot){
@@ -796,14 +819,14 @@ ush_geometry_snapshot mzt_renderer_geometry(const mzt_renderer *r) {
         };
     }
     if (r->host != NULL) {
-        return ush_host_geometry(r->host);
+        return interface_geometry(r, ush_host_geometry(r->host));
     }
     float ts = (isfinite(r->text_scale) && r->text_scale > 0.0f) ? r->text_scale : 1.0f;
     float vw = (isfinite(r->viewport_w) && r->viewport_w > 0.0f)
         ? r->viewport_w : (r->pixel_w > 0 ? (float)r->pixel_w / ts : (float)r->logical_w);
     float vh = (isfinite(r->viewport_h) && r->viewport_h > 0.0f)
         ? r->viewport_h : (r->pixel_h > 0 ? (float)r->pixel_h / ts : (float)r->logical_h);
-    return (ush_geometry_snapshot){
+    return interface_geometry(r, (ush_geometry_snapshot){
         .logical_w = r->logical_w,
         .logical_h = r->logical_h,
         .pixel_w = r->pixel_w,
@@ -814,7 +837,7 @@ ush_geometry_snapshot mzt_renderer_geometry(const mzt_renderer *r) {
         .text_scale = ts,
         .viewport_w = vw,
         .viewport_h = vh,
-    };
+    });
 }
 
 void mzt_renderer_scale(const mzt_renderer *r, float *out_scale_x, float *out_scale_y) {
@@ -827,6 +850,7 @@ void mzt_renderer_scale(const mzt_renderer *r, float *out_scale_x, float *out_sc
 bool mzt_renderer_begin_frame(mzt_renderer *r, ush_geometry_snapshot *out_geom) {
     if (r != NULL && r->host != NULL) {
         bool drawable = ush_host_begin_frame(r->host, out_geom);
+        if (out_geom != NULL) *out_geom = interface_geometry(r, *out_geom);
         return drawable && !r->hidden_by_app;
     }
     if (out_geom != NULL) *out_geom = mzt_renderer_geometry(r);
@@ -1531,6 +1555,7 @@ mzt_renderer *mzt_renderer_create(mzt_backend_pref pref, int width, int height,
     r->scale_x = 1.0f;
     r->scale_y = 1.0f;
     r->text_scale = 1.0f;
+    r->interface_scale = 1.0f;
     r->viewport_w = (float)r->logical_w;
     r->viewport_h = (float)r->logical_h;
     r->geometry_gen = UINT64_C(1);

@@ -71,6 +71,11 @@ typedef enum mzt_track_info_metadata {
     MZT_TI_META_COUNT,
 } mzt_track_info_metadata;
 
+enum { MZT_INTERFACE_MIN = 80, MZT_INTERFACE_MAX = 200 };
+
+/* The next larger (step > 0) or smaller size, or the same one at either end. */
+int mzt_layout_interface_step(int percent, int step);
+
 typedef struct mzt_layout_config {
     int version;
     mzt_preset preset;
@@ -92,6 +97,7 @@ typedef struct mzt_layout_config {
     bool show_right_album_art;
     bool show_status_bar;
     bool player_bar_bottom;
+    int interface_percent; /* size of everything, MZT_INTERFACE_MIN..MAX, on top of the display's scale */
 
     /* Chrome declarative attributes */
     float player_bar_height;

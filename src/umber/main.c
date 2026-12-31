@@ -1839,6 +1839,7 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
     }
 
     /* Interactive desktop loop: present Frame 0 immediately, then kick off async Vulkan handoff. */
+    mzt_renderer_set_interface_scale(rnd, (float)ui->layout.interface_percent / 100.0f);
     ush_geometry_snapshot cur_geom = mzt_renderer_geometry(rnd);
     int win_w = cur_geom.logical_w > 0 ? cur_geom.logical_w : opts.width;
     int win_h = cur_geom.logical_h > 0 ? cur_geom.logical_h : opts.height;
@@ -2335,6 +2336,7 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
         if (persist_session) mzt_ui_update_session(ui, &window_state, mzt_now_ms(), false);
 
         ush_geometry_snapshot snap;
+        mzt_renderer_set_interface_scale(rnd, (float)ui->layout.interface_percent / 100.0f);
         bool drawable = mzt_renderer_begin_frame(rnd, &snap) && window_visible;
         if (mzt_renderer_service_host(rnd) || snap.geometry_gen != cur_geom.geometry_gen) dirty = true;
         if (ush_host_take_cancel_interaction(host) || (!drawable && prev_drawable)) {

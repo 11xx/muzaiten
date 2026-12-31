@@ -237,6 +237,8 @@ static const mzt_kb_ref_row GLOBAL_REF_ROWS[] = {
     {"Ctrl+,", "Open preferences"},
     {"Ctrl+Shift+A", "Manage extensions"},
     {"Ctrl+Shift+T", "Toggle light / dark theme"},
+    {"Ctrl+=", "Larger interface"},
+    {"Ctrl+-", "Smaller interface"},
 };
 
 const mzt_kb_ref_row *mzt_kb_search_reference(int *out_count) {

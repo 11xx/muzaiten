@@ -103,6 +103,9 @@ void mzt_renderer_size(const mzt_renderer *r, int *out_logical_w, int *out_logic
                        int *out_pixel_w, int *out_pixel_h);
 void mzt_renderer_scale(const mzt_renderer *r, float *out_scale_x, float *out_scale_y);
 ush_geometry_snapshot mzt_renderer_geometry(const mzt_renderer *r);
+/* The listener's own size on top of the display's scale: 1.25 draws everything a quarter larger
+ * in a viewport that is a fifth smaller. Held back while the window is too small for it. */
+void mzt_renderer_set_interface_scale(mzt_renderer *r, float scale);
 bool mzt_renderer_begin_frame(mzt_renderer *r, ush_geometry_snapshot *out_geom);
 void mzt_renderer_set_wake_callback(mzt_renderer *r, ush_host_wake_typed_fn fn, void *user_data);
 bool mzt_renderer_service_host(mzt_renderer *r);

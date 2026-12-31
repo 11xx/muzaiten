@@ -539,6 +539,15 @@ bool mzt_layout_dsl_parse(mzt_layout_config *cfg, const char *src, size_t len,
                 }
                 this_ctx = CTX_LEAF;
             } else if (strcmp(kw, "chrome") == 0) {
+                for (int t = 1; t < ntok; ++t) {
+                    int size = 0;
+                    if (strncmp(toks[t], "size=", 5U) != 0) continue;
+                    if (!parse_int_tok(toks[t] + 5, &size) || size < MZT_INTERFACE_MIN || size > MZT_INTERFACE_MAX) {
+                        set_err(err, err_cap, source_name, line_no, "invalid chrome size '%s'", toks[t] + 5);
+                        return false;
+                    }
+                    out.interface_percent = size;
+                }
                 this_ctx = CTX_CHROME;
             } else if (strcmp(kw, "tabs") == 0) {
                 saw_tabs = true;
@@ -1190,7 +1199,10 @@ static size_t layout_format(const mzt_layout_config *cfg, char *out, size_t cap,
               yesno(cfg->show_status_bar),
               cfg->album_art_resolution > 0 ? cfg->album_art_resolution : 512);
 
-    db_printf(&b, "  chrome\n");
+    if (cfg->interface_percent >= MZT_INTERFACE_MIN && cfg->interface_percent != 100)
+        db_printf(&b, "  chrome size=%d\n", cfg->interface_percent);
+    else
+        db_printf(&b, "  chrome\n");
     db_printf(&b, "    menu-bar visible=%s compact=%s\n",
               yesno(cfg->show_menu_bar), yesno(cfg->compact_menu));
     db_printf(&b, "    player-bar dock=%s height=%d\n",

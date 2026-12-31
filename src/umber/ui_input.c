@@ -7652,6 +7652,7 @@ const char *mzt_menu_key_hint(mzt_ui *ui, const mzt_ipc_state *st, const mzt_men
     case MZT_ACT_LIB_SEMANTIC_SEARCH:
         if (ui->view == MZT_VIEW_SEARCH) return "Ctrl+S";
         return fallback_available(ui, e->shortcut) ? e->shortcut : NULL;
+    case MZT_ACT_VIEW_LARGER: case MZT_ACT_VIEW_SMALLER:
     case MZT_ACT_LIB_SCAN: case MZT_ACT_PB_PLAY_PAUSE: case MZT_ACT_PB_NEXT: case MZT_ACT_PB_PREV:
         return fallback_available(ui, e->shortcut) ? e->shortcut : NULL;
     default: return NULL;
@@ -7814,6 +7815,22 @@ bool mzt_ui_execute_menu_action(mzt_ui *ui, mzt_menu_action action_id, mzt_ipc *
         ui->layout.show_nav_bar = !ui->layout.show_nav_bar;
         mzt_ui_persist_workspace_runtime(ui);
         return true;
+    case MZT_ACT_VIEW_LARGER:
+    case MZT_ACT_VIEW_SMALLER:
+    case MZT_ACT_VIEW_NORMAL_SIZE: {
+        const int before = ui->layout.interface_percent;
+        ui->layout.interface_percent = action_id == MZT_ACT_VIEW_NORMAL_SIZE ? 100
+            : mzt_layout_interface_step(before, action_id == MZT_ACT_VIEW_LARGER ? 1 : -1);
+        if (!mzt_ui_persist_workspace_runtime(ui)) {
+            ui->layout.interface_percent = before;
+            mzt_ui_set_notice(ui, "Could not save the interface size. Check the workspace folder.");
+            break;
+        }
+        char size[48];
+        snprintf(size, sizeof(size), "Interface size %d%%", ui->layout.interface_percent);
+        mzt_ui_set_notice(ui, size);
+        break;
+    }
     case MZT_ACT_VIEW_CUSTOMIZE_TABS:
         ui->active_modal = MZT_MODAL_CUSTOMIZE_TABS;
         break;
@@ -14669,6 +14686,16 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             mzt_ui_set_theme(ui, mzt_ui_effective_is_dark(ui) ? MZT_THEME_LIGHT : MZT_THEME_DARK);
             mzt_ui_persist_workspace_runtime(ui);
             return true;
+        }
+        /* A reader who needs larger text needs it in every dialog too, so this works over them.
+         * Plus is a shifted key on many keyboards. */
+        if (ctrl && (mod & (SDL_KMOD_ALT | SDL_KMOD_GUI)) == 0) {
+            bool larger = key == SDLK_EQUALS || key == SDLK_PLUS || key == SDLK_KP_PLUS;
+            bool smaller = (key == SDLK_MINUS && !shift) || key == SDLK_KP_MINUS;
+            if ((larger && fallback_available(ui, "Ctrl+=")) || (smaller && fallback_available(ui, "Ctrl+-"))) {
+                (void)mzt_ui_execute_menu_action(ui, larger ? MZT_ACT_VIEW_LARGER : MZT_ACT_VIEW_SMALLER, ipc, win);
+                return true;
+            }
         }
 
         if (ui->active_sheet == MZT_SHEET_AUTH) {
