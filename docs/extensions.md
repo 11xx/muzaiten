@@ -36,6 +36,12 @@ Check the label and identifier before choosing one. Removal retires that
 connection and schedules its stored credentials for deletion. Outstanding
 reports stay associated with the original account.
 
+## Interrupted playback
+
+If an extension closes its local stream before sending the whole song,
+muzaiten can detect the interruption while it still has audio buffered.
+Whether playback can resume depends on the extension and the recording.
+
 ## Credential storage
 
 The desktop keyring is the default. Session memory forgets credentials
