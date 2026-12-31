@@ -5,6 +5,7 @@
 #include "native/Crypto.h"
 #include "native/Json.h"
 #include "native/Utf8.h"
+#include "reco/ArtistRadio.h"
 
 #include <algorithm>
 #include <charconv>
@@ -359,20 +360,6 @@ std::string anchorIdentity(const TrackScorer::Candidate &anchor)
         + "\x1f" + (anchor.hasUserRating ? "1" : "0");
 }
 
-int trackYear(const Track &track)
-{
-    for (const std::string &date : {track.originalDate, track.date}) {
-        const std::string trimmed = muzaiten::native::trimUnicode(date);
-        if (trimmed.size() < 4) continue;
-        int year = 0;
-        const auto [ptr, ec] = std::from_chars(trimmed.data(), trimmed.data() + 4, year);
-        if (ec == std::errc{} && ptr == trimmed.data() + 4 && year > 0) {
-            return year;
-        }
-    }
-    return 0;
-}
-
 TrackScorer::Candidate candidateFromTrack(const Track &track)
 {
     const auto display = track.persistedDisplayFields(Track::Destination::Private);
@@ -383,7 +370,7 @@ TrackScorer::Candidate candidateFromTrack(const Track &track)
     candidate.artistFolded = FoldKey::fold(display.artistName);
     candidate.albumKey = FoldKey::albumGroupKey(track.musicBrainz.releaseGroupId,
                                                 display.albumArtistName, display.albumTitle);
-    candidate.year = trackYear(track);
+    candidate.year = ArtistRadio::trackYear(track);
     candidate.effectiveRating0To100 = track.effectiveRating0To100;
     candidate.hasUserRating = track.hasUserRating;
     return candidate;
