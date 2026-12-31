@@ -490,6 +490,15 @@ muzaiten_add_native_test(
     LIBS testlib::runtime
 )
 muzaiten_add_native_test(
+    TARGET test_playlist_duplicates
+    SOURCES test_playlist_duplicates.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 60
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+
+muzaiten_add_native_test(
     TARGET test_queue_playlist_diff
     SOURCES test_queue_playlist_diff.cpp
     LIBS testlib::runtime

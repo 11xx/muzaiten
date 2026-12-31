@@ -4361,12 +4361,14 @@ Json RuntimeIpcV2::handlePlaylistEdit(const std::string &command, const Json &ar
                         } else if (action == Action::Missing) {
                             remove = item.status == PlaylistItemStatus::Missing;
                         } else {
-                            const std::string duplicateKey = !item.recordingId.empty()
-                                ? ("rec:" + item.recordingId)
-                                : !item.trackPath.empty() ? ("path:" + item.trackPath)
-                                  : ("meta:" + item.titleSnapshot + '|' + item.artistSnapshot);
-                            remove = seen.contains(duplicateKey);
-                            seen.insert(duplicateKey);
+                            // A song goes only when it is certainly there already. Titles and file
+                            // names repeat between albums, and an approximate match is a guess.
+                            std::string song;
+                            if (item.status != PlaylistItemStatus::Approximate) {
+                                if (!item.recordingId.empty()) song = "rec:" + item.recordingId;
+                                else if (!item.trackPath.empty()) song = "path:" + item.trackPath;
+                            }
+                            remove = !song.empty() && !seen.insert(song).second;
                         }
                         if (remove) removed.push_back(item.occurrenceId);
                         return remove;
