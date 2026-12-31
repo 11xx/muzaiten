@@ -239,6 +239,9 @@
 
 ### Reliability
 
+- Search is ready to type in as soon as it opens, from the keyboard, the tab or a
+  command. Before, the first letters acted as shortcuts until the box was
+  clicked. **Esc** clears the text and pressed again leaves the box.
 - A large library gets its second and every later recovery copy. The check of a
   copy that builds on an earlier one needed more memory than it may use, so only
   the first copy could finish.

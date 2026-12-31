@@ -144,6 +144,7 @@ Playlists and Global show their shortcuts for reference.
 | Playlists sidebar | `a`, `r`, `i`, `x` | Create, rename, import a track list, export |
 | Playlists sidebar | `Enter`, `Space` | Replace the queue or append the playlist |
 | Playlist tracks | `e`, `c`, `s`, `Ctrl+U` | Edit match, edit comment, cycle order, remove duplicates |
+| Search | `Esc` | Clear the text, then leave the box so that `1` to `7` change the page |
 | Search | `Ctrl+N`, `Ctrl+P`, `Tab`, `Ctrl+Space` | Next, previous, mark and advance, mark in place |
 | Search | `Enter`, `Alt+Enter` | Queue the selection or play it now |
 | Search | `Ctrl+F`, `Ctrl+S` | Toggle fuzzy matching or open semantic search |

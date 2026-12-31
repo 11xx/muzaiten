@@ -3025,6 +3025,8 @@ void mzt_ui_activate_tab(mzt_ui *ui, const mzt_ipc_state *st, SDL_Window *win, m
     }
     mzt_sel_clear(ui);
     set_lib_filter_focus(ui, -1, win);
+    if (target == MZT_VIEW_SEARCH) mzt_search_take_keyboard(ui);
+    mzt_ui_apply_text_entry(ui, win);
 }
 
 bool mzt_ui_target_row(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win, int row, bool activate) {
@@ -3194,7 +3196,7 @@ void mzt_sync_track_source(mzt_ui *ui, const mzt_ipc_state *st) {
         return;
     }
     if (ui->locate_serial) {
-        if (mzt_has_any_overlay(ui) || mzt_ui_has_focused_text_input(ui)) return;
+        if (mzt_has_any_overlay(ui) || mzt_ui_text_entry_in_progress(ui)) return;
         const mzt_workflow_reply *reply = &st->workflows[MZT_WORKFLOW_TRACK_SOURCE];
         if (reply->pending) return;
         bool current = reply->serial == ui->locate_serial;

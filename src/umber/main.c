@@ -2438,6 +2438,7 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
             dirty = true;
         }
         if (ready || !interactive) mzt_ui_sync_live_ipc(ui, ipc, now);
+        mzt_ui_apply_text_entry(ui, win);
         if (mzt_ui_tick(ui, now)) {
             dirty = true;
         }

@@ -74,6 +74,8 @@ bool mzt_ui_has_pending_async_work(mzt_ui *ui);
 
 /* Returns true when a text input has focus and a blinking caret. */
 bool mzt_ui_has_focused_text_input(const mzt_ui *ui);
+/* True while leaving the page would interrupt what someone types. */
+bool mzt_ui_text_entry_in_progress(const mzt_ui *ui);
 
 /* Applies a deterministic sub-pixel scroll offset for benchmarking across views. */
 void mzt_ui_bench_set_scroll(mzt_ui *ui, double main_y, double facet_y, double album_y,
@@ -170,6 +172,8 @@ size_t mzt_ui_node_label(uint64_t id, char *out, size_t cap);
 bool mzt_ui_surface_is_sensitive(const mzt_ui *ui);
 bool mzt_ui_is_capturing_keybind(const mzt_ui *ui);
 void mzt_ui_sync_text_input(mzt_ui *ui, SDL_Window *win);
+/* Tells the window about a page change that moved the keyboard focus. */
+void mzt_ui_apply_text_entry(mzt_ui *ui, SDL_Window *win);
 size_t mzt_ui_pin_surface_name(const mzt_ui *ui, char *out, size_t cap);
 bool mzt_ui_pin_hit_test(const mzt_ui *ui, float px, float py,
                          uint64_t *out_id, gishur_rect *out_rect,

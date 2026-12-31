@@ -472,7 +472,7 @@ static mzt_desktop_action navigate(client *c, const mzt_desktop_state *d, const 
     }
     c->target = (mzt_view)tab;
     if (!visible(d) || overlay(d) || d->input_busy || SDL_GetMouseState(NULL, NULL) ||
-        mzt_ui_has_focused_text_input(d->ui) || !mzt_ui_get_layout(d->ui)->tab_visible[c->target]) {
+        mzt_ui_text_entry_in_progress(d->ui) || !mzt_ui_get_layout(d->ui)->tab_visible[c->target]) {
         reject(c->fd, "Desktop navigation unavailable");
         return MZT_DESKTOP_IDLE;
     }

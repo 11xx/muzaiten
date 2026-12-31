@@ -1436,6 +1436,7 @@ struct mzt_ui {
 
     /* Pending cross-bridge requests from menu bar */
     bool request_toggle_studio;
+    bool text_entry_changed; /* The window has not been told about the focused text box yet. */
     mzt_tray_action requested_tray_action;
     Uint64 tray_prompt_until;
     bool tray_quit_selected;
@@ -2985,6 +2986,8 @@ void mzt_emit_text_input(mzt_ui *ui, uint32_t elem, const gishur_box *box,
                          float radius, uint16_t outer_clip, gishur_box *out_text_box);
 p6_text_input *mzt_active_text_input(mzt_ui *ui, uint32_t *out_style_id, gishur_box *out_text_box);
 void mzt_blur_all_text_inputs(mzt_ui *ui);
+/* Puts the caret in the box of the Search page. */
+void mzt_search_take_keyboard(mzt_ui *ui);
 bool mzt_str_assign(char **dst, const char *src);
 const char *mzt_str_or_empty(const char *s);
 

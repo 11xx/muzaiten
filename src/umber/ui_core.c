@@ -5217,6 +5217,14 @@ bool mzt_ui_has_focused_text_input(const mzt_ui *ui) {
            (mzt_files_text_active(ui) && !mzt_has_any_overlay(ui));
 }
 
+bool mzt_ui_text_entry_in_progress(const mzt_ui *ui) {
+    if (!mzt_ui_has_focused_text_input(ui)) return false;
+    /* The Search page gives its box the keyboard by itself, and its text stays
+     * when the page changes. Only a composition would be cut off. */
+    return mzt_active_text_input((mzt_ui *)ui, NULL, NULL) != &ui->search_input ||
+           ui->search_input.preedit_len > 0U;
+}
+
 void mzt_ui_bench_set_scroll(mzt_ui *ui, double main_y, double facet_y, double album_y,
                              double rs_queue_y, double pl_sb_y, double ext_y) {
     if (ui == NULL) return;
@@ -10554,7 +10562,17 @@ void mzt_ui_set_view(mzt_ui *ui, mzt_view view) {
         ui->ext_search_open = false;
         mzt_ext_search_sync_target(ui, false, mzt_now_ms());
     }
+    if (ui->view == MZT_VIEW_SEARCH) p6_text_input_set_focused(&ui->search_input, false, 0ULL);
     ui->view = view;
+    if (view == MZT_VIEW_SEARCH) mzt_search_take_keyboard(ui);
+    ui->text_entry_changed = true;
+}
+
+void mzt_search_take_keyboard(mzt_ui *ui) {
+    /* An overlay keeps the keyboard and gives it back when it closes. */
+    if (!mzt_has_any_overlay(ui)) mzt_blur_all_text_inputs(ui);
+    p6_text_input_set_focused(&ui->search_input, true, (uint64_t)mzt_now_ms());
+    ui->text_entry_changed = true;
 }
 
 mzt_view mzt_ui_get_view(const mzt_ui *ui) {
@@ -12225,6 +12243,12 @@ bool mzt_ui_is_capturing_keybind(const mzt_ui *ui) {
 }
 
 void mzt_ui_sync_text_input(mzt_ui *ui, SDL_Window *win) {
+    mzt_sync_text_input_mode(ui, win);
+}
+
+void mzt_ui_apply_text_entry(mzt_ui *ui, SDL_Window *win) {
+    if (ui == NULL || win == NULL || !ui->text_entry_changed) return;
+    ui->text_entry_changed = false;
     mzt_sync_text_input_mode(ui, win);
 }
 
