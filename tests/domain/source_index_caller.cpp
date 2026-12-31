@@ -1158,6 +1158,29 @@ void listingDisclosure(muzaiten::test::ProcessCoordinator &process, const d::His
     expect(rt::decideSources(reopened, window, different, {}), 0, rt::SourceReason::Unavailable, "");
 }
 
+// An imported alias can name a listing before Core holds it.
+void canonicalListingArrival(muzaiten::test::ProcessCoordinator &process, const d::HistoryPath &path,
+    const std::string &origin)
+{
+    auto &owner = *process;
+    using enum m::RecordKind;
+    const auto recording = id("recording");
+    auto canonical = id("listing"), held = id("listing");
+    if (held < canonical) std::swap(canonical, held);
+    write(owner, "unheld-canonical-listing", {record(Recording, recording), listing(held, "alpha"),
+        link(id("link"), origin, held, "listing-of", recording),
+        link(id("link"), origin, canonical, "same-as", held)});
+    require(contains(*owner.sourceIndex(), recording, held) && !contains(*owner.sourceIndex(), recording, canonical),
+        "The held listing was not published while its canonical alias was unheld");
+    compare(owner, recording);
+
+    write(owner, "held-canonical-listing", {listing(canonical, "alpha")});
+    compare(owner, recording);
+    require(contains(*owner.sourceIndex(), recording, canonical) && !contains(*owner.sourceIndex(), recording, held),
+        "The canonical listing did not replace its alias in the source index");
+    verifyReopen(process, path, {recording});
+}
+
 void measureChange(d::DomainCoordinator &owner, std::string_view tier, const std::string &recording,
     const std::string &origin)
 {
@@ -11714,6 +11737,7 @@ int qualify(unsigned unrelated, unsigned alternatives)
     aliasesAndTrust(owner, path, e, origin);
     listingDisclosure(owner, path, origin, "account-one");
     listingDisclosure(owner, path, origin, "");
+    canonicalListingArrival(owner, path, origin);
     measureChange(*owner, "small", e.recording, origin);
     measureRootTransition(*owner, e.recording, "small");
     const auto wide = id("recording");
