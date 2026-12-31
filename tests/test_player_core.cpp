@@ -290,6 +290,7 @@ public:
         NT_CASE(trackFinishedEmittedOnGaplessAdvance)
         NT_CASE(backendFinishMarksNonGaplessAdvanceAutomatic)
         NT_CASE(explicitJumpCollapsesPlayNext)
+        NT_CASE(largeQueueEditsStayQuick)
         NT_CASE(clearKeepingCurrentKeepsOnlyCurrent)
         NT_CASE(metadataPatchUpdatesRowsWithoutQueueReset)
         NT_CASE(missingPatchUpdatesRowsWithoutQueueReset)
@@ -424,6 +425,7 @@ public:
     void trackFinishedEmittedOnGaplessAdvance();
     void backendFinishMarksNonGaplessAdvanceAutomatic();
     void explicitJumpCollapsesPlayNext();
+    void largeQueueEditsStayQuick();
     void clearKeepingCurrentKeepsOnlyCurrent();
     void metadataPatchUpdatesRowsWithoutQueueReset();
     void missingPatchUpdatesRowsWithoutQueueReset();
@@ -883,6 +885,54 @@ void PlayerCoreTest::backendFinishMarksNonGaplessAdvanceAutomatic()
     NT_COMPARE(indexChanged.count(), 1);
     NT_COMPARE(std::get<0>(indexChanged.first()), 1);
     NT_COMPARE(std::get<1>(indexChanged.first()), true);
+}
+
+void PlayerCoreTest::largeQueueEditsStayQuick()
+{
+    constexpr int kRows = 8000;
+    std::vector<std::string> paths;
+    for (int i = 0; i < kRows; ++i) paths.push_back("/" + std::to_string(i));
+    const auto order = [this] {
+        std::vector<std::string> ids;
+        for (const Track &track : m_core->queue()) ids.push_back(track.queueOccurrenceId);
+        return ids;
+    };
+    m_core->resetQueue(makeTracks(paths), 0, 1);
+    std::vector<int> all;
+    std::vector<int> scattered;
+    for (int row = 1; row < kRows; ++row) {
+        all.push_back(row);
+        if (row % 3 != 0) scattered.push_back(row);
+    }
+
+    // Each edit and its undo and redo take milliseconds. The limit leaves room
+    // for a busy computer, and work that grows with the square of the queue
+    // length exceeds it many times over.
+    const std::vector<std::function<void()>> edits{
+        [&] { m_core->insertTracksAt(1, makeTracks(paths)); },
+        [&] { m_core->playTracksNext(makeTracks(paths)); },
+        [&] { m_core->appendTracks(makeTracks(paths)); },
+        [&] { m_core->moveRows(all, 0); },
+        [&] { m_core->moveRows(scattered, kRows); },
+        [&] { m_core->removeRows(all); },
+        [&] { m_core->removeRows(scattered); },
+    };
+    for (const auto &edit : edits) {
+        const auto before = order();
+        ElapsedTimer elapsed;
+        elapsed.start();
+        edit();
+        const auto after = order();
+        NT_VERIFY(after != before);
+        NT_COMPARE(std::unordered_set<std::string>(after.begin(), after.end()).size(), after.size());
+        NT_VERIFY(m_core->undoQueueEdit());
+        NT_VERIFY(order() == before);
+        NT_VERIFY(m_core->redoQueueEdit());
+        NT_VERIFY(order() == after);
+        NT_VERIFY(m_core->undoQueueEdit());
+        NT_VERIFY(order() == before);
+        NT_VERIFY(elapsed.elapsed() < 2000);
+    }
 }
 
 void PlayerCoreTest::explicitJumpCollapsesPlayNext()

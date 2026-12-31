@@ -17,7 +17,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <iterator>
 #include <limits>
+#include <list>
 #include <memory>
 #include <utility>
 
@@ -43,6 +45,84 @@ Track queueOccurrence(Track track, const std::vector<Track> &queue)
         track.queueOccurrenceId = muzaiten::musicdata::TypeId::mint("occurrence").format();
     }
     return track;
+}
+
+// The tracks as new rows for the queue, each with an occurrence ID of its own.
+std::vector<Track> queueOccurrences(const std::vector<Track> &tracks, const std::vector<Track> &queue)
+{
+    std::unordered_set<std::string> taken;
+    taken.reserve(queue.size() + tracks.size());
+    for (const Track &row : queue) taken.insert(row.queueOccurrenceId);
+    std::vector<Track> rows = tracks;
+    for (Track &row : rows) {
+        if (row.queueOccurrenceId.empty() || taken.contains(row.queueOccurrenceId)) {
+            row.queueOccurrenceId = muzaiten::musicdata::TypeId::mint("occurrence").format();
+        }
+        taken.insert(row.queueOccurrenceId);
+    }
+    return rows;
+}
+
+std::vector<std::string> occurrenceIds(const std::vector<Track> &rows)
+{
+    std::vector<std::string> ids;
+    ids.reserve(rows.size());
+    for (const Track &row : rows) ids.push_back(row.queueOccurrenceId);
+    return ids;
+}
+
+// For every row, the occurrence IDs of the nearest rows before and after it
+// that an edit leaves alone. Empty where there is none.
+struct SurvivingNeighbours {
+    std::vector<std::string> before;
+    std::vector<std::string> after;
+};
+
+SurvivingNeighbours survivingNeighbours(const std::vector<Track> &queue,
+                                        const std::function<bool(std::size_t)> &edited)
+{
+    SurvivingNeighbours result{std::vector<std::string>(queue.size()), std::vector<std::string>(queue.size())};
+    std::string nearest;
+    for (std::size_t row = 0; row < queue.size(); ++row) {
+        if (edited(row)) result.before[row] = nearest;
+        else nearest = queue[row].queueOccurrenceId;
+    }
+    nearest.clear();
+    for (std::size_t row = queue.size(); row-- > 0;) {
+        if (edited(row)) result.after[row] = nearest;
+        else nearest = queue[row].queueOccurrenceId;
+    }
+    return result;
+}
+
+// Puts rows back next to the neighbours recorded for them, one after another,
+// so that a row can stand next to one that was put back before it.
+template <typename Item, typename TrackOf>
+std::vector<Track> reinsertAtAnchors(std::vector<Track> queue, const std::vector<Item> &items, const TrackOf &trackOf)
+{
+    std::list<Track> rows(std::make_move_iterator(queue.begin()), std::make_move_iterator(queue.end()));
+    std::unordered_map<std::string, std::list<Track>::iterator> rowOf;
+    rowOf.reserve(rows.size() + items.size());
+    for (auto it = rows.begin(); it != rows.end(); ++it) rowOf.emplace(it->queueOccurrenceId, it);
+    const auto find = [&](const std::string &id) {
+        const auto it = id.empty() ? rowOf.end() : rowOf.find(id);
+        return it != rowOf.end() ? it->second : rows.end();
+    };
+    for (const Item &item : items) {
+        auto position = rows.end();
+        if (const auto before = find(item.prevOriginalOccId); before != rows.end()) {
+            position = std::next(before);
+        } else if (const auto survivor = find(item.prevSurvivingOccId); survivor != rows.end()) {
+            position = std::next(survivor);
+        } else if (const auto after = find(item.nextSurvivingOccId); after != rows.end()) {
+            position = after;
+        } else if (item.prevSurvivingOccId.empty()) {
+            position = rows.begin();
+        }
+        const auto placed = rows.insert(position, trackOf(item));
+        rowOf.emplace(placed->queueOccurrenceId, placed);
+    }
+    return {std::make_move_iterator(rows.begin()), std::make_move_iterator(rows.end())};
 }
 
 std::string localFileUrl(const std::string &path)
@@ -3516,15 +3596,9 @@ void PlayerCore::playTracksNext(const std::vector<Track> &tracks, const std::str
     if (m_queueIndex < 0 || m_queue.empty()) {
         const std::string prevAnchor = m_queue.empty() ? std::string{} : m_queue.back().queueOccurrenceId;
         const int start = static_cast<int>(m_queue.size());
-        std::vector<Track> insertedTracks;
-        std::vector<std::string> ids;
-        insertedTracks.reserve(accepted.size());
-        for (const Track &track : accepted) {
-            const Track occ = queueOccurrence(track, m_queue);
-            m_queue.push_back(occ);
-            insertedTracks.push_back(occ);
-            ids.push_back(occ.queueOccurrenceId);
-        }
+        std::vector<Track> insertedTracks = queueOccurrences(accepted, m_queue);
+        const std::vector<std::string> ids = occurrenceIds(insertedTracks);
+        m_queue.insert(m_queue.end(), insertedTracks.begin(), insertedTracks.end());
         const std::uint64_t seq = nextQueueOpSeq();
         pushOccurrenceTouch(ids, seq);
         if (!m_suppressQueueUndo) {
@@ -3561,17 +3635,10 @@ void PlayerCore::playTracksNext(const std::vector<Track> &tracks, const std::str
     const std::string prevAnchor = insertAt > 0 ? m_queue.at(insertAt - 1).queueOccurrenceId : std::string{};
     const std::string nextAnchor = insertAt < std::ssize(m_queue) ? m_queue.at(insertAt).queueOccurrenceId : std::string{};
 
-    int inserted = 0;
-    std::vector<Track> insertedTracks;
-    std::vector<std::string> ids;
-    insertedTracks.reserve(accepted.size());
-    for (const Track &track : accepted) {
-        const Track occ = queueOccurrence(track, m_queue);
-        m_queue.insert(m_queue.begin() + insertAt + inserted, occ);
-        insertedTracks.push_back(occ);
-        ids.push_back(occ.queueOccurrenceId);
-        ++inserted;
-    }
+    std::vector<Track> insertedTracks = queueOccurrences(accepted, m_queue);
+    const std::vector<std::string> ids = occurrenceIds(insertedTracks);
+    const int inserted = static_cast<int>(insertedTracks.size());
+    m_queue.insert(m_queue.begin() + insertAt, insertedTracks.begin(), insertedTracks.end());
 
     m_playNextInsertIndex = insertAt + inserted;
     const std::uint64_t seq = nextQueueOpSeq();
@@ -3620,15 +3687,9 @@ void PlayerCore::appendTracks(const std::vector<Track> &tracks, const std::strin
     aboutToAddTracks(accepted);
     const std::string prevAnchor = m_queue.empty() ? std::string{} : m_queue.back().queueOccurrenceId;
     const std::string playNextBefore = playNextBoundaryOccurrenceId();
-    std::vector<Track> insertedTracks;
-    std::vector<std::string> ids;
-    insertedTracks.reserve(accepted.size());
-    for (const Track &track : accepted) {
-        const Track occ = queueOccurrence(track, m_queue);
-        m_queue.push_back(occ);
-        insertedTracks.push_back(occ);
-        ids.push_back(occ.queueOccurrenceId);
-    }
+    std::vector<Track> insertedTracks = queueOccurrences(accepted, m_queue);
+    const std::vector<std::string> ids = occurrenceIds(insertedTracks);
+    m_queue.insert(m_queue.end(), insertedTracks.begin(), insertedTracks.end());
     collapsePlayNextIfStale();
     const std::uint64_t seq = nextQueueOpSeq();
     pushOccurrenceTouch(ids, seq);
@@ -3728,16 +3789,11 @@ std::vector<std::string> PlayerCore::insertContinuationTracksAt(int destinationR
 
     const int oldQueueIndex = m_queueIndex;
     const int oldPlayNextInsertIndex = m_playNextInsertIndex;
-    int inserted = 0;
-    std::vector<std::string> ids;
-    ids.reserve(accepted.size());
-    for (const Track &track : accepted) {
-        const Track occ = queueOccurrence(track, m_queue);
-        m_queue.insert(m_queue.begin() + insertAt + inserted, occ);
-        m_runtimeInjectedOccurrences.insert(occ.queueOccurrenceId);
-        ids.push_back(occ.queueOccurrenceId);
-        ++inserted;
-    }
+    const std::vector<Track> insertedTracks = queueOccurrences(accepted, m_queue);
+    std::vector<std::string> ids = occurrenceIds(insertedTracks);
+    const int inserted = static_cast<int>(insertedTracks.size());
+    m_queue.insert(m_queue.begin() + insertAt, insertedTracks.begin(), insertedTracks.end());
+    m_runtimeInjectedOccurrences.insert(ids.begin(), ids.end());
     if (oldQueueIndex >= insertAt) {
         m_queueIndex = oldQueueIndex + inserted;
     }
@@ -3789,17 +3845,10 @@ void PlayerCore::insertTracksAt(int destinationRow, const std::vector<Track> &tr
     const std::string nextAnchor = insertAt < std::ssize(m_queue) ? m_queue.at(insertAt).queueOccurrenceId : std::string{};
     const int oldQueueIndex = m_queueIndex;
     const int oldPlayNextInsertIndex = m_playNextInsertIndex;
-    int inserted = 0;
-    std::vector<Track> insertedTracks;
-    std::vector<std::string> ids;
-    insertedTracks.reserve(accepted.size());
-    for (const Track &track : accepted) {
-        const Track occ = queueOccurrence(track, m_queue);
-        m_queue.insert(m_queue.begin() + insertAt + inserted, occ);
-        insertedTracks.push_back(occ);
-        ids.push_back(occ.queueOccurrenceId);
-        ++inserted;
-    }
+    std::vector<Track> insertedTracks = queueOccurrences(accepted, m_queue);
+    const std::vector<std::string> ids = occurrenceIds(insertedTracks);
+    const int inserted = static_cast<int>(insertedTracks.size());
+    m_queue.insert(m_queue.begin() + insertAt, insertedTracks.begin(), insertedTracks.end());
     if (oldQueueIndex >= insertAt) {
         m_queueIndex = oldQueueIndex + inserted;
     }
@@ -3903,9 +3952,7 @@ void PlayerCore::moveRows(const std::vector<int> &rows, int destinationRow, cons
     }
 
     std::vector<Track> reordered = remaining;
-    for (int offset = 0; offset < std::ssize(moving); ++offset) {
-        reordered.insert(reordered.begin() + adjustedDestination + offset, moving.at(static_cast<std::size_t>(offset)));
-    }
+    reordered.insert(reordered.begin() + adjustedDestination, moving.begin(), moving.end());
     bool orderChanged = reordered.size() != m_queue.size();
     for (int i = 0; !orderChanged && i < std::ssize(reordered); ++i) {
         if (reordered.at(i).queueOccurrenceId != m_queue.at(i).queueOccurrenceId
@@ -3920,18 +3967,13 @@ void PlayerCore::moveRows(const std::vector<int> &rows, int destinationRow, cons
     std::vector<QueueUndoOp::MovedOccurrence> movedUndoItems;
     movedUndoItems.reserve(sortedRows.size());
     std::vector<std::string> movedIds;
+    const SurvivingNeighbours neighbours = survivingNeighbours(m_queue, [&movedSet](std::size_t row) {
+        return movedSet.contains(static_cast<int>(row));
+    });
     for (int row : sortedRows) {
-        std::string prevSurviving;
-        for (int p = row - 1; p >= 0; --p) {
-            if (!movedSet.contains(p)) { prevSurviving = m_queue.at(p).queueOccurrenceId; break; }
-        }
-        std::string nextSurviving;
-        for (int n = row + 1; n < std::ssize(m_queue); ++n) {
-            if (!movedSet.contains(n)) { nextSurviving = m_queue.at(n).queueOccurrenceId; break; }
-        }
         const std::string prevOriginal = row > 0 ? m_queue.at(row - 1).queueOccurrenceId : std::string{};
         const std::string occId = m_queue.at(row).queueOccurrenceId;
-        movedUndoItems.push_back({occId, prevOriginal, prevSurviving, nextSurviving});
+        movedUndoItems.push_back({occId, prevOriginal, neighbours.before.at(row), neighbours.after.at(row)});
         movedIds.push_back(occId);
     }
     const bool newBeforeStart = adjustedDestination == 0;
@@ -4024,17 +4066,13 @@ void PlayerCore::removeRows(const std::vector<int> &rows, const std::string &act
     std::vector<QueueUndoOp::AnchoredTrack> removedUndoItems;
     removedUndoItems.reserve(sortedRows.size());
     std::vector<std::string> removedIds;
+    const SurvivingNeighbours neighbours = survivingNeighbours(m_queue, [&removedSet](std::size_t row) {
+        return removedSet.contains(static_cast<int>(row));
+    });
     for (int row : sortedRows) {
-        std::string prevSurviving;
-        for (int p = row - 1; p >= 0; --p) {
-            if (!removedSet.contains(p)) { prevSurviving = m_queue.at(p).queueOccurrenceId; break; }
-        }
-        std::string nextSurviving;
-        for (int n = row + 1; n < std::ssize(m_queue); ++n) {
-            if (!removedSet.contains(n)) { nextSurviving = m_queue.at(n).queueOccurrenceId; break; }
-        }
         const std::string prevOriginal = row > 0 ? m_queue.at(row - 1).queueOccurrenceId : std::string{};
-        removedUndoItems.push_back({m_queue.at(row), prevOriginal, prevSurviving, nextSurviving, row == m_queueIndex});
+        removedUndoItems.push_back({m_queue.at(row), prevOriginal, neighbours.before.at(row),
+                                    neighbours.after.at(row), row == m_queueIndex});
         removedIds.push_back(m_queue.at(row).queueOccurrenceId);
     }
 
@@ -4582,6 +4620,15 @@ PlayerCore::UndoOutcome PlayerCore::applyUndoOp(const std::string &actorId, Queu
     oldOrder.reserve(m_queue.size());
     for (const Track &t : m_queue) oldOrder.push_back(t.queueOccurrenceId);
 
+    // Rows of the queue as the operation finds it.
+    std::unordered_map<std::string, int> rowByOccurrence;
+    rowByOccurrence.reserve(oldOrder.size());
+    for (int row = 0; row < std::ssize(oldOrder); ++row) rowByOccurrence.emplace(oldOrder.at(row), row);
+    const auto rowOf = [&rowByOccurrence](const std::string &occurrenceId) {
+        const auto it = occurrenceId.empty() ? rowByOccurrence.end() : rowByOccurrence.find(occurrenceId);
+        return it != rowByOccurrence.end() ? it->second : -1;
+    };
+
     const auto conflict = [this](const std::string &msg) -> UndoOutcome {
         prepareNext();
         return {UndoStatus::Conflict, std::string("undo-conflict"), msg};
@@ -4593,7 +4640,7 @@ PlayerCore::UndoOutcome PlayerCore::applyUndoOp(const std::string &actorId, Queu
         indices.reserve(op.insertedTracks.size());
         std::vector<std::string> touchedIds;
         for (const Track &t : op.insertedTracks) {
-            const int idx = indexOfOccurrence(t.queueOccurrenceId);
+            const int idx = rowOf(t.queueOccurrenceId);
             if (idx < 0) {
                 return conflict(std::string("Inserted queue item was already removed"));
             }
@@ -4610,17 +4657,13 @@ PlayerCore::UndoOutcome PlayerCore::applyUndoOp(const std::string &actorId, Queu
         std::unordered_set<int> removeSet(indices.begin(), indices.end());
         std::vector<QueueUndoOp::AnchoredTrack> removedForInverse;
         removedForInverse.reserve(indices.size());
+        const SurvivingNeighbours neighbours = survivingNeighbours(m_queue, [&removeSet](std::size_t row) {
+            return removeSet.contains(static_cast<int>(row));
+        });
         for (int row : indices) {
-            std::string prevSurviving;
-            for (int p = row - 1; p >= 0; --p) {
-                if (!removeSet.contains(p)) { prevSurviving = m_queue.at(p).queueOccurrenceId; break; }
-            }
-            std::string nextSurviving;
-            for (int n = row + 1; n < std::ssize(m_queue); ++n) {
-                if (!removeSet.contains(n)) { nextSurviving = m_queue.at(n).queueOccurrenceId; break; }
-            }
             const std::string prevOriginal = row > 0 ? m_queue.at(row - 1).queueOccurrenceId : std::string{};
-            removedForInverse.push_back({m_queue.at(row), prevOriginal, prevSurviving, nextSurviving, false});
+            removedForInverse.push_back({m_queue.at(row), prevOriginal, neighbours.before.at(row),
+                                         neighbours.after.at(row), false});
         }
         std::vector<Track> nextQueue;
         nextQueue.reserve(m_queue.size() - indices.size());
@@ -4673,36 +4716,25 @@ PlayerCore::UndoOutcome PlayerCore::applyUndoOp(const std::string &actorId, Queu
         // Inverse of Remove: re-insert each removed track at its recorded neighbor anchor.
         std::vector<std::string> touchedIds;
         for (const auto &item : op.removedItems) {
-            if (indexOfOccurrence(item.track.queueOccurrenceId) >= 0) {
+            if (rowOf(item.track.queueOccurrenceId) >= 0) {
                 return conflict(std::string("Removed queue item already exists in queue"));
             }
             if (!checkCausalTopTouch(item.track.queueOccurrenceId, op, isRedo)) {
                 return conflict(std::string("Removed queue item was modified by a later edit"));
             }
             if (!item.prevSurvivingOccId.empty() && !item.nextSurvivingOccId.empty()
-                && indexOfOccurrence(item.prevSurvivingOccId) < 0
-                && indexOfOccurrence(item.nextSurvivingOccId) < 0) {
+                && rowOf(item.prevSurvivingOccId) < 0
+                && rowOf(item.nextSurvivingOccId) < 0) {
                 return conflict(std::string("Original anchor occurrences are no longer present"));
             }
             touchedIds.push_back(item.track.queueOccurrenceId);
         }
         std::vector<Track> reinserted;
         reinserted.reserve(op.removedItems.size());
-        for (const auto &item : op.removedItems) {
-            int insertPos = static_cast<int>(m_queue.size());
-            if (const int pOrig = indexOfOccurrence(item.prevOriginalOccId); pOrig >= 0) {
-                insertPos = pOrig + 1;
-            } else if (const int pSurv = indexOfOccurrence(item.prevSurvivingOccId); pSurv >= 0) {
-                insertPos = pSurv + 1;
-            } else if (const int nSurv = indexOfOccurrence(item.nextSurvivingOccId); nSurv >= 0) {
-                insertPos = nSurv;
-            } else if (item.prevSurvivingOccId.empty()) {
-                insertPos = 0;
-            }
-            insertPos = std::clamp(insertPos, 0, static_cast<int>(m_queue.size()));
-            m_queue.insert(m_queue.begin() + insertPos, item.track);
-            reinserted.push_back(item.track);
-        }
+        for (const auto &item : op.removedItems) reinserted.push_back(item.track);
+        m_queue = reinsertAtAnchors(std::move(m_queue), op.removedItems, [](const QueueUndoOp::AnchoredTrack &item) {
+            return item.track;
+        });
         if (!curOccBefore.empty()) {
             m_queueIndex = indexOfOccurrence(curOccBefore);
         } else if (!activePlayback) {
@@ -4755,15 +4787,15 @@ PlayerCore::UndoOutcome PlayerCore::applyUndoOp(const std::string &actorId, Queu
         std::vector<std::string> movedIds;
         movedIdSet.reserve(op.movedItems.size());
         for (const auto &item : op.movedItems) {
-            if (indexOfOccurrence(item.occurrenceId) < 0) {
+            if (rowOf(item.occurrenceId) < 0) {
                 return conflict(std::string("Moved occurrence is no longer in the queue"));
             }
             if (!checkCausalTopTouch(item.occurrenceId, op, isRedo)) {
                 return conflict(std::string("Moved occurrence was edited by another actor"));
             }
             if (!item.prevSurvivingOccId.empty() && !item.nextSurvivingOccId.empty()
-                && indexOfOccurrence(item.prevSurvivingOccId) < 0
-                && indexOfOccurrence(item.nextSurvivingOccId) < 0) {
+                && rowOf(item.prevSurvivingOccId) < 0
+                && rowOf(item.nextSurvivingOccId) < 0) {
                 return conflict(std::string("Move anchors were removed by another edit"));
             }
             movedIdSet.insert(item.occurrenceId);
@@ -4775,25 +4807,14 @@ PlayerCore::UndoOutcome PlayerCore::applyUndoOp(const std::string &actorId, Queu
         inverseMoved.reserve(op.movedItems.size());
         std::unordered_map<std::string, Track> extracted;
         extracted.reserve(op.movedItems.size());
+        const SurvivingNeighbours neighbours = survivingNeighbours(m_queue, [&](std::size_t row) {
+            return movedIdSet.contains(m_queue.at(row).queueOccurrenceId);
+        });
         for (int row = 0; row < std::ssize(m_queue); ++row) {
             const std::string &occ = m_queue.at(row).queueOccurrenceId;
             if (!movedIdSet.contains(occ)) continue;
-            std::string prevSurv;
-            for (int p = row - 1; p >= 0; --p) {
-                if (!movedIdSet.contains(m_queue.at(p).queueOccurrenceId)) {
-                    prevSurv = m_queue.at(p).queueOccurrenceId;
-                    break;
-                }
-            }
-            std::string nextSurv;
-            for (int n = row + 1; n < std::ssize(m_queue); ++n) {
-                if (!movedIdSet.contains(m_queue.at(n).queueOccurrenceId)) {
-                    nextSurv = m_queue.at(n).queueOccurrenceId;
-                    break;
-                }
-            }
             const std::string prevOrig = row > 0 ? m_queue.at(row - 1).queueOccurrenceId : std::string{};
-            inverseMoved.push_back({occ, prevOrig, prevSurv, nextSurv});
+            inverseMoved.push_back({occ, prevOrig, neighbours.before.at(row), neighbours.after.at(row)});
             extracted.insert_or_assign(occ, m_queue.at(static_cast<std::size_t>(row)));
         }
 
@@ -4804,27 +4825,10 @@ PlayerCore::UndoOutcome PlayerCore::applyUndoOp(const std::string &actorId, Queu
                 working.push_back(t);
             }
         }
-        const auto indexInWorking = [&working](const std::string &occId) -> int {
-            if (occId.empty()) return -1;
-            for (int i = 0; i < std::ssize(working); ++i) {
-                if (working.at(i).queueOccurrenceId == occId) return i;
-            }
-            return -1;
-        };
-        for (const auto &item : op.movedItems) {
-            int insertPos = static_cast<int>(working.size());
-            if (const int pOrig = indexInWorking(item.prevOriginalOccId); pOrig >= 0) {
-                insertPos = pOrig + 1;
-            } else if (const int pSurv = indexInWorking(item.prevSurvivingOccId); pSurv >= 0) {
-                insertPos = pSurv + 1;
-            } else if (const int nSurv = indexInWorking(item.nextSurvivingOccId); nSurv >= 0) {
-                insertPos = nSurv;
-            } else if (item.prevSurvivingOccId.empty()) {
-                insertPos = 0;
-            }
-            insertPos = std::clamp(insertPos, 0, static_cast<int>(working.size()));
-            working.insert(working.begin() + insertPos, extracted.at(item.occurrenceId));
-        }
+        working = reinsertAtAnchors(std::move(working), op.movedItems,
+                                    [&extracted](const QueueUndoOp::MovedOccurrence &item) {
+            return extracted.at(item.occurrenceId);
+        });
 
         m_queue = std::move(working);
         m_queueIndex = curOccBefore.empty() ? -1 : indexOfOccurrence(curOccBefore);
