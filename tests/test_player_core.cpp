@@ -1036,6 +1036,22 @@ void PlayerCoreTest::stopAfterAlbumFollowsTheQueue()
     m_core->playAt(4, true, false, /*explicitJump=*/true);
     NT_COMPARE(m_core->stopAfterStatus().mode, PlayerCore::StopAfterMode::None);
 
+    // Repeat One waits until the album is over, and holds again after the stop is given up.
+    m_core->setRepeatMode(RepeatMode::One);
+    start();
+    m_core->armStopAfterAlbum();
+    NT_COMPARE(playOut(), (std::vector<std::string>{"/one1", "/one2", "/one3", "/one4"}));
+    NT_COMPARE(m_core->stopAfterStatus().mode, PlayerCore::StopAfterMode::None);
+    start();
+    m_core->armStopAfterAlbum();
+    m_core->cancelStopAfter();
+    m_backend->finished();
+    NT_COMPARE(m_core->currentTrack().path, std::string("/one1"));
+    m_core->armStopAfterAlbum();
+    m_core->playAt(4, true, false, /*explicitJump=*/true);
+    m_backend->finished();
+    NT_COMPARE(m_core->currentTrack().path, std::string("/two1"));
+
     // The end is the end of the queue as it is then, without the player's own additions.
     start();
     m_core->setRepeatMode(RepeatMode::All);

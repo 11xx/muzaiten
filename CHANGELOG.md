@@ -227,6 +227,9 @@
 
 ### Reliability
 
+- A stop after the album or at the end of the queue, asked for by a script or an
+  extension, stays correct after a skip or a change of the queue. With shuffle
+  it waits until every song was heard, and Repeat One waits until it is over.
 - A library adopted with `muzaiten legacy-bridge` opens from a restored
   backup, a new disk or a moved home directory, and after the original
   databases are gone. An adoption confirmed by an earlier version gains this
