@@ -221,6 +221,12 @@ static bool fc_match_script_font_cfg(FcConfig *cfg, const char *family_or_empty,
     return found;
 }
 
+/* The generic names cover systems that keep fonts outside the paths below. */
+static const char *fc_match_ui_font_cfg(FcConfig *cfg, const char *family, bool bold,
+                                        char buf[PATH_MAX], long *out_index) {
+    return fc_match_script_font_cfg(cfg, family, "", bold, buf, out_index) ? buf : NULL;
+}
+
 static bool fc_match_cjk_font_cfg(FcConfig *cfg, bool bold, char out_path[PATH_MAX], long *out_index) {
     static const char *const langs[3] = {"ja", "zh-cn", "ko"};
     for (size_t li = 0U; li < 3U; ++li) {
@@ -380,6 +386,8 @@ static int resolve_faces(const char *font_override, umber_face out_faces[MZT_MAX
     const char *p_s2r = first_existing(sym2_reg, sizeof(sym2_reg) / sizeof(*sym2_reg));
     const char *p_emr = first_existing(emoji_reg, sizeof(emoji_reg) / sizeof(*emoji_reg));
 
+    long idx_sr = 0L, idx_sb = 0L;
+    long idx_mr = 0L, idx_mb = 0L;
     long idx_cr = 0L, idx_cb = 0L;
     long idx_thr = 0L, idx_thb = 0L;
     long idx_arr = 0L, idx_arb = 0L;
@@ -388,6 +396,8 @@ static int resolve_faces(const char *font_override, umber_face out_faces[MZT_MAX
     long idx_s1r = 0L, idx_s2r = 0L, idx_emr = 0L;
 
 #if defined(MUZAITEN_HAVE_FONTCONFIG) && MUZAITEN_HAVE_FONTCONFIG
+    char fc_sr_buf[PATH_MAX], fc_sb_buf[PATH_MAX];
+    char fc_mr_buf[PATH_MAX], fc_mb_buf[PATH_MAX];
     char fc_cr_buf[PATH_MAX] = "", fc_cb_buf[PATH_MAX] = "";
     char fc_thr_buf[PATH_MAX] = "", fc_thb_buf[PATH_MAX] = "";
     char fc_arr_buf[PATH_MAX] = "", fc_arb_buf[PATH_MAX] = "";
@@ -397,6 +407,15 @@ static int resolve_faces(const char *font_override, umber_face out_faces[MZT_MAX
     char fc_emr_buf[PATH_MAX] = "";
     FcConfig *cfg = FcInitLoadConfigAndFonts();
     if (cfg != NULL) {
+        if (sys_sr == NULL) {
+            sys_sr = fc_match_ui_font_cfg(cfg, "sans-serif", false, fc_sr_buf, &idx_sr);
+            if (p_sb == NULL) p_sb = fc_match_ui_font_cfg(cfg, "sans-serif", true, fc_sb_buf, &idx_sb);
+        }
+        if (p_mr == NULL) {
+            p_mr = fc_match_ui_font_cfg(cfg, "monospace", false, fc_mr_buf, &idx_mr);
+            if (p_mb == NULL) p_mb = fc_match_ui_font_cfg(cfg, "monospace", true, fc_mb_buf, &idx_mb);
+        }
+
         if (p_cr == NULL && fc_match_cjk_font_cfg(cfg, false, fc_cr_buf, &idx_cr)) p_cr = fc_cr_buf;
         if (p_cb == NULL && fc_match_cjk_font_cfg(cfg, true, fc_cb_buf, &idx_cb)) p_cb = fc_cb_buf;
 
@@ -427,12 +446,18 @@ static int resolve_faces(const char *font_override, umber_face out_faces[MZT_MAX
     }
 #endif
 
+    const long idx_sys = idx_sr;
+    if (has_override) idx_sr = 0L;
+    else p_sr = sys_sr;
     if (sys_sr == NULL) sys_sr = p_sr;
-    if (p_sm == NULL) p_sm = p_sr;
-    if (p_sb == NULL) p_sb = p_sr;
-    if (p_ss == NULL) p_ss = p_sb;
-    if (p_mr == NULL) p_mr = sys_sr;
-    if (p_mb == NULL) p_mb = p_mr;
+    /* Every label is drawn from these faces. Without them the window is blank. */
+    if (p_sr == NULL) return 0;
+    long idx_sm = 0L, idx_ss = 0L;
+    if (p_sm == NULL) { p_sm = p_sr; idx_sm = idx_sr; }
+    if (p_sb == NULL) { p_sb = p_sr; idx_sb = idx_sr; }
+    if (p_ss == NULL) { p_ss = p_sb; idx_ss = idx_sb; }
+    if (p_mr == NULL) { p_mr = sys_sr; idx_mr = idx_sys; }
+    if (p_mb == NULL) { p_mb = p_mr; idx_mb = idx_mr; }
     if (p_cb == NULL) { p_cb = p_cr; idx_cb = idx_cr; }
     if (p_thb == NULL) { p_thb = p_thr; idx_thb = idx_thr; }
     if (p_arb == NULL) { p_arb = p_arr; idx_arb = idx_arr; }
@@ -452,12 +477,12 @@ static int resolve_faces(const char *font_override, umber_face out_faces[MZT_MAX
         int group;
         uint32_t script_bit;
     } specs[] = {
-        {p_sr,   0L,      0,                              400, 0, MZT_SCRIPT_BASE},
-        {p_sm,   0L,      0,                              500, 0, MZT_SCRIPT_BASE},
-        {p_ss,   0L,      0,                              600, 0, MZT_SCRIPT_BASE},
-        {p_sb,   0L,      0,                              700, 0, MZT_SCRIPT_BASE},
-        {p_mr,   0L,      1,                              400, 0, MZT_SCRIPT_BASE},
-        {p_mb,   0L,      1,                              700, 0, MZT_SCRIPT_BASE},
+        {p_sr,   idx_sr,  0,                              400, 0, MZT_SCRIPT_BASE},
+        {p_sm,   idx_sm,  0,                              500, 0, MZT_SCRIPT_BASE},
+        {p_ss,   idx_ss,  0,                              600, 0, MZT_SCRIPT_BASE},
+        {p_sb,   idx_sb,  0,                              700, 0, MZT_SCRIPT_BASE},
+        {p_mr,   idx_mr,  1,                              400, 0, MZT_SCRIPT_BASE},
+        {p_mb,   idx_mb,  1,                              700, 0, MZT_SCRIPT_BASE},
         {p_cr,   idx_cr,  MZT_FALLBACK_CJK_FAMILY,        400, 0, MZT_SCRIPT_CJK},
         {p_cb,   idx_cb,  MZT_FALLBACK_CJK_FAMILY,        700, 0, MZT_SCRIPT_CJK},
         {p_thr,  idx_thr, MZT_FALLBACK_THAI_FAMILY,       400, 0, MZT_SCRIPT_THAI},
@@ -472,12 +497,12 @@ static int resolve_faces(const char *font_override, umber_face out_faces[MZT_MAX
         {p_s2r,  idx_s2r, MZT_FALLBACK_SYMBOLS2_FAMILY,   400, 0, MZT_SCRIPT_SYMBOLS},
         {p_emr,  idx_emr, MZT_FALLBACK_EMOJI_FAMILY,      400, 0, MZT_SCRIPT_EMOJI},
 #if MUZAITEN_UMBER_DEV_TOOLS
-        {sys_sr, 0L,      (int)MZT_STUDIO_UI_FAMILY,      400, MZT_STUDIO_UI_GROUP, MZT_SCRIPT_BASE},
-        {p_sb,   0L,      (int)MZT_STUDIO_UI_FAMILY,      700, MZT_STUDIO_UI_GROUP, MZT_SCRIPT_BASE},
+        {sys_sr, idx_sys, (int)MZT_STUDIO_UI_FAMILY,      400, MZT_STUDIO_UI_GROUP, MZT_SCRIPT_BASE},
+        {p_sb,   idx_sb,  (int)MZT_STUDIO_UI_FAMILY,      700, MZT_STUDIO_UI_GROUP, MZT_SCRIPT_BASE},
         {p_cr,   idx_cr,  MZT_STUDIO_UI_CJK_FAMILY,       400, MZT_STUDIO_UI_GROUP, MZT_SCRIPT_CJK},
         {p_cb,   idx_cb,  MZT_STUDIO_UI_CJK_FAMILY,       700, MZT_STUDIO_UI_GROUP, MZT_SCRIPT_CJK},
-        {p_mr,   0L,      (int)MZT_STUDIO_MONO_FAMILY,    400, MZT_STUDIO_MONO_GROUP, MZT_SCRIPT_BASE},
-        {p_mb,   0L,      (int)MZT_STUDIO_MONO_FAMILY,    700, MZT_STUDIO_MONO_GROUP, MZT_SCRIPT_BASE},
+        {p_mr,   idx_mr,  (int)MZT_STUDIO_MONO_FAMILY,    400, MZT_STUDIO_MONO_GROUP, MZT_SCRIPT_BASE},
+        {p_mb,   idx_mb,  (int)MZT_STUDIO_MONO_FAMILY,    700, MZT_STUDIO_MONO_GROUP, MZT_SCRIPT_BASE},
         {p_cr,   idx_cr,  MZT_STUDIO_MONO_CJK_FAMILY,     400, MZT_STUDIO_MONO_GROUP, MZT_SCRIPT_CJK},
         {p_cb,   idx_cb,  MZT_STUDIO_MONO_CJK_FAMILY,     700, MZT_STUDIO_MONO_GROUP, MZT_SCRIPT_CJK},
 #endif

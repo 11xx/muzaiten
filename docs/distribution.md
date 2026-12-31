@@ -17,6 +17,7 @@ Python 3 and pkg-config. Install the development files for these libraries.
 
 The default build includes its rendering stack. Optional dependencies
 include Fontconfig, atspi-2 headers, json-c, PipeWire, WebP, TIFF and GIF.
+Fontconfig lets the window use the fonts your system has, wherever they are.
 Install GStreamer plugins for the music formats you play. The optional
 [sound analysis add-on](semantic-analysis.md) also needs the ffmpeg command.
 
