@@ -16,6 +16,11 @@ add_test(NAME test_legacy_source
         "$<TARGET_FILE:muzaiten>" "${MUZAITEN_RUNTIME_SYMLINK}" "${MUZAITEN_MUSICDATA_CONTRACT}")
 set_tests_properties(test_legacy_source PROPERTIES TIMEOUT 60 LABELS publication)
 
+add_test(NAME test_legacy_settled
+    COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_settled.py"
+        "$<TARGET_FILE:muzaiten>" "${MUZAITEN_RUNTIME_SYMLINK}" "${MUZAITEN_MUSICDATA_CONTRACT}")
+set_tests_properties(test_legacy_settled PROPERTIES TIMEOUT 300 LABELS publication)
+
 muzaiten_add_native_helper(
     TARGET test_legacy_delivery_authority
     LINK_TEST_RUNNER

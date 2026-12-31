@@ -1,6 +1,7 @@
 #include "app/RuntimeMain.h"
 
 #include "app/AppPaths.h"
+#include "app/LegacySource.h"
 #include "app/ProfileArguments.h"
 #include "app/ShutdownSignalGuard.h"
 #include "app/StartupStorage.h"
@@ -266,6 +267,20 @@ int runMuzaitenRuntime(int argc, char *argv[])
             muzaiten::core::ConsoleWriter(stderr) << msg << '\n';
             StartupTiming::mark("runtime_exit", false);
             return 1;
+        }
+
+        // The library opens either way. An adoption left unsettled keeps
+        // depending on its place on disk, and the next start tries again.
+        const auto unsettled = [](std::string_view path, std::string_view reason) {
+            muzaiten::core::ConsoleWriter(stderr) << "Cannot settle the adopted library: " << reason
+                                                  << " (" << path << ")\n";
+        };
+        try {
+            LegacySource::settleAdoption(generation);
+        } catch (const StoreGeneration::Refusal &failure) {
+            unsettled(failure.path, failure.what());
+        } catch (const StartupStorage::Failure &failure) {
+            unsettled({}, failure.what());
         }
 
         int result = 0;

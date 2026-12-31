@@ -1729,6 +1729,11 @@ void retainPlaybackWitnesses(const Capture &source, const LegacyPreparation &req
         stateInfo.st_uid != ::geteuid() || (stateInfo.st_mode & 077))
         fail(CoreErrorCode::UnsafePath, "Legacy playback witness directory must be private");
 
+    // A settled pair reads the kept sign-ins without the old library, so every
+    // cut that becomes active replaces them.
+    (void)readOriginalScrobbleSettings(source.path(Store::Library), runtime.cache,
+        (state / legacyScrobbleSettingsName).string());
+
     if (const auto existing = readPlaybackWitnesses(target)) {
         validatePlaybackWitnesses(*existing);
         if (::fsync(parent) != 0) fail(CoreErrorCode::Storage, "Cannot sync legacy playback witnesses");

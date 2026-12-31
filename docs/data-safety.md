@@ -68,6 +68,15 @@ fails, keep the untouched copy and check the reported path and permissions.
 A backup doesn't include your desktop keyring. Changing profile location
 can require signing in again.
 
+A library adopted from the older databases also opens from a restored backup,
+a new disk or a moved home directory, and after those databases are gone. If
+you adopted it with an earlier version, start the player once in its present
+place before you copy or move it. Going back with `legacy-bridge rollback`
+still needs the original databases where they were.
+
+If you run a copy beside the original, both can send listens that were
+waiting when you made the copy.
+
 ## Recovery points
 
 For automatic copies of library records and history, open **Settings >

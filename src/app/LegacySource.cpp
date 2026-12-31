@@ -1144,7 +1144,7 @@ muzaiten::native::Json scrobbleSourceWitness(const std::string &library, const L
     return witness;
 }
 
-std::optional<std::unordered_map<std::string, std::string>> readScrobbleSettingsCache(const std::string &cachePath, const muzaiten::native::Json &expectedWitness)
+std::optional<std::unordered_map<std::string, std::string>> readScrobbleSettingsCache(const std::string &cachePath, const muzaiten::native::Json *expectedWitness)
 {
     namespace nj = muzaiten::native;
     if (cachePath.empty()) return std::nullopt;
@@ -1169,7 +1169,7 @@ std::optional<std::unordered_map<std::string, std::string>> readScrobbleSettings
     if (!parsedRoot) return std::nullopt;
     const auto &root = *parsedRoot;
     if (nj::getInt(root, "version", 0) != 1) return std::nullopt;
-    if (!scrobbleWitnessMatches(nj::getObjectOrEmpty(root, "witness"), expectedWitness)) return std::nullopt;
+    if (expectedWitness && !scrobbleWitnessMatches(nj::getObjectOrEmpty(root, "witness"), *expectedWitness)) return std::nullopt;
     const auto *settingsVal = nj::findField(root, "settings");
     if (!settingsVal || !settingsVal->is_object()) return std::nullopt;
     std::unordered_map<std::string, std::string> result;
@@ -1237,7 +1237,7 @@ std::unordered_map<std::string, std::string> readOriginalScrobbleSettings(const 
     const LockedStore source(Store::Library, library);
     const auto witness = cachePath.empty() ? muzaiten::native::Json::object() : scrobbleSourceWitness(library, source);
     if (!cachePath.empty()) {
-        if (auto cached = readScrobbleSettingsCache(cachePath, witness)) {
+        if (auto cached = readScrobbleSettingsCache(cachePath, &witness)) {
             source.checkUnchanged();
             return std::move(*cached);
         }
@@ -1272,6 +1272,48 @@ std::unordered_map<std::string, std::string> readOriginalScrobbleSettings(const 
     source.checkUnchanged();
     if (!cachePath.empty()) writeScrobbleSettingsCache(cachePath, witness, result);
     return result;
+}
+
+std::unordered_map<std::string, std::string> readSettledScrobbleSettings(const std::string &library,
+    const std::string &scratchParent, const std::string &cachePath)
+{
+    if (auto kept = readScrobbleSettingsCache(cachePath, nullptr)) return std::move(*kept);
+    try {
+        return readOriginalScrobbleSettings(library, scratchParent, cachePath);
+    } catch (const StartupStorage::Failure &failure) {
+        muzaiten::native::logWarn("The scrobbler sign-ins kept from the old library are unavailable: "
+            + std::string(failure.what()));
+        return {};
+    }
+}
+
+void settleAdoption(const StoreGeneration &generation)
+{
+    const auto &home = generation.profile();
+    if (!generation.legacyBridge()
+        || StoreGeneration::legacyAdoption(home) != StoreGeneration::LegacyAdoption::Active) return;
+    if (const auto runtime = generation.legacyContinuityProfile())
+        (void)readOriginalScrobbleSettings(pathIn(home.data, mainName(Store::Library)), runtime->cache,
+            pathIn(runtime->state, muzaiten::domain::legacyScrobbleSettingsName));
+    (void)StoreGeneration::settleLegacyAdoption(home);
+}
+
+std::string changedSinceAdoption(const StoreGeneration &generation, const Capture &source)
+{
+    namespace nj = muzaiten::native;
+    const auto receipt = muzaiten::native::readFileText(
+        std::filesystem::path(generation.profile().data) / "generations" / muzaiten::domain::legacyAdoptionName);
+    if (!receipt) return {};
+    const auto adoption = nj::parseJsonObject(*receipt);
+    if (!adoption) return {};
+    const auto reviewed = nj::getObjectOrEmpty(
+        nj::getObjectOrEmpty(nj::getObjectOrEmpty(*adoption, "preview"), "source"), "copies");
+    const auto current = nj::getObjectOrEmpty(source.preview(), "copies");
+    std::string changed;
+    for (const auto store : stores)
+        if (nj::getObjectOrEmpty(reviewed, name(store)) != nj::getObjectOrEmpty(current, name(store)))
+            changed += (changed.empty() ? "" : ", ") + mainName(store);
+    return changed;
 }
 
 } // namespace LegacySource

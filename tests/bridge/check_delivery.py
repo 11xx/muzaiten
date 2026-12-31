@@ -316,9 +316,60 @@ os._exit(0)
             duplicate = case.root.parent / "clone"
             shutil.copytree(case.root, duplicate)
             copy_env = dict(case.selected(), MUZAITEN_STATE_ROOT=str(duplicate))
-            refused = subprocess.run([prep.APP, "--check-storage"], env=copy_env, capture_output=True, timeout=12)
-            self.assertNotEqual(refused.returncode, 0)
+            with runtime(case, copy_env, generation):
+                time.sleep(0.5)
             self.assertEqual(Counter(events), expected)
+
+    def test_copied_profiles_deliver_waiting_listens_alike(self):
+        """A copy sends what still waited when it was made, with or without an adoption behind the pair."""
+        def arrives_from_both(case, env, generation, library, name, listen):
+            def offline(root, value):
+                with prep.connect(root / library) as db, db:
+                    db.execute("INSERT OR REPLACE INTO app_settings VALUES('scrobble.offline',?,'2026-01-01')", (value,))
+
+            root = Path(env["MUZAITEN_STATE_ROOT"])
+            copied = root.parent / f"{name}-copy"
+            shutil.copytree(root, copied)
+            if name == "adopted":
+                for old in ("library", "playlists", "history"):
+                    (copied / f"data/{old}.sqlite").unlink()
+                (copied / "state/state.sqlite").unlink()
+            offline(root, "false")
+            offline(copied, "false")
+            copy_env = dict(env, MUZAITEN_STATE_ROOT=str(copied))
+            sent = ("/service-0/1/submit-listens", "0", listen)
+            for _ in range(2):
+                with runtime(case, env, generation), runtime(case, copy_env, generation):
+                    wait_for(lambda: Counter(events)[sent] >= 2)
+                    time.sleep(0.5)
+                # Each ledger keeps its own acknowledgement, so neither repeats it.
+                self.assertEqual(Counter(events)[sent], 2)
+
+        with cutover.LegacyCutover().fixture() as case, loopback() as (port, events):
+            source_routes(case, port)
+            with prep.connect(case.library) as db, db:
+                db.execute("INSERT INTO app_settings VALUES('scrobble.offline','true','2026-01-01')")
+            add_listen(case, 32, IDS[:1])
+            plain = case.prepare("plain")
+            with prep.connect(case.library) as db:
+                settings = db.execute("SELECT * FROM app_settings WHERE key IN ('scrobble.destinations',"
+                                      "'scrobble.offline',?)", (f"scrobble.destination.{IDS[0]}.token",)).fetchall()
+            plain_env = dict(case.selected(plain["generation"]), MUZAITEN_STATE_ROOT=plain["output"])
+            with runtime(case, plain_env, plain["generation"]):
+                pass
+            output = Path(plain["output"])
+            with prep.connect(output / "data/library.sqlite") as db, db:
+                db.executemany("INSERT OR REPLACE INTO app_settings VALUES(?,?,?)", settings)
+            with prep.connect(output / "state/scrobble-delivery.sqlite") as db, db:
+                db.execute("INSERT INTO scrobble_delivery VALUES(?,'listen_waiting',?,?,?,1,0)",
+                           (plain["generation"], IDS[0], STAMP + 40,
+                            json.dumps({"title": "Waiting", "artist": "Fixture", "durationMs": 100000}).encode()))
+            arrives_from_both(case, plain_env, plain["generation"], "data/library.sqlite", "plain", STAMP + 40)
+
+            generation = case.prepare("adopted")["generation"]
+            self.assertTrue(case.cutover("confirm")["settled"])
+            arrives_from_both(case, case.selected(), generation,
+                              f"data/generations/{generation}/bridge-runtime/data/library.sqlite", "adopted", STAMP + 32)
 
     def test_killed_owner_never_blocks_the_next_start(self):
         with cutover.LegacyCutover().fixture() as case, cutover.LegacyCutover().fixture() as other:

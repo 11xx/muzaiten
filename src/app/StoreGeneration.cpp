@@ -91,6 +91,7 @@ void validateContainedProfile(const AppPaths::Profile &profile, const std::files
                              child(child(profile.data, "generations"), ".muzaiten-restore.owner.tmp"),
                              child(child(profile.data, "generations"), muzaiten::domain::legacyAdoptionName),
                              child(child(profile.data, "generations"), muzaiten::domain::legacyRollbackName),
+                             child(child(profile.data, "generations"), muzaiten::domain::legacySettledName),
                              child(profile.cache, "extensions"), child(profile.cache, "mpd-artwork"),
                              child(profile.cache, "artwork-files"), child(profile.cache, "umber"),
                              child(profile.cache, "search-index.cache"), child(profile.state, "muzaiten.lock")}) {
@@ -190,9 +191,15 @@ MatchedDirectoryIdentity matchOwnedDirectoryIdentity(const std::string &path, st
     return {false, std::nullopt, fsid};
 }
 
-std::optional<muzaiten::native::Json> readBridgeReceipt(const std::string &path)
+struct BridgeReceipt {
+    std::string raw;
+    muzaiten::native::Json body;
+};
+
+std::optional<BridgeReceipt> readBridgeReceipt(const std::string &path,
+    const char *problem = "Invalid legacy adoption receipt")
 {
-    const auto ref = [&path] { return StoreGeneration::Refusal(path, "Invalid legacy adoption receipt"); };
+    const auto ref = [&] { return StoreGeneration::Refusal(path, problem); };
     const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0 && errno == ENOENT) return std::nullopt;
     if (fd < 0) throw ref();
@@ -218,7 +225,7 @@ std::optional<muzaiten::native::Json> readBridgeReceipt(const std::string &path)
     data.resize(offset);
     auto report = muzaiten::native::parseJson(data);
     if (!report || !report->is_object() || report->empty()) throw ref();
-    return std::optional<muzaiten::native::Json>(std::in_place, std::move(*report));
+    return BridgeReceipt{std::move(data), std::move(*report)};
 }
 
 AppPaths::Profile bridgeProfile(const AppPaths::Profile &profile, std::string_view anchor)
@@ -287,11 +294,39 @@ struct ValidatedAdoption {
     bool deliveryContinuity = false;
     std::optional<unsigned long long> legacyAnonymousDev;
     std::uint64_t fsid = 0;
+    bool settled = false;
+    std::string sourceIdentity, listener, coreOrigin, historyOrigin;
+    muzaiten::native::Json settledReceipt;
+
+    bool ownsPair(const muzaiten::domain::HistoryPath &pair) const
+    {
+        return !listener.empty() && !coreOrigin.empty() && !historyOrigin.empty()
+            && pair.matchesIdentity(listener, coreOrigin, historyOrigin);
+    }
 };
 
-ValidatedAdoption validateAdoptionReceipt(const AppPaths::Profile &profile, const std::string &parent,
-    const std::string &adoptionPath, const muzaiten::native::Json &receipt, bool requireInstalled)
+// The digest binds the settled receipt to the reviewed adoption, so an edited
+// adoption receipt is refused without comparing anything outside the pair.
+muzaiten::native::Json settledReceiptFor(const BridgeReceipt &adoption)
 {
+    using namespace muzaiten::native;
+    return Json{
+        {"schema", "muzaiten-legacy-settled/1"},
+        {"operation", getString(getObjectOrEmpty(adoption.body, "input"), "operation")},
+        {"generation", getString(adoption.body, "generation")},
+        {"listener", getString(adoption.body, "listener")},
+        {"core_origin", getString(adoption.body, "core_origin")},
+        {"history_origin", getString(adoption.body, "history_origin")},
+        {"adoption_sha256", sha256Hex(adoption.raw)},
+    };
+}
+
+enum class AdoptionCheck { Uninstalled, InPlace, Settled };
+
+ValidatedAdoption validateAdoptionReceipt(const AppPaths::Profile &profile, const std::string &parent,
+    const std::string &adoptionPath, const BridgeReceipt &adoption, AdoptionCheck check)
+{
+    const auto &receipt = adoption.body;
     using namespace muzaiten::domain;
     using namespace muzaiten::native;
     const auto input = getObjectOrEmpty(receipt, "input");
@@ -300,12 +335,13 @@ ValidatedAdoption validateAdoptionReceipt(const AppPaths::Profile &profile, cons
     const auto *homeVal = findField(input, "home");
     if (getString(receipt, "schema") != "muzaiten-legacy-preparation/2" ||
         getString(receipt, "prior_selector") != "legacy" ||
-        !homeVal || !homeVal->is_string() || homeVal->get_ref<const std::string &>() != profile.installationPath() ||
+        !homeVal || !homeVal->is_string() ||
+        (check != AdoptionCheck::Settled && homeVal->get_ref<const std::string &>() != profile.installationPath()) ||
         !GenerationId::parse(anchor) || !validOperationId(operation))
         throw StoreGeneration::Refusal(adoptionPath, "The legacy adoption receipt does not belong to this installation");
     std::optional<unsigned long long> legacyAnonymousDev;
     std::uint64_t fsid = 0;
-    if (requireInstalled) {
+    if (check == AdoptionCheck::InPlace) {
         const auto dirMatch = matchOwnedDirectoryIdentity(joinPath(parent, anchor),
             getString(receipt, "generation_identity"));
         if (!dirMatch.matched)
@@ -325,21 +361,27 @@ ValidatedAdoption validateAdoptionReceipt(const AppPaths::Profile &profile, cons
         if (!sourceMatched)
             throw StoreGeneration::Refusal(adoptionPath, "The selected library belongs to another legacy installation");
     }
-    return {anchor, operation, getBool(receipt, "delivery_continuity", false), legacyAnonymousDev, fsid};
+    return {anchor, operation, getBool(receipt, "delivery_continuity", false), legacyAnonymousDev, fsid,
+        check == AdoptionCheck::Settled, getString(input, "source_identity"), getString(receipt, "listener"),
+        getString(receipt, "core_origin"), getString(receipt, "history_origin"), settledReceiptFor(adoption)};
 }
 
 muzaiten::domain::ActivationSelectionReceipt validateSuccessorReceipt(const AppPaths::Profile &profile,
-    const std::string &parent, const std::string &anchor, const std::string &generation)
+    const std::string &parent, const ValidatedAdoption &adoption, const std::string &generation)
 {
     using namespace muzaiten::native;
+    const auto &anchor = adoption.anchor;
     const auto directory = joinPath(parent, generation);
     const auto successorFile = child(directory, muzaiten::domain::legacySuccessorName);
-    const auto successor = readBridgeReceipt(successorFile);
+    const auto receipt = readBridgeReceipt(successorFile);
+    const auto *successor = receipt ? &receipt->body : nullptr;
     const auto *homeVal = successor ? findField(*successor, "home") : nullptr;
     if (!successor || getString(*successor, "schema") != "muzaiten-legacy-successor/1" ||
         getString(*successor, "anchor") != anchor || getString(*successor, "generation") != generation ||
-        !matchOwnedDirectoryIdentity(directory, getString(*successor, "generation_identity")).matched ||
-        !homeVal || !homeVal->is_string() || homeVal->get_ref<const std::string &>() != profile.installationPath())
+        !homeVal || !homeVal->is_string() ||
+        (!adoption.settled &&
+            (homeVal->get_ref<const std::string &>() != profile.installationPath() ||
+             !matchOwnedDirectoryIdentity(directory, getString(*successor, "generation_identity")).matched)))
         throw StoreGeneration::Refusal(successorFile, "This generation does not descend from the local legacy adoption");
     const auto parsedGeneration = muzaiten::domain::GenerationId::parse(generation);
     if (!parsedGeneration)
@@ -393,7 +435,7 @@ muzaiten::domain::ActivationSelectionReceipt validateLegacySuccessorChain(const 
         if (!visited.insert(cursor).second)
             throw StoreGeneration::Refusal(joinPath(parent, cursor),
                 "This generation does not descend from the local legacy adoption");
-        const auto activation = validateSuccessorReceipt(profile, parent, adoption.anchor, cursor);
+        const auto activation = validateSuccessorReceipt(profile, parent, adoption, cursor);
         if (hops == 0) {
             if (const auto validStores = HistoryPath::verifyActivationSelectionStores(profile, activation); !validStores)
                 throw StoreGeneration::Refusal(child(joinPath(parent, cursor), "activation-receipt.cbor"),
@@ -419,14 +461,26 @@ muzaiten::domain::ActivationSelectionReceipt validateLegacySuccessorChain(const 
     }
 }
 
-enum class LegacyAdoptionStatus { None, Interrupted, Selected, RolledBack };
+using LegacyAdoption = StoreGeneration::LegacyAdoption;
 
 struct InspectedLegacyAdoption {
-    LegacyAdoptionStatus status = LegacyAdoptionStatus::None;
+    LegacyAdoption status = LegacyAdoption::None;
     ValidatedAdoption adoption;
+    bool successorSelected = false;
 };
 
-InspectedLegacyAdoption inspectLegacyAdoption(const AppPaths::Profile &profile)
+bool readSettledReceipt(const std::string &parent, const BridgeReceipt &adoption)
+{
+    const auto path = child(parent, muzaiten::domain::legacySettledName);
+    const auto settled = readBridgeReceipt(path, "Invalid settled adoption receipt");
+    if (settled && settled->body != settledReceiptFor(adoption))
+        throw StoreGeneration::Refusal(path, "The settled adoption receipt does not match the legacy adoption receipt");
+    return settled.has_value();
+}
+
+// A settled receipt speaks for the adopted pair only. Opening the old
+// databases, by choice or after a rollback, always checks them in place.
+InspectedLegacyAdoption inspectLegacyAdoption(const AppPaths::Profile &profile, bool opensLegacyStores = false)
 {
     using namespace muzaiten::domain;
     const auto parent = child(profile.data, "generations");
@@ -452,19 +506,21 @@ InspectedLegacyAdoption inspectLegacyAdoption(const AppPaths::Profile &profile)
         throw StoreGeneration::Refusal(rollbackPath, rollback.error().detail);
 
     if (selectedMissing && rollbackMissing) {
-        const auto adoption = validateAdoptionReceipt(profile, parent, adoptionPath, *receipt, false);
-        return {LegacyAdoptionStatus::Interrupted, adoption};
+        return {LegacyAdoption::Interrupted,
+            validateAdoptionReceipt(profile, parent, adoptionPath, *receipt, AdoptionCheck::Uninstalled)};
     }
     if (selected && rollback)
         throw StoreGeneration::Refusal(parent, "The current selector differs from the reviewed legacy adoption");
 
-    const auto adoption = validateAdoptionReceipt(profile, parent, adoptionPath, *receipt, true);
+    const bool settled = selected && !opensLegacyStores && readSettledReceipt(parent, *receipt);
+    const auto adoption = validateAdoptionReceipt(profile, parent, adoptionPath, *receipt,
+        settled ? AdoptionCheck::Settled : AdoptionCheck::InPlace);
     if (rollback) {
         if (rollback->generation.text() != adoption.anchor ||
             rollback->operation != adoption.operation ||
             !rollback->priorGeneration.empty())
             throw StoreGeneration::Refusal(rollbackPath, "The legacy rollback receipt does not match the reviewed adoption");
-        return {LegacyAdoptionStatus::RolledBack, adoption};
+        return {LegacyAdoption::RolledBack, adoption};
     }
 
     const std::string &selectedGen = selected->generation.text();
@@ -486,7 +542,40 @@ InspectedLegacyAdoption inspectLegacyAdoption(const AppPaths::Profile &profile)
             activation.legacyAdoption != adoption.anchor)
             throw StoreGeneration::Refusal(selectedPath, "The current selector differs from the reviewed legacy adoption");
     }
-    return {LegacyAdoptionStatus::Selected, adoption};
+    return {settled ? LegacyAdoption::Settled : LegacyAdoption::Active, adoption, selectedGen != adoption.anchor};
+}
+
+[[noreturn]] void refuseForeignPair(const std::string &path)
+{
+    throw StoreGeneration::Refusal(path, "The adopted library does not match its adoption receipt");
+}
+
+std::string adoptionAnchor(const AppPaths::Profile &profile, const InspectedLegacyAdoption &inspected, std::string_view generation)
+{
+    using namespace muzaiten::domain;
+    const auto parent = child(profile.data, "generations");
+    const auto name = child(parent, legacyAdoptionName);
+    if (inspected.status == LegacyAdoption::None) return {};
+    if (inspected.status == LegacyAdoption::Interrupted)
+        throw StoreGeneration::Refusal(parent, "Finish the interrupted legacy adoption before opening the library");
+    const auto parsedGen = GenerationId::parse(generation);
+    if (!parsedGen)
+        throw StoreGeneration::Refusal(name, "The legacy adoption receipt does not belong to this installation");
+    if (inspected.adoption.anchor == generation) {
+        const auto anchorAct = HistoryPath::readActivationSelectionReceipt(profile, *parsedGen);
+        if (anchorAct || anchorAct.error().code != CoreErrorCode::Unopened)
+            throw StoreGeneration::Refusal(child(joinPath(parent, generation), "activation-receipt.cbor"),
+                "The adopted legacy generation carries an unexpected activation receipt");
+        if (inspected.adoption.settled) {
+            const auto pair = HistoryPath::checked(profile, *parsedGen);
+            const auto &adoption = inspected.adoption;
+            if (!pair || !(pair->witnessesOrigins(adoption.coreOrigin, adoption.historyOrigin) || adoption.ownsPair(*pair)))
+                refuseForeignPair(joinPath(parent, generation));
+        }
+        return inspected.adoption.anchor;
+    }
+    validateLegacySuccessorChain(profile, parent, inspected.adoption, std::string(generation));
+    return inspected.adoption.anchor;
 }
 
 }
@@ -509,32 +598,54 @@ LegacySource::ProfileLease::~ProfileLease()
     if (m_fd >= 0) ::close(m_fd);
 }
 
+StoreGeneration::LegacyAdoption StoreGeneration::legacyAdoption(const AppPaths::Profile &profile)
+{
+    return inspectLegacyAdoption(profile).status;
+}
+
+bool StoreGeneration::settleLegacyAdoption(const AppPaths::Profile &profile)
+{
+    using namespace muzaiten::domain;
+    const auto inspected = inspectLegacyAdoption(profile);
+    if (inspected.status != LegacyAdoption::Active) return inspected.status == LegacyAdoption::Settled;
+
+    const auto &adoption = inspected.adoption;
+    const auto runtime = bridgeProfile(profile, adoption.anchor);
+    std::vector<std::string> kept{child(runtime.data, libraryName), child(runtime.state, settingsName)};
+    if (adoption.deliveryContinuity) {
+        kept.push_back(child(runtime.state, "scrobble-delivery.sqlite"));
+        kept.push_back(child(runtime.state, legacyScrobbleSettingsName));
+    }
+    for (const auto &path : kept) {
+        const auto info = StorePaths::privateFile(path);
+        if (!info || info->st_size == 0)
+            throw Refusal(path, "The adopted library still needs the original databases");
+    }
+
+    const auto parent = child(profile.data, "generations");
+    const auto generation = GenerationId::parse(adoption.anchor);
+    const auto pair = generation ? HistoryPath::checked(profile, *generation)
+                                 : CoreResult<HistoryPath>(std::unexpected(generation.error()));
+    if (!pair) throw Refusal(joinPath(parent, adoption.anchor), pair.error().detail);
+    // Checkpoint successors may outlive the pair they descend from.
+    if (pair->storesExist() ? !adoption.ownsPair(*pair) : !inspected.successorSelected)
+        refuseForeignPair(joinPath(parent, adoption.anchor));
+
+    const auto path = child(parent, legacySettledName);
+    if (const auto written = muzaiten::native::atomicWriteFile(path,
+            muzaiten::native::dumpJson(adoption.settledReceipt), 0600); !written)
+        throw Refusal(path, written.error());
+    return true;
+}
+
 bool StoreGeneration::interruptedLegacyAdoption(const AppPaths::Profile &profile)
 {
-    return inspectLegacyAdoption(profile).status == LegacyAdoptionStatus::Interrupted;
+    return legacyAdoption(profile) == LegacyAdoption::Interrupted;
 }
 
 std::string StoreGeneration::legacyAdoptionAnchor(const AppPaths::Profile &profile, std::string_view generation)
 {
-    using namespace muzaiten::domain;
-    const auto parent = child(profile.data, "generations");
-    const auto name = child(parent, legacyAdoptionName);
-    const auto inspected = inspectLegacyAdoption(profile);
-    if (inspected.status == LegacyAdoptionStatus::None) return {};
-    if (inspected.status == LegacyAdoptionStatus::Interrupted)
-        throw Refusal(parent, "Finish the interrupted legacy adoption before opening the library");
-    const auto parsedGen = GenerationId::parse(generation);
-    if (!parsedGen)
-        throw Refusal(name, "The legacy adoption receipt does not belong to this installation");
-    if (inspected.adoption.anchor == generation) {
-        const auto anchorAct = HistoryPath::readActivationSelectionReceipt(profile, *parsedGen);
-        if (anchorAct || anchorAct.error().code != CoreErrorCode::Unopened)
-            throw Refusal(child(joinPath(parent, generation), "activation-receipt.cbor"),
-                "The adopted legacy generation carries an unexpected activation receipt");
-        return inspected.adoption.anchor;
-    }
-    validateLegacySuccessorChain(profile, parent, inspected.adoption, std::string(generation));
-    return inspected.adoption.anchor;
+    return adoptionAnchor(profile, inspectLegacyAdoption(profile), generation);
 }
 
 AppPaths::Profile StoreGeneration::bridgeRuntimeProfile(const AppPaths::Profile &profile, std::string_view anchor)
@@ -563,8 +674,8 @@ AppPaths::Profile StoreGeneration::bridgeRuntimeProfile(const AppPaths::Profile 
 std::optional<AppPaths::Profile> StoreGeneration::legacyContinuityProfile() const
 {
     const auto inspected = inspectLegacyAdoption(m_profile);
-    if (inspected.status == LegacyAdoptionStatus::None ||
-        inspected.status == LegacyAdoptionStatus::Interrupted ||
+    if (inspected.status == LegacyAdoption::None ||
+        inspected.status == LegacyAdoption::Interrupted ||
         !inspected.adoption.deliveryContinuity)
         return {};
     auto profile = bridgeProfile(m_profile, inspected.adoption.anchor);
@@ -584,10 +695,11 @@ std::string StoreGeneration::legacySourceIdentity() const
 bool StoreGeneration::matchesLegacySourceIdentity(std::string_view expected) const
 {
     if (expected.empty()) return false;
+    const auto inspected = inspectLegacyAdoption(m_profile);
+    if (inspected.adoption.settled) return expected == inspected.adoption.sourceIdentity;
     if (expected == computeLegacySourceIdentity(m_profile)) return true;
     const auto legacyCurrent = computeLegacySourceIdentityLegacy(m_profile, std::nullopt, 0);
     if (legacyCurrent.has_value() && expected == *legacyCurrent) return true;
-    const auto inspected = inspectLegacyAdoption(m_profile);
     if (inspected.adoption.legacyAnonymousDev.has_value()) {
         const auto legacyReboot = computeLegacySourceIdentityLegacy(
             m_profile, inspected.adoption.legacyAnonymousDev, inspected.adoption.fsid);
@@ -620,8 +732,11 @@ StoreGeneration StoreGeneration::select(const std::vector<std::string> &explicit
     }
     const bool ordinary = profile.root.empty();
     const auto parent = child(profile.data, "generations");
-    const auto checkInterrupted = [&] {
-        if (interruptedLegacyAdoption(profile))
+    // The profile lease keeps the receipts steady from here to the return.
+    std::optional<InspectedLegacyAdoption> inspected;
+    const auto checkInterrupted = [&](bool opensLegacyStores) {
+        inspected = inspectLegacyAdoption(profile, opensLegacyStores);
+        if (inspected->status == LegacyAdoption::Interrupted)
             throw Refusal(parent, "Finish the interrupted legacy adoption before opening the library");
     };
     std::shared_ptr<LegacySource::ProfileLease> selectorLease;
@@ -632,11 +747,11 @@ StoreGeneration StoreGeneration::select(const std::vector<std::string> &explicit
             if (entryPresent(child(parent, selectedGenerationName))) {
                 request = "selected";
             } else {
-                checkInterrupted();
+                checkInterrupted(true);
             }
         } else if (request.empty() || request == "legacy") {
             selectorLease = std::make_shared<LegacySource::ProfileLease>(StoreGeneration(profile), false);
-            checkInterrupted();
+            checkInterrupted(true);
         }
     }
     if (!request.empty() && request != "legacy") {
@@ -649,7 +764,7 @@ StoreGeneration StoreGeneration::select(const std::vector<std::string> &explicit
         }
         if (domain != DomainSelection::LegacyBridge) {
             if (!selectorLease) selectorLease = std::make_shared<LegacySource::ProfileLease>(StoreGeneration(profile), false);
-            checkInterrupted();
+            checkInterrupted(false);
         }
         if (domain != DomainSelection::Unavailable) {
             std::optional<GenerationId> id;
@@ -693,7 +808,8 @@ StoreGeneration StoreGeneration::select(const std::vector<std::string> &explicit
                     StorePaths::contained(joinPath(profile.cache, "search-index-" + genName + ".cache"),
                                           ordinary ? StorePaths::resolvedPath(profile.cache) : StorePaths::isolatedRoot(profile));
                     StoreGeneration selection(std::move(profile));
-                    const auto anchor = legacyAdoptionAnchor(selection.m_profile, genName);
+                    const auto anchor = inspected ? adoptionAnchor(selection.m_profile, *inspected, genName)
+                                                  : legacyAdoptionAnchor(selection.m_profile, genName);
                     if (!anchor.empty()) selection.m_bridgeRuntime = bridgeProfile(selection.m_profile, anchor);
                     if (ordinary) {
                         for (const auto &file : explicitStorePaths) {

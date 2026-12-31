@@ -87,6 +87,12 @@ public:
         const std::filesystem::path &coreFile, const std::filesystem::path &historyFile,
         std::string_view expectedGeneration, bool requireHistory);
     bool storesExist() const;
+    // Compares the identity stored in both databases with a receipt's names.
+    bool matchesIdentity(std::string_view listener, std::string_view coreOrigin,
+        std::string_view historyOrigin) const;
+    // Compares the writers named by the acknowledged write witnesses. Opening
+    // either store refuses one that differs from its witness.
+    bool witnessesOrigins(std::string_view coreOrigin, std::string_view historyOrigin) const;
     const CorePath &corePath() const { return core; }
     std::string filePath() const;
 

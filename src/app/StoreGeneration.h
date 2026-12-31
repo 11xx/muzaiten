@@ -47,6 +47,16 @@ public:
     static StoreGeneration select();
     void checkIsolatedProfile() const;
     void checkAdoptionProfile() const;
+    // An active adoption opens only in place: its home path, inodes and old
+    // databases are compared at every start. A settled one is known by the
+    // identity stored in the pair, wherever the profile lives and whatever
+    // became of the old databases. Both throw when a receipt is damaged.
+    enum class LegacyAdoption { None, Interrupted, Active, Settled, RolledBack };
+    static LegacyAdoption legacyAdoption(const AppPaths::Profile &profile);
+    // Records an active adoption as settled. The caller owns the profile lock.
+    // Returns whether the adoption is settled afterwards, and throws when an
+    // active one cannot be.
+    static bool settleLegacyAdoption(const AppPaths::Profile &profile);
     static bool interruptedLegacyAdoption(const AppPaths::Profile &profile);
     static std::string legacyAdoptionAnchor(const AppPaths::Profile &profile, std::string_view generation);
     static AppPaths::Profile bridgeRuntimeProfile(const AppPaths::Profile &profile, std::string_view anchor);

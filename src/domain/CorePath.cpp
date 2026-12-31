@@ -562,13 +562,14 @@ bool columnTextEquals(sqlite3_stmt *stmt, int col, std::string_view expected)
 
 bool verifyInstalledPairIdentity(const fs::path &coreFile, const fs::path &historyFile,
     std::string_view expectedGeneration, std::string_view expectedListener,
-    std::string_view expectedCoreOrigin, std::string_view expectedHistoryOrigin)
+    std::string_view expectedCoreOrigin, std::string_view expectedHistoryOrigin,
+    bool (*openStore)(const fs::path &, std::uint32_t, SqliteConnection &) = openReadOnlySqlite)
 {
     constexpr std::uint32_t coreApplicationId = 0x4d5a434f;
     constexpr std::uint32_t historyApplicationId = 0x4d5a4849;
 
     SqliteConnection coreDb;
-    if (!openReadOnlySqlite(coreFile, coreApplicationId, coreDb))
+    if (!openStore(coreFile, coreApplicationId, coreDb))
         return false;
     {
         SqliteStatement row;
@@ -584,7 +585,7 @@ bool verifyInstalledPairIdentity(const fs::path &coreFile, const fs::path &histo
     }
 
     SqliteConnection historyDb;
-    if (!openReadOnlySqlite(historyFile, historyApplicationId, historyDb))
+    if (!openStore(historyFile, historyApplicationId, historyDb))
         return false;
     {
         SqliteStatement row;
@@ -2135,6 +2136,30 @@ CoreResult<void> HistoryPath::recheck() const
 bool HistoryPath::storesExist() const
 {
     return StorePaths::privateFile(core.file).has_value() && StorePaths::privateFile(file).has_value();
+}
+
+bool HistoryPath::matchesIdentity(std::string_view listener, std::string_view coreOrigin,
+    std::string_view historyOrigin) const
+{
+    // A pair keeps the identity it was created with, so the main files alone
+    // answer as a rule. A WAL left without its index, as in a backup of a killed
+    // player, would otherwise cost a scratch copy of both stores.
+    const auto matches = [&](auto *open) {
+        return verifyInstalledPairIdentity(core.file, file, core.generationId().text(), listener, coreOrigin,
+            historyOrigin, open);
+    };
+    return storesExist() && (matches(openDirectImmutableSqlite) || matches(openReadOnlySqlite));
+}
+
+bool HistoryPath::witnessesOrigins(std::string_view coreOrigin, std::string_view historyOrigin) const
+{
+    const auto names = [](const fs::path &store, std::string_view origin) {
+        const auto path = fs::path(store.native() + ".accepted");
+        if (!StorePaths::privateFile(path)) return false;
+        const auto witness = native::readFileText(path, 4096);
+        return witness && !origin.empty() && std::string_view(*witness).substr(0, witness->find('\n')) == origin;
+    };
+    return names(core.file, coreOrigin) && names(file, historyOrigin);
 }
 
 }

@@ -48,6 +48,8 @@ void verifyMedia(const muzaiten::domain::LegacyPreparation &request, const std::
 void copyLibraryScope(const Capture &source, const std::string &runtimeLibrary, bool ordinaryInstallation,
     const CaptureOptions &options);
 void copyInstallationSettings(const Capture &source, const std::string &runtimeState, const CaptureOptions &options);
+// Keeps what an active pair reads from the old databases: playback witnesses
+// and scrobbler sign-ins.
 void retainPlaybackWitnesses(const Capture &source, const muzaiten::domain::LegacyPreparation &request,
     const AppPaths::Profile &runtime, const CaptureOptions &options);
 void stageDeliveryContinuity(const Capture &source, const muzaiten::domain::LegacyPreparation &request,

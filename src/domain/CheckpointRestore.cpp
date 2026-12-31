@@ -4187,6 +4187,9 @@ CoreResult<native::Json> selectLegacyPair(const LegacyPreparation &command, Lega
         if (!reviewed || legacyDigest(*reviewed) != digest)
             fail(CoreErrorCode::StaleRevision, "Preparation differs from the reviewed digest");
         const auto receipt = legacyReceipt(*reviewed);
+        if (native::getString(native::getObjectOrEmpty(receipt, "input"), "source_identity") != command.sourceIdentity)
+            fail(CoreErrorCode::WrongOwner,
+                "The original databases were moved, copied or replaced since this preparation was made");
         if (native::getString(receipt, "schema") != "muzaiten-legacy-preparation/2" ||
             native::getObjectOrEmpty(receipt, "input") != input ||
             native::getString(receipt, "prior_selector") != "legacy")
@@ -4353,6 +4356,12 @@ CoreResult<native::Json> selectLegacyPair(const LegacyPreparation &command, Lega
             sync(parent.fd);
         }
         const bool active = (selected && !revert) || publish;
+        bool settled = false;
+        try {
+            settled = active && StoreGeneration::settleLegacyAdoption(command.home);
+        } catch (const StorePaths::Refusal &) {
+            // The selection stands. The next start settles it.
+        }
         return native::Json{
             {"ok", true},
             {"generation", native::getValue(receipt, "generation")},
@@ -4360,6 +4369,7 @@ CoreResult<native::Json> selectLegacyPair(const LegacyPreparation &command, Lega
             {"playlist_match_evidence_added", static_cast<std::int64_t>(addedMatches)},
             {"prior_selector", "legacy"},
             {"selected", active ? native::getValue(receipt, "generation") : native::Json("legacy")},
+            {"settled", settled},
             {"delivery", deliveryContinuity ? "local-ledger" : "dormant"},
             {"retained_edits", "Edits to the adopted pair remain in its explicit generation."},
         };

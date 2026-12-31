@@ -13,6 +13,13 @@ namespace LegacySource {
 enum class Store { Library, Playlists, History, State };
 std::unordered_map<std::string, std::string> readOriginalScrobbleSettings(
     const std::string &library, const std::string &scratchParent, const std::string &cachePath = {});
+// A settled adoption keeps these settings beside its delivery ledger. The old
+// library is read only when that copy is lost, and may be absent then.
+std::unordered_map<std::string, std::string> readSettledScrobbleSettings(
+    const std::string &library, const std::string &scratchParent, const std::string &cachePath);
+// Settles an active adoption, keeping what the pair still reads from the old
+// databases. The caller owns the profile lock. Throws when it cannot.
+void settleAdoption(const StoreGeneration &generation);
 
 struct CaptureOptions {
     std::string scratchParent;
@@ -37,6 +44,8 @@ private:
 
 std::unique_ptr<Capture> capture(const StoreGeneration &generation, const CaptureOptions &options = {});
 void inspectForStartup(Store store, const std::string &path, const std::string &scratchParent, bool legacyStores = true);
+// Names the old databases whose contents differ from the adopted cut.
+std::string changedSinceAdoption(const StoreGeneration &generation, const Capture &source);
 void withPairSeal(const std::string &core, const std::string &history, const CaptureOptions &options,
     const std::function<void(const std::string &)> &use);
 

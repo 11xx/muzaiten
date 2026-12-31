@@ -326,8 +326,11 @@ int runLegacyBridge(std::vector<std::string> arguments, bool json)
             options.retainOwners = action.has_value();
             const auto source = LegacySource::capture(generation, options);
             if (action != LegacyCutover::Rollback &&
-                nj::getString(source->preview(), "source_digest") != (resumedDigest.empty() ? digest : resumedDigest))
-                return abort("Legacy source cut changed. Inspect it again and review the current source.");
+                nj::getString(source->preview(), "source_digest") != (resumedDigest.empty() ? digest : resumedDigest)) {
+                const auto changed = LegacySource::changedSinceAdoption(generation, *source);
+                return abort("Legacy source cut changed" + (changed.empty() ? "" : " in " + changed)
+                    + ". Inspect it again and review the current source.");
+            }
             const LegacyPreparation command{directory, operation,
                 source->originIdentity(), digest, media, profile};
             const LegacyPairFence fence = [&](const HistoryPath &path, const auto &use) {

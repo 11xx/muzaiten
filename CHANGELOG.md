@@ -205,6 +205,12 @@
 
 ### Reliability
 
+- A library adopted with `muzaiten legacy-bridge` opens from a restored
+  backup, a new disk or a moved home directory, and after the original
+  databases are gone. An adoption confirmed by an earlier version gains this
+  at its next start in place. Going back with `rollback` still checks the
+  original databases, and the refusal names the one that is missing or
+  changed.
 - The player starts in a new container after an earlier one was killed. The
   lock files left in the profile don't block it when process numbers repeat.
 - Detect a broken connection to an extension while the play buffer is

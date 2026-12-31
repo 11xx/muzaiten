@@ -429,6 +429,54 @@ The shared installation ledger preserves acknowledgements across rollback
 and resume. `legacy-bridge facts` shows retained album ratings and aggregate
 provider play counts, with an evidence ID for paging.
 
+### Settled adoption
+
+Adoption begins in place. Until it is settled, every start compares the home
+path, the inode and filesystem of the generation, and the four original
+databases with the adoption receipt.
+
+An adoption is settled by `generations/.legacy-settled.json`, a private file
+with schema `muzaiten-legacy-settled/1`. It names the adoption operation, the
+generation, the listener and the Core and History writer origins stored in the
+pair, and carries the SHA-256 of `.legacy-adoption.json`. `confirm` and
+`resume` write it after publishing the selection and report `settled`. For an
+active adoption without one, the next start of the player writes it after
+taking the profile lock. Both first require the comparison in place, the
+pair's own identity, and the bridge runtime's library, settings, delivery
+ledger and kept scrobbler sign-ins (`.legacy-scrobble-settings.cache`). The
+file is synced and renamed into place, so a kill leaves the adoption either
+unsettled or settled. Commands that only read never write it.
+
+A settled adoption opens wherever the profile lives and whatever became of the
+original databases, including through later checkpoint successors. Selection
+requires:
+
+- an adoption receipt with the recorded digest
+- the recorded writers in both stores' acknowledged write witnesses when the
+  adopted pair is opened; opening a store that differs from its witness is
+  refused as well
+- a successor chain that leads back to it, with the head's identity matching
+  its activation receipt
+
+A damaged settled receipt is refused. The receipt has no effect while the
+adoption is interrupted or rolled back. Opening the original databases, by
+`MUZAITEN_STORE_GENERATION=legacy` or after a rollback, always repeats the
+comparison in place. `rollback`, `resume`, `recover-matches` and repeated
+`confirm` capture the originals when they run. They name a missing database,
+and one whose contents changed when its contents are part of the check. A
+moved, copied or replaced set is refused as such.
+
+`StoreGeneration::legacyAdoption` reports the state, and
+`StoreGeneration::settleLegacyAdoption` records it.
+
+A copied profile carries its delivery ledger. Listens that were waiting when
+the copy was made are sent by the original and by the copy, each keeping its
+own acknowledgements, when the copy can read the sign-in. A sign-in kept as
+plain text in the original library travels with the copy. One in the desktop
+keyring or the passphrase vault belongs to the profile's location, so those
+listens wait until you sign in again. A copied Core profile without an
+adoption behaves the same way.
+
 One runtime owns the delivery ledger through the kernel's lock on
 `.legacy-delivery.lock`. The process record inside the file is informative.
 

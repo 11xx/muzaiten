@@ -1563,8 +1563,12 @@ void AppCore::initializeScrobbleDelivery()
             const auto &home = m_stores.profile();
             if (m_selectedHistory) {
                 const auto source = joinPath(home.data, "library.sqlite");
-                const auto settingsCache = joinPath(bridgeState, ".legacy-scrobble-settings.cache");
-                m_retainedScrobbles = LegacySource::readOriginalScrobbleSettings(source, bridgeCache, settingsCache);
+                const auto settingsCache = joinPath(bridgeState, muzaiten::domain::legacyScrobbleSettingsName);
+                const bool settled =
+                    StoreGeneration::legacyAdoption(home) == StoreGeneration::LegacyAdoption::Settled;
+                m_retainedScrobbles = settled
+                    ? LegacySource::readSettledScrobbleSettings(source, bridgeCache, settingsCache)
+                    : LegacySource::readOriginalScrobbleSettings(source, bridgeCache, settingsCache);
                 // On ordinary adopted profiles, ExtensionHost runs on home and owns the
                 // shared ExtensionSecrets instance; only isolated roots need a separate one.
                 if (!home.root.empty()) {
