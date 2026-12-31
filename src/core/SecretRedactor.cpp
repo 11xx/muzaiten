@@ -366,6 +366,20 @@ bool isProtectedContentField(std::string_view normalized)
         || normalized == "buffer";
 }
 
+// Fields that carry library text: titles, names, labels, search text and paths.
+bool isLibraryTextField(std::string_view normalized)
+{
+    static constexpr std::array<std::string_view, 24> suffixes{
+        "title", "name", "artist", "artists", "album", "albums", "genre", "genres",
+        "composer", "comment", "label", "query", "source_text", "selection_key",
+        "path", "paths", "dir", "directory", "directories", "folder", "file", "files",
+        "root", "uri",
+    };
+    return std::ranges::any_of(suffixes, [&](std::string_view suffix) {
+        return normalized.ends_with(suffix);
+    });
+}
+
 bool isPemLabelChar(char ch) noexcept
 {
     return (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == ' ';
@@ -1402,11 +1416,8 @@ bool SecretRedactor::isSensitiveKey(std::string_view key)
     return isNormalizedKeySensitive(normalized);
 }
 
-bool SecretRedactor::redactStringInPlace(std::string &text) const
+bool SecretRedactor::redactLiveSecretsInPlace(std::string &text) const
 {
-    if (text.empty()) {
-        return false;
-    }
     constexpr std::string_view kPlaceholder = "[redacted]";
     bool changed = false;
     if (m_hasSecrets.load(std::memory_order_acquire)) {
@@ -1423,10 +1434,16 @@ bool SecretRedactor::redactStringInPlace(std::string &text) const
             }
         }
     }
-    if (redactPatternsInPlace(text)) {
-        changed = true;
-    }
     return changed;
+}
+
+bool SecretRedactor::redactStringInPlace(std::string &text) const
+{
+    if (text.empty()) {
+        return false;
+    }
+    const bool live = redactLiveSecretsInPlace(text);
+    return redactPatternsInPlace(text) || live;
 }
 
 std::string SecretRedactor::redactString(std::string text) const
@@ -1437,12 +1454,22 @@ std::string SecretRedactor::redactString(std::string text) const
 
 void SecretRedactor::redactValueInPlace(native::Json &value, int depth) const
 {
+    redactFieldInPlace(value, depth, false);
+}
+
+void SecretRedactor::redactFieldInPlace(native::Json &value, int depth, bool libraryText) const
+{
     if (depth >= kMaxJsonDepth) {
         value = std::string("[redacted]");
         return;
     }
     if (value.is_string()) {
-        redactStringInPlace(value.get_ref<std::string &>());
+        std::string &text = value.get_ref<std::string &>();
+        if (libraryText && text.find("://") == std::string::npos) {
+            redactLiveSecretsInPlace(text);
+        } else {
+            redactStringInPlace(text);
+        }
         return;
     }
     if (value.is_object()) {
@@ -1450,7 +1477,9 @@ void SecretRedactor::redactValueInPlace(native::Json &value, int depth) const
         return;
     }
     if (value.is_array()) {
-        redactArrayInPlace(value, depth);
+        for (auto &item : value) {
+            redactFieldInPlace(item, depth + 1, libraryText);
+        }
         return;
     }
 }
@@ -1490,7 +1519,7 @@ void SecretRedactor::redactJsonInPlace(native::Json &object, int depth) const
                 it.value() = "[redacted]";
                 continue;
             }
-            redactValueInPlace(it.value(), depth + 1);
+            redactFieldInPlace(it.value(), depth + 1, isLibraryTextField(normalized));
         }
         return;
     }
@@ -1506,7 +1535,7 @@ void SecretRedactor::redactJsonInPlace(native::Json &object, int depth) const
             sanitized[std::move(safeKey)] = "[redacted]";
             continue;
         }
-        redactValueInPlace(it.value(), depth + 1);
+        redactFieldInPlace(it.value(), depth + 1, isLibraryTextField(normalized));
         sanitized[std::move(safeKey)] = std::move(it.value());
     }
     object = std::move(sanitized);

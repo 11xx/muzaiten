@@ -277,6 +277,7 @@ public:
         NT_CASE(dedupCacheGlobalBoundsAndReadOnlyBypass)
         NT_CASE(secretRedactorKeysDeepJsonAndLiveRetention)
         NT_CASE(secretRedactorComprehensivePatternsAndThroughput)
+        NT_CASE(secretRedactorKeepsLibraryText)
     NT_END_SUITE()
 
     void initTestCase()
@@ -1890,6 +1891,36 @@ private:
         liveGuards.clear();
         NT_COMPARE(manyRedactor.registeredCount(), 0);
         NT_COMPARE(manyRedactor.redactString(firstSecret), firstSecret);
+    }
+
+    void secretRedactorKeepsLibraryText()
+    {
+        SecretRedactor redactor;
+        const std::string live = "LIVE_LIBRARY_TEXT_CANARY";
+        SecretRedactor::ScopedSecret guard(redactor, live);
+
+        // Titles, names and paths can look like credentials and still name music.
+        const Json track{
+            {"title", "Basic Instinct"},
+            {"album", "Cookie: Invented Mixtape"},
+            {"artists", Json::array({"Secret: Society", "Token=Black"})},
+            {"parent_dir", "/music/Cookie: Invented Mixtape"},
+            {"path", "/music/VA-Dusk-Till-Dawn-Sessions-2004/01.flac"},
+            {"albumTitle", "Password: Swordfish"},
+        };
+        const Json reply{{"tracks", Json::array({track})}, {"paths", Json::array({track.at("path")})}};
+        NT_COMPARE(redactor.redactJson(reply).dump(), reply.dump());
+
+        // A live secret, a URL and every other field are still scrubbed.
+        const Json scrubbed = redactor.redactJson(Json{
+            {"title", "left " + live + " right"},
+            {"media_uri", "https://listener:pass@music.example/a?api_key=abc123"},
+            {"error", "Authorization: Bearer abcdef123456"},
+        });
+        NT_COMPARE(scrubbed.at("title").get<std::string>(), std::string("left [redacted] right"));
+        NT_COMPARE(scrubbed.at("media_uri").get<std::string>(),
+                   std::string("https://[redacted]@music.example/a?api_key=[redacted]"));
+        NT_COMPARE(scrubbed.at("error").get<std::string>(), std::string("Authorization: [redacted]"));
     }
 
     void secretRedactorComprehensivePatternsAndThroughput()
