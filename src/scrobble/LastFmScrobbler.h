@@ -115,6 +115,8 @@ private:
         std::vector<std::string> submittedIds;
         std::optional<CompletedScrobbleOutcome> completed;
         bool ackPersisted = false;
+        int ackRetryDelayMs = 50;
+        bool ackFailureReported = false;
     };
 
     ScrobblePermit m_sessionPermit;
@@ -135,6 +137,10 @@ private:
     PendingAckWriteResult persistPendingAck(const RouteKey &route, const ScrobbleQueueEpoch &queueEpoch,
                                             const CompletedScrobbleOutcome &outcome);
     void retainUnpersistedAck(const std::shared_ptr<InFlightScrobble> &inFlight);
+    // Tries a failed local write again, less often the longer it fails, and
+    // reports it once.
+    void scheduleAckRetry(InFlightScrobble &inFlight);
+    void reportAckFailure(InFlightScrobble &inFlight);
     void retryPendingAckPersistence();
     bool clearDurablePendingAck();
     bool settlePersistedAck();

@@ -15,6 +15,8 @@
 
 namespace {
 constexpr int maxListensPerImport = 99;
+// The longest wait between two tries to save an accepted delivery locally.
+constexpr int maxAckRetryDelayMs = 60000;
 constexpr int maxConsecutiveSubmissionFailures = 3;
 // Minimum seconds between "playing_now" resubmissions on play/resume, to
 // prevent play-pause spam from flooding ListenBrainz with update requests.
@@ -82,7 +84,7 @@ ListenBrainzScrobbler::ListenBrainzScrobbler(muzaiten::native::EventLoop *loop)
     , m_trackStartPlayingNowTimer(*m_loop)
 {
     m_retryTimer.setInterval(60000);
-    m_pendingAckRetryTimer.setInterval(50);
+    m_pendingAckRetryTimer.setSingleShot(true);
     m_trackStartPlayingNowTimer.setSingleShot(true);
     m_retryTimer.onTimeout([this]() { uploadBacklog(); });
     m_pendingAckRetryTimer.onTimeout([this]() { retryPendingAckPersistence(); });
@@ -208,9 +210,25 @@ void ListenBrainzScrobbler::retainUnpersistedAck(const std::shared_ptr<InFlightL
         return;
     }
     inFlight->ackPersisted = false;
-    if (!m_pendingAckRetryTimer.isActive()) {
-        m_pendingAckRetryTimer.start();
+    scheduleAckRetry(*inFlight);
+    reportAckFailure(*inFlight);
+}
+
+void ListenBrainzScrobbler::scheduleAckRetry(InFlightListen &inFlight)
+{
+    if (m_pendingAckRetryTimer.isActive()) {
+        return;
     }
+    m_pendingAckRetryTimer.start(inFlight.ackRetryDelayMs);
+    inFlight.ackRetryDelayMs = std::min(inFlight.ackRetryDelayMs * 2, maxAckRetryDelayMs);
+}
+
+void ListenBrainzScrobbler::reportAckFailure(InFlightListen &inFlight)
+{
+    if (inFlight.ackFailureReported) {
+        return;
+    }
+    inFlight.ackFailureReported = true;
     submissionFailed(m_destinationId, "Could not save scrobble delivery");
 }
 
@@ -236,6 +254,8 @@ void ListenBrainzScrobbler::retryPendingAckPersistence()
     } else if (saved == PendingAckWriteResult::StaleEpoch) {
         m_pendingAckRetryTimer.stop();
         m_inFlightListen.reset();
+    } else {
+        scheduleAckRetry(*m_inFlightListen);
     }
 }
 
@@ -316,9 +336,8 @@ bool ListenBrainzScrobbler::settlePersistedAck()
                 retained->completed = std::move(partial);
                 retained->ackPersisted = false;
                 m_inFlightListen = std::move(retained);
-                if (!m_pendingAckRetryTimer.isActive()) {
-                    m_pendingAckRetryTimer.start();
-                }
+                scheduleAckRetry(*m_inFlightListen);
+                m_inFlightListen->ackFailureReported = true;
             }
             submissionFailed(m_destinationId, "Could not save scrobble delivery");
             return false;
@@ -941,10 +960,10 @@ void ListenBrainzScrobbler::settleCompletedListen()
                     return;
                 }
                 inFlight->ackPersisted = (saved == PendingAckWriteResult::Saved);
-                if (!inFlight->ackPersisted && !m_pendingAckRetryTimer.isActive()) {
-                    m_pendingAckRetryTimer.start();
+                if (!inFlight->ackPersisted) {
+                    scheduleAckRetry(*inFlight);
                 }
-                submissionFailed(m_destinationId, "Could not save scrobble delivery");
+                reportAckFailure(*inFlight);
                 return;
             }
             outcome.settledCount += settledNow;

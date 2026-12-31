@@ -15,6 +15,8 @@
 namespace {
 
 constexpr int maxScrobblesPerBatch = 50;
+// The longest wait between two tries to save an accepted delivery locally.
+constexpr int maxAckRetryDelayMs = 60000;
 constexpr int authPollIntervalMs = 3000;
 constexpr int maxAuthPollAttempts = 60;
 // Minimum seconds between "now playing" resubmissions on play/resume, to
@@ -136,7 +138,7 @@ LastFmScrobbler::LastFmScrobbler(muzaiten::native::EventLoop *loop)
     , m_trackStartNowPlayingTimer(*m_loop)
 {
     m_retryTimer.setInterval(60000);
-    m_pendingAckRetryTimer.setInterval(50);
+    m_pendingAckRetryTimer.setSingleShot(true);
     m_authPollTimer.setInterval(authPollIntervalMs);
     m_trackStartNowPlayingTimer.setSingleShot(true);
     m_retryTimer.onTimeout([this]() { uploadBacklog(); });
@@ -267,9 +269,25 @@ void LastFmScrobbler::retainUnpersistedAck(const std::shared_ptr<InFlightScrobbl
         return;
     }
     inFlight->ackPersisted = false;
-    if (!m_pendingAckRetryTimer.isActive()) {
-        m_pendingAckRetryTimer.start();
+    scheduleAckRetry(*inFlight);
+    reportAckFailure(*inFlight);
+}
+
+void LastFmScrobbler::scheduleAckRetry(InFlightScrobble &inFlight)
+{
+    if (m_pendingAckRetryTimer.isActive()) {
+        return;
     }
+    m_pendingAckRetryTimer.start(inFlight.ackRetryDelayMs);
+    inFlight.ackRetryDelayMs = std::min(inFlight.ackRetryDelayMs * 2, maxAckRetryDelayMs);
+}
+
+void LastFmScrobbler::reportAckFailure(InFlightScrobble &inFlight)
+{
+    if (inFlight.ackFailureReported) {
+        return;
+    }
+    inFlight.ackFailureReported = true;
     submissionFailed("Could not save scrobble delivery");
 }
 
@@ -295,6 +313,8 @@ void LastFmScrobbler::retryPendingAckPersistence()
     } else if (saved == PendingAckWriteResult::StaleEpoch) {
         m_pendingAckRetryTimer.stop();
         m_inFlightScrobble.reset();
+    } else {
+        scheduleAckRetry(*m_inFlightScrobble);
     }
 }
 
@@ -372,9 +392,8 @@ bool LastFmScrobbler::settlePersistedAck()
                 retained->completed = std::move(partial);
                 retained->ackPersisted = false;
                 m_inFlightScrobble = std::move(retained);
-                if (!m_pendingAckRetryTimer.isActive()) {
-                    m_pendingAckRetryTimer.start();
-                }
+                scheduleAckRetry(*m_inFlightScrobble);
+                m_inFlightScrobble->ackFailureReported = true;
             }
             submissionFailed("Could not save scrobble delivery");
             return false;
@@ -1033,10 +1052,10 @@ void LastFmScrobbler::settleCompletedScrobble()
                         return false;
                     }
                     inFlight->ackPersisted = (saved == PendingAckWriteResult::Saved);
-                    if (!inFlight->ackPersisted && !m_pendingAckRetryTimer.isActive()) {
-                        m_pendingAckRetryTimer.start();
+                    if (!inFlight->ackPersisted) {
+                        scheduleAckRetry(*inFlight);
                     }
-                    submissionFailed("Could not save scrobble delivery");
+                    reportAckFailure(*inFlight);
                     return false;
                 }
                 const DeliverySettlement settled = m_history.settleDelivered(
@@ -1055,10 +1074,10 @@ void LastFmScrobbler::settleCompletedScrobble()
                         return false;
                     }
                     inFlight->ackPersisted = (saved == PendingAckWriteResult::Saved);
-                    if (!inFlight->ackPersisted && !m_pendingAckRetryTimer.isActive()) {
-                        m_pendingAckRetryTimer.start();
+                    if (!inFlight->ackPersisted) {
+                        scheduleAckRetry(*inFlight);
                     }
-                    submissionFailed("Could not save scrobble delivery");
+                    reportAckFailure(*inFlight);
                     return false;
                 }
                 settledTotal += settledNow;

@@ -1,4 +1,5 @@
 #include "app/StoreFile.h"
+#include "native/EventLoop.h"
 #include "native/Json.h"
 #include "native/SqliteDb.h"
 #include "native/Utf8.h"
@@ -224,6 +225,7 @@ public:
         NT_CASE(inFlightLastFmDeduplicatesAcrossDisconnectAndOfflineToggle)
         NT_CASE(pendingMarkOwedAcknowledgesOnceAcrossBothScrobblers)
         NT_CASE(retainedHttpAcknowledgementSurvivesTemporaryLocalWriteFailure)
+        NT_CASE(aLastingLocalWriteFailureIsRetriedLessOftenAndReportedOnce)
         NT_CASE(credentialPendingAndRetryPreserveInFlightAcrossBothScrobblers)
         NT_CASE(clearPendingWhilePostInFlightDoesNotStallSubsequentListens)
         NT_CASE(bridgedRaiseIgnoreTriggerRetainsHttp200WithoutReposting)
@@ -255,6 +257,7 @@ public:
     void inFlightLastFmDeduplicatesAcrossDisconnectAndOfflineToggle();
     void pendingMarkOwedAcknowledgesOnceAcrossBothScrobblers();
     void retainedHttpAcknowledgementSurvivesTemporaryLocalWriteFailure();
+    void aLastingLocalWriteFailureIsRetriedLessOftenAndReportedOnce();
     void credentialPendingAndRetryPreserveInFlightAcrossBothScrobblers();
     void clearPendingWhilePostInFlightDoesNotStallSubsequentListens();
     void bridgedRaiseIgnoreTriggerRetainsHttp200WithoutReposting();
@@ -951,6 +954,74 @@ void ListenBrainzMultiDestinationTest::retainedHttpAcknowledgementSurvivesTempor
         NT_VERIFY(verify.bindBridgedDeliveries(ledgerFile.path()));
         NT_COMPARE(verify.pendingCount(dst), 0);
         NT_COMPARE(verify.sentCount(dst), 2);
+    }
+}
+
+void ListenBrainzMultiDestinationTest::aLastingLocalWriteFailureIsRetriedLessOftenAndReportedOnce()
+{
+    const auto check = [](const std::string &destination, auto &&configure, auto &scrobbler, auto &loop,
+                          std::string_view contentType, std::string_view okBody) {
+        nt::TempDir dir;
+        const std::string historyPath = dir.filePathString("history.sqlite");
+        ListenHistoryStore store(historyPath);
+        NT_VERIFY(store.isOpen());
+        NT_VERIFY(store.recordListen(makeTrack("One"), 1000, {destination}) > 0);
+        const auto execSql = [&](std::string_view sql) {
+            auto db = muzaiten::native::SqliteDb::open(historyPath);
+            return db.has_value() && db->exec(sql).has_value();
+        };
+
+        HoldingHttpServer server;
+        NT_VERIFY(server.listen());
+        nt::SignalSpy failed(scrobbler.submissionFailed);
+        const auto pump = [&](auto &&done, int turns) {
+            for (int turn = 0; turn < turns && !done(); ++turn) {
+                loop.runOnce(0);
+                nt::wait(10);
+            }
+            return done();
+        };
+        configure("http://127.0.0.1:" + std::to_string(server.serverPort()), StoreFixtureFile::at(historyPath));
+        NT_VERIFY(pump([&] { return server.held.size() == 1; }, 500));
+
+        // The service accepts the listen while nothing can be written here.
+        NT_VERIFY(execSql("CREATE TRIGGER deny_sent BEFORE UPDATE OF sent ON listen_deliveries "
+                          "BEGIN SELECT RAISE(ABORT, 'disk full'); END"));
+        NT_VERIFY(execSql("CREATE TRIGGER deny_ack BEFORE INSERT ON meta "
+                          "BEGIN SELECT RAISE(ABORT, 'disk full'); END"));
+        server.releaseOne(200, contentType, okBody);
+        NT_VERIFY(pump([&] { return failed.count() > 0; }, 500));
+
+        int longestWaitMs = 0;
+        (void)pump([&] {
+            longestWaitMs = std::max(longestWaitMs, loop.nextTimeoutMs());
+            return false;
+        }, 100);
+        NT_COMPARE(failed.count(), 1u);
+        NT_VERIFY2(longestWaitMs >= 300, std::to_string(longestWaitMs));
+
+        // Once writing works again the listen is settled and not sent twice.
+        NT_VERIFY(execSql("DROP TRIGGER deny_sent"));
+        NT_VERIFY(execSql("DROP TRIGGER deny_ack"));
+        NT_VERIFY(pump([&] { return store.pendingCount(destination) == 0; }, 500));
+        NT_COMPARE(server.bodies.size(), 1u);
+    };
+
+    {
+        muzaiten::native::EventLoop loop;
+        ListenBrainzScrobbler scrobbler(&loop);
+        check(ListenHistoryStore::ListenBrainz, [&](const std::string &root, const StoreFile &history) {
+            scrobbler.configure(ListenHistoryStore::ListenBrainz, "Server", root, true, true, "token", history);
+        }, scrobbler, loop, "application/json", R"({"status":"ok"})");
+    }
+    {
+        muzaiten::native::EventLoop loop;
+        LastFmScrobbler scrobbler(&loop);
+        check(ListenHistoryStore::LastFm, [&](const std::string &root, const StoreFile &history) {
+            scrobbler.setApiEndpoint(root + "/2.0/");
+            scrobbler.configure(true, true, "key", "secret", "session", history);
+        }, scrobbler, loop, "application/xml",
+           R"(<lfm status="ok"><scrobbles accepted="1" ignored="0"><scrobble><ignoredMessage code="0"/></scrobble></scrobbles></lfm>)");
     }
 }
 
