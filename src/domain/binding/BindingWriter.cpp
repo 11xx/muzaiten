@@ -5,6 +5,7 @@
 #include "domain/binding/FileContentProof.h"
 #include "domain/binding/LocalFileBinding.h"
 #include "domain/binding/LocalBindingRestore.h"
+#include "core/MetadataBlob.h"
 #include "core/ScanReadWitness.h"
 #include "core/StereoWave.h"
 #include "domain/binding/RecordingBinding.h"
@@ -27,6 +28,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <unordered_map>
 #include <utility>
 
 namespace muzaiten::domain::detail {
@@ -200,9 +202,31 @@ public:
         return entry->second;
     }
 
+    // Present files by inode number. The table has no index on the number, so
+    // one pass serves every move of a commit.
+    const std::vector<RowId> &holders(const std::string &inode)
+    {
+        if (!inodes) {
+            inodes.emplace();
+            Query since(db, "SELECT min(serial) FROM ops_binding_loss WHERE reason='pending'");
+            if (since.next() && !since.null(0)) {
+                for (const auto *proof : {"w.whole IS NULL", "w.whole IS NOT NULL"}) {
+                    Query rows(db, std::string(R"(SELECT w.file_inode,w.file_rid FROM ops_binding_content w
+                        JOIN ops_file_placement p ON p.file_rid=w.file_rid AND p.present=1
+                        WHERE w.first_serial>=?1 AND w.file_inode IS NOT NULL AND )") + proof, since.integer(0));
+                    while (rows.next()) (*inodes)[std::string(rows.text(0))].push_back(rows.integer(1));
+                }
+            }
+        }
+        static const std::vector<RowId> none;
+        const auto found = inodes->find(inode);
+        return found == inodes->end() ? none : found->second;
+    }
+
 private:
     const Database &db;
     std::map<RowId, bool> checked;
+    std::optional<std::unordered_map<std::string, std::vector<RowId>>> inodes;
 };
 
 std::string locator(std::string_view root, std::string_view path);
@@ -772,6 +796,45 @@ bool retireScannerMembership(const Database &db, RowId file, const LinkKey &key,
     return false;
 }
 
+// Names a move that has no checksum. The capture evidence in the same row says
+// which reading of the file it holds for.
+std::string renameDigest(std::string_view inode)
+{
+    return "inode:" + std::string(inode);
+}
+
+// A rename keeps the inode, the size and the modification time of a file. The
+// number can be given to a new file later, so the tags, the length and the
+// stream format must be the same as well, and the song must have a title.
+std::vector<RowId> renamedFiles(const Database &db, RowId former, RootCoverage &coverage, GraphBudget &budget)
+{
+    Query old(db, R"(SELECT w.file_inode,w.file_device,c.archive,c.archive_size FROM ops_binding_content w
+        JOIN ops_file_capture c ON c.file_rid=w.file_rid AND c.version=w.version
+        WHERE w.file_rid=?1 AND w.file_inode IS NOT NULL)", former);
+    if (!old.next()) return {};
+    std::vector<RowId> result;
+    for (const auto file : coverage.holders(std::string(old.text(0)))) {
+        budget.step();
+        Query same(db, R"(SELECT n.file_device FROM ops_file_capture a JOIN ops_file_capture b ON b.file_rid=?2
+            JOIN ops_binding_content n ON n.file_rid=b.file_rid AND n.version=b.version
+            JOIN ops_binding_loss l ON l.file_rid=a.file_rid AND n.first_serial>=l.serial
+            WHERE a.file_rid=?1 AND a.byte_size=b.byte_size AND a.mtime_seconds=b.mtime_seconds
+                AND a.mtime_nanoseconds=b.mtime_nanoseconds AND a.archive_size=b.archive_size
+                AND a.archive=b.archive AND a.comparable=b.comparable)", former, file);
+        if (same.next() && !same.null(0)
+            && muzaiten::fs_identity::deviceStringsMatchPersisted(old.text(1), same.text(0)))
+            result.push_back(file);
+    }
+    if (result.empty()) return {};
+    const auto tags = MetadataBlob::decodeChecked(old.bytes(2), old.integer(3), 256 * 1024);
+    if (!tags) return {};
+    const auto title = tags->tags.find("TITLE");
+    if (title == tags->tags.end()
+        || std::ranges::all_of(title->second, [](const auto &value) { return native::trim(value).empty(); }))
+        return {};
+    return result;
+}
+
 std::string_view planMove(const Database &db, RowId former, const ApplyFileBindings &command, RootCoverage &coverage, GraphBudget &budget,
     std::vector<Action> &actions, std::vector<VerifiedSource> &sources)
 {
@@ -788,7 +851,8 @@ std::string_view planMove(const Database &db, RowId former, const ApplyFileBindi
             LEFT JOIN ops_binding_audio_proof ap ON ap.file_rid=w.file_rid AND ap.version=w.version
             JOIN ops_file_capture c ON c.file_rid=p.file_rid AND c.version=w.version
             JOIN identity i ON i.rid=p.file_rid
-            WHERE l.file_rid=?1 AND p.present=0 AND r.root=l.root AND (w.whole IS NOT NULL OR ap.file_rid IS NOT NULL))"
+            WHERE l.file_rid=?1 AND p.present=0 AND r.root=l.root
+                AND (w.whole IS NOT NULL OR ap.file_rid IS NOT NULL OR w.file_inode IS NOT NULL))"
         : R"(SELECT p.relative_path, r.absolute_path, l.serial, w.whole, w.pcm,
             w.rate,w.frames,w.description,w.duration,i.public_id,c.recording,c.track,w.root_device,w.root_inode,r.root,
             NULL,NULL,NULL,NULL,NULL,NULL,walked.device
@@ -842,6 +906,29 @@ std::string_view planMove(const Database &db, RowId former, const ApplyFileBindi
         }
     };
     const auto cap = static_cast<RowId>(maxLocalBindingChanges + 1);
+    const bool proven = !old.null(3) || !old.null(15);
+    if (const auto renamed = renamedFiles(db, former, coverage, budget); renamed.size() > 1) {
+        return "ambiguous";
+    } else if (renamed.size() == 1) {
+        Query candidate(db, std::string(liveProofs) + "w.file_rid=?1", renamed.front());
+        if (candidate.next() && std::ranges::binary_search(command.roots, candidate.text(5))
+            && !candidate.null(13) && !candidate.null(16)
+            && muzaiten::fs_identity::deviceStringsMatchPersisted(candidate.text(14), candidate.text(16))
+            && coverage.complete(candidate.integer(13))
+            && currentRoot(candidate.text(5), candidate.text(14), candidate.text(15))
+            && unchanged(locator(candidate.text(5), candidate.text(6)), candidate.text(9), candidate.text(10),
+                candidate.integer(11), candidate.integer(12))) {
+            winner = VerifiedSource{candidate.integer(0), former, {}, std::string(candidate.text(7)),
+                !candidate.null(2) ? std::string(candidate.text(2))
+                    : !old.null(15)  ? oldAudioSourceDigest
+                                     : renameDigest(candidate.text(10)),
+                localMoveRule};
+            candidateId = candidate.text(8);
+        } else if (!proven) {
+            return "source-unverified";
+        }
+    }
+    if (!winner && !proven) return "no-verified-candidate";
     Query missingProof(db, hasAudioProof
         ? R"(SELECT r.absolute_path,w.duration FROM ops_binding_content w
             JOIN ops_file_placement p ON p.file_rid=w.file_rid AND p.present=1
@@ -855,7 +942,7 @@ std::string_view planMove(const Database &db, RowId former, const ApplyFileBindi
             JOIN ops_file_root r ON r.root=p.root WHERE w.whole IS NULL AND w.first_serial>=?1 LIMIT ?2)",
         old.integer(2), cap);
     unsigned unchecked = 0;
-    while (missingProof.next()) {
+    while (!winner && missingProof.next()) {
         if (++unchecked >= cap) return "input-limit";
         if (!std::ranges::binary_search(command.roots, missingProof.text(0))) continue;
         const auto duration = missingProof.integer(1);
@@ -863,11 +950,11 @@ std::string_view planMove(const Database &db, RowId former, const ApplyFileBindi
         const auto shorter = std::min(duration, old.integer(8));
         if (duration <= 0 || longer - shorter <= std::max<RowId>(3000, shorter / 50)) return "unverified-candidate";
     }
-    if (!old.null(3)) {
+    if (!winner && !old.null(3)) {
         Query sameBytes(db, std::string(liveProofs) + "w.whole=?1 LIMIT ?2", old.text(3), cap);
         match(sameBytes, false);
     }
-    if (!old.null(4) && plausible <= 1) {
+    if (!winner && !old.null(4) && plausible <= 1) {
         Query samePcm(db, std::string(liveProofs) + "w.pcm=?1 AND w.rate=?2 AND w.frames=?3 LIMIT ?4",
             old.text(4), old.integer(5), old.integer(6), cap);
         match(samePcm, false);
@@ -896,7 +983,9 @@ std::string_view planMove(const Database &db, RowId former, const ApplyFileBindi
     std::vector<std::string> targets;
     std::set<std::string> inheritedSet, transfer;
     Query inherited(db, R"(SELECT target,rule FROM ops_binding_source
-        WHERE file_rid=?1 AND digest=?2 ORDER BY target LIMIT ?3)", former, oldSourceDigest, RowId(maxLocalBindingChanges + 1));
+        WHERE file_rid=?1 AND (digest=?2 OR (digest GLOB 'inode:*' AND capture_evidence=(
+            SELECT evidence FROM ops_file_capture WHERE file_rid=?1)))
+        ORDER BY target LIMIT ?3)", former, oldSourceDigest, RowId(maxLocalBindingChanges + 1));
     while (inherited.next()) {
         if (targets.size() >= maxLocalBindingChanges) return "input-limit";
         std::string target(inherited.text(0));
@@ -1817,8 +1906,9 @@ void recordBindingPlacement(const Database &db, const FileScanToken &scan, const
     if (!former.present || former.pending || !Query(db, hasAudioTable
         ? R"(SELECT 1 FROM ops_binding_content w
             JOIN ops_file_capture c ON c.file_rid=w.file_rid AND c.version=w.version
-            WHERE w.file_rid=?1 AND (w.whole IS NOT NULL OR EXISTS (SELECT 1 FROM ops_binding_audio_proof ap
-                WHERE ap.file_rid=w.file_rid AND ap.version=w.version))
+            WHERE w.file_rid=?1 AND (w.whole IS NOT NULL OR w.file_inode IS NOT NULL
+                OR EXISTS (SELECT 1 FROM ops_binding_audio_proof ap
+                    WHERE ap.file_rid=w.file_rid AND ap.version=w.version))
                 AND c.byte_size=?2 AND c.mtime_seconds=?3 AND c.mtime_nanoseconds IS ?4)"
         : R"(SELECT 1 FROM ops_binding_content w
             JOIN ops_file_capture c ON c.file_rid=w.file_rid AND c.version=w.version
@@ -1923,6 +2013,8 @@ void verifyBindingSources(const Database &db, std::string_view command)
 void wakeBindingRoot(const Database &db, RowId root)
 {
     if (unsettled(db, root)) return;
+    // A renamed file without a checksum wakes nothing else once it is read.
+    write(db, "UPDATE ops_binding_loss SET reason='pending' WHERE reason='source-unverified'");
     write(db, R"(UPDATE ops_binding_work SET pending=1,reason='pending'
         WHERE scope='recording' AND pending<>1 AND reason='incomplete'
         AND subject IN (SELECT key FROM ops_binding_blocked_root WHERE root=?1))", root);
