@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -98,6 +99,7 @@ public:
         NT_CASE(aJumpBackBeforeTheRestartKeepsTheTimeHeard)
         NT_CASE(aPauseDuringTheRestoreIsKept)
         NT_CASE(playDuringARestoreThatIsPausedIsHeard)
+        NT_CASE(quittingRightAfterTheThresholdCounts)
     NT_END_SUITE()
 
     void init()
@@ -194,6 +196,28 @@ public:
         NT_TRY_VERIFY(m_output->state() == PlaybackBackend::State::Playing);
         NT_COMPARE(savedState().first, std::string("playing"));
         NT_TRY_VERIFY_WITH_TIMEOUT(tracker().isListenReached(), 8000);
+    }
+
+    // The loop is busy until the player quits, so that no timer has run.
+    void quittingRightAfterTheThresholdCounts()
+    {
+        start();
+        queueSongs();
+        NT_VERIFY(tracker().setThreshold(100, 1));
+        nt::SignalSpy reached(tracker().listenReached);
+        core().player()->playAt(0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+        NT_VERIFY(m_runtime->shutdown());
+        NT_COMPARE(reached.count(), std::size_t{1});
+        stop();
+
+        // One play counts once.
+        start();
+        nt::SignalSpy again(tracker().listenReached);
+        NT_TRY_VERIFY(tracker().hasCurrentTrack());
+        NT_WAIT(200);
+        NT_VERIFY(tracker().isListenReached());
+        NT_COMPARE(again.count(), std::size_t{0});
     }
 
 private:

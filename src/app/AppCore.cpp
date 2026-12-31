@@ -1105,6 +1105,8 @@ void AppCore::beginShutdown(std::function<void(bool)> done, std::chrono::millise
     discardPendingRadioStart(/*emitEvent=*/false, /*closeStashedCatalogue=*/false, /*pushBacklog=*/true);
     if (m_radioStartTimer) m_radioStartTimer->stop();
     cancelRadioStartPreparation();
+    // The time heard ends here, so that what is counted and what is saved agree.
+    m_listenTracker->playbackStateChanged(false);
     m_playbackStateKeeper->shutdown();
     m_queueSession->saveQueueState();
     saveRadioSessionState();
