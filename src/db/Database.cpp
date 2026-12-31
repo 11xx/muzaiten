@@ -1456,19 +1456,22 @@ std::int64_t Database::upsertAlbum(const Track &track, std::int64_t albumArtistI
     if (m_scanSession) {
         cacheKey = std::to_string(albumArtistId) + '\x1f' + title;
         const auto cached = m_albumIdCache.find(cacheKey);
-        if (cached != m_albumIdCache.end()) {
-            return cached->second;
+        if (cached != m_albumIdCache.end()
+            && (track.musicBrainz.releaseGroupId.empty() || cached->second.releaseGroupId == track.musicBrainz.releaseGroupId)) {
+            return cached->second.id;
         }
     }
     std::int64_t id = 0;
+    std::string releaseGroupId;
     {
-        auto select = SqlUtil::prepare(m_db, "SELECT id FROM albums WHERE title = ? AND album_artist_id = ? ORDER BY id LIMIT 1;", &m_lastError);
+        auto select = SqlUtil::prepare(m_db, "SELECT id, musicbrainz_release_group_id FROM albums WHERE title = ? AND album_artist_id = ? ORDER BY id LIMIT 1;", &m_lastError);
         if (!select) return 0;
         SqlUtil::bindText(*select, 1, title);
         select->bind(2, albumArtistId);
         bool hadError = false;
         if (SqlUtil::stepChecked(*select, &hadError, &m_lastError)) {
             id = select->columnInt64(0);
+            releaseGroupId = SqlUtil::columnString(*select, 1);
         } else if (hadError) {
             return 0;
         }
@@ -1490,9 +1493,21 @@ std::int64_t Database::upsertAlbum(const Track &track, std::int64_t albumArtistI
             return 0;
         }
         id = m_db.lastInsertRowId();
+        releaseGroupId = track.musicBrainz.releaseGroupId;
+    } else if (!track.musicBrainz.releaseGroupId.empty() && releaseGroupId != track.musicBrainz.releaseGroupId) {
+        // Tagging an album after its first scan reaches the existing row. A file
+        // without the tag leaves the stored value alone.
+        auto update = SqlUtil::prepare(m_db, "UPDATE albums SET musicbrainz_release_group_id = ? WHERE id = ?;", &m_lastError);
+        if (!update) return 0;
+        SqlUtil::bindText(*update, 1, track.musicBrainz.releaseGroupId);
+        update->bind(2, id);
+        if (!SqlUtil::execStmt(*update, &m_lastError)) {
+            return 0;
+        }
+        releaseGroupId = track.musicBrainz.releaseGroupId;
     }
     if (m_scanSession) {
-        m_albumIdCache[cacheKey] = id;
+        m_albumIdCache[cacheKey] = {id, std::move(releaseGroupId)};
     }
     return id;
 }
