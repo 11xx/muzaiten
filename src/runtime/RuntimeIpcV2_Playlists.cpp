@@ -3983,11 +3983,20 @@ Json RuntimeIpcV2::handlePlaylistRename(const Json &args)
     if (m_core.m_playlistDb == nullptr || id <= 0) {
         return makeError("playlist-rename requires a valid \"id\"", "invalid-request");
     }
-    if (!m_core.m_playlistDb->renamePlaylist(id, name)) {
-        return makeError(m_core.m_playlistDb->lastError());
+    auto &db = *m_core.m_playlistDb;
+    if (!db.beginBatch()) {
+        return makeError(db.lastError());
     }
-    if (nj::hasField(args, "comment")) {
-        m_core.m_playlistDb->setPlaylistComment(id, nj::getString(args, "comment"));
+    if (db.playlist(id).id == 0) {
+        db.rollbackBatch();
+        return makeError("Playlist not found", "not-found");
+    }
+    if (!db.renamePlaylist(id, name)
+        || (nj::hasField(args, "comment") && !db.setPlaylistComment(id, nj::getString(args, "comment")))
+        || !db.commitBatch()) {
+        const std::string error = db.lastError();
+        db.rollbackBatch();
+        return makeError(error.empty() ? "Could not rename the playlist" : error);
     }
     notifyPlaylistsChanged();
     return Json{
