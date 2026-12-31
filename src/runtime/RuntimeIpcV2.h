@@ -723,6 +723,7 @@ private:
     std::uint64_t m_semanticStatusSerial = 0;
     muzaiten::native::Json handleSemanticProvider(const muzaiten::native::Json &args, bool download);
     muzaiten::native::Json handleAnalysisSemanticConfig(const muzaiten::native::Json &args);
+    std::optional<std::int64_t> countedLibraryTracks() const;
     muzaiten::native::Json handleAnalysisStatus();
     muzaiten::native::Json handleAnalysisStart(const muzaiten::native::Json &args);
     muzaiten::native::Json handleAnalysisCancel();
@@ -828,6 +829,8 @@ private:
     // shares no thread with jobs that do.
     std::unique_ptr<StorageWorker<FilesListingPtr>> m_catalogueWorker;
     std::uint64_t m_libraryRevision = 1;
+    // The number of songs and the library revision it belongs to.
+    std::optional<std::pair<std::uint64_t, std::int64_t>> m_countedLibrary;
     std::uint64_t m_playlistsRevision = 1;
     std::uint64_t m_serviceRoutingEpoch = 1;
     std::optional<CorePlaylistsListCache> m_corePlaylistsListCache;
