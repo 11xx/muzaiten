@@ -394,7 +394,11 @@ int setPlayerShuffle(sd_bus *, const char *, const char *, const char *, sd_bus_
     const int r = sd_bus_message_read(value, "b", &on);
     if (r < 0) return r;
     auto *service = static_cast<MprisService *>(userdata);
-    service->shuffleModeRequested(on != 0 ? ShuffleMode::Queue : ShuffleMode::Off);
+    // The interface knows on and off only. Turning on what is on already must
+    // not replace the Library or Radio shuffle that the listener chose.
+    if (service->shuffle() != (on != 0)) {
+        service->shuffleModeRequested(on != 0 ? ShuffleMode::Queue : ShuffleMode::Off);
+    }
     return 0;
 }
 
