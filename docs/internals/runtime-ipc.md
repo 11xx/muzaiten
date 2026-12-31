@@ -206,7 +206,8 @@ only to the same scheme, host and port.
 `keyring` or `passphrase` moves the saved sign-in. The player writes the new
 copy, reads it back, switches to it and then deletes the old one. A failure
 before the switch leaves the old sign-in active. Repeating the request finishes
-an interrupted move.
+an interrupted move. A plain copy that `adopt` left in the player settings is
+deleted with the move, except in a profile that retains its original settings.
 
 If the change took effect but an old copy could not be deleted, these commands
 fail with `credential-cleanup-incomplete` and still return `storage_backend`

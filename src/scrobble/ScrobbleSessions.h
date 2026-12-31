@@ -17,6 +17,9 @@ class Database;
 
 // Native credential authority is scoped to a destination ID. The database
 // records only the routing decision; tokens are held by the shared secret service.
+//
+// Every completion runs once, unless the object ends first. Then it never runs,
+// and the stored state is what the next object finishes from.
 class ScrobbleSessions final {
 public:
     using Backend = ExtensionSecretBackend;
@@ -53,7 +56,8 @@ public:
                std::string account = {});
     // Moves the saved credential unchanged. A failure before the new copy takes
     // over keeps the old one active. Ok means that `backend` is active; check
-    // Status::leftover, and repeat the move to retry an unfinished deletion.
+    // Status::leftover, and repeat the move to retry an unfinished deletion. A
+    // plain copy in the settings goes too, unless the settings are retained.
     void move(const std::string &id, Backend backend, Done done);
     // Retries unfinished deletions for every destination.
     void sweepRetired();
@@ -72,6 +76,7 @@ private:
         std::string account = {};
         bool sameSlot(const Route &other) const { return backend == other.backend && slot == other.slot; }
     };
+    static Route plainCopy() { return {{}, "initial"}; } // the settings row
     struct PendingDisconnect {
         std::optional<Backend> backend;
         std::string slot;
@@ -83,11 +88,12 @@ private:
     std::string originalSetting(const std::string &key) const;
     Route route(const std::string &id) const;
     bool publish(const std::string &id, const Route &route, bool keepPendingLegacyCleanup = false,
-                 const std::optional<Route> &superseded = {});
+                 const std::vector<Route> &superseded = {});
     bool writeRetired(const std::string &id, const Route &copy, bool present);
     bool setRetired(const std::string &id, const Route &copy, bool present);
     void noteRetired(const std::string &id, const Route &copy, bool present);
     bool retired(const std::string &id, const Route &copy) const;
+    bool hasPlainCopy(const std::string &id) const;
     bool holdsSignIn(const std::string &id, const Route &copy) const;
     void removeRetired(const std::string &id, Done done);
     void removeNextRetired(const std::string &id, std::vector<Route> copies, Result outcome, Done done);
@@ -99,7 +105,8 @@ private:
     bool startMutation(const std::string &id, const Done &done);
     void finishMutation(const std::string &id, const Done &done, Result result);
     void copy(const std::string &id, Backend backend, Value input, bool adopting, Done done, Epoch auth = {},
-              std::string account = {}, bool removeSource = false);
+              std::string account = {}, bool moving = false);
+    ExtensionSecrets::Reply whileAlive(ExtensionSecrets::Reply reply) const;
     void request(const std::string &id, const Route &route, ExtensionSecrets::HostOperation operation,
                  Value value, ExtensionSecrets::Reply reply, Epoch auth = {});
 
