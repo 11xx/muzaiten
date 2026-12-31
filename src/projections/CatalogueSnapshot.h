@@ -332,6 +332,9 @@ public:
     // read, stay as they are.
     bool applyStoredRatings(const CatalogueSnapshot &snapshot, const Search::StoredRatings &ratings,
                             std::uint64_t readAt = std::numeric_limits<std::uint64_t>::max());
+    // Forgets the ratings by path that were set up to the version. Ratings of
+    // recordings stay.
+    void dropPathRatings(const std::vector<std::string> &paths, std::uint64_t upTo);
     void clear();
     bool clearIfVersion(std::uint64_t expectedVersion);
 

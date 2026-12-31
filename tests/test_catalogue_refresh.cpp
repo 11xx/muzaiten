@@ -448,12 +448,14 @@ public:
         NT_CASE(randomEditsMatchFullBuild)
         NT_CASE(refreshTakesOverRatingOverlay)
         NT_CASE(movedFileLeavesNoFormerRow)
+        NT_CASE(replacedSongDoesNotKeepTheRating)
         NT_CASE(unlistedChangeAsksForFullBuild)
     NT_END_SUITE()
 
     void randomEditsMatchFullBuild();
     void refreshTakesOverRatingOverlay();
     void movedFileLeavesNoFormerRow();
+    void replacedSongDoesNotKeepTheRating();
     void unlistedChangeAsksForFullBuild();
 };
 
@@ -590,6 +592,36 @@ void CatalogueRefreshTest::movedFileLeavesNoFormerRow()
     NT_VERIFY(reference != nullptr);
     const auto difference = firstDifference(contents(*current), contents(*reference));
     NT_VERIFY2(difference.empty(), difference);
+}
+
+void CatalogueRefreshTest::replacedSongDoesNotKeepTheRating()
+{
+    nt::TempDir temp;
+    NT_VERIFY(temp.isValid());
+    Library music(temp.path(), 3);
+    while (music.captured().size() < 5) music.add();
+    const auto cachePath = catalogueProjectionPath(music.path->corePath());
+    NT_VERIFY(compileCatalogueProjection(music.library, music.path->corePath()).ok);
+    auto &file = *music.captured().front();
+    auto &other = *music.captured().back();
+    const auto former = file.recording;
+    const auto overlay = CatalogueRegistry::deltaFor(cachePath);
+    for (const auto *rated : {&file, &other}) overlay->setRatingByPath(music.fullPath(*rated), 100);
+    overlay->setRatingByRecording(former, 100);
+    // Different audio takes the place of the song. Radio reads first and names no overlay version.
+    while (file.recording == former) {
+        music.write(file);
+        music.place(file, true);
+        music.capture(file);
+    }
+    auto core = domain::CoreStore::open(music.path->corePath());
+    const auto current = currentCatalogue(music.library, music.path->corePath(), *core);
+    NT_VERIFY(current != nullptr);
+    const auto shown = [&](const Library::File &wanted) {
+        return overlay->snapshot().ratingFor(music.fullPath(wanted), wanted.recording, {}, {});
+    };
+    NT_VERIFY(!shown(file));
+    NT_VERIFY(shown(other) && overlay->snapshot().ratingFor({}, former, {}, {}));
 }
 
 void CatalogueRefreshTest::unlistedChangeAsksForFullBuild()

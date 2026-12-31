@@ -210,6 +210,23 @@ bool CatalogueDelta::applyStoredRatings(const CatalogueSnapshot &snapshot, const
     return true;
 }
 
+void CatalogueDelta::dropPathRatings(const std::vector<std::string> &paths, std::uint64_t upTo)
+{
+    std::scoped_lock lock(m_writeMutex);
+    const auto prev = m_state.load(std::memory_order_relaxed);
+    std::shared_ptr<State> next;
+    for (const auto &path : paths) {
+        const auto held = prev->ratingsByPath.find(path);
+        if (held == prev->ratingsByPath.end() || held->second.version > upTo) continue;
+        if (!next) next = std::make_shared<State>(*prev);
+        next->ratingsByPath.erase(path);
+    }
+    if (!next) return;
+    ++next->version;
+    next->empty = next->ratingsByPath.empty() && next->ratingsByRecording.empty() && next->flagsBySubject.empty();
+    m_state.store(std::move(next), std::memory_order_release);
+}
+
 void CatalogueDelta::clear()
 {
     std::scoped_lock lock(m_writeMutex);

@@ -875,6 +875,24 @@ private:
     std::set<std::uint32_t> albums;
 };
 
+// Paths of the patch that the base does not list with the same recording.
+std::vector<std::string> replacedPaths(const CatalogueSnapshot &base, const CatalogueSnapshot &current, const CataloguePatch &patch)
+{
+    const auto recording = [](const CatalogueSnapshot &snapshot, std::uint32_t row) {
+        const auto &track = snapshot.tracks()[row];
+        return snapshot.string(track.observedRecording.empty() ? track.recording : track.observedRecording);
+    };
+    std::vector<std::string> out;
+    for (const auto &changed : patch.tracks) {
+        const auto &path = changed.record.path;
+        const auto row = current.findFirstTrackByPath(path);
+        bool same = false;
+        if (row) base.forEachTrackByPath(path, [&](std::uint32_t before) { same |= recording(base, before) == recording(current, *row); });
+        if (!same) out.push_back(path);
+    }
+    return out;
+}
+
 } // namespace
 
 std::shared_ptr<const CatalogueSnapshot> currentCatalogue(const Database &profile, const CorePath &path, CoreStore &core,
@@ -898,6 +916,8 @@ std::shared_ptr<const CatalogueSnapshot> currentCatalogue(const Database &profil
     auto base = CatalogueRegistry::latest(cachePath);
     if (!base || !sameScope(*base, signature)) base = CatalogueSnapshot::open(cachePath);
     if (!base || !sameScope(*base, signature)) return nullptr;
+    const auto overlay = CatalogueRegistry::deltaFor(cachePath);
+    const auto overlayNow = overlay->version();
     const auto changed = core.changedCatalogueFiles(base->meta().catalogueRevision, signature.catalogueRevision);
     if (!changed || !*changed) return nullptr;
     try {
@@ -906,6 +926,8 @@ std::shared_ptr<const CatalogueSnapshot> currentCatalogue(const Database &profil
         if (!patch) return nullptr;
         patch->stamp = stamp;
         current = CatalogueSnapshot::patched(base, *patch);
+        // The rating of a former song does not pass to the one at its path.
+        if (current && !overlay->isEmpty()) overlay->dropPathRatings(replacedPaths(*base, *current, *patch), overlayNow);
     } catch (const AsyncStoreRejection &) {
         // A full build reports what it cannot read.
         return nullptr;
