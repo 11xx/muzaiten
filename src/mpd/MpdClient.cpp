@@ -163,7 +163,12 @@ bool MpdClient::streamListAllInfo(const std::function<bool(MpdTrack)> &receive, 
     }
 
     MpdTrack track;
-    const auto flush = [&] { return track.uri.empty() || receive(std::exchange(track, {})); };
+    const auto flush = [&] {
+        if (track.uri.empty()) return true;
+        // Browsing groups by album artist, and MPD sends that tag only when the file has it.
+        if (track.albumArtistName.empty()) track.albumArtistName = track.artistName;
+        return receive(std::exchange(track, {}));
+    };
     while (const auto raw = readLine(5000, error)) {
         if (*raw == "OK") return flush();
         if (std::string_view(*raw).starts_with("ACK ")) {
