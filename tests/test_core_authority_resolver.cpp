@@ -61,6 +61,7 @@ constexpr auto kUuidRedirectNew = "33333333-4444-4555-8666-777777777777";
 constexpr auto kUuidRateLimited = "44444444-5555-4666-8777-888888888888";
 constexpr auto kUuidNotFound = "55555555-6666-4777-8888-999999999999";
 constexpr auto kUuidUnavailable = "66666666-7777-4888-8999-aaaaaaaaaaaa";
+constexpr auto kUuidLongWait = "99999999-aaaa-4bbb-8ccc-dddddddddddd";
 constexpr auto kUuidDropped = "88888888-9999-4aaa-8bbb-cccccccccccc";
 constexpr auto kAcoustIdTrack = "77777777-8888-4999-8aaa-bbbbbbbbbbbb";
 
@@ -226,6 +227,7 @@ public:
     std::string acoustIdUrl() const { return "http://127.0.0.1:" + std::to_string(port()) + "/v2/lookup"; }
     int rateLimitHits() const { return m_rateLimitHits.load(); }
     int etagNotModifiedHits() const { return m_etagHits.load(); }
+    int longWaitHits() const { return m_longWaitHits.load(); }
     int droppedHits() const { return m_droppedHits.load(); }
     int acoustIdHits() const { return m_acoustIdHits.load(); }
 
@@ -327,6 +329,11 @@ private:
             writeResponse(socket, 200, "OK", resp);
             return;
         }
+        if (method == "GET" && path == std::string("/ws/2/recording/") + kUuidLongWait) {
+            ++m_longWaitHits;
+            writeResponse(socket, 429, "Too Many Requests", R"({"error":"slow down"})", {{"Retry-After", "60"}});
+            return;
+        }
         if (method == "GET" && path == std::string("/ws/2/recording/") + kUuidDropped) {
             if (++m_droppedHits == 1) return;
             const std::string resp = std::string(R"({"id":")") + kUuidDropped
@@ -351,6 +358,7 @@ private:
     std::atomic<std::uint16_t> m_port{0};
     std::atomic<int> m_rateLimitHits{0};
     std::atomic<int> m_etagHits{0};
+    std::atomic<int> m_longWaitHits{0};
     std::atomic<int> m_droppedHits{0};
     std::atomic<int> m_acoustIdHits{0};
 };
@@ -619,6 +627,16 @@ void CoreAuthorityResolverTest::musicBrainzFourOutcomesRetryAndEtagCache()
         "--base-url", server.musicBrainzBaseUrl(), "--min-interval-ms", "0"}, out, err), 0);
     NT_VERIFY2(nt::fileExists(profileCache + "/authority" + response), "profile cache is unused");
 
+    // A missing directory never takes the next option, and one lookup has one cache.
+    for (const std::vector<std::string> &wrong : std::vector<std::vector<std::string>>{
+             {"--cache-dir", "--no-apply-bindings"}, {"--cache-dir", ""},
+             {"--cache-dir", cacheDir, "--cache-dir=" + profileCache}}) {
+        std::vector<std::string> call{"--json", "authority", "resolve", "--mbid", kUuidSame,
+            "--base-url", server.musicBrainzBaseUrl(), "--min-interval-ms", "0"};
+        call.insert(call.end(), wrong.begin(), wrong.end());
+        NT_VERIFY(runTool(ctlBin, call, out, err) != 0);
+    }
+
     // 2. second call hits 304 Not Modified via ETag cache.
     NT_COMPARE(runTool(ctlBin, {"--json", "authority", "resolve",
         "--mbid", kUuidSame,
@@ -663,6 +681,13 @@ void CoreAuthorityResolverTest::musicBrainzFourOutcomesRetryAndEtagCache()
     NT_VERIFY(!rlArr.empty());
     NT_COMPARE(muzaiten::native::getInt(rlArr.front(), "retries"), 1);
 
+    // A pause longer than a lookup waits for -> no request before its time.
+    NT_COMPARE(runTool(ctlBin, {"--json", "authority", "resolve",
+        "--mbid", kUuidLongWait, "--no-apply-bindings",
+        "--base-url", server.musicBrainzBaseUrl(),
+        "--cache-dir", cacheDir, "--min-interval-ms", "0"}, out, err), 0);
+    NT_COMPARE(server.longWaitHits(), 1);
+
     // A connection closed without a response -> another attempt.
     NT_COMPARE(runTool(ctlBin, {"--json", "authority", "resolve",
         "--mbid", kUuidDropped,
@@ -698,7 +723,7 @@ void CoreAuthorityResolverTest::musicBrainzFourOutcomesRetryAndEtagCache()
     NT_VERIFY(muzaiten::native::getInt(statusJson, "resolved_same") >= 4); // kUuidSame, kUuidRedirectNew, kUuidRateLimited, kUuidDropped
     NT_COMPARE(muzaiten::native::getInt(statusJson, "resolved_redirect"), 1);
     NT_COMPARE(muzaiten::native::getInt(statusJson, "resolved_not_found"), 1);
-    NT_COMPARE(muzaiten::native::getInt(statusJson, "resolved_unavailable"), 1);
+    NT_COMPARE(muzaiten::native::getInt(statusJson, "resolved_unavailable"), 2); // kUuidUnavailable, kUuidLongWait
 }
 
 void CoreAuthorityResolverTest::interruptedLookupKeepsSavedRecords()

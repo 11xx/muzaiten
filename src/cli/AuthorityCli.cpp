@@ -104,6 +104,10 @@ int runResolve(std::vector<std::string> arguments, bool json)
     bool applyBindings = true;
     unsigned limit = 100;
     MusicBrainzConfig config;
+    // A name that begins with a dash needs the joined form, --cache-dir=NAME.
+    const auto hasValue = [&](std::size_t i) {
+        return i + 1 < arguments.size() && !arguments[i + 1].empty() && !arguments[i + 1].starts_with('-');
+    };
 
     for (std::size_t i = 0; i < arguments.size(); ++i) {
         const std::string &arg = arguments[i];
@@ -121,16 +125,22 @@ int runResolve(std::vector<std::string> arguments, bool json)
             }
             explicitKeys.push_back(*normalized);
         } else if (arg == "--base-url") {
-            if (i + 1 >= arguments.size()) {
+            if (!hasValue(i)) {
                 return printError("--base-url requires a URL", json);
             }
             config.baseUrl = arguments[++i];
         } else if (arg == "--cache-dir") {
-            if (i + 1 >= arguments.size()) {
+            if (!hasValue(i)) {
                 return printError("--cache-dir requires a directory path", json);
+            }
+            if (!config.cacheDir.empty()) {
+                return printError("--cache-dir can be given only once", json);
             }
             config.cacheDir = arguments[++i];
         } else if (arg.starts_with("--cache-dir=")) {
+            if (!config.cacheDir.empty()) {
+                return printError("--cache-dir can be given only once", json);
+            }
             config.cacheDir = arg.substr(std::string_view("--cache-dir=").size());
             if (config.cacheDir.empty()) {
                 return printError("--cache-dir requires a directory path", json);

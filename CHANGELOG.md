@@ -1709,6 +1709,10 @@
 - A repeated command runs once. Scripts can stop sending and still read the
   results they asked for.
 - `muzaiten quit --force` works while a helper is starting.
+- `muzaiten authority resolve` refuses an empty or repeated `--cache-dir` and one
+  that is followed by another option.
+- MusicBrainz and AcoustID lookups are not repeated before the time that the
+  service asks for.
 - `muzaiten runtime start` reports at once that the player cannot start while
   other work holds the library.
 - A server with several addresses is reached when its first address is slow and
