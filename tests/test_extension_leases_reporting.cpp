@@ -1021,7 +1021,7 @@ void ExtensionLeasesReportingTest::lateResolveReservesReleaseAtProcessLimit()
     HostFixture fx;
     NT_VERIFY(fx.addE1b(id, "duplicate-late-success"));
     auto manifest = ExtensionManifestReader::read(
-        (fs::path(fx.paths.manifestDirs.front()) / (id + ".extension.json")).string());
+        (fs::path(fx.paths.manifestDirs.front()) / (id + ".extension.json")).string(), {});
     NT_VERIFY(manifest.valid);
     manifest.status.granted = manifest.status.capabilities;
     manifest.status.granted.push_back("lease");

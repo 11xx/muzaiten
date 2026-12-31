@@ -532,6 +532,7 @@ public:
     void checkLaunch(const std::string &id, const muzaiten::native::Deadline &deadline);
     void keepUpdateRetryable();
     void rollbackRelease(const std::string &id, const std::string &code);
+    bool pinReleaseApproval(const Entry &entry, const std::string &fingerprint);
     void resumeReleaseApprovals();
     void startReportStorage();
     void loadConnections();

@@ -172,7 +172,7 @@ bool cachedFileSha256(const std::string &canonicalPath, std::array<std::uint8_t,
 } // namespace
 
 namespace ExtensionManifestReader {
-static ExtensionManifest read(const std::string &path, bool verifyExecutable)
+static ExtensionManifest read(const std::string &path, const std::string &dataRoot, bool verifyExecutable)
 {
     ExtensionManifest result;
     std::error_code absEc;
@@ -611,8 +611,8 @@ static ExtensionManifest read(const std::string &path, bool verifyExecutable)
         hash.update(std::string_view(result.status.executable));
         hash.update(std::string_view("\0", 1));
         hash.update(std::span<const std::uint8_t>(binaryHash));
-        const auto isScriptOrCodeArg = [](const std::filesystem::path &canonicalPath) {
-            if (::access(canonicalPath.c_str(), X_OK) == 0) return true;
+        const auto isScriptOrCodeArg = [](const std::filesystem::path &canonicalPath, bool permissionMarksCode) {
+            if (permissionMarksCode && ::access(canonicalPath.c_str(), X_OK) == 0) return true;
             std::string ext = canonicalPath.extension().string();
             if (!ext.empty() && ext.front() == '.') ext.erase(ext.begin());
             const std::string suffix = muzaiten::native::toLowerAscii(ext);
@@ -623,35 +623,53 @@ static ExtensionManifest read(const std::string &path, bool verifyExecutable)
             if (codeSuffixes.contains(suffix)) return true;
             const int fd = ::open(canonicalPath.c_str(), O_RDONLY | O_CLOEXEC);
             if (fd < 0) return false;
-            char hdr[2]{};
-            const ssize_t n = ::read(fd, hdr, 2);
+            char hdr[4]{};
+            const ssize_t n = ::read(fd, hdr, sizeof hdr);
             ::close(fd);
-            return n == 2 && hdr[0] == '#' && hdr[1] == '!';
+            const std::string_view header(hdr, n > 0 ? static_cast<std::size_t>(n) : 0);
+            return header.starts_with("#!") || (!permissionMarksCode && header == "\x7f" "ELF");
         };
-        for (std::size_t i = 0; i < result.arguments.size(); ++i) {
-            const std::string &arg = result.arguments[i];
-            if (arg.empty() || arg.starts_with('-')) continue;
-            if (i > 0 && result.arguments[i - 1].starts_with("--")
-                && result.arguments[i - 1].find('=') == std::string::npos) {
-                continue;
-            }
-            const std::filesystem::path argRaw(arg);
-            const std::filesystem::path argFull = argRaw.is_absolute() ? argRaw : (manifestParentDir / argRaw);
+        std::string hashedArg;
+        const auto hashArgFile = [&](std::size_t index, const std::filesystem::path &file, bool permissionMarksCode) {
             std::error_code ec;
-            if (!std::filesystem::is_regular_file(argFull, ec) || ec) continue;
-            const auto canonicalArgFs = std::filesystem::canonical(argFull, ec);
-            if (ec || canonicalArgFs.empty() || !isScriptOrCodeArg(canonicalArgFs)) continue;
+            if (!std::filesystem::is_regular_file(file, ec) || ec) return true;
+            const auto canonicalArgFs = std::filesystem::canonical(file, ec);
+            if (ec || canonicalArgFs.empty() || !isScriptOrCodeArg(canonicalArgFs, permissionMarksCode)) return true;
             const std::string canonicalArg = canonicalArgFs.string();
+            if (canonicalArg == hashedArg) return true;
             std::array<std::uint8_t, 32> argHash{};
-            if (!cachedFileSha256(canonicalArg, argHash))
-                return fail("Cannot fingerprint extension script argument");
+            if (!cachedFileSha256(canonicalArg, argHash)) return false;
             hash.update(std::string_view("\0arg\0", 5));
-            const std::string idxStr = std::to_string(i);
+            const std::string idxStr = std::to_string(index);
             hash.update(idxStr);
             hash.update(std::string_view("\0", 1));
             hash.update(std::string_view(canonicalArg));
             hash.update(std::string_view("\0", 1));
             hash.update(std::span<const std::uint8_t>(argHash));
+            hashedArg = canonicalArg;
+            return true;
+        };
+        for (std::size_t i = 0; i < result.arguments.size(); ++i) {
+            std::string_view arg = result.arguments[i];
+            // Extensions write to files named by option values and in their data directory, and some
+            // filesystems mark every file executable. Only the name or content marks code there.
+            bool optionValue = i > 0 && result.arguments[i - 1].starts_with("--")
+                && result.arguments[i - 1].find('=') == std::string::npos;
+            if (arg.starts_with('-')) {
+                const auto equals = arg.find('=');
+                if (equals == std::string_view::npos) continue;
+                arg.remove_prefix(equals + 1);
+                optionValue = true;
+            }
+            if (arg.empty()) continue;
+            const std::filesystem::path argPath(arg);
+            // A relative name can mean a file shipped beside the manifest or, as the process
+            // working directory, one in the data directory. A link between them names one file.
+            hashedArg.clear();
+            if (!hashArgFile(i, argPath.is_absolute() ? argPath : manifestParentDir / argPath, !optionValue)
+                || (argPath.is_relative() && !dataRoot.empty()
+                    && !hashArgFile(i, std::filesystem::path(dataRoot) / id / argPath, false)))
+                return fail("Cannot fingerprint extension script argument");
         }
         result.fingerprint = hash.finalizeHex();
     }
@@ -660,9 +678,9 @@ static ExtensionManifest read(const std::string &path, bool verifyExecutable)
     return result;
 }
 
-ExtensionManifest read(const std::string &path)
+ExtensionManifest read(const std::string &path, const std::string &dataRoot)
 {
-    return read(path, true);
+    return read(path, dataRoot, true);
 }
 
 std::vector<ExtensionManifest> discover(const std::vector<std::string> &directories)
@@ -696,7 +714,7 @@ std::vector<ExtensionManifest> discover(const std::vector<std::string> &director
             std::error_code absEc;
             const auto absFs = std::filesystem::absolute(entryPath, absEc);
             const std::string absPathStr = (absEc ? entryPath : absFs).string();
-            auto manifest = read(absPathStr, false);
+            auto manifest = read(absPathStr, {}, false);
             const auto previous = ids.find(manifest.status.id);
             if (previous != ids.end()) {
                 auto &other = result[previous->second];

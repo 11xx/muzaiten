@@ -25,12 +25,30 @@ the same restriction. Host-installed extensions are not discovered in these
 isolated instances.
 
 All extensions default to disabled. Enabling explicitly authorizes execution
-and pins a SHA-256 fingerprint of the manifest bytes, canonical executable path
-and executable bytes. A changed fingerprint requires approval before another
-process starts. Dependencies loaded by that executable are outside this
-fingerprint. Approval does not establish trust in the publisher. Enablement is
+and pins a SHA-256 fingerprint of the manifest bytes, canonical executable path,
+executable bytes, and the path and bytes of each script or program file named
+in `args`. A changed fingerprint requires approval before another process
+starts. Approval does not establish trust in the publisher. Enablement is
 accepted through the application's settings write-behind mechanism; storage
 failures are reported through the application's storage warning surface.
+
+An argument names a file when the whole argument is its path, wherever it
+stands in the list, or when the text after the first `=` of an argument
+starting with `-` is, as in `--script=helper.py`. A relative path is looked up
+beside the manifest and in the helper's data directory, its working directory
+at launch. Different files found in both places are both covered. A link from
+one place to the other names one file, which is covered once.
+
+A file counts as a script or program when it has a known script suffix such as
+`.py`, `.js` or `.sh`, or starts with `#!`. Executable permission is enough for
+a file named by an argument that is not an option value and found by absolute
+path or beside the manifest. A value of a long option, a value after `=` and a
+file in the data directory need the suffix, `#!` or an ELF header instead. The
+argument after a long option without `=` is treated as its value.
+
+Other files named in `args`, such as logs, caches and settings, can change
+without a new approval. Files that the executable or a covered script loads are
+outside the fingerprint, as are paths embedded in an argument in any other form.
 
 ```json
 {

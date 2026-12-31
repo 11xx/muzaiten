@@ -8,6 +8,7 @@
 #include "extensions/ExtensionProcess.h"
 #include "extensions/ExtensionSecrets.h"
 #include "extensions/ExtensionSettings.h"
+#include "native/Crypto.h"
 #include "native/Deadline.h"
 #include "native/Json.h"
 #include "native/SqliteDb.h"
@@ -30,6 +31,7 @@
 #include <fstream>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -86,6 +88,52 @@ std::string fixturePath()
     const fs::path p = nt::executableDir() / "../../tests/fixtures/extension_fixture.py";
     const fs::path canon = fs::weakly_canonical(p, ec);
     return ec ? p.string() : canon.string();
+}
+
+struct ArgumentFile {
+    std::size_t index;
+    fs::path path;
+};
+
+// The stored approval format. Values must stay equal across host versions for unaffected manifests.
+std::string approvalFingerprint(const fs::path &manifest, const fs::path &executable,
+                                const std::vector<ArgumentFile> &files)
+{
+    nj::Sha256Hasher hash;
+    const auto addPathAndDigest = [&](const fs::path &path) {
+        const auto digest = nj::sha256Bytes(nt::readFile(path).value_or(std::string{}));
+        hash.update(fs::canonical(path).string());
+        hash.update(std::string_view("\0", 1));
+        hash.update(std::span<const std::uint8_t>(digest));
+    };
+    hash.update(nt::readFile(manifest).value_or(std::string{}));
+    hash.update(std::string_view("\0", 1));
+    addPathAndDigest(executable);
+    for (const auto &file : files) {
+        hash.update(std::string_view("\0arg\0", 5));
+        hash.update(std::to_string(file.index));
+        hash.update(std::string_view("\0", 1));
+        addPathAndDigest(file.path);
+    }
+    return hash.finalizeHex();
+}
+
+bool writeArgumentManifest(const fs::path &path, const std::string &id, const fs::path &executable,
+                           const std::vector<std::string> &arguments)
+{
+    return nt::writeFile(path, nj::Json{
+        {"manifest_version", 1},
+        {"id", id},
+        {"name", "Argument Fixture"},
+        {"version", "1.0"},
+        {"executable", executable.string()},
+        {"args", arguments},
+        {"protocol_versions", nj::Json::array({1})},
+        {"capabilities", nj::Json::array({"actions", "media.resolve", "playback.report"})},
+        {"actions", nj::Json::array({nj::Json{
+            {"id", "fixture"}, {"label", "Fixture"}, {"placement", "extensions-menu"}, {"input", "none"},
+        }})},
+    }.dump());
 }
 
 struct ActionReplies {
@@ -329,6 +377,11 @@ public:
     NT_CASE(extensionSettingsPersistenceUpgradeAndRestart)
     NT_CASE(replaceProcessDuringIdleStoppingDrainsIdleMediaRequests)
     NT_CASE(fingerprintIncludesScriptArgsAndCacheInvalidatesOnChange)
+    NT_CASE(fingerprintIncludesCodeNamedByOptions)
+    NT_CASE(fingerprintIsStableForOtherArguments)
+    NT_CASE(fingerprintHashesALinkedScriptOnce)
+    NT_CASE(changedOptionScriptRequiresApprovalBeforeLaunch)
+    NT_CASE(storedApprovalsAskOnlyForNewlyCoveredScripts)
     NT_CASE(artworkPinRootAllowsSymlinkedAncestorAndRejectsSymlinkLeaf)
     NT_CASE(secretsWipeAndPassphraseAreCowSafeAndGuardDeleteIfEqual)
     NT_END_SUITE()
@@ -747,7 +800,7 @@ void restartWaitsForAccountIdentity_data()
     NT_VERIFY(fixture.add(refused, {}, nj::Json::array(), true, nj::Json::array({reserved})));
     NT_VERIFY(fixture.add(duplicate, {}, nj::Json::array({"actions"}), true));
     fixture.settings = std::make_unique<SettingsStore>(fixture.directory.filePath("settings.sqlite").string());
-    const auto manifest = ExtensionManifestReader::read(fixture.manifestPath(id).string());
+    const auto manifest = ExtensionManifestReader::read(fixture.manifestPath(id).string(), {});
     NT_VERIFY(manifest.valid);
     NT_VERIFY(fixture.settings->setSetting("extensions/approval/" + id, manifest.fingerprint));
     NT_VERIFY(fixture.start());
@@ -1295,7 +1348,7 @@ for line in sys.stdin:
         }
         const fs::path path = fixture.manifestPath(name);
         if (!nt::writeFile(path, manifest.dump())) return {};
-        return ExtensionManifestReader::read(path.string());
+        return ExtensionManifestReader::read(path.string(), {});
     };
 
     // Manifests omitting services and service_items keep working.
@@ -1473,7 +1526,7 @@ for line in sys.stdin:
 {
     // 1. Validate the shipped sample manifest directly.
     const fs::path samplePath = fs::path(fixturePath()).parent_path() / "extension_preferences_sample.extension.json";
-    const auto sample = ExtensionManifestReader::read(samplePath.string());
+    const auto sample = ExtensionManifestReader::read(samplePath.string(), {});
     NT_VERIFY2(sample.valid, sample.status.message);
     NT_COMPARE(sample.status.id, std::string("example.preferences"));
     NT_COMPARE(sample.status.settings.size(), std::size_t{4});
@@ -1510,7 +1563,7 @@ for line in sys.stdin:
         if (settingsVal.has_value()) obj["settings"] = *settingsVal;
         const fs::path path = dir.filePath("example.settings.test.extension.json");
         if (!nt::writeFile(path, obj.dump())) return {};
-        return ExtensionManifestReader::read(path.string());
+        return ExtensionManifestReader::read(path.string(), {});
     };
 
     // 2. Boundary acceptance: 24 fields, 48-char key, 80-char label, 240-char description,
@@ -1982,23 +2035,195 @@ for line in sys.stdin:
     ::utime(scriptPath.c_str(), &past);
 #endif
 
-    const auto firstRead = ExtensionManifestReader::read(manifestPath.string());
+    const auto firstRead = ExtensionManifestReader::read(manifestPath.string(), {});
     NT_VERIFY2(firstRead.valid, firstRead.status.message);
-    const auto secondRead = ExtensionManifestReader::read(manifestPath.string());
+    const auto secondRead = ExtensionManifestReader::read(manifestPath.string(), {});
     NT_VERIFY(secondRead.valid);
     NT_COMPARE(secondRead.fingerprint, firstRead.fingerprint);
 
     // Same-length in-place modification immediately invalidates cached fingerprint.
     NT_VERIFY(nt::writeFile(scriptPath, "print('v2')\n"));
-    const auto thirdRead = ExtensionManifestReader::read(manifestPath.string());
+    const auto thirdRead = ExtensionManifestReader::read(manifestPath.string(), {});
     NT_VERIFY(thirdRead.valid);
     NT_VERIFY(thirdRead.fingerprint != firstRead.fingerprint);
 
     // Immediate second same-length write (within coarse timer tick) also invalidates.
     NT_VERIFY(nt::writeFile(scriptPath, "print('v3')\n"));
-    const auto fourthRead = ExtensionManifestReader::read(manifestPath.string());
+    const auto fourthRead = ExtensionManifestReader::read(manifestPath.string(), {});
     NT_VERIFY(fourthRead.valid);
     NT_VERIFY(fourthRead.fingerprint != thirdRead.fingerprint);
+}
+
+    void fingerprintIncludesCodeNamedByOptions()
+{
+    nt::TempDir dir("muzaiten-fp-options-");
+    NT_VERIFY(dir.isValid());
+    const fs::path manifest = dir.filePath("example.script.extension.json");
+    const std::string elf("\x7f" "ELF\x02", 5);
+    struct Case { std::vector<std::string> args; std::string file, content; };
+    const std::vector<Case> cases{
+        {{"--quiet", "helper.py"}, "helper.py", "print('v1')\n"},
+        {{"--script=helper.py"}, "helper.py", "print('v1')\n"},
+        {{"--", "helper.py"}, "helper.py", "print('v1')\n"},
+        {{"--script", dir.filePath("helper.py").string()}, "helper.py", "print('v1')\n"},
+        {{"--script", "helper"}, "helper", "#!/bin/sh\n"},
+        {{"--tool", "tool"}, "tool", elf},
+    };
+    for (const auto &item : cases) {
+        const fs::path file = dir.filePath(item.file);
+        const auto &shape = item.args.front();
+        NT_VERIFY(nt::writeFile(file, item.content));
+        NT_VERIFY(writeArgumentManifest(manifest, "example.script", "/bin/sh", item.args));
+        const auto before = ExtensionManifestReader::read(manifest.string(), {});
+        NT_VERIFY2(before.valid, before.status.message);
+        NT_VERIFY(appendToFile(file, "changed\n"));
+        const auto after = ExtensionManifestReader::read(manifest.string(), {});
+        NT_VERIFY2(after.valid, after.status.message);
+        NT_VERIFY2(after.fingerprint != before.fingerprint, shape);
+    }
+}
+
+    void fingerprintIsStableForOtherArguments()
+{
+    nt::TempDir dir("muzaiten-fp-stable-");
+    NT_VERIFY(dir.isValid());
+    const fs::path manifest = dir.filePath("example.script.extension.json");
+    const fs::path script = dir.filePath("helper.py");
+    const fs::path log = dir.filePath("run.log");
+    NT_VERIFY(nt::writeFile(script, "print('v1')\n"));
+    struct Case { std::vector<std::string> args; std::vector<ArgumentFile> covered; };
+    const std::vector<Case> cases{
+        {{}, {}},
+        {{"--id", "example.script"}, {}},
+        {{"--log", "run.log"}, {}},
+        {{"--log=run.log"}, {}},
+        {{"--log", log.string()}, {}},
+        {{"-l", "plain.log"}, {}},
+        {{"helper.py", "--log", "run.log"}, {{0, script}}},
+        {{"-u", "helper.py"}, {{1, script}}},
+        {{"--level=2", "helper.py"}, {{1, script}}},
+    };
+    const fs::path plainLog = dir.filePath("plain.log");
+    std::error_code ec;
+    for (const auto permissions : {fs::perms{0600}, fs::perms{0700}}) {
+        for (const auto &item : cases) {
+            const std::string shape = nj::Json(item.args).dump();
+            NT_VERIFY(nt::writeFile(log, "one\n") && nt::writeFile(plainLog, "one\n"));
+            fs::permissions(log, permissions, ec);
+            NT_VERIFY(!ec);
+            NT_VERIFY(writeArgumentManifest(manifest, "example.script", "/bin/sh", item.args));
+            const auto expected = approvalFingerprint(manifest, "/bin/sh", item.covered);
+            const auto before = ExtensionManifestReader::read(manifest.string(), {});
+            NT_VERIFY2(before.valid, before.status.message);
+            NT_VERIFY2(before.fingerprint == expected, shape);
+            NT_VERIFY(appendToFile(log, "two\n") && appendToFile(plainLog, "two\n"));
+            NT_VERIFY2(ExtensionManifestReader::read(manifest.string(), {}).fingerprint == expected, shape);
+        }
+    }
+}
+
+    void fingerprintHashesALinkedScriptOnce()
+{
+    nt::TempDir dir("muzaiten-fp-link-");
+    NT_VERIFY(dir.isValid());
+    const std::string id = "example.script";
+    const std::string dataRoot = dir.filePath("data").string();
+    const fs::path manifest = dir.filePath(id + ".extension.json");
+    const fs::path script = dir.filePath("helper.py");
+    const fs::path link = fs::path(dataRoot) / id / "helper.py";
+    std::error_code ec;
+    fs::create_directories(link.parent_path(), ec);
+    NT_VERIFY(!ec);
+    NT_VERIFY(nt::writeFile(script, "print('v1')\n"));
+    NT_VERIFY(writeArgumentManifest(manifest, id, "/bin/sh", {"-u", "helper.py"}));
+    const auto expected = approvalFingerprint(manifest, "/bin/sh", {{1, script}});
+    NT_COMPARE(ExtensionManifestReader::read(manifest.string(), dataRoot).fingerprint, expected);
+    fs::create_symlink(script, link, ec);
+    NT_VERIFY(!ec);
+    NT_COMPARE(ExtensionManifestReader::read(manifest.string(), dataRoot).fingerprint, expected);
+    NT_VERIFY(appendToFile(script, "changed\n"));
+    NT_VERIFY(ExtensionManifestReader::read(manifest.string(), dataRoot).fingerprint != expected);
+    NT_VERIFY(nt::writeFile(script, "print('v1')\n"));
+    NT_VERIFY(fs::remove(link, ec) && !ec);
+    NT_COMPARE(ExtensionManifestReader::read(manifest.string(), dataRoot).fingerprint, expected);
+}
+
+// Claim: a script behind an option is pinned at the path launch opens, including a relative
+// name in the working directory, while a data file behind an option can change freely.
+    void changedOptionScriptRequiresApprovalBeforeLaunch()
+{
+    for (const bool relative : {false, true}) {
+        Fixture fixture;
+        NT_VERIFY(fixture.directory.isValid());
+        const std::string id = "example.option";
+        const fs::path data = fs::path(fixture.paths.dataRoot) / id;
+        const fs::path script = relative ? data / "helper.sh" : fixture.directory.filePath("bin/helper.sh");
+        std::error_code ec;
+        fs::create_directories(data, ec);
+        NT_VERIFY(!ec);
+        NT_VERIFY(nt::writeFile(script, "echo launched >> \"$MUZAITEN_EXTENSION_STATE_DIR/launches\"\n"
+                                         "exec '" + fixturePath() + "' --id " + id + "\n"));
+        NT_VERIFY(nt::writeFile(data / "run.log", "one\n"));
+        NT_VERIFY(writeArgumentManifest(fixture.manifestPath(id), id, "/bin/bash",
+            {"--norc", relative ? std::string("helper.sh") : script.string(), "--log", "run.log"}));
+        NT_VERIFY(fixture.start());
+        NT_VERIFY(fixture.host->setEnabled(id, true));
+        const auto approved = fixture.invoke(id);
+        NT_VERIFY(nt::waitFor([&] { return approved->values.size() == 1; }, 5000));
+        NT_VERIFY2(approved->values.front().ok(), approved->values.front().error.code);
+        NT_COMPARE(fixture.launches(id), 1);
+        NT_VERIFY(fixture.close());
+
+        NT_VERIFY(appendToFile(data / "run.log", "two\n"));
+        NT_VERIFY(fixture.start());
+        NT_COMPARE(fixture.status(id)->state, ExtensionStatus::State::Stopped);
+
+        NT_VERIFY(nt::writeFile(script, "# changed\n" + nt::readFile(script).value_or(std::string{})));
+        const auto refused = fixture.invoke(id);
+        NT_VERIFY(nt::waitFor([&] { return refused->values.size() == 1; }, 5000));
+        NT_VERIFY2(!refused->values.front().ok(), relative ? "relative" : "absolute");
+        NT_COMPARE(fixture.status(id)->state, ExtensionStatus::State::NeedsApproval);
+        NT_COMPARE(fixture.launches(id), 1);
+        NT_VERIFY(fixture.update(id));
+        const auto reapproved = fixture.invoke(id);
+        NT_VERIFY(nt::waitFor([&] { return reapproved->values.size() == 1; }, 5000));
+        NT_VERIFY2(reapproved->values.front().ok(), reapproved->values.front().error.code);
+        NT_COMPARE(fixture.launches(id), 2);
+    }
+}
+
+    void storedApprovalsAskOnlyForNewlyCoveredScripts()
+{
+    Fixture fixture;
+    NT_VERIFY(fixture.directory.isValid());
+    const fs::path script = fixture.directory.filePath("bin/helper.py");
+    const fs::path log = fixture.directory.filePath("run.log");
+    NT_VERIFY(nt::writeFile(script, "print('v1')\n"));
+    NT_VERIFY(nt::writeFile(log, "one\n"));
+    fixture.settings = std::make_unique<SettingsStore>(fixture.directory.filePath("settings.sqlite").string());
+    NT_VERIFY(fixture.settings->isOpen());
+    struct Case { std::string id; std::vector<std::string> args; std::vector<ArgumentFile> covered; };
+    const std::string affected = "example.affected";
+    const std::vector<Case> cases{
+        {"example.plain", {script.string()}, {{0, script}}},
+        {"example.data", {"--log", log.string()}, {}},
+        {affected, {"--quiet", script.string()}, {}},
+    };
+    for (const auto &item : cases) {
+        const fs::path manifest = fixture.manifestPath(item.id);
+        NT_VERIFY(writeArgumentManifest(manifest, item.id, "/bin/sh", item.args));
+        NT_VERIFY(fixture.settings->setSetting("extensions/approval/" + item.id,
+                                               approvalFingerprint(manifest, "/bin/sh", item.covered)));
+    }
+    NT_VERIFY(fixture.start());
+    NT_COMPARE(fixture.status("example.plain")->state, ExtensionStatus::State::Stopped);
+    NT_COMPARE(fixture.status("example.data")->state, ExtensionStatus::State::Stopped);
+    NT_COMPARE(fixture.status(affected)->state, ExtensionStatus::State::NeedsApproval);
+    NT_VERIFY(fixture.update(affected));
+    NT_VERIFY(fixture.close());
+    NT_VERIFY(fixture.start());
+    for (const auto &item : cases)
+        NT_COMPARE(fixture.status(item.id)->state, ExtensionStatus::State::Stopped);
 }
 
     void artworkPinRootAllowsSymlinkedAncestorAndRejectsSymlinkLeaf()

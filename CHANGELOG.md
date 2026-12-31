@@ -238,6 +238,14 @@
   changed.
 - The player starts in a new container after an earlier one was killed. The
   lock files left in the profile don't block it when process numbers repeat.
+- Approval of an extension covers every script or program named in its start
+  arguments, including one given as an option's value. Some extensions that
+  start this way ask for approval once more after the update. Changes to
+  their logs and settings normally do not ask, unless those files are marked
+  as executable.
+- A managed extension whose release files are intact can be approved again
+  with **Approve local changes** when a program it uses outside the release
+  has changed.
 - Detect a broken connection to an extension while the play buffer is
   full, even on systems where libcurl hides a paused stream's socket.
 
