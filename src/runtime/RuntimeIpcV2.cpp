@@ -3655,9 +3655,10 @@ Json RuntimeIpcV2::handleLibraryLinkRootsApply(const Json &args)
     } else if (!found) {
         target.priority = 100 + static_cast<int>(existing.size()) * 10;
     }
-    target.readable = nj::getBool(args, "readable", true);
-    target.writable = nj::getBool(args, "writable", false);
-    target.enabled = nj::getBool(args, "enabled", true);
+    // A new link starts as LinkRoot declares it. An existing link keeps what the request leaves out.
+    target.readable = nj::getBool(args, "readable", target.readable);
+    target.writable = nj::getBool(args, "writable", target.writable);
+    target.enabled = nj::getBool(args, "enabled", target.enabled);
 
     if (!m_core.m_database->saveLinkRoot(target)) {
         return makeError(m_core.m_database->lastError());
