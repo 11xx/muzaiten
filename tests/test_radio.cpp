@@ -256,6 +256,7 @@ public:
         NT_CASE(weightLearnerWeakensUselessPenalties)
         NT_CASE(weightLearnerDataPreservesPenaltyGradientSign)
         NT_CASE(weightLearnerIsDeterministic)
+        NT_CASE(weightLearnerIgnoresPlaysCutShort)
         NT_CASE(weightLearnerClampsExtremeSuggestions)
         NT_CASE(weightLearnerRefusesSparseData)
         NT_CASE(weightLearnerScalesSamplesByWeight)
@@ -407,6 +408,7 @@ public:
     void weightLearnerWeakensUselessPenalties();
     void weightLearnerDataPreservesPenaltyGradientSign();
     void weightLearnerIsDeterministic();
+    void weightLearnerIgnoresPlaysCutShort();
     void weightLearnerClampsExtremeSuggestions();
     void weightLearnerRefusesSparseData();
     void weightLearnerScalesSamplesByWeight();
@@ -1290,6 +1292,55 @@ void RadioTest::weightLearnerDataPreservesPenaltyGradientSign()
 
     runScenario(/*penalizedSkipped=*/true);
     runScenario(/*penalizedSkipped=*/false);
+}
+
+void RadioTest::weightLearnerIgnoresPlaysCutShort()
+{
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    const std::string historyPath = dir.filePathString("history.sqlite");
+    {
+        ListenHistoryStore store(historyPath);
+        NT_VERIFY(store.isOpen());
+        const auto record = [&](const std::string &outcome, std::int64_t playedMs) {
+            static int next = 0;
+            Track track;
+            track.path = "/music/cut-short-" + std::to_string(next) + ".flac";
+            track.title = "Song " + std::to_string(next);
+            track.artistName = "Artist";
+            track.durationMs = 240000;
+            const std::int64_t at = 10000 + 1000 * next++;
+            ListenHistoryStore::RadioPickEvent pick;
+            pick.occurredAtSecs = at;
+            pick.sessionKind = "track";
+            pick.track = track;
+            pick.weightsJson = TrackScorer::weightsToJson(TrackScorer::defaultWeights());
+            pick.components = {{"genre", 1.0}};
+            NT_VERIFY(store.recordRadioPick(pick) > 0);
+            ListenHistoryStore::PlayEvent play;
+            play.startedAtSecs = at + 10;
+            play.endedAtSecs = at + 10 + playedMs / 1000;
+            play.playedMs = playedMs;
+            play.durationMs = track.durationMs;
+            play.outcome = outcome;
+            play.source = "radio";
+            play.sessionId = "session";
+            play.track = track;
+            NT_VERIFY(store.recordPlayEvent(play) > 0);
+        };
+        // Clear answers: heard to the end, heard long enough, skipped early.
+        record("finished", 240000);
+        record("session_end", 200000);
+        record("skipped", 5000);
+        // The player was closed or stopped, or another song was chosen.
+        for (const char *outcome : {"session_end", "stopped", "navigated"}) record(outcome, 5000);
+    }
+    auto db = muzaiten::native::SqliteDb::open(historyPath);
+    NT_VERIFY(db.has_value());
+    const auto loaded = WeightLearnerData::loadSamples(*db);
+    NT_VERIFY2(loaded.error.empty(), loaded.error);
+    NT_COMPARE(loaded.playSamples, 3);
+    NT_COMPARE(std::ranges::count_if(loaded.samples, [](const auto &sample) { return sample.earlySkip; }), 1);
 }
 
 void RadioTest::weightLearnerIsDeterministic()
