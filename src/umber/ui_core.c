@@ -9164,23 +9164,6 @@ void mzt_ui_sync_history(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
 
 #include "ui_observed.inc"
 
-/* Callers have no request in flight, so an offset that is still wanted was refused.
- * Ask again after 2 seconds, then after twice as long each time, up to 32 seconds. */
-static bool live_page_due(mzt_ui *ui, mzt_live_page page, int *sent_offset, int offset, double now_ms) {
-    int *attempts = &ui->live_page_sent[page].attempts;
-    double *sent_ms = &ui->live_page_sent[page].sent_ms;
-    if (*sent_offset == offset) {
-        int doublings = *attempts < 5 ? *attempts : 5;
-        if (now_ms - *sent_ms < 1000.0 * (double)(1 << doublings)) return false;
-    } else {
-        *sent_offset = offset;
-        *attempts = 0;
-    }
-    ++*attempts;
-    *sent_ms = now_ms;
-    return true;
-}
-
 void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
     if (ui == NULL || ipc == NULL) return;
     ui->files_ipc = ipc;
@@ -9533,8 +9516,8 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
             ui->vis_facet_count > 0) {
             int last_f = ui->vis_facet_indices[ui->vis_facet_count - 1];
             int next_off = (int)st->lib_artist_count;
-            if (last_f >= next_off - 24 &&
-                live_page_due(ui, MZT_LIVE_PAGE_ARTISTS, &ui->live_lib_artist_req_off, next_off, now_ms)) {
+            if (last_f >= next_off - 24 && ui->live_lib_artist_req_off != next_off) {
+                ui->live_lib_artist_req_off = next_off;
                 (void)mzt_ipc_fetch_library_artists(ipc, gmode, art_flt, "name", "asc", next_off, 0);
             }
         }
@@ -9543,8 +9526,8 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
             ui->vis_album_count > 0) {
             int last_a = ui->vis_album_indices[ui->vis_album_count - 1];
             int next_off = (int)st->lib_album_count;
-            if (last_a >= next_off - 24 &&
-                live_page_due(ui, MZT_LIVE_PAGE_ALBUMS, &ui->live_lib_album_req_off, next_off, now_ms)) {
+            if (last_a >= next_off - 24 && ui->live_lib_album_req_off != next_off) {
+                ui->live_lib_album_req_off = next_off;
                 (void)mzt_ipc_fetch_library_albums_ex(ipc, gmode, facet_key, alb_flt, asort, adir,
                                                       ui->layout.albums_reverse_groups, next_off, 512);
             }
@@ -9562,8 +9545,8 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
                 }
             }
             int next_off = (int)st->lib_track_count;
-            if (last_t >= next_off - 48 &&
-                live_page_due(ui, MZT_LIVE_PAGE_TRACKS, &ui->live_lib_track_req_off, next_off, now_ms)) {
+            if (last_t >= next_off - 48 && ui->live_lib_track_req_off != next_off) {
+                ui->live_lib_track_req_off = next_off;
                 (void)mzt_ipc_fetch_library_tracks(ipc, gmode, facet_key, album_key, trk_flt,
                                                    tsort, tdir, next_off, 512);
             }
@@ -9683,8 +9666,8 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
                 }
             }
             int next_off = (int)st->search_hit_count;
-            if (last_r >= next_off - 24 &&
-                live_page_due(ui, MZT_LIVE_PAGE_SEARCH, &ui->live_search_req_off, next_off, now_ms)) {
+            if (last_r >= next_off - 24 && ui->live_search_req_off != next_off) {
+                ui->live_search_req_off = next_off;
                 (void)mzt_ipc_search_v2(ipc, sq, ui->live_search_fuzzy, next_off, 200);
             }
         }
