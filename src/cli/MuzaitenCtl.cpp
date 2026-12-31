@@ -4224,6 +4224,7 @@ int runProgram(int argc, char **argv) try
                 return fail(message);
             };
             const auto generation = StoreGeneration::process();
+            // An empty generation names the older storage on both sides.
             const std::string expectedGen = generation.selectedCore()
                 ? generation.selectedCore()->generationId().text()
                 : std::string();
@@ -4253,7 +4254,7 @@ int runProgram(int argc, char **argv) try
             Json existing = Json::object();
             if (probeRuntimeInfo(existing, 250, 1000)) {
                 const std::string runningGen = nj::getString(existing, "generation");
-                if (!expectedGen.empty() && !runningGen.empty() && runningGen != expectedGen) {
+                if (runningGen != expectedGen) {
                     return reportStartError("The running instance has a different store generation");
                 }
                 existing["started"] = false;
@@ -4321,7 +4322,7 @@ int runProgram(int argc, char **argv) try
                 return reportStartError("Timed out waiting for muzaiten-runtime to become ready");
             }
             const std::string runningGen = nj::getString(readyInfo, "generation");
-            if (!expectedGen.empty() && !runningGen.empty() && runningGen != expectedGen) {
+            if (runningGen != expectedGen) {
                 return reportStartError("The running instance has a different store generation");
             }
             readyInfo["started"] = true;
