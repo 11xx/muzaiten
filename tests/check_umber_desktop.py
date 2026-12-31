@@ -175,6 +175,6 @@ if __name__ == "__main__":
                    MUZAITEN_LASTFM_API_KEY="", MUZAITEN_LASTFM_SHARED_SECRET="",
                    QT_QPA_PLATFORM="offscreen", SDL_VIDEO_DRIVER="x11", SDL_AUDIO_DRIVER="dummy",
                    SDL_FRAMEBUFFER_ACCELERATION="0")
-        subprocess.run(["dbus-run-session", "--", "xvfb-run", "-a", sys.executable, "-B", "-c",
+        subprocess.run(["dbus-run-session", "--", "xvfb-run", "-a", "-s", "-extension GLX", sys.executable, "-B", "-c",
                         "import sys; from check_umber_desktop import exercise; exercise(sys.argv[1])",
                         str(Path(sys.argv[1]).resolve())], cwd=Path(__file__).parent, env=env, check=True)

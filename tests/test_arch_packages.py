@@ -28,6 +28,7 @@ PACKAGES = {
     "libgstpbutils-1.0": "gst-plugins-base-libs",
     "libgstbase-1.0": "gstreamer",
     "libgstreamer-1.0": "gstreamer",
+    "libgstvideo-1.0": "gst-plugins-base-libs",
     "libharfbuzz": "harfbuzz",
     "libjpeg": "libjpeg-turbo",
     "libjson-c": "json-c",
