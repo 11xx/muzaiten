@@ -1182,7 +1182,21 @@ struct CompactBrowseSourceRef {
     std::string filename;
     std::string title;
     std::size_t origOrder = 0;
+    // Known only after the file summaries are read.
+    std::string artist = {};
+    std::int64_t durationMs = 0;
+    std::int64_t fileSize = 0;
+    std::int64_t fileMtime = 0;
+    int rating = Rating::unset;
 };
+
+// Whether a sort reads a value that the browse index does not hold.
+bool sortReadsFileSummary(MusicSort::SortField field)
+{
+    using S = MusicSort::SortField;
+    return field == S::Artist || field == S::Duration || field == S::FileSize
+        || field == S::DateAdded || field == S::Rating;
+}
 
 int compareCompactSourceField(MusicSort::SortField field,
                               const CompactBrowseSourceRef &a,
@@ -1201,15 +1215,15 @@ int compareCompactSourceField(MusicSort::SortField field,
                                          yearOfSv(db.originalDate, db.date));
     case S::Title:       return cmpUtf8Natural(effectiveTitle(a), effectiveTitle(b));
     case S::AlbumTitle:  return cmpUtf8Natural(da.title, db.title);
-    case S::AlbumArtist:
-    case S::Artist:      return cmpUtf8Natural(da.albumArtistName, db.albumArtistName);
+    case S::AlbumArtist: return cmpUtf8Natural(da.albumArtistName, db.albumArtistName);
+    case S::Artist:      return cmpUtf8Natural(a.artist, b.artist);
     case S::DiscNumber:  return cmpInt64(sa.medium, sb.medium);
     case S::TrackNumber: return cmpInt64(sa.position, sb.position);
-    case S::DateAdded:   return cmpInt64(da.addedMtime, db.addedMtime);
+    case S::DateAdded:   return cmpInt64(a.fileMtime, b.fileMtime);
     case S::FileName:    return cmpUtf8Natural(a.filename, b.filename);
-    case S::Rating:
-    case S::Duration:
-    case S::FileSize:
+    case S::Rating:      return cmpInt64(a.rating, b.rating);
+    case S::Duration:    return cmpInt64(a.durationMs, b.durationMs);
+    case S::FileSize:    return cmpInt64(a.fileSize, b.fileSize);
     case S::TrackCount:  return 0;
     }
     return 0;
@@ -2471,43 +2485,60 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
             }
         }
 
-        // Scanner slots may lack a layout title. Use the same captured title
-        // as the displayed track before choosing the page, even on a cache miss.
-        if (query.sortField == MusicSort::SortField::Title || !filterMatcher.isEmpty) {
-            std::unordered_multimap<std::string_view, std::size_t> missing;
+        // Scanner slots may lack a layout title, and the index holds no track
+        // artist, duration, size or rating. Read the values that the displayed
+        // track will have before choosing the page, even on a cache miss.
+        const bool readsEveryFile = !filterMatcher.isEmpty || sortReadsFileSummary(query.sortField);
+        if (readsEveryFile || query.sortField == MusicSort::SortField::Title) {
+            std::unordered_multimap<std::string_view, std::size_t> wanted;
             for (std::size_t i = 0; i < refs.size(); ++i) {
                 const auto &ref = refs[i];
-                if (!ref.title.empty()) continue;
-                const auto &id = ref.album->sources[ref.sourceIdx].file;
-                missing.emplace(id, i);
+                if (!readsEveryFile && !ref.title.empty()) continue;
+                wanted.emplace(ref.album->sources[ref.sourceIdx].file, i);
             }
-            if (!missing.empty()) {
+            if (!wanted.empty()) {
                 requireRead(core.visitLocalFileSummaries(roots, [&](const CoreStore::LocalFileSummaryRow &row) {
-                    const auto [first, last] = missing.equal_range(row.fileId);
+                    const auto [first, last] = wanted.equal_range(row.fileId);
                     for (auto it = first; it != last; ++it) {
                         auto &ref = refs[it->second];
                         const auto &src = ref.album->sources[ref.sourceIdx];
                         if (src.version != row.placementVersion || src.path != representablePath(row.path)) continue;
-                        if (row.hasSummary) {
-                            ref.title.assign(row.title.data(), row.title.size());
-                        } else if (!row.archive.empty()) {
-                            const auto decoded = MetadataBlob::decodeChecked(
-                                std::span<const std::uint8_t>(row.archive.data(), row.archive.size()),
-                                row.archiveSize, 256 * 1024);
-                            if (decoded) {
-                                ref.title = MetadataBlob::summarizeCaptured(*decoded, ref.filename).title;
-                            }
-                        }
+                        auto shown = projectLocalSummary(row, src.path);
+                        if (ref.title.empty()) ref.title = std::move(shown.title);
+                        ref.artist = std::move(shown.artistName);
+                        ref.durationMs = shown.durationMs;
+                        ref.fileSize = shown.fileSize;
+                        ref.fileMtime = shown.fileMtime;
+                        ref.rating = shown.effectiveRating0To100;
                     }
                 }, cancelled));
             }
             if (!filterMatcher.isEmpty) {
                 std::erase_if(refs, [&](const CompactBrowseSourceRef &ref) {
                     return !filterMatcher.matches(ref.title)
+                        && !filterMatcher.matches(ref.artist)
                         && !filterMatcher.matches(ref.album->display.title)
                         && !filterMatcher.matches(ref.album->display.albumArtistName)
                         && !filterMatcher.matches(ref.filename);
                 });
+            }
+        }
+        if (query.sortField == MusicSort::SortField::Rating && !refs.empty()) {
+            std::vector<std::string> subjects;
+            std::vector<std::size_t> rows;
+            for (std::size_t i = 0; i < refs.size(); ++i) {
+                auto recording = refs[i].album->recordingId(refs[i].album->sources[refs[i].sourceIdx]);
+                if (recording.empty()) continue;
+                subjects.push_back(std::move(recording));
+                rows.push_back(i);
+            }
+            if (!subjects.empty()) {
+                const auto install = requireRead(core.installation());
+                const auto active = requireRead(core.activeRatings(install.listener, subjects, {}, {{}, cancelled}));
+                for (std::size_t i = 0; i < rows.size(); ++i) {
+                    if (active[i].state == PersonalState::Unobserved) continue;
+                    refs[rows[i]].rating = active[i].score ? static_cast<int>(*active[i].score) : Rating::unset;
+                }
             }
         }
         const int total = static_cast<int>(refs.size());
