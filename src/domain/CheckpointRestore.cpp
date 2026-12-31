@@ -4412,11 +4412,12 @@ CoreResult<native::Json> readLegacyFacts(const HistoryPath &path, std::string_vi
             });
             if (!listed) throw Failure{std::move(listed.error())};
         }
+        if (facts.size() < 100) next.clear();
         return native::Json{
             {"ok", true},
             {"facts", std::move(facts)},
             {"edition_candidates", std::move(editionCandidates)},
-            {"next", facts.size() == 100 ? next : std::string{}},
+            {"next", std::move(next)},
         };
     });
 }
