@@ -6849,6 +6849,31 @@ static void declare_queue_more(mzt_ui *ui, const mzt_ipc_state *st, gishur_node_
     mzt_push_node(ui->gctx, &button);
 }
 
+/* False when the kept layout cuts a text of the footer that has room to be wider. */
+static bool queue_more_fits(mzt_ui *ui, const mzt_ipc_state *st, bool sidebar) {
+    const mzt_queue_footer_mode mode = mzt_queue_footer_mode_for(ui, st);
+    const gishur_frame *gf = &ui->last_gframe;
+    gishur_box footer, button, reason = {0};
+    if (mode == MZT_QUEUE_FOOTER_NONE || mode == MZT_QUEUE_FOOTER_FINITE_RETRY || !ui->has_gframe ||
+        !mzt_find_box(gf, sidebar ? ID_RS_QUEUE_FOOTER : ID_QUEUE_FOOTER, &footer)) return true;
+    if (mode == MZT_QUEUE_FOOTER_REASON) {
+        if (!mzt_find_box(gf, sidebar ? ID_RS_QUEUE_AUTOPLAY_ACTION : ID_QUEUE_AUTOPLAY_ACTION, &button) ||
+            !mzt_find_box(gf, sidebar ? ID_RS_QUEUE_AUTOPLAY_REASON : ID_QUEUE_AUTOPLAY_REASON, &reason)) return true;
+        /* A capped row keeps 20 pixels free. */
+        return footer.width - button.width - reason.width < 40.0f ||
+               (reason.width >= mzt_measure_text_w(ui, st->queue_autoplay_reason, STYLE_SMALL) &&
+                button.width >= mzt_measure_text_w(ui, mzt_queue_autoplay_is_pinned(st) ? "Use Automatic"
+                                                                                       : "Autoplay source...",
+                                                   STYLE_SMALL_BOLD));
+    }
+    if (!mzt_find_box(gf, sidebar ? ID_RS_QUEUE_LOAD_MORE : ID_BTN_LOAD_MORE, &button)) return true;
+    char text[128];
+    const char *label = mzt_queue_more_label_buf(ui, st, text, sizeof(text));
+    const float widest = st->queue_autoplay_label[0] != '\0' ? 280.0f : 240.0f;
+    return footer.width - button.width < 40.0f || button.width >= widest ||
+           button.width >= mzt_measure_text_w(ui, label, STYLE_SMALL_BOLD);
+}
+
 static void emit_queue_more(mzt_ui *ui, const mzt_ipc_state *st, const gishur_frame *gf,
                             const gishur_box *vp, uint16_t clip, bool sidebar, bool hover) {
     mzt_queue_footer_mode mode = mzt_queue_footer_mode_for(ui, st);
@@ -7829,6 +7854,8 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                              strcmp(gsc->active_ext_name, active_ext_name_cur) == 0 &&
                              strcmp(gsc->attn_lbl, nav_attn_lbl_cur) == 0 &&
                              memcmp(&gsc->layout, cfg, sizeof(*cfg)) == 0;
+    if (gishur_scroll_hit && ((queue_footer && !queue_more_fits(ui, ipc, false)) ||
+                              (rs_footer && !queue_more_fits(ui, ipc, true)))) gishur_scroll_hit = false;
 
     gishur_frame gf = {0};
     bool did_fast_reposition = false;
