@@ -87,6 +87,7 @@ public:
     NT_CASE(ordersLikeTheComparator)
     NT_CASE(keysAndRowsMatchTheFullListing)
     NT_CASE(everySortedColumnChangesTheRevision)
+    NT_CASE(everyFieldOfAListingChangesItsKey)
     NT_CASE(rememberedOrdersLeaveOldestFirst)
     NT_END_SUITE()
 
@@ -168,6 +169,26 @@ public:
         const std::string before = database.searchContentState().revisionToken;
         NT_VERIFY(database.setUserTrackRating(track.path, 40));
         NT_VERIFY(database.searchContentState().revisionToken != before);
+    }
+
+    void everyFieldOfAListingChangesItsKey()
+    {
+        const TrackListing plain;
+        std::vector<TrackListing> listings(9, plain);
+        listings[1].artist = "Ada";
+        listings[2].albums = {"Ada"};
+        listings[3].filter = "Ada";
+        listings[4].field = SortField::Title;
+        listings[5].direction = SortDirection::Descending;
+        listings[6].guessedSongs = true;
+        // The same letters, divided in another way.
+        listings[7].albums = {"Ada 1", "0"};
+        listings[8].albums = {"Ada ", "10"};
+        std::vector<std::string> keys;
+        for (const TrackListing &listing : listings) keys.push_back(listing.key());
+        std::ranges::sort(keys);
+        NT_VERIFY(std::ranges::adjacent_find(keys) == keys.end());
+        NT_COMPARE(TrackListing{}.key(), plain.key());
     }
 
     void rememberedOrdersLeaveOldestFirst()

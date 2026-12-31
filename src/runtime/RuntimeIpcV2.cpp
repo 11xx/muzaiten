@@ -2661,12 +2661,13 @@ Json RuntimeIpcV2::handleLibraryTracks(const Json &args)
     }
 
     reader->read(reqCtx, readRevision,
-        [artist, albums, mode, filter, matches, arrange, field, direction, offset, limit](LibraryReader::Stores &stores) -> TrackPage {
+        [listing = TrackListing{.artist = artist, .albums = albums, .filter = filter, .field = field, .direction = direction},
+         mode, matches, arrange, offset, limit](LibraryReader::Stores &stores) mutable -> TrackPage {
             TrackPage page;
-            if (!artist.empty() && mode != BrowseGroupMode::AlbumArtist && mode != BrowseGroupMode::AlbumArtistCombined) {
-                std::vector<Track> tracks = stores.library.allTracks(albums);
+            if (!listing.artist.empty() && mode != BrowseGroupMode::AlbumArtist && mode != BrowseGroupMode::AlbumArtistCombined) {
+                std::vector<Track> tracks = stores.library.allTracks(listing.albums);
                 std::erase_if(tracks, [&](const Track &t) {
-                    return !legacyLabelsMatchGroup(legacyGroupLabelsForTrack(stores, t, mode), artist);
+                    return !legacyLabelsMatchGroup(legacyGroupLabelsForTrack(stores, t, mode), listing.artist);
                 });
                 arrange(std::move(tracks), page);
             } else {
@@ -2674,15 +2675,13 @@ Json RuntimeIpcV2::handleLibraryTracks(const Json &args)
                 if (!stores.library.beginTransaction()) throw std::runtime_error(stores.library.lastError());
                 const auto rollback = muzaiten::native::makeScopeGuard([&stores] { stores.library.rollbackTransaction(); });
                 const auto state = stores.library.searchContentState();
-                std::string key = state.databaseId + '\x1f' + state.revisionToken + '\x1f' + artist + '\x1f' + filter + '\x1f'
-                    + MusicSort::sortFieldToString(field)
-                    + (direction == MusicSort::SortDirection::Descending ? "-" : "+");
-                for (const std::string &album : albums) key += '\x1f' + album;
+                listing.guessedSongs = stores.library.guessedPlaceholdersVisible();
+                const std::string key = state.databaseId + '\x1f' + state.revisionToken + '\x1f' + listing.key();
                 const auto build = [&] {
                     std::vector<std::int64_t> ids;
                     std::vector<MusicSort::TrackKeys> keys;
                     int seen = 0;
-                    const bool read = stores.library.visitTrackKeys(artist, albums,
+                    const bool read = stores.library.visitTrackKeys(listing.artist, listing.albums,
                         [&](std::int64_t id, MusicSort::TrackKeys row) {
                             if ((++seen & 4095) == 0 && stores.cancelled && stores.cancelled()) return false;
                             if (matches(row)) {
@@ -2694,7 +2693,7 @@ Json RuntimeIpcV2::handleLibraryTracks(const Json &args)
                     if (!read) throw std::runtime_error("Could not read the library's tracks");
                     auto sorted = std::make_shared<std::vector<std::int64_t>>();
                     sorted->reserve(ids.size());
-                    for (const std::uint32_t row : MusicSort::sortedOrder(keys, field, direction)) sorted->push_back(ids[row]);
+                    for (const std::uint32_t row : MusicSort::sortedOrder(keys, listing.field, listing.direction)) sorted->push_back(ids[row]);
                     return TrackOrderCache::Ids(std::move(sorted));
                 };
                 TrackOrderCache::Ids ids;

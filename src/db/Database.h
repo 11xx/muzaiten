@@ -181,6 +181,7 @@ public:
     // placeholders (metadata_scanned=0 with a guessed album_artist_name); off keeps
     // the browse real-data only. Drives the "show guessed metadata" setting.
     void setGuessedPlaceholdersVisible(bool visible) { m_showGuessedPlaceholders = visible; }
+    [[nodiscard]] bool guessedPlaceholdersVisible() const { return m_showGuessedPlaceholders; }
     // Flags the given track paths as missing (file no longer present).
     int markTracksMissing(const std::vector<std::string> &paths);
     // Returns the exact paths whose flag changed, or nullopt on rollback.
