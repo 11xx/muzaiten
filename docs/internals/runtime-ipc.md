@@ -1,6 +1,6 @@
 # Runtime IPC v2
 
-`muzaiten-umber` communicates with `muzaiten-runtime` over newline-delimited JSON messages on the profile's `AF_UNIX` socket using protocol version `2` (with 2 MiB outbound/reply buffer caps). `muzaiten-runtime` links the headless native-codec `muzaiten_artwork` library (`libpng`, `libjpeg-turbo`, built-in BMP, and optional `libwebp`, `libjxl`, `libtiff-4`, `giflib`) and hosts `LibraryReader`, a resident `SearchWorker`, and `ArtworkCache` directly on the runtime side with no `Qt6::Gui` or `Qt6::Widgets` dependency.
+`muzaiten-umber` communicates with `muzaiten-runtime` over newline-delimited JSON messages on the profile's `AF_UNIX` socket using protocol version `2` (with 2 MiB outbound/reply buffer caps and at most 256 connected clients; a further one receives a single `too-many-clients` error and is closed). `muzaiten-runtime` links the headless native-codec `muzaiten_artwork` library (`libpng`, `libjpeg-turbo`, built-in BMP, and optional `libwebp`, `libjxl`, `libtiff-4`, `giflib`) and hosts `LibraryReader`, a resident `SearchWorker`, and `ArtworkCache` directly on the runtime side with no `Qt6::Gui` or `Qt6::Widgets` dependency.
 
 On handshake, `hello` and `runtime-info` advertise `protocol_version: 2` and `v2_capabilities`:
 
