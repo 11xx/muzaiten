@@ -55,7 +55,9 @@ public:
         }
         const std::uint32_t events = (connected && readEnabled ? static_cast<std::uint32_t>(EPOLLIN) : 0u)
             | (connected && writeEnabled ? static_cast<std::uint32_t>(EPOLLOUT) : 0u);
-        if (events == 0u) {
+        // A client that only waits for its last replies stays watched for
+        // EPOLLHUP, which epoll reports without being asked.
+        if (events == 0u && !(connected && closeAfterWrite)) {
             if (fdWatched) {
                 loop->removeFd(fd);
                 fdWatched = false;
@@ -1198,7 +1200,19 @@ bool IpcServer::writeOutboundChunk(ClientConnection *socket, std::string_view ch
     if (!guard || !m_replyOrder.contains(socket)) {
         return false;
     }
+    if (socket->closeAfterWrite && socket->bytesToWrite() == 0 && !awaitsReplies(socket)) {
+        scheduleClientDisconnect(socket);
+    }
     return true;
+}
+
+// Whether a reply to an earlier request of this client is still to come or held
+// back behind one.
+bool IpcServer::awaitsReplies(ClientConnection *socket) const
+{
+    const auto order = m_replyOrder.find(socket);
+    return order != m_replyOrder.end()
+        && (order->second.pendingDeferred > 0 || !order->second.ready.empty());
 }
 
 void IpcServer::answerMultiplexed(ClientConnection *socket, std::uint64_t request, std::string_view reply)
@@ -1402,6 +1416,9 @@ void IpcServer::onNewConnection()
                 }
                 if ((events & (EPOLLIN | EPOLLHUP | EPOLLERR)) != 0 && socket->readEnabled) {
                     onReadyRead(socket);
+                } else if ((events & (EPOLLHUP | EPOLLERR)) != 0 && !socket->readEnabled) {
+                    onClientDisconnected(socket);
+                    return;
                 }
                 if (serverAlive && socketAlive && (events & EPOLLOUT) != 0 && socket->writeEnabled) {
                     onWriteReady(socket);
@@ -1422,7 +1439,7 @@ void IpcServer::onWriteReady(ClientConnection *socket)
         onClientDisconnected(socket);
         return;
     }
-    if (socket->closeAfterWrite && socket->bytesToWrite() == 0) {
+    if (socket->closeAfterWrite && socket->bytesToWrite() == 0 && !awaitsReplies(socket)) {
         onClientDisconnected(socket);
         return;
     }
@@ -1583,7 +1600,12 @@ void IpcServer::onReadyRead(ClientConnection *socket)
     }
 
     if (serverGuard && guard && m_clients.contains(socket) && (peerClosed || readError)) {
-        if (peerClosed && socket->bytesToWrite() > 0 && socket->isConnected()) {
+        // A client may send its requests, close only its sending side and read
+        // the replies. One that closed the connection reports a hang-up instead.
+        pollfd pfd{socket->fd, 0, 0};
+        const bool stillReading = peerClosed && socket->isConnected()
+            && ::poll(&pfd, 1, 0) >= 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) == 0;
+        if (stillReading && (socket->bytesToWrite() > 0 || awaitsReplies(socket))) {
             socket->closeAfterWrite = true;
             socket->setReadEnabled(false);
         } else {
