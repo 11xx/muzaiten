@@ -575,8 +575,10 @@ is worked out: forgetting covers every listen up to its moment.
 
 An edit reaches a path only while the file there is the one Core last read for
 the song, by size and modification time with its nanoseconds, or the one the
-older library recorded, by size and whole seconds. The last capture counts even
-after a scan has missed the file, and an absent file takes its edits along. The
+older library recorded, by size and whole seconds. A capture carried from the
+older library has whole seconds too, until a scan reads the file. The last
+capture counts even after a scan has missed the file, and an absent file takes
+its edits along. The
 same check guards a preferred copy before it moves to another file. A rating Core
 itself wrote into the file does not count as a change. Anything that cannot go
 back is counted under `stays`.

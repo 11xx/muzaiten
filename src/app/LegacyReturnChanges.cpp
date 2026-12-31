@@ -452,14 +452,17 @@ std::string Transfer::bestPath(const Sql &library, std::string_view recording) c
 // The recording Core last read at a path, even when a scan has missed the file since.
 std::optional<std::pair<std::string, ScanFileSignature>> Transfer::lastCapture(std::string_view path) const
 {
-    Query row(coreSql, R"(SELECT c.recording,c.byte_size,c.mtime_seconds,c.mtime_nanoseconds FROM ops_file_root root
+    // A carried capture repeats the whole seconds of the older library.
+    Query row(coreSql, R"(SELECT c.recording,c.byte_size,c.mtime_seconds,CASE WHEN c.observed_at<>?2 THEN c.mtime_nanoseconds END
+        FROM ops_file_root root
         JOIN ops_file_placement p ON p.root=root.root AND p.relative_path=substr(?1,length(rtrim(root.absolute_path,'/'))+2)
         JOIN ops_file_capture c ON c.file_rid=p.file_rid
         WHERE substr(?1,1,length(rtrim(root.absolute_path,'/'))+1)=rtrim(root.absolute_path,'/')||'/'
-        ORDER BY p.present DESC,c.observed_at DESC LIMIT 1)", path);
+        ORDER BY p.present DESC,c.observed_at DESC LIMIT 1)", path, RowId(carriedCapture));
     if (!row.next()) return {};
     return std::pair(std::string(row.text(0)),
-        ScanFileSignature{row.integer(1), row.integer(2), static_cast<int>(row.integer(3))});
+        ScanFileSignature{row.integer(1), row.integer(2),
+            row.null(3) ? std::nullopt : std::optional(static_cast<int>(row.integer(3)))});
 }
 
 // Whether another file than the edited song's stands at the path. The older
@@ -478,8 +481,7 @@ bool Transfer::replaced(const Sql &library, const std::string &song, const std::
         last = {(*current)->recording, (*current)->selectedSource->signature};
     if (last && (canonical(last->first) == song || recorded == stamp(last->second)))
         // Core reads a file again as it writes a rating into it, so its own change never counts.
-        held->second = last->second.mtimeNanoseconds ? last->second != live->signature
-                                                     : stamp(last->second) != stamp(live->signature);
+        held->second = !scanSignatureMatchesRecord(last->second, live->signature);
     else
         held->second = recorded && *recorded != stamp(live->signature);
     return held->second;

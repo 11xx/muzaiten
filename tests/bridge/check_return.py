@@ -774,6 +774,127 @@ class LegacyReturnEdits(unittest.TestCase):
                 excluded = ok(request("taste-profile-status"))["exclusions"]
                 self.assertEqual([row["value"] for row in excluded if row["kind"] == "artist"], ["Björk"])
 
+    @staticmethod
+    def prefer_copies(case, groups, pins):
+        """Copies the audio index knows as one song, and the listener's choice among them."""
+        with closing(sqlite3.connect(case.data / "features.sqlite")) as db, db:
+            db.execute("CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT)")
+            db.execute("INSERT INTO meta VALUES('schema_version','4')")
+            db.execute("""CREATE TABLE files(path TEXT PRIMARY KEY,mtime INTEGER NOT NULL,size INTEGER NOT NULL,
+                duration_ms INTEGER,decode_hash TEXT,chromaprint_fp BLOB,content_group_id INTEGER,
+                analyzed_at INTEGER NOT NULL,status TEXT NOT NULL DEFAULT 'ok')""")
+            for path, group in groups:
+                info = Path(path).stat()
+                db.execute("INSERT INTO files VALUES(?,?,?,2000,?,NULL,?,1,'ok')",
+                           (path, int(info.st_mtime), info.st_size, f"{group:064x}", group))
+        (case.data / "features.sqlite").chmod(0o600)
+        files = {f"{root}/{name}": file for root, name, file in rows(case.folder / "core.sqlite", """SELECT r.absolute_path,
+            p.relative_path,i.public_id FROM ops_file_placement p JOIN ops_file_root r USING(root)
+            JOIN identity i ON i.rid=p.file_rid WHERE p.present=1""")}
+        case.record(pins=[dict(file=files[path], on=on) for path, on in pins])
+
+    def test_edits_before_a_scan(self):
+        self.edits_of_unread_files(scanned=False)
+
+    def test_edits_after_a_scan_of_one_folder(self):
+        self.edits_of_unread_files(scanned=True)
+
+    def test_file_that_the_first_scan_missed(self):
+        with installation() as case:
+            song, away = Path(case.songs[0]), case.root.parent / "away"
+            os.utime(song, ns=(1600000000123456789,) * 2)
+            case.upgrade()
+            with case.client() as request:
+                ok(request("rate", path=str(song), rating=80))
+                song.rename(away)
+                scan(request, case.music)
+            away.rename(song)
+            report = case.go_back("--preview")
+            self.assertEqual((report["carried"]["ratings"], report["stays"]), (1, {}))
+            song.write_bytes(Path(case.songs[4]).read_bytes() + b"\0\0")
+            report = case.go_back()
+            self.assertEqual(report["stays"], {"replaced_files": {"count": 1, "names": ["Fixture Artist - Título 0"]}})
+            self.assertEqual(differing(case, "library", "user_track_ratings", "track_path"), set())
+
+    def edits_of_unread_files(self, scanned):
+        """An upgraded library is used before a scan has read all of its files."""
+        with installation(songs=10) as case:
+            part = case.music / "Parte"
+            part.mkdir()
+            with prep.connect(case.live("library")) as db, db:
+                db.execute("INSERT INTO scan_roots(path,name,scan_enabled,library_enabled,created_at) VALUES(?,'Parte',1,1,?)",
+                           (str(part), OLD))
+                for n in range(5, 10):
+                    held, case.songs[n] = case.songs[n], str(part / Path(case.songs[n]).name)
+                    Path(held).rename(case.songs[n])
+                    db.execute("UPDATE tracks SET path=?,parent_dir=? WHERE path=?", (case.songs[n], str(part), held))
+                for path in case.songs:
+                    os.utime(path, ns=(1600000000123456789,) * 2)
+                db.execute("INSERT INTO content_group_pins VALUES(3,?,?)", (case.songs[3], OLD))
+                db.execute("INSERT INTO content_group_pins VALUES(4,?,?)", (case.songs[7], OLD))
+                db.execute("INSERT INTO user_album_ratings VALUES('Fixture Artist','Elsewhere',20,?)", (OLD,))
+            songs = case.songs
+            case.upgrade()
+            edited = [songs[0], songs[5]]
+            with case.client() as request:
+                request = steady(request)
+                if scanned:
+                    # The scan decides whether the edit of a changed file stands.
+                    ok(request("rate", path=songs[6], rating=60))
+                    Path(songs[6]).write_bytes(Path(songs[2]).read_bytes() + b"\0\0")
+                    ok(request("library-scan-start", root=str(part)))
+                    delivery.wait_for(lambda: request("library-scan-status")["idle"])
+                for path in edited:
+                    ok(request("rate", path=path, rating=80))
+                ok(request("track-flags-set", flag="never_radio", on=True, paths=edited))
+                ok(request("playlist-create", name="Nova", paths=edited))
+                ok(request("queue-clear"))
+                ok(request("enqueue", paths=edited))
+                releases = [name for (name,) in rows(case.folder / "core.sqlite",
+                            "SELECT public_id FROM identity WHERE public_id LIKE 'release!_%' ESCAPE '!'")]
+                # Only a scan tells releases apart, so before it there is no album to rate.
+                self.assertEqual(bool(releases), scanned)
+                for release in releases[:1]:
+                    ok(request("rate-album", release=release, rating=60))
+                albums = {"album_ratings": 1} if scanned else {}
+                shown = {row["path"]: stars(row.get("effective_rating")) for row in ok(request("library-tracks"))["tracks"]}
+            read = {Path(name).name for name, in rows(case.folder / "core.sqlite", """SELECT p.relative_path FROM ops_file_placement p
+                JOIN ops_file_capture c USING(file_rid) WHERE p.present=1 AND c.observed_at<>0""")}
+            self.assertEqual(read, {Path(path).name for path in songs[5:]} if scanned else set())
+            case.record(listens=[dict(path=songs[n], title=f"Título {n}", artist="Fixture Artist", duration_ms=120000,
+                                      at=STAMP + 100 + n) for n in (0, 5)])
+            self.prefer_copies(case, ((songs[3], 3), (songs[4], 3), (songs[7], 4), (songs[8], 4)),
+                               ((songs[3], False), (songs[4], True), (songs[7], False), (songs[8], True)))
+            report = case.go_back("--preview")
+            self.assertEqual({key: count for key, count in report["carried"].items() if key != "settings"},
+                             {"current_queue": 1, "listens": 2, "playlists": 1, "preferred_copies": 2, "radio_choices": 2,
+                              "ratings": 3 if scanned else 2})
+            self.assertEqual({kind: row["count"] for kind, row in report["stays"].items()}, albums)
+
+            for n in (1, 5, 8): # Nobody edited the first one.
+                Path(songs[n]).write_bytes(Path(songs[2]).read_bytes() + b"\0\0" * (n + 1))
+            report = case.go_back()
+            self.assertCountEqual(report["stays"].pop("replaced_files")["names"], [f"Fixture Artist - Título {n}" for n in (5, 8)])
+            self.assertEqual({kind: row["count"] for kind, row in report["stays"].items()},
+                             {**albums, "preferred_copies": 1})
+            library, found = case.live("library"), older_ratings(case)
+            self.assertEqual([found[path] for path in (songs[0], songs[5])], [80, None])
+            if scanned:
+                self.assertEqual(found[songs[6]], shown[songs[6]])
+            self.assertEqual(rows(library, "SELECT track_path FROM user_track_flags WHERE never_radio=1 AND track_path IN (?,?)", *edited),
+                             [(songs[0],)])
+            self.assertEqual(rows(library, "SELECT content_group_id,pinned_path FROM content_group_pins ORDER BY 1"),
+                             [(3, songs[4]), (4, songs[7])])
+            self.assertEqual(rows(library, "SELECT album_title,rating_0_100 FROM user_album_ratings"), [("Elsewhere", 20)])
+            view = older_view(case)
+            self.assertEqual([[title for title, _ in items] for name, _, items in view["playlists"] if name == "Nova"],
+                             [["Título 0", "Título 5"]])
+            self.assertEqual(rows(case.live("playlists"), """SELECT track_path FROM playlist_items i JOIN playlists p ON p.id=i.playlist_id
+                WHERE p.name='Nova' ORDER BY ordinal"""), [(path,) for path in edited])
+            self.assertEqual(view["queue"][0], ["Título 0", "Título 5"])
+            self.assertEqual(rows(case.live("history"), "SELECT path FROM listens WHERE listened_at>=? ORDER BY listened_at", STAMP + 100),
+                             [(path,) for path in edited])
+
     def test_preferred_copies(self):
         self.preferred_copies(replace=False)
 
@@ -788,21 +909,8 @@ class LegacyReturnEdits(unittest.TestCase):
             case.upgrade()
             with case.client() as request:
                 scan(request, case.music)
-            with closing(sqlite3.connect(case.data / "features.sqlite")) as db, db:
-                db.execute("CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT)")
-                db.execute("INSERT INTO meta VALUES('schema_version','4')")
-                db.execute("""CREATE TABLE files(path TEXT PRIMARY KEY,mtime INTEGER NOT NULL,size INTEGER NOT NULL,
-                    duration_ms INTEGER,decode_hash TEXT,chromaprint_fp BLOB,content_group_id INTEGER,
-                    analyzed_at INTEGER NOT NULL,status TEXT NOT NULL DEFAULT 'ok')""")
-                for path, group in ((a, 3), (b, 3), (c, 4), (d, 9), (e, 5), (case.songs[5], 5)):
-                    info = Path(path).stat()
-                    db.execute("INSERT INTO files VALUES(?,?,?,2000,?,NULL,?,1,'ok')",
-                               (path, int(info.st_mtime), info.st_size, f"{group:064x}", group))
-            (case.data / "features.sqlite").chmod(0o600)
-            files = {str(case.music / name): file for name, file in rows(case.folder / "core.sqlite",
-                     "SELECT p.relative_path,i.public_id FROM ops_file_placement p JOIN identity i ON i.rid=p.file_rid")}
-            case.record(pins=[dict(file=files[path], on=on) for path, on in
-                              ((a, False), (b, True), (c, False), (d, True), (e, True))])
+            self.prefer_copies(case, ((a, 3), (b, 3), (c, 4), (d, 9), (e, 5), (case.songs[5], 5)),
+                               ((a, False), (b, True), (c, False), (d, True), (e, True)))
             if replace:
                 Path(b).write_bytes(Path(d).read_bytes() + b"\0\0")
             report = case.go_back()
