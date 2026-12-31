@@ -1005,6 +1005,36 @@ void testWarmProbesBatchedTouchAndReconcile()
     std::cout << "PASS testWarmProbesBatchedTouchAndReconcile\n";
 }
 
+// An image named after its album is the cover, also when that name contains "back" or "obi".
+void testAlbumNameIsNotAnotherSleevePart()
+{
+    TempDir tmp;
+    StoreConfig cfg;
+    cfg.cacheDir = (tmp.path / "cache").string();
+    cfg.workerThreads = 1;
+    ArtworkStore store(cfg);
+    const auto wanted = makeSolidPngBytes(300, 300, 220, 20, 20);
+    const auto other = makeSolidPngBytes(300, 300, 20, 40, 230);
+    const auto shown = [&](const std::string &album, const std::string &wantedName, const std::string &otherName) {
+        const fs::path dir = tmp.path / album;
+        writeFileBytes(dir / wantedName, wanted);
+        writeFileBytes(dir / otherName, other);
+        return resolveLocalSync(store, dir.string(), "", 256).contentId == sha256Hex(wanted);
+    };
+    for (const std::string album : {"Back to the Harbor", "Mobile Lanterns", "Scandium", "Inserted Coins"}) {
+        CHECK(shown(album, album + ".png", "artist.png"));
+        CHECK(shown(album + " (Deluxe)", album + ".png", "artist.png"));
+    }
+    // Other parts of the sleeve still come last.
+    int number = 0;
+    for (const std::string part : {"back", "Back1", "scan 01", "Scans", "booklet-02", "obi", "insert"}) {
+        CHECK(shown("Album " + std::to_string(++number), "photo.png", part + ".png"));
+    }
+    CHECK(shown("Back to the Porch", "photo.png", "back.png"));
+    CHECK(shown("Back to the Garden", "photo.png", "back 2.png"));
+    std::cout << "PASS testAlbumNameIsNotAnotherSleevePart\n";
+}
+
 void testExtensionOwnershipAndSelection()
 {
     TempDir tmp;
@@ -1683,6 +1713,7 @@ int main()
     testLegacyMigrationCleanup();
     testPriorityOrderingAndCancellation();
     testWarmProbesBatchedTouchAndReconcile();
+    testAlbumNameIsNotAnotherSleevePart();
     testExtensionOwnershipAndSelection();
     testIndexMaintenance();
     testExtensionMultiSizeAliasNoDowngrade();
