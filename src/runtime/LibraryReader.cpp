@@ -505,7 +505,72 @@ public:
     bool consulted() const { return m_consulted; }
     bool failed() const { return m_failed; }
 
+    // Where the queried recordings can be played from now, by query index. A
+    // recording without a file on this computer stays empty. shownTitles holds
+    // the title of each listen.
+    std::vector<std::string> paths(std::span<const muzaiten::domain::CoreStore::PlaylistRecordingQuery> queries,
+        std::span<const std::string> shownTitles, const std::optional<std::vector<std::string>> &roots,
+        const std::function<bool()> &cancelled)
+    {
+        std::vector<std::string> found(queries.size());
+        auto *core = queries.empty() ? nullptr : open();
+        if (!core) return found;
+        resolve(*core, queries, roots, cancelled, [&](std::size_t query, std::string path, const auto *) {
+            found[query] = std::move(path);
+        });
+
+        // The first scan after a restore records the files as new ones, so the
+        // recording of an old listen holds none. Its file record still says
+        // where the file was. The song there now is the same one if it has the
+        // title of the listen.
+        std::vector<std::optional<muzaiten::domain::RatingSelection>> now(queries.size());
+        std::vector<muzaiten::domain::CoreStore::PlaylistRecordingQuery> moved;
+        std::vector<std::size_t> indexes;
+        for (std::size_t i = 0; i < queries.size(); ++i) {
+            if (!found[i].empty() || queries[i].boundSource.empty() || shownTitles[i].empty()) continue;
+            if (cancelled && cancelled()) return found;
+            now[i] = recordedNow(*core, queries[i].boundSource);
+            if (!now[i]) continue;
+            moved.push_back({now[i]->recording, now[i]->file});
+            indexes.push_back(i);
+        }
+        resolve(*core, moved, roots, cancelled, [&](std::size_t query, std::string path, const auto *summary) {
+            const auto i = indexes[query];
+            if (summary && summary->hasSummary && summary->title == shownTitles[i]) found[i] = std::move(path);
+        });
+        return found;
+    }
+
 private:
+    // Calls visit(query, path, summary) for each query with a file. A failed
+    // read leaves the rest without a path.
+    template <class Visit>
+    static void resolve(const muzaiten::domain::CoreStore &core,
+        std::span<const muzaiten::domain::CoreStore::PlaylistRecordingQuery> queries,
+        const std::optional<std::vector<std::string>> &roots, const std::function<bool()> &cancelled, Visit visit)
+    {
+        if (queries.empty()) return;
+        (void)core.resolvePlaylistRecordings(queries, roots,
+            [&](std::size_t query, std::string_view, const muzaiten::domain::CoreStore::LocalFileSummaryRow *summary,
+                const muzaiten::domain::LocalDirectoryFile *adHoc) {
+                if (summary) visit(query, LocalCatalogue::representablePath(summary->path), summary);
+                else if (adHoc) visit(query, LocalCatalogue::representablePath(adHoc->path), summary);
+            }, cancelled);
+    }
+
+    // What Core holds now at the path that the file record names.
+    static std::optional<muzaiten::domain::RatingSelection> recordedNow(const muzaiten::domain::CoreStore &core,
+        std::string_view file)
+    {
+        const auto locator = core.fileLocator(file);
+        if (!locator || !*locator) return std::nullopt;
+        const auto path = (*locator)->starts_with("file:")
+            ? muzaiten::native::localPathFromFileUrl(**locator) : *locator;
+        if (!path || !path->starts_with('/')) return std::nullopt;
+        auto current = core.ratingSelection(*path);
+        return current ? std::move(*current) : std::nullopt;
+    }
+
     muzaiten::domain::CoreStore *open()
     {
         if (m_cached) return &m_cached->core;
@@ -569,6 +634,56 @@ ListenHistoryStore::HistoryRow selectedHistoryRow(const muzaiten::domain::Histor
     if (delivery) row.deliveries = delivery->deliveries(row.listenId);
     return row;
 }
+
+// A listen without a snapshot, such as an imported or a restored one, still
+// names its recording and often its file. Rows as shown on one page get the
+// path from there. Longer reads are totals, which do not need it.
+constexpr std::size_t maxRowsWithPaths = 2000;
+
+class HistoryRowPaths final {
+public:
+    void add(std::size_t row, const muzaiten::domain::HistoryDisplayRow &displayed)
+    {
+        using namespace muzaiten;
+        if (!displayed.entry.snapshot.empty()) return;
+        const auto body = musicdata::decodeRecord(displayed.entry.listen.body);
+        std::string recording(musicdata::textMember(body, "recording"));
+        if (recording.empty()) return;
+        const auto *source = musicdata::member(body, "source");
+        const auto *file = source ? musicdata::get<std::string>(musicdata::member(*source, "file")) : nullptr;
+        m_wanted.push_back({row, std::move(recording), file ? *file : std::string()});
+    }
+
+    void fill(std::vector<ListenHistoryStore::HistoryRow> &rows, ListenTitles &titles, const Database &library,
+        const std::function<bool()> &cancelled) const
+    {
+        if (m_wanted.empty() || rows.size() > maxRowsWithPaths) return;
+        std::vector<muzaiten::domain::CoreStore::PlaylistRecordingQuery> queries;
+        std::vector<std::string> shownTitles;
+        queries.reserve(m_wanted.size());
+        shownTitles.reserve(m_wanted.size());
+        for (const auto &wanted : m_wanted) {
+            queries.push_back({wanted.recording, wanted.file});
+            shownTitles.push_back(rows[wanted.row].track.title);
+        }
+        const auto paths = titles.paths(queries, shownTitles, LocalCatalogue::configuredLocalRoots(library, {}), cancelled);
+        for (std::size_t i = 0; i < m_wanted.size(); ++i) {
+            if (paths[i].empty()) continue;
+            Track &track = rows[m_wanted[i].row].track;
+            const std::filesystem::path path(paths[i]);
+            track.path = paths[i];
+            track.parentDir = path.parent_path().string();
+            track.filename = path.filename().string();
+        }
+    }
+
+private:
+    struct Wanted {
+        std::size_t row;
+        std::string recording, file;
+    };
+    std::vector<Wanted> m_wanted;
+};
 
 // Adds the text selectedHistoryRow displays, without building the whole row.
 void indexSelectedListen(HistoryFilterIndex &index, const muzaiten::domain::HistoryStore::ListenText &listen,
@@ -638,15 +753,18 @@ std::vector<ListenHistoryStore::HistoryRow> LibraryReader::Stores::historyRows(i
     if (!snapshot) throw AsyncStoreRejection(Async::errorFromCore(snapshot.error(), "listen_history"));
     std::vector<ListenHistoryStore::HistoryRow> rows;
     ListenTitles titles(*selectedHistory, coreCache);
+    HistoryRowPaths paths;
     ScrobbleDeliveryStore *activeDelivery = delivery ? delivery : (ensureDelivery ? ensureDelivery() : nullptr);
     const auto visited = snapshot->visitRecentListens(
         static_cast<std::uint64_t>(safeOffset),
         limit > 0 ? static_cast<std::uint64_t>(limit) : std::uint64_t{0},
         [&](domain::HistoryDisplayRow &&displayed) -> bool {
+            if (rows.size() < maxRowsWithPaths) paths.add(rows.size(), displayed);
             rows.push_back(selectedHistoryRow(displayed, titles, activeDelivery));
             return true;
         });
     if (!visited) throw AsyncStoreRejection(Async::errorFromCore(visited.error(), "listen_history"));
+    paths.fill(rows, titles, library, cancelled);
     return rows;
 }
 
@@ -716,10 +834,13 @@ std::optional<LibraryReader::Stores::FilteredHistory> LibraryReader::Stores::fil
     FilteredHistory result{page->total, {}};
     result.rows.reserve(page->rows.size());
     ScrobbleDeliveryStore *activeDelivery = delivery ? delivery : (ensureDelivery ? ensureDelivery() : nullptr);
+    HistoryRowPaths paths;
     const auto visited = snapshot->visitListensAt(page->rows, [&](domain::HistoryDisplayRow &&displayed) {
+        if (result.rows.size() < maxRowsWithPaths) paths.add(result.rows.size(), displayed);
         result.rows.push_back(selectedHistoryRow(displayed, titles, activeDelivery));
     });
     if (!visited) throw AsyncStoreRejection(Async::errorFromCore(visited.error(), "listen_history"));
+    paths.fill(result.rows, titles, library, cancelled);
     return result;
 }
 
