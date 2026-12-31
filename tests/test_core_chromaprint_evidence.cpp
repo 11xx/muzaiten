@@ -1439,7 +1439,7 @@ public:
         NT_VERIFY2(upgraded.start({}, 10000, &generation), upgraded.startupError().c_str());
         NT_VERIFY(upgraded.shutdown());
     }
-    NT_COMPARE(sqlText(coreDb, "PRAGMA user_version"), std::string("34"));
+    NT_COMPARE(sqlText(coreDb, "PRAGMA user_version"), std::string("35"));
     NT_COMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index"), std::string("6"));
 }
 
@@ -1741,7 +1741,7 @@ public:
                  opened.has_value() && !opened->has_value() ? opened->error().detail.c_str() : "open timed out");
 
         // Verify current schema & migrated records.
-        NT_COMPARE(sqlText(coreDb, "PRAGMA user_version"), std::string("34"));
+        NT_COMPARE(sqlText(coreDb, "PRAGMA user_version"), std::string("35"));
         NT_COMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index"), std::string("3"));
         NT_COMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index WHERE pdq2 IS NOT NULL"), std::string("0"));
         NT_COMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index WHERE placeholder IS NOT NULL"), std::string("1"));

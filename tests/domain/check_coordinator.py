@@ -153,7 +153,7 @@ def migration(client):
     assert client.owner("open").split() == [listener, origin]
     assert state(client.file, *queries) == previous
     assert state(client.file, "PRAGMA user_version", "SELECT * FROM ops_command", "PRAGMA foreign_key_check") == [
-        [(34,)], [], []]
+        [(35,)], [], []]
     assert state(client.history, "PRAGMA user_version", "SELECT * FROM history_runtime", "PRAGMA foreign_key_check") == [
         [(9,)], [], []]
     print("Core 3 and History 1 upgraded under lease with original Core rows, trust, frontier and pair identities")

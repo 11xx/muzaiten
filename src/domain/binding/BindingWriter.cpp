@@ -5,6 +5,7 @@
 #include "domain/binding/FileContentProof.h"
 #include "domain/binding/LocalFileBinding.h"
 #include "domain/binding/LocalBindingRestore.h"
+#include "domain/binding/PlayedRecordings.h"
 #include "core/ScanReadWitness.h"
 #include "core/StereoWave.h"
 #include "domain/binding/RecordingBinding.h"
@@ -201,9 +202,16 @@ public:
         return entry->second;
     }
 
+    bool played(std::string_view recording)
+    {
+        if (!history) history.emplace(db);
+        return history->contains(recording);
+    }
+
 private:
     const Database &db;
     std::map<RowId, bool> checked;
+    std::optional<PlayedRecordings> history;
 };
 
 std::string locator(std::string_view root, std::string_view path);
@@ -963,7 +971,8 @@ std::string_view planMove(const Database &db, RowId former, const ApplyFileBindi
     // Skip forwarding a purely provisional intermediate scanner recording/track
     // once an authoritative inherited lineage already anchors the moved file.
     const bool skipCaptureRecording = hasInheritedLineage && !inheritedSet.contains(captureRecording)
-        && provisionalScannerRecording(db, former, captureRecording, captureTrack);
+        && provisionalScannerRecording(db, former, captureRecording, captureTrack)
+        && !coverage.played(captureRecording);
     if (skipCaptureRecording) {
         provisionalRetire.push_back({std::string(old.text(9)), "file-of", EntityTarget{captureRecording}});
     } else {
@@ -1034,9 +1043,21 @@ std::string_view planMove(const Database &db, RowId former, const ApplyFileBindi
 
 // Another departed file with the same content can claim the same new copy.
 // Rivals are found by content because their moves can settle in a later commit.
-bool contestedMove(const Database &db, RowId former, RowId destination, const ApplyFileBindings &command,
+// An earlier name of the same song is no rival, unless it holds more than the
+// file that was lost last.
+bool contestedMove(const Database &db, RowId former, std::span<const VerifiedSource> claim, const ApplyFileBindings &command,
     RootCoverage &coverage, GraphBudget &budget)
 {
+    const auto destination = claim.front().file;
+    const auto earlierName = [&](RowId rival, std::span<const VerifiedSource> other) {
+        const auto recording = [](const auto &source) { return prefix(source.target) == "recording"; };
+        return std::ranges::any_of(other, recording)
+            && std::ranges::all_of(other, [&](const auto &source) {
+                return !recording(source) || std::ranges::contains(claim, source.target, &VerifiedSource::target);
+            })
+            && Query(db, R"(SELECT 1 FROM ops_binding_loss mine, ops_binding_loss theirs
+                WHERE mine.file_rid=?1 AND theirs.file_rid=?2 AND mine.serial>theirs.serial)", former, rival).next();
+    };
     Query rivals(db, hasTable(db, "ops_binding_audio_proof")
         ? R"(SELECT l.file_rid FROM ops_binding_content d JOIN ops_binding_content w ON w.whole=d.whole
                 JOIN ops_binding_loss l ON l.file_rid=w.file_rid
@@ -1063,8 +1084,9 @@ bool contestedMove(const Database &db, RowId former, RowId destination, const Ap
         if (++scanned > maxLocalBindingChanges) return true;
         std::vector<Action> actions;
         std::vector<VerifiedSource> sources;
-        planMove(db, rivals.integer(0), command, coverage, budget, actions, sources);
-        if (std::ranges::contains(sources, destination, &VerifiedSource::file)) return true;
+        const auto rival = rivals.integer(0);
+        planMove(db, rival, command, coverage, budget, actions, sources);
+        if (std::ranges::contains(sources, destination, &VerifiedSource::file) && !earlierName(rival, sources)) return true;
     }
     return false;
 }
@@ -1095,7 +1117,7 @@ WorkOutcome planMoves(const Database &db, const ApplyFileBindings &command, Root
             actions.resize(actionStart);
             sources.resize(sourceStart);
         };
-        if (!moved.empty() && contestedMove(db, file, moved.front().file, command, coverage, budget)) {
+        if (!moved.empty() && contestedMove(db, file, moved, command, coverage, budget)) {
             withdraw();
             reason = "ambiguous-former";
         } else if (actions.size() - firstAction > command.changeLimit || newSources + added > command.changeLimit) {
@@ -1587,7 +1609,8 @@ bool provisionalScannerRecording(const Database &db, RowId former, std::string_v
     if (Query(db, "SELECT 1 FROM ops_file_capture WHERE recording=?1 AND file_rid<>?2 LIMIT 1",
             recordingId, former).next())
         return false;
-    if (Query(db, "SELECT 1 FROM ops_binding_source WHERE target=?1 LIMIT 1", recordingId).next())
+    if (Query(db, R"(SELECT 1 FROM link_key k JOIN ops_binding_source s ON s.file_rid=k.from_rid AND s.target=k.to_term
+            WHERE k.to_rid=?1 AND k.relation='file-of' LIMIT 1)", *recordingRid).next())
         return false;
     if (Query(db, "SELECT 1 FROM ops_binding_restore WHERE recording=?1 OR target=?1 LIMIT 1", recordingId).next())
         return false;
@@ -1664,7 +1687,8 @@ bool provisionalScannerTrack(const Database &db, RowId former, std::string_view 
     if (Query(db, "SELECT 1 FROM ops_file_capture WHERE track=?1 AND file_rid<>?2 LIMIT 1",
             trackId, former).next())
         return false;
-    if (Query(db, "SELECT 1 FROM ops_binding_source WHERE target=?1 LIMIT 1", trackId).next())
+    if (Query(db, R"(SELECT 1 FROM link_key k JOIN ops_binding_source s ON s.file_rid=k.from_rid AND s.target=k.to_term
+            WHERE k.to_rid=?1 AND k.relation='file-of' LIMIT 1)", *trackRid).next())
         return false;
     if (Query(db, "SELECT 1 FROM ops_binding_restore WHERE target=?1 LIMIT 1", trackId).next())
         return false;

@@ -31,6 +31,12 @@ library. A rating you give before that scan stays in the
 library. To write it to the file afterwards, use **Review pending
 ratings...** and **Apply to file**.
 
+When you rename or move songs and scan again, each song keeps its rating, its
+listens and its place in playlists, and is listed once under its album. This
+works for files up to 32 MiB, whose content a scan can check. A copy that you
+rated, played or put into a playlist on its own stays listed beside it. If
+another song takes the place of the file, it is listed as a new song.
+
 If a drive is offline, reconnect it and scan again. Missing playlist
 entries can become playable when a scan finds a suitable copy. Avoid
 removing entries just because a drive is unavailable.

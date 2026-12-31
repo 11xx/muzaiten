@@ -1225,7 +1225,7 @@ public:
 
         // Upgrade to v34 via DomainCoordinator.
         NT_VERIFY(pair.withOwner([&](domain::DomainCoordinator &) { return true; }));
-        NT_COMPARE(queryInt(dbFile, "PRAGMA user_version"), std::int64_t(34));
+        NT_COMPARE(queryInt(dbFile, "PRAGMA user_version"), std::int64_t(35));
 
         // Confirm observation_identity_collision BEFORE conversion on all 3 groups.
         {
@@ -2813,7 +2813,7 @@ public:
         // Writer open upgrades v33 -> v34 in O(1), creating both v34 tables and preserving all rows.
         NT_VERIFY(pair.withOwner([&](domain::DomainCoordinator &) { return true; }));
         runSql(dbFile, "PRAGMA wal_checkpoint(TRUNCATE);");
-        NT_COMPARE(queryInt(dbFile, "PRAGMA user_version"), std::int64_t(34));
+        NT_COMPARE(queryInt(dbFile, "PRAGMA user_version"), std::int64_t(35));
         NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='ops_observation_identity_v29_retired'"), std::int64_t(1));
         NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='ops_observation_identity_conversion'"), std::int64_t(1));
         NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity_v29_retired"), std::int64_t(0));
@@ -2822,7 +2822,7 @@ public:
         NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity_v29"), std::int64_t(2));
         NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM pragma_foreign_key_check"), std::int64_t(0));
 
-        // Verify SQLite header bytes 60..63 also report 34.
+        // Verify SQLite header bytes 60..63 also report 35.
         {
             const auto raw = nt::readFile(dbFile);
             NT_VERIFY(raw.has_value() && raw->size() >= 68);
@@ -2831,7 +2831,7 @@ public:
                 | (static_cast<std::uint32_t>(static_cast<unsigned char>(hdr[61])) << 16)
                 | (static_cast<std::uint32_t>(static_cast<unsigned char>(hdr[62])) << 8)
                 | static_cast<std::uint32_t>(static_cast<unsigned char>(hdr[63]));
-            NT_COMPARE(headerVer, std::uint32_t(34));
+            NT_COMPARE(headerVer, std::uint32_t(35));
         }
 
         // Verify FOREIGN KEY on ops_observation_identity_v29_retired rejects unknown v29 coordinates.

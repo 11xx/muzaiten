@@ -481,8 +481,10 @@ try {
 
     // Collect single-membership bindings from local catalogue once.
     std::map<std::string, LocalCatalogueFile::Membership, std::less<>> singleBindingByFile;
+    std::map<std::string, std::string, std::less<>> observedByFile;
     const auto cat = core.visitLocalCatalogue(roots, [&](LocalCatalogueFile file) {
         if (file.observedRecording.empty()) return;
+        observedByFile.emplace(file.file, file.observedRecording);
         if (file.memberships.size() == 1) {
             singleBindingByFile.emplace(std::move(file.file), std::move(file.memberships.front()));
         }
@@ -523,9 +525,11 @@ try {
         if (!track.scanError.empty()) return;
         const auto bindIt = singleBindingByFile.find(row.fileId);
         const auto *binding = bindIt == singleBindingByFile.end() ? nullptr : &bindIt->second;
-        setIdentity(track, row.recording, binding);
+        const auto observedIt = observedByFile.find(row.fileId);
+        const auto observed = observedIt == observedByFile.end() ? std::string_view(row.recording) : observedIt->second;
+        setIdentity(track, observed, binding);
         if (binding == nullptr) {
-            if (const auto aliasIt = recordingAliases->find(row.recording); aliasIt != recordingAliases->end()) {
+            if (const auto aliasIt = recordingAliases->find(observed); aliasIt != recordingAliases->end()) {
                 track.localCatalogue->canonicalRecording = aliasIt->second;
             }
         }
@@ -565,9 +569,11 @@ try {
             auto [track, metadata] = LocalCatalogue::projectLocalFile(capture, path);
             if (!track.scanError.empty()) return;
             const auto *binding = memberships.size() == 1 ? &memberships.front() : nullptr;
-            setIdentity(track, capture.recording, binding);
+            const auto observed = core.standingRecording(capture.id, capture.recording)
+                .value_or(std::string(capture.recording));
+            setIdentity(track, observed, binding);
             if (binding == nullptr) {
-                if (const auto canonical = core.canonical(AliasRelation::SameAs, capture.recording)) {
+                if (const auto canonical = core.canonical(AliasRelation::SameAs, observed)) {
                     track.localCatalogue->canonicalRecording = canonical->canonical;
                 }
             }

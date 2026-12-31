@@ -231,6 +231,17 @@ This operational data stays private to Core. Account grants and preferences
 come from the host at decision time. Scanner-owned file availability comes
 from the same published snapshot as the accepted bindings.
 
+A renamed file is a new file to a scan, which gives it a recording and a
+track. The checked move also binds it to the recording and track of the song it
+was before. While the move holds, the source groups leave out the file's own
+recording and track, so each file has one row. This applies only when nothing
+but the scan stands behind them: a rating, an identifier, a playlist place or a
+listen in the paired History keeps them listed. When the file is replaced, the
+proof of the move no longer matches and the same commit lists the file's own
+recording. A track that only scans know takes its title, credits, dates and
+position from the tags of the present file. The upgrade to Core schema 35
+rebuilds the groups of moved files once.
+
 Core holds private scan roots and file placements. A normalized
 absolute root gets a durable local coordinate. Each scan reserves an epoch
 for that root. Placement writes carry the selected generation and epoch

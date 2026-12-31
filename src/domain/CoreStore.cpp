@@ -53,6 +53,7 @@
 #include <set>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 #include <sys/stat.h>
@@ -564,7 +565,8 @@ enum class FileState {
     FileSummaryPending = fileSummaryPendingSchemaVersion,
     Draft5Header = draft5HeaderSchemaVersion,
     ArtworkIndex = artworkIndexSchemaVersion,
-    ObservationRetirement = observationRetirementSchemaVersion
+    ObservationRetirement = observationRetirementSchemaVersion,
+    MovedSource = movedSourceSchemaVersion
 };
 
 FileState diskFile(const fs::path &file)
@@ -610,6 +612,7 @@ FileState diskFile(const fs::path &file)
     case draft5HeaderSchemaVersion: return FileState::Draft5Header;
     case artworkIndexSchemaVersion: return FileState::ArtworkIndex;
     case observationRetirementSchemaVersion: return FileState::ObservationRetirement;
+    case movedSourceSchemaVersion: return FileState::MovedSource;
     default: fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
     }
 }
@@ -1016,6 +1019,7 @@ void upgrade(const Database &db, const GenerationId &generation, const std::func
     if (version < observationRetirementSchemaVersion) {
         for (const auto *definition : observationRetirementSchema) db.exec(definition);
     }
+    if (version < movedSourceSchemaVersion) SourceIndexWriter::rebuildMoved(db, cancelled);
     if (sourceInputsMigrated) db.exec("UPDATE ops_catalogue_revision SET revision=revision+1 WHERE singleton=1");
     db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     tx.commit();
@@ -2376,14 +2380,18 @@ CoreResult<std::string> CoreStore::currentObservedRecordingForPath(std::string_v
         checkScanPath(path, true);
         const auto fileSql = directoryFileSql(db->version);
         const auto select = "SELECT p.byte_size,p.mtime_seconds,p.mtime_nanoseconds," + directoryWitnessColumns(db->version)
-            + R"(,c.recording FROM ops_file_root r
+            + R"(,c.recording,c.file_rid FROM ops_file_root r
             CROSS JOIN ops_file_placement p ON p.root=r.root
             JOIN ops_file_capture c ON )" + fileSql.captureJoin
             + " WHERE r.absolute_path=?1 AND p.relative_path=?2 AND " + std::string(eligiblePlacement)
             + " AND " + std::string(availableRoot);
         for (auto slash = path.rfind('/'); slash != path.npos; slash = slash ? path.rfind('/', slash - 1) : path.npos) {
             Query row(db->sql, select, path.substr(0, slash ? slash : 1), path.substr(slash + 1));
-            if (row.next() && matchingFileWitness(row, path, 0, 3)) return std::string(row.text(7));
+            if (row.next() && matchingFileWitness(row, path, 0, 3)) {
+                const std::string recording(row.text(7));
+                return db->version < bindingSchemaVersion ? recording
+                    : detail::standingRecording(db->sql, row.integer(8), recording);
+            }
         }
         return {};
     });
@@ -3240,6 +3248,15 @@ CoreResult<void> CoreStore::resolvePlaylistRecordings(std::span<const PlaylistRe
     });
 }
 
+CoreResult<std::string> CoreStore::standingRecording(std::string_view file, std::string_view recording) const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        const auto rid = db->version < bindingSchemaVersion ? std::nullopt : detail::identityRow(db->sql, file);
+        return rid ? detail::standingRecording(db->sql, *rid, recording) : std::string(recording);
+    });
+}
+
 CoreResult<std::string> CoreStore::observedRecordingForPath(std::string_view path) const
 {
     return storeResult([&] {
@@ -3657,8 +3674,12 @@ CoreResult<void> CoreStore::visitLocalCatalogue(const std::optional<std::vector<
                     SELECT 1 FROM link_key binding JOIN link_head head ON head.k=binding.k
                     JOIN link accepted ON accepted.rid=head.rid AND accepted.state='accepted'
                     WHERE binding.to_rid=scanned.track_rid AND binding.relation='file-of' AND binding.state=3
-                        AND head.rid<>scanned.revision_rid
-                ))");
+                        AND head.rid<>scanned.revision_rid)"
+                // A link that a move made is no choice of an edition.
+                + std::string(db->version < bindingSchemaVersion ? "" : R"(
+                        AND NOT EXISTS (SELECT 1 FROM ops_binding_revision own
+                            WHERE own.revision=head.rid AND own.rule='org.muzaiten.local-move/1'))")
+                + ")");
             if (selected) slotRows.bindText(1, *selected);
             while (slotRows.next()) {
                 cancel.check();
@@ -3673,6 +3694,86 @@ CoreResult<void> CoreStore::visitLocalCatalogue(const std::optional<std::vector<
         }
         std::optional<Query> bare;
         std::unordered_map<std::string, bool> bareCache;
+        // A moved file is listed under the recording and the track of the song it
+        // was before. Its own tags still describe that song, so a track that only
+        // scans know takes the title, credits, dates and position from them.
+        std::unordered_set<RowId> movedFiles;
+        if (db->version >= bindingSchemaVersion) {
+            Query rows(sql, std::string("SELECT s.file_rid FROM ")
+                + (selected ? "json_each(?2) w CROSS JOIN ops_binding_source s ON s.file_rid=w.value"
+                            : "ops_binding_source s") + " WHERE s.rule=?1", binding::localMoveRule);
+            if (selected) rows.bindText(2, *selected);
+            while (rows.next()) movedFiles.insert(rows.integer(0));
+        }
+        const auto describeMovedFile = [&](LocalCatalogueFile &file, RowId fileRid, std::string_view ownTrack) {
+            if (!movedFiles.contains(fileRid)) return;
+            if (std::ranges::contains(file.memberships, file.observedRecording,
+                    [](const auto &membership) -> const std::string & { return membership.source.target; })) return;
+            Query move(sql, "SELECT 1 FROM ops_binding_source WHERE file_rid=?1 AND target=?2 AND rule=?3");
+            const auto moved = [&](std::string_view target) {
+                move.bindInteger(1, fileRid);
+                move.bindText(2, target);
+                move.bindText(3, binding::localMoveRule);
+                const bool held = move.next();
+                move.reset();
+                return held;
+            };
+            const auto song = std::ranges::find_if(file.memberships, [&](const auto &membership) {
+                return prefix(membership.source.target) == "recording" && moved(membership.source.target);
+            });
+            if (song == file.memberships.end()) return;
+            file.observedRecording = song->source.target;
+            const auto scanned = provisionalSlots.find(fileRid);
+            auto layout = scanned != provisionalSlots.end() && scanned->second.track == ownTrack
+                    && !scanned->second.releaseLayout.empty()
+                ? std::optional(decodeRecord(scanned->second.releaseLayout, CatalogueBatch::maxRecordBytes)) : std::nullopt;
+            Value *slot = nullptr;
+            if (layout) {
+                if (auto *media = editMember(*layout, "media"); media && get<Value::Array>(media)) {
+                    for (auto &medium : std::get<Value::Array>(media->data)) {
+                        auto *tracks = editMember(medium, "tracks");
+                        if (!tracks || !get<Value::Array>(tracks)) continue;
+                        for (auto &track : std::get<Value::Array>(tracks->data)) {
+                            if (textMember(track, "id") != ownTrack) continue;
+                            slot = &track;
+                            const auto position = [](const Value &body) {
+                                const auto *value = get<std::uint64_t>(member(body, "position"));
+                                return value && std::in_range<int>(*value) ? static_cast<int>(*value) : 0;
+                            };
+                            file.medium = position(medium);
+                            file.position = position(track);
+                        }
+                    }
+                }
+            }
+            for (const auto &membership : file.memberships) {
+                if (!membership.source.release || !moved(membership.source.target)) continue;
+                Query scan(sql, R"(SELECT EXISTS(SELECT 1 FROM evidence ev
+                        WHERE ev.subject_rid=owner.release_rid AND ev.kind='catalogue-metadata/1')
+                    FROM identity t JOIN track owner ON owner.track_rid=t.rid
+                    WHERE t.public_id=?1 AND EXISTS (
+                        SELECT 1 FROM link_key k JOIN ops_file_slot_assertion a ON a.file_rid=k.from_rid AND a.track_rid=k.to_rid
+                        WHERE k.to_rid=t.rid AND k.relation='file-of'
+                    ) AND NOT EXISTS (
+                        SELECT 1 FROM track other WHERE other.release_rid=owner.release_rid AND other.track_rid<>t.rid
+                    ) AND NOT EXISTS (
+                        SELECT 1 FROM link_key k JOIN link_head h ON h.k=k.k JOIN link l ON l.rid=h.rid AND l.state='accepted'
+                        WHERE k.to_rid=t.rid AND k.relation='file-of'
+                            AND NOT EXISTS (SELECT 1 FROM ops_file_slot_assertion a WHERE a.revision_rid=h.rid
+                                AND a.file_rid=k.from_rid AND a.track_rid=k.to_rid)
+                            AND NOT EXISTS (SELECT 1 FROM ops_binding_revision r WHERE r.revision=h.rid AND r.rule=?2)
+                    ))", membership.source.target, binding::localMoveRule);
+                if (!scan.next()) continue;
+                file.observedRelease = *membership.source.release;
+                file.scannerEdition = true;
+                file.observedReleaseLayout = {};
+                if (slot && scan.integer(0) == 0) {
+                    setMember(*slot, "id", stringValue(membership.source.target));
+                    file.observedReleaseLayout = std::move(*layout);
+                }
+                break;
+            }
+        };
         std::vector<RowId> carried;
         const auto visitRow = [&](const Query &rows) {
             const auto relPath = rows.text(1);
@@ -3750,7 +3851,7 @@ CoreResult<void> CoreStore::visitLocalCatalogue(const std::optional<std::vector<
                         file.scannerEdition = isBare;
                     }
                 }
-
+                if (!rows.integer(10)) describeMovedFile(file, rows.integer(8), rows.text(9));
             }
             visit(std::move(file));
         };

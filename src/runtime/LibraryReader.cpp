@@ -1600,7 +1600,8 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
         if (file.placementVersion < expected.localFile->placementVersion || file.pending || file.archive.empty())
             return false;
         if (expected.localCatalogue && !expected.localCatalogue->observedRecording.empty()
-            && file.recording != expected.localCatalogue->observedRecording)
+            && file.recording != expected.localCatalogue->observedRecording
+            && requireRead(core.standingRecording(file.id, file.recording)) != expected.localCatalogue->observedRecording)
             return false;
         return requireRead(core.isRatingPublicationSuccessor(file.id, expected.localFile->observed, file.observed));
     };
@@ -2860,7 +2861,8 @@ void readSelectedFile(const CorePath &path, ReadStores &owned, const Track &trac
         } else if (file.placementVersion < selected.placementVersion || file.pending || file.archive.empty()) {
             return;
         } else if (track.localCatalogue && !track.localCatalogue->observedRecording.empty()
-            && file.recording != track.localCatalogue->observedRecording) {
+            && file.recording != track.localCatalogue->observedRecording
+            && requireRead(core.standingRecording(file.id, file.recording)) != track.localCatalogue->observedRecording) {
             return;
         } else if (!acceptCompletedCapture && !scanWitnessMatchesPersisted(selected.observed, file.observed)) {
             if (!requireRead(core.isRatingPublicationSuccessor(file.id, selected.observed, file.observed))) return;

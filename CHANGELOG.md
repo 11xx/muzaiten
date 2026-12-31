@@ -1277,6 +1277,13 @@
 - `--help` or `-h` after any `muzaiten` command shows help and does nothing
   else. `muzaiten queue-clear --help` cleared the queue. A command that takes no
   values refuses extra words with an error instead of ignoring them.
+- Songs whose file or folder was renamed are listed once after a scan, under
+  their album with title, artists and dates. They were listed twice, the second
+  time under **Unknown release**, and a new rating was refused with "The selected
+  recording binding changed". Libraries that show this are repaired at the next
+  start, without a scan.
+- A song keeps its rating when its folder gets an earlier name back and is then
+  renamed once more.
 - The player starts right away after it was killed in the first moment of an
   earlier start. An empty lock file refused every start for about 30 seconds.
 - After an older library is upgraded, its songs can be browsed, searched,

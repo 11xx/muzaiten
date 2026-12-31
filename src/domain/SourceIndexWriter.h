@@ -32,11 +32,17 @@ void visitSourceGroups(const Database &db, const std::function<void(IndexedRecor
 void visitManagedLocalSourceGroups(const Database &db, const std::function<void(IndexedRecordingSources)> &visit,
     const std::function<bool()> &cancelled, const std::string *files = nullptr);
 
+// The recording that the stored groups list a file under. A moved file keeps the
+// song it was before, and `recording`, the one its scan gave it, steps back.
+std::string standingRecording(const Database &db, std::int64_t file, std::string_view recording);
+
 class SourceIndexWriter {
 public:
     explicit SourceIndexWriter(const Database &database) : db(database) {}
     ~SourceIndexWriter();
     static void backfill(const Database &db, const std::function<bool()> &cancelled, bool placementsOnly = false);
+    // Rebuilds the stored groups of moved files and removes those left empty.
+    static void rebuildMoved(const Database &db, const std::function<bool()> &cancelled);
     void publish(std::shared_ptr<PublishedSources> published, const std::function<bool()> &cancelled,
         const std::string &cachePath = {}, const std::string &dbPath = {});
     void commit(Transaction &tx, const CatalogueCommit &change, bool catalogueChanged, const std::function<bool()> &cancelled,

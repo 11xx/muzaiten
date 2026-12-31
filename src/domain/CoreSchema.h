@@ -39,7 +39,9 @@ inline constexpr int fileSummaryPendingSchemaVersion = 31;
 inline constexpr int draft5HeaderSchemaVersion = 32;
 inline constexpr int artworkIndexSchemaVersion = 33;
 inline constexpr int observationRetirementSchemaVersion = 34;
-inline constexpr int schemaVersion = observationRetirementSchemaVersion;
+// Adds no object. Its upgrade rebuilds the stored source groups of moved files.
+inline constexpr int movedSourceSchemaVersion = 35;
+inline constexpr int schemaVersion = movedSourceSchemaVersion;
 
 inline constexpr const char *observationRetirementSchema[] = {
     R"(CREATE TABLE ops_retired_listing_owner(

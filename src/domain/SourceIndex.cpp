@@ -5,6 +5,9 @@
 #include "domain/CatalogueChanges.h"
 #include "domain/CoreSchema.h"
 #include "domain/CoreViewsInternal.h"
+#include "domain/binding/BindingWriter.h"
+#include "domain/binding/LocalFileBinding.h"
+#include "domain/binding/PlayedRecordings.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/Utf8.h"
 #include "projections/MappedProjection.h"
@@ -510,8 +513,50 @@ bool bindingLink(std::string_view relation)
     return relation == "plays-recording" || relation == "listing-of" || relation == "file-of";
 }
 
+// A scan gives a moved file a recording and a track of its own. They step back
+// behind the song that the file was before, as long as the move holds and
+// nothing but the scan stands behind them.
+struct SteppedBack {
+    std::string recording;
+    std::optional<std::string> track;
+
+    bool contains(std::string_view target) const { return target == recording || track == target; }
+};
+
+std::optional<SteppedBack> steppedBack(const Database &db, std::string_view file,
+    std::optional<PlayedRecordings> &played)
+{
+    Query own(db, R"(SELECT c.file_rid,c.recording,c.track FROM identity i
+        JOIN ops_file_capture c ON c.file_rid=i.rid WHERE i.public_id=?1
+            AND EXISTS (SELECT 1 FROM ops_binding_source s WHERE s.file_rid=i.rid AND s.rule=?2))",
+        file, binding::localMoveRule);
+    if (!own.next()) return {};
+    const auto rid = own.integer(0);
+    SteppedBack result{std::string(own.text(1)),
+        own.null(2) ? std::nullopt : std::optional(std::string(own.text(2)))};
+    Query moved(db, R"(SELECT s.target,s.digest FROM ops_binding_source s
+        JOIN ops_file_capture c ON c.file_rid=s.file_rid AND c.evidence=s.capture_evidence
+        JOIN link_key k ON k.from_rid=s.file_rid AND k.relation='file-of' AND k.to_term=s.target
+        WHERE s.file_rid=?1 AND s.rule=?2 AND k.state=3)", rid, binding::localMoveRule);
+    std::optional<SourceProof> content;
+    bool holds = false;
+    while (!holds && moved.next()) {
+        if (prefix(moved.text(0)) != "recording" || moved.text(0) == result.recording) continue;
+        if (!content) content = currentSourceProof(db, rid);
+        holds = content->matches(moved.text(1));
+    }
+    if (!holds) return {};
+    const auto track = result.track ? std::optional<std::string_view>(*result.track) : std::nullopt;
+    if (!provisionalScannerRecording(db, rid, result.recording, track)
+        || (track && !provisionalScannerTrack(db, rid, *track, result.recording)))
+        return {};
+    if (!played) played.emplace(db);
+    if (played->contains(result.recording)) return {};
+    return result;
+}
+
 std::vector<IndexedSource> indexedSources(const Database &db, CoreView &view, std::string_view recording,
-    bool scannerManaged, bool bindingManaged, bool adHocManaged)
+    bool scannerManaged, bool bindingManaged, bool adHocManaged, std::optional<PlayedRecordings> &played)
 {
     std::vector<IndexedSource> result;
     for (auto &accepted : view.recordingSources(recording)) {
@@ -556,6 +601,11 @@ std::vector<IndexedSource> indexedSources(const Database &db, CoreView &view, st
                                 return binding.target == checked.text(0);
                             });
                         }
+                        if (const auto own = steppedBack(db, source.accepted.id, played)) {
+                            std::erase_if(source.accepted.bindings, [&](const auto &binding) {
+                                return own->contains(binding.target);
+                            });
+                        }
                         if (source.accepted.bindings.empty()) continue;
                     }
                 } else if (adHocManaged) {
@@ -589,13 +639,14 @@ void project(const Database &db, const AffectedRecordings &affected,
     const bool scannerManaged = Query(db, "SELECT 1 FROM sqlite_master WHERE name='ops_file_capture'").next();
     const bool bindingManaged = Query(db, "SELECT 1 FROM sqlite_master WHERE name='ops_binding_source'").next();
     const bool adHocManaged = Query(db, "SELECT 1 FROM sqlite_master WHERE name='ops_adhoc_file'").next();
+    std::optional<PlayedRecordings> played;
     std::set<std::string, std::less<>> visited;
     for (const auto &recording : affected.ids) {
         if (visited.contains(recording)) continue;
         CoreView view(db, {{}, cancelled});
         const auto &group = view.sourceGroup(recording);
         visited.insert(group.members.begin(), group.members.end());
-        visit(group, indexedSources(db, view, recording, scannerManaged, bindingManaged, adHocManaged));
+        visit(group, indexedSources(db, view, recording, scannerManaged, bindingManaged, adHocManaged, played));
     }
 }
 
@@ -681,6 +732,48 @@ void SourceIndexWriter::backfill(const Database &db, const std::function<bool()>
     });
     if (changed) db.exec("UPDATE ops_catalogue_revision SET revision=revision+1 WHERE singleton=1");
     checkCancelled(cancelled);
+}
+
+void SourceIndexWriter::rebuildMoved(const Database &db, const std::function<bool()> &cancelled)
+{
+    AffectedRecordings affected(db, cancelled);
+    Query rows(db, R"(SELECT DISTINCT k.to_term FROM ops_binding_source s
+        JOIN link_key k ON k.from_rid=s.file_rid AND k.relation='file-of' AND k.state=?1
+        WHERE s.rule=?2)", static_cast<RowId>(LinkState::Accepted), binding::localMoveRule);
+    bool moved = false;
+    while (rows.next()) {
+        affected.target(rows.text(0));
+        moved = true;
+    }
+    project(db, affected, cancelled, [&](const AliasGroup &group, std::vector<IndexedSource> sources) {
+        if (sources.empty()) eraseGroup(db, group.canonical);
+        else persistGroup(db, {group.canonical, std::move(sources), group.members});
+    });
+    if (moved) db.exec("UPDATE ops_catalogue_revision SET revision=revision+1 WHERE singleton=1");
+    checkCancelled(cancelled);
+}
+
+std::string standingRecording(const Database &db, std::int64_t file, std::string_view recording)
+{
+    Query moved(db, R"(SELECT s.target,i.public_id FROM ops_binding_source s JOIN identity i ON i.rid=s.file_rid
+        JOIN link_key k ON k.from_rid=s.file_rid AND k.relation='file-of' AND k.to_term=s.target
+        WHERE s.file_rid=?1 AND s.rule=?2 AND k.state=3 AND s.target<>?3
+            AND s.target>='recording_' AND s.target<'recording`' ORDER BY s.target)",
+        file, binding::localMoveRule, recording);
+    const auto listed = [&](std::string_view target, std::string_view id) {
+        Query canonical(db, R"(SELECT c.public_id FROM identity i JOIN alias a ON a.member_rid=i.rid
+            JOIN identity c ON c.rid=a.canon_rid WHERE i.public_id=?1 AND a.relation='same-as')", target);
+        const auto group = readSourceGroup(db, canonical.next() ? std::string(canonical.text(0)) : std::string(target));
+        return group && std::ranges::any_of(group->sources, [&](const IndexedSource &source) {
+            return source.accepted.id == id
+                && std::ranges::contains(source.accepted.bindings, target, &SourceBinding::target);
+        });
+    };
+    while (moved.next()) {
+        if (listed(recording, moved.text(1))) break;
+        if (listed(moved.text(0), moved.text(1))) return std::string(moved.text(0));
+    }
+    return std::string(recording);
 }
 
 std::optional<IndexedRecordingSources> readSourceGroup(const Database &db, std::string_view canonical)
@@ -1111,6 +1204,25 @@ void SourceIndexWriter::commit(Transaction &tx, const CatalogueCommit &change, b
         Query targets(db, R"(SELECT k.to_term FROM identity i CROSS JOIN link_key k
             WHERE i.public_id=?1 AND k.from_rid=i.rid AND k.relation='file-of' AND k.state=3)", file);
         while (targets.next()) affected.target(targets.text(0));
+    }
+
+    // A rating, an identifier or another decision about the own recording of a
+    // moved file brings that recording back.
+    Query moved(db, R"(SELECT 1 FROM identity t JOIN link_key k ON k.to_rid=t.rid AND k.relation='file-of'
+        JOIN ops_binding_source s ON s.file_rid=k.from_rid WHERE t.public_id=?1 AND s.rule=?2 LIMIT 1)");
+    const auto decided = [&](std::string_view id) {
+        const auto kind = musicdata::prefix(id);
+        if ((kind != "recording" && kind != "track") || affected.ids.contains(id)) return;
+        moved.bindText(1, id);
+        moved.bindText(2, binding::localMoveRule);
+        const bool own = moved.next();
+        moved.reset();
+        if (own) affected.target(id);
+    };
+    for (const auto &annotation : change.invalidation.annotations) decided(annotation.subject);
+    for (const auto &link : change.invalidation.links) {
+        decided(link.from);
+        if (const auto *endpoint = std::get_if<EntityTarget>(&link.to)) decided(endpoint->id);
     }
 
     const auto old = output ? output->load() : nullptr;

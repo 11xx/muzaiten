@@ -485,7 +485,7 @@ StoreState loadStoreState(const Database &db, const std::filesystem::path &coreF
             "Extension observation conversion requires Core schema v"
             + std::to_string(observationRetirementSchemaVersion) + " (found v" + std::to_string(version) + ")");
     }
-    if (version > observationRetirementSchemaVersion) {
+    if (version > schemaVersion) {
         fail(CoreErrorCode::UnknownSchema,
             "Unsupported Core schema v" + std::to_string(version) + " for extension observation conversion");
     }

@@ -176,7 +176,7 @@ again before seeding the file.
 
 Use `CoreStore::open` to pin a read-only Core snapshot. The generation
 coordinator opens the write owner. The file marker is `MZCO` and the
-current schema version is 34. Opening checks the physical SQLite header
+current schema version is 35. Opening checks the physical SQLite header
 before normal SQLite journal handling. The effective
 version, table definitions and installation identity are verified in one
 SQLite snapshot. A checkpointed header can still show schema 1 while a

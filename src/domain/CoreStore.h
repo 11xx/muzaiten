@@ -354,7 +354,10 @@ struct LocalCatalogueRevision {
 };
 
 struct LocalCatalogueFile {
-    std::string path, file, observedRecording;
+    std::string path, file;
+    // The recording that the scan gave the file. For a moved file whose own
+    // recording stepped back it is the song that the file was before.
+    std::string observedRecording;
     std::int64_t placementVersion = 0;
     std::int64_t modified = 0;
     std::string observedRelease;
@@ -371,8 +374,9 @@ struct LocalCatalogueFile {
     musicdata::Value observedReleaseLayout = {};
     std::vector<std::string> tagComposers = {};
     // Carried from an older library and not read by a scan yet. The credits
-    // name artists without artist IDs, and the position is the recorded one.
+    // name artists without artist IDs.
     bool carried = false;
+    // The recorded position of a carried file and the scanned one of a moved file.
     int medium = 0, position = 0;
 };
 
@@ -571,6 +575,9 @@ public:
     CoreResult<void> visitBridgedLocalFile(std::string_view file, std::string_view nativePath,
         const std::function<void(std::string_view recording, const musicdata::Value &columns)> &visit) const;
     CoreResult<std::string> observedRecordingForPath(std::string_view path) const;
+    // The recording that the library lists the file under when a scan gave it
+    // `recording`. It differs for a moved file, which keeps its song.
+    CoreResult<std::string> standingRecording(std::string_view file, std::string_view recording) const;
     // Returns the observed recording of a live captured placement, or an empty ID.
     CoreResult<std::string> currentObservedRecordingForPath(std::string_view path) const;
     CoreResult<LocalEdition> localEdition(std::string_view release, const CoreViewOptions &options) const;

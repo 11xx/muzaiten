@@ -1633,6 +1633,10 @@ set_tests_properties(test_headless_runtime_sliced_ipc PROPERTIES
     ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1"
 )
 
+add_test(NAME test_moved_songs COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_moved_songs.py" "${MUZAITEN_RUNTIME_SYMLINK}")
+set_tests_properties(test_moved_songs PROPERTIES TIMEOUT 120)
+
 muzaiten_add_native_test(
     TARGET test_runtime_ipc_client
     SOURCES test_runtime_ipc_client.cpp
@@ -1927,7 +1931,7 @@ muzaiten_add_native_test(
 muzaiten_add_native_test(
     TARGET test_core_retag_after_move
     SOURCES test_core_retag_after_move.cpp
-    LIBS testlib::runtime testlib::domain PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET}
+    LIBS testlib::catalogue_search testlib::runtime testlib::domain PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET}
     TIMEOUT 120
 )
 

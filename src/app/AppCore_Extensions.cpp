@@ -992,12 +992,13 @@ void AppCore::admitLocalFiles(muzaiten::native::AliveToken requester, std::vecto
                         if (capture.pending || capture.archive.empty() || capture.observed != *witness) return;
                         matched = LocalCatalogue::projectLocalFile(capture, native).first;
                         auto &identity = matched.localCatalogue.emplace();
-                        identity.observedRecording = capture.recording;
+                        identity.observedRecording = core->standingRecording(capture.id, capture.recording)
+                            .value_or(std::string(capture.recording));
                         if (!memberships.empty()) {
                             identity.recording = memberships.front().recording;
                             identity.canonicalRecording = memberships.front().canonicalRecording;
                         } else if (!capture.recording.empty()) {
-                            identity.recording = capture.recording;
+                            identity.recording = identity.observedRecording;
                             if (const auto canon = core->canonical(AliasRelation::SameAs, capture.recording))
                                 identity.canonicalRecording = canon->canonical;
                             else

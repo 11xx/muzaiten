@@ -464,10 +464,10 @@ def test_private_derived_privacy(directory):
                     db.execute("PRAGMA user_version=20")
                     assert db.execute("SELECT private_derived, private_rid FROM link").fetchall() == [(1, None)]
                 db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            # Reopening via a writer command upgrades schema 20 -> 34 and backfills link.private_rid.
+            # Reopening via a writer command upgrades schema 20 -> 35 and backfills link.private_rid.
             command(env, "genre-alias", "set", "backfill-probe", "backfill-canonical")
             with sqlite3.connect(f"{core_db.as_uri()}?mode=ro", uri=True) as db:
-                assert db.execute("PRAGMA user_version").fetchone() == (34,)
+                assert db.execute("PRAGMA user_version").fetchone() == (35,)
                 assert db.execute(
                     "SELECT l.private_derived, i.public_id FROM link l LEFT JOIN identity i ON i.rid=l.private_rid"
                 ).fetchall() == [(1, rec)]
