@@ -5,7 +5,7 @@
 #include "features/FeatureStore.h"
 #include "features/QualityRank.h"
 #include "features/SongIdentity.h"
-#include "indexer/DspVersion.h"
+#include "features/DspVersion.h"
 #include "native/Json.h"
 #include "native/SqliteDb.h"
 #include "native/Utf8.h"

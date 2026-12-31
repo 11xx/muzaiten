@@ -53,6 +53,10 @@ isolation (`test_lastfm_build_inputs`), the draft corpus, the two focused
 legacy-migration witnesses (`test_legacy_source` and
 `test_legacy_migration_e2e`), and the multi-format file-publication matrix.
 
+`tests/check_layers.py` holds the order of the modules under `src/`. A module
+uses only those before it, apart from the counted exceptions, which may shrink
+but not grow. It needs no build, and `--list` names every exception.
+
 The `test_local_catalogue_browse_scale` specialist check reads artists and
 albums from synthetic Core placements without audio-file scan setup.
 

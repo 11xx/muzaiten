@@ -2,8 +2,8 @@
 
 #include "db/SqlUtil.h"
 #include "features/AnalysisSource.h"
+#include "features/DspVersion.h"
 #include "features/FeatureStoreLock.h"
-#include "indexer/DspVersion.h"
 #include "native/SqliteDb.h"
 
 #include <charconv>

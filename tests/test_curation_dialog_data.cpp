@@ -6,7 +6,7 @@
 #include "db/Database.h"
 #include "features/AudioAnalysisData.h"
 #include "features/FeatureStore.h"
-#include "indexer/DspVersion.h"
+#include "features/DspVersion.h"
 #include "native/SqliteDb.h"
 #include "reco/GenreCuration.h"
 

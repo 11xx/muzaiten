@@ -15,7 +15,7 @@
 // Deliberately Qt-free: pure math over std containers, usable from any
 // binary and trivially compilable standalone for oracle cross-checks.
 
-#include "indexer/DspVersion.h"
+#include "features/DspVersion.h"
 
 #include <cstddef>
 #include <optional>
