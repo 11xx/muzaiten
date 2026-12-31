@@ -1,5 +1,6 @@
 #include "runtime/RuntimeIpcV2Internal.h"
 #include "runtime/FilesListing.h"
+#include "runtime/LocalCatalogue.h"
 #include "runtime/StorageWorker.h"
 #include <cassert>
 #include <charconv>
@@ -5057,8 +5058,10 @@ Json RuntimeIpcV2::handleSemanticSearchQuery(const Json &args)
                         ensureLibraryReader()->read(
                             rankCtx->token(), 1,
                             [queryVec = std::move(queryVec), rankLimit](LibraryReader::Stores &stores) -> std::vector<RankedTrack> {
+                                // The analysis store keeps songs that left the library, so the
+                                // limit counts resolved results and not ranked groups.
                                 std::vector<FeatureStore::SemanticRankMatch> matches =
-                                    stores.features.rankSemantic(queryVec, rankLimit);
+                                    stores.features.rankSemantic(queryVec, kMaxCollectionLimit);
                                 if (matches.empty()) {
                                     // Fallback brute-force cosine similarity across all embedded groups.
                                     const std::vector<std::int64_t> groupIds = stores.features.contentGroupIds(1);
@@ -5071,9 +5074,6 @@ Json RuntimeIpcV2::handleSemanticSearchQuery(const Json &args)
                                     }
                                     std::sort(matches.begin(), matches.end(),
                                               [](const auto &a, const auto &b) { return a.score > b.score; });
-                                    if (static_cast<int>(matches.size()) > rankLimit) {
-                                        matches.resize(static_cast<std::size_t>(rankLimit));
-                                    }
                                 }
 
                                 std::unordered_map<std::string, Track> coreTracksByPath;
@@ -5088,9 +5088,17 @@ Json RuntimeIpcV2::handleSemanticSearchQuery(const Json &args)
                                     }
                                 }
 
+                                const auto roots = LocalCatalogue::configuredLocalRoots(stores.library, {});
+                                const auto shown = [&roots](const Track &track) {
+                                    return !track.path.empty() && !track.missing
+                                        && (!roots || std::ranges::any_of(*roots, [&track](const std::string &root) {
+                                            return track.path.starts_with(root == "/" ? root : root + '/');
+                                        }));
+                                };
+
                                 std::vector<RankedTrack> results;
-                                results.reserve(static_cast<std::ptrdiff_t>(matches.size()));
                                 for (const auto &m : matches) {
+                                    if (results.size() >= static_cast<std::size_t>(rankLimit)) break;
                                     const std::vector<std::string> paths = stores.features.pathsInGroup(m.groupId);
                                     if (paths.empty()) continue;
                                     Track resolved;
@@ -5105,7 +5113,7 @@ Json RuntimeIpcV2::handleSemanticSearchQuery(const Json &args)
                                     } else {
                                         const std::vector<Track> candidates = stores.library.tracksForPaths(paths);
                                         for (const Track &t : candidates) {
-                                            if (!t.path.empty()) {
+                                            if (shown(t)) {
                                                 resolved = t;
                                                 break;
                                             }
