@@ -52,12 +52,12 @@ private:
     void watchDestination();
     void setMountWatchEnabled(bool enabled);
     bool refreshFileVersions();
-    void destinationChanged();
+    void destinationChanged(bool recheck = false);
     void markDirty(bool immediate = false);
     void resetFailureBackoff();
     // What the last copy held, to recognize a library and files without a change.
     std::optional<muzaiten::domain::CheckpointKnown> knownPoint() const;
-    void restoreFailures();
+    void restoreFailures(std::int64_t minimumWaitMs);
     void recordFailure(const muzaiten::domain::CoreError &error, bool temporary);
     std::string failureText() const;
     void schedule();

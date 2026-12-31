@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <systemd/sd-bus.h>
 #include <thread>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -23,6 +24,8 @@ namespace nj = muzaiten::native;
 
 namespace {
 std::atomic<long> skippedSeconds = 0;
+// How far the clock on the wall is from where it would be, after a sleep or a change by hand.
+std::atomic<long> wallSeconds = 0;
 }
 
 // The delays before another attempt are minutes long. The event loop and the
@@ -32,6 +35,7 @@ extern "C" int clock_gettime(clockid_t clock, struct timespec *now)
 {
     const auto status = static_cast<int>(::syscall(SYS_clock_gettime, clock, now));
     if (status == 0 && (clock == CLOCK_MONOTONIC || clock == CLOCK_REALTIME)) now->tv_sec += skippedSeconds.load();
+    if (status == 0 && clock == CLOCK_REALTIME) now->tv_sec += wallSeconds.load();
     return status;
 }
 
@@ -69,6 +73,10 @@ public:
         NT_CASE(limitsTheReadOfThePublishedChain)
         NT_CASE(survivesACopyThatCannotStart)
         NT_CASE(failuresGetRarerAcrossStarts)
+        NT_CASE(copiesOnceAnUnansweringFolderAnswers)
+        NT_CASE(keepsALongChoiceReadable)
+        NT_CASE(waitsNoLongerThanPlannedAfterASleep)
+        NT_CASE(waitsNoLongerThanPlannedAfterAClockChange)
     NT_END_SUITE()
 
     void initTestCase()
@@ -373,7 +381,117 @@ public:
         NT_COMPARE(nj::getString(recovery.status(), "error"), std::string());
     }
 
+    // The folder fails one check and answers again. Nothing else happens in it.
+    void copiesOnceAnUnansweringFolderAnswers()
+    {
+        const auto drive = root / "unanswering";
+        NT_COMPARE(::mkdir(drive.c_str(), 0700), 0);
+        RecoveryFolder recovery(*owner, profile);
+        NT_COMPARE(recovery.choose(drive.string()), std::string());
+        NT_VERIFY(nt::waitFor([&] { return nj::getBool(recovery.status(), "current"); }, 15000));
+        ignoreGenre("drone");
+        skippedSeconds += 3600;
+        {
+            rlimit before{};
+            NT_COMPARE(::getrlimit(RLIMIT_NOFILE, &before), 0);
+            const rlimit none{0, before.rlim_max};
+            NT_COMPARE(::setrlimit(RLIMIT_NOFILE, &none), 0);
+            const bool failed = nt::waitFor([&] { return nj::getBool(recovery.status(), "unavailable"); }, 5000);
+            NT_COMPARE(::setrlimit(RLIMIT_NOFILE, &before), 0);
+            NT_VERIFY(failed);
+        }
+        NT_COMPARE(copiesWithin(recovery, 600), 1);
+        NT_VERIFY(nj::getBool(recovery.status(), "current"));
+    }
+
+    // The list of files gives way when the saved choice would become too long to read.
+    void keepsALongChoiceReadable()
+    {
+        const auto drive = root / "long";
+        NT_COMPARE(::mkdir(drive.c_str(), 0700), 0);
+        {
+            RecoveryFolder recovery(*owner, profile);
+            NT_COMPARE(recovery.choose(drive.string()), std::string());
+            NT_VERIFY(nt::waitFor([&] { return nj::getBool(recovery.status(), "current"); }, 15000));
+        }
+        auto choice = savedChoice();
+        const auto whole = nj::dumpJsonSafe(choice).size();
+        auto small = choice;
+        small.erase("files");
+        const auto files = whole - nj::dumpJsonSafe(small).size();
+        small["padding"] = std::string(65536 - whole + files / 2, 'x');
+        saveChoice(small);
+        ignoreGenre("skiffle");
+        for (int start = 0; start < 2; ++start) {
+            RecoveryFolder recovery(*owner, profile);
+            NT_COMPARE(nj::getString(recovery.status(), "decision"), std::string("enabled"));
+            NT_COMPARE(copiesWithin(recovery, 60), 1);
+            NT_VERIFY(nj::getBool(recovery.status(), "current"));
+            NT_VERIFY(fs::file_size(choiceFile()) <= 65536);
+        }
+    }
+
+    // A failed copy waits. The computer sleeps, and the clock of the timer stands still.
+    void waitsNoLongerThanPlannedAfterASleep()
+    {
+        const auto drive = root / "sleep";
+        NT_COMPARE(::mkdir(drive.c_str(), 0700), 0);
+        NT_COMPARE(::setenv("DBUS_SYSTEM_BUS_ADDRESS", std::getenv("DBUS_SESSION_BUS_ADDRESS"), 1), 0);
+        sd_bus *manager = nullptr;
+        NT_VERIFY(sd_bus_open_user(&manager) >= 0);
+        const std::unique_ptr<sd_bus, decltype(&sd_bus_flush_close_unref)> closed(manager, sd_bus_flush_close_unref);
+        NT_VERIFY(sd_bus_request_name(manager, "org.freedesktop.login1", 0) >= 0);
+        RecoveryFolder recovery(*owner, profile);
+        NT_COMPARE(recovery.choose(drive.string()), std::string());
+        NT_VERIFY(nt::waitFor([&] { return nj::getBool(recovery.status(), "current"); }, 15000));
+        readable(drive, false);
+        recovery.retry();
+        NT_COMPARE(copiesWithin(recovery, 600), 3); // At once, after 1 and after 5 minutes. The fourth waits half an hour.
+        wallSeconds += 8 * 3600;
+        NT_VERIFY(sd_bus_emit_signal(manager, "/org/freedesktop/login1", "org.freedesktop.login1.Manager",
+            "PrepareForSleep", "b", 0) >= 0);
+        NT_VERIFY(sd_bus_flush(manager) >= 0);
+        NT_COMPARE(copiesWithin(recovery, 30), 1);
+        readable(drive, true);
+    }
+
+    // The wait of a minute stays a minute, whatever the clock says at the next starts.
+    void waitsNoLongerThanPlannedAfterAClockChange()
+    {
+        const auto drive = root / "clock";
+        NT_COMPARE(::mkdir(drive.c_str(), 0700), 0);
+        {
+            RecoveryFolder recovery(*owner, profile);
+            NT_COMPARE(recovery.choose(drive.string()), std::string());
+            NT_VERIFY(nt::waitFor([&] { return nj::getBool(recovery.status(), "current"); }, 15000));
+        }
+        readable(drive, false);
+        {
+            RecoveryFolder recovery(*owner, profile);
+            NT_COMPARE(copiesWithin(recovery, 30), 1);
+        }
+        wallSeconds -= 2 * 86400;
+        {
+            RecoveryFolder recovery(*owner, profile);
+            NT_COMPARE(copiesWithin(recovery, 30), 0);
+        }
+        // Half of the minute is over. The next start does not begin it again.
+        RecoveryFolder recovery(*owner, profile);
+        NT_COMPARE(copiesWithin(recovery, 40), 1);
+        readable(drive, true);
+    }
+
 private:
+    static void readable(const fs::path &drive, bool allowed)
+    {
+        for (const auto &entry : fs::recursive_directory_iterator(drive))
+            if (entry.path().extension() == ".mlb") NT_COMPARE(::chmod(entry.path().c_str(), allowed ? 0600 : 0), 0);
+    }
+
+    fs::path choiceFile() const { return fs::path(profile.state) / ("recovery-" + owner->identity()->installation + ".json"); }
+    nj::Json savedChoice() const { return nj::parseJsonObject(*nt::readFile(choiceFile())).value_or(nj::Json::object()); }
+    void saveChoice(const nj::Json &choice) const { NT_VERIFY(nt::writeFile(choiceFile(), nj::dumpJsonSafe(choice))); }
+
     static CoreResult<CheckpointOutcome> copy(DomainCoordinator &store, const fs::path &folder, CheckpointLimits limits = {},
         std::optional<CheckpointKnown> known = {})
     {

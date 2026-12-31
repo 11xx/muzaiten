@@ -249,6 +249,8 @@
   Recovery & checkpoints...** names the reason in plain words with the date of the
   last good copy. The attempts get rarer, down to one a day, also across
   restarts of the player.
+- Recovery copies go on after a recovery folder did not answer for a moment, and
+  no sleep or change of the clock makes the wait for the next copy longer.
 - A stop after the album or at the end of the queue, asked for by a script or an
   extension, stays correct after a skip or a change of the queue. With shuffle
   it waits until every song was heard, and Repeat One waits until it is over.
