@@ -1202,6 +1202,11 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_undo_clear_playlist_link
+    SOURCES test_undo_clear_playlist_link.cpp
+    LIBS testlib::runtime
+)
+muzaiten_add_native_test(
     TARGET test_history_filter_index
     SOURCES test_history_filter_index.cpp
     LIBS testlib::runtime testlib::domain testlib::musicdata testlib::scrobble testlib::db testlib::core
