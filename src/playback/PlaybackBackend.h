@@ -167,6 +167,10 @@ public:
     // DSD capability of this backend with the currently-installed plugins.
     virtual DsdSupport dsdSupport() const { return {}; }
 
+    // Whether the open output follows a prepared song into another sample format.
+    // One that does not converts that song to the format it was opened with.
+    virtual bool followsFormatChanges() const { return true; }
+
     // Whether this backend can route shared output to a chosen endpoint.
     // Backends that cannot report the configured destination as Unsupported
     // instead of silently ignoring it.

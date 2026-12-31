@@ -8,5 +8,6 @@ using GstElement = struct _GstElement;
 // activates it only when it renders for the first time. A paused song never gets
 // there, one that is stopped while it starts may not, and a stream that is
 // linked very fast makes its own start wait for ever.
+// Its open stream takes the format it was opened with and no other.
 // Returns null when the plugin is not installed.
 GstElement *makePipeWireSink();

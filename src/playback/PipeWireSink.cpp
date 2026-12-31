@@ -78,10 +78,47 @@ void preparePool(GstElement *sink, GstCaps *caps)
     gst_buffer_pool_set_flushing(pool, FALSE);
 }
 
+GQuark formatQuark()
+{
+    static const GQuark quark = g_quark_from_static_string("muzaiten-stream-format");
+    return quark;
+}
+
+void rememberFormat(gpointer sink, GstCaps *caps)
+{
+    // Unreferenced outside the lock.
+    GST_OBJECT_LOCK(sink);
+    auto *before = static_cast<GstCaps *>(g_object_steal_qdata(G_OBJECT(sink), formatQuark()));
+    if (caps != nullptr) {
+        g_object_set_qdata_full(G_OBJECT(sink), formatQuark(), gst_caps_ref(caps),
+                                [](gpointer value) { gst_caps_unref(GST_CAPS(value)); });
+    }
+    GST_OBJECT_UNLOCK(sink);
+    if (before != nullptr) gst_caps_unref(before);
+}
+
 gboolean setCaps(GstBaseSink *sink, GstCaps *caps)
 {
     preparePool(GST_ELEMENT(sink), caps);
-    return g_baseParent->set_caps(sink, caps);
+    const gboolean set = g_baseParent->set_caps(sink, caps);
+    if (set) rememberFormat(sink, caps);
+    return set;
+}
+
+// The plain sink tells PipeWire the format only when its stream connects, and
+// plays samples of any later format as if they had the first one. So an open
+// stream takes its own format only, and the elements before it convert.
+GstCaps *getCaps(GstBaseSink *sink, GstCaps *filter)
+{
+    GST_OBJECT_LOCK(sink);
+    auto *open = static_cast<GstCaps *>(g_object_get_qdata(G_OBJECT(sink), formatQuark()));
+    if (open != nullptr) gst_caps_ref(open);
+    GST_OBJECT_UNLOCK(sink);
+    if (open == nullptr) return g_baseParent->get_caps != nullptr ? g_baseParent->get_caps(sink, filter) : nullptr;
+    if (filter == nullptr) return open;
+    GstCaps *common = gst_caps_intersect_full(filter, open, GST_CAPS_INTERSECT_FIRST);
+    gst_caps_unref(open);
+    return common;
 }
 
 GstStateChangeReturn changeState(GstElement *sink, GstStateChange transition)
@@ -92,6 +129,7 @@ GstStateChangeReturn changeState(GstElement *sink, GstStateChange transition)
     if (pool != nullptr && transition == GST_STATE_CHANGE_READY_TO_PAUSED)
         g_object_set_qdata(G_OBJECT(sink), staleQuark(), GINT_TO_POINTER(1));
     const auto result = g_elementParent->change_state(sink, transition);
+    if (transition == GST_STATE_CHANGE_READY_TO_NULL) rememberFormat(sink, nullptr);
     if (pool != nullptr) {
         // The stream stays connected until NULL and can still be linked here.
         // Flushing marks the end as wanted: without it the sink reports the
@@ -110,6 +148,7 @@ void initClass(gpointer klass, gpointer)
     g_baseParent = GST_BASE_SINK_CLASS(g_type_class_peek_parent(klass));
     GST_ELEMENT_CLASS(klass)->change_state = changeState;
     GST_BASE_SINK_CLASS(klass)->set_caps = setCaps;
+    GST_BASE_SINK_CLASS(klass)->get_caps = getCaps;
 }
 
 GType derivedType(GType parent)

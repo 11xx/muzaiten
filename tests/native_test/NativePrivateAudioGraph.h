@@ -311,9 +311,9 @@ public:
 
     // Whether audible (non-zero) samples reach |sink| within |ms|, read from
     // its monitor.
-    [[nodiscard]] bool carriesAudio(std::string_view sink, int ms = 800) const
+    [[nodiscard]] std::vector<std::int16_t> capture(std::string_view sink, int ms = 800) const
     {
-        nt::AsyncProcess capture;
+        nt::AsyncProcess recorder;
         nt::ProcessSpec spec;
         spec.executable = "parec";
         spec.args = {
@@ -324,27 +324,50 @@ public:
             "--latency-msec=50",
             "--device=" + std::string(sink) + ".monitor",
         };
-        if (!capture.start(spec) || !capture.waitForStarted(3000)) {
-            return false;
+        if (!recorder.start(spec) || !recorder.waitForStarted(3000)) {
+            return {};
         }
         nt::wait(ms);
-        (void)capture.sendSignal(SIGINT);
-        if (!capture.waitForFinished(3000)) {
-            capture.kill();
-            (void)capture.waitForFinished(3000);
+        (void)recorder.sendSignal(SIGINT);
+        if (!recorder.waitForFinished(3000)) {
+            recorder.kill();
+            (void)recorder.waitForFinished(3000);
         }
-        const std::string data = capture.readAllStandardOutput();
-        int loud = 0;
+        const std::string data = recorder.readAllStandardOutput();
+        std::vector<std::int16_t> samples;
+        samples.reserve(data.size() / 2);
         for (std::size_t i = 0; i + 1 < data.size(); i += 2) {
             const auto lo = static_cast<std::uint8_t>(data[i]);
             const auto hi = static_cast<std::uint8_t>(data[i + 1]);
-            const auto sample = static_cast<std::int16_t>(
-                static_cast<std::uint16_t>(lo) | (static_cast<std::uint16_t>(hi) << 8u));
-            if (sample > 1000 || sample < -1000) {
-                ++loud;
-            }
+            samples.push_back(static_cast<std::int16_t>(
+                static_cast<std::uint16_t>(lo) | (static_cast<std::uint16_t>(hi) << 8u)));
         }
-        return loud > 100;
+        return samples;
+    }
+
+    [[nodiscard]] bool carriesAudio(std::string_view sink, int ms = 800) const
+    {
+        return std::ranges::count_if(capture(sink, ms), [](std::int16_t sample) {
+            return sample > 1000 || sample < -1000;
+        }) > 100;
+    }
+
+    // The pitch in Hz of a single tone on |sink|, 0 when it is silent.
+    [[nodiscard]] double pitch(std::string_view sink, int ms = 1500) const
+    {
+        // Rises are counted only past a threshold on both sides, so noise near
+        // zero does not count.
+        bool low = false;
+        std::size_t rises = 0, first = 0, last = 0;
+        const auto samples = capture(sink, ms);
+        for (std::size_t i = 0; i < samples.size(); ++i) {
+            if (samples[i] < -1000) low = true;
+            if (samples[i] <= 1000 || !low) continue;
+            low = false;
+            if (rises++ == 0) first = i;
+            last = i;
+        }
+        return rises < 2 ? 0.0 : 8000.0 * static_cast<double>(rises - 1) / static_cast<double>(last - first);
     }
 
     template <typename Predicate>
