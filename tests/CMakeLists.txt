@@ -1003,6 +1003,12 @@ add_test(NAME test_storage_cli COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/check_storage_cli.py" "$<TARGET_FILE:muzaiten>")
 add_test(NAME test_runtime_timing COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/check_runtime_timing.py" "$<TARGET_FILE:muzaiten>")
+# Counts work and not time, so it may share the processors with other tests.
+add_library(work_counter MODULE work_counter.c)
+target_link_libraries(work_counter PRIVATE ${CMAKE_DL_LIBS} ${MUZAITEN_SQLITE_TARGET})
+add_test(NAME test_work_limits COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_work_limits.py" "$<TARGET_FILE:muzaiten>" "$<TARGET_FILE:work_counter>")
+set_tests_properties(test_work_limits PROPERTIES TIMEOUT 240)
 add_test(NAME test_umber_control COMMAND ${umber_display} "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/check_umber_control.py" "$<TARGET_FILE:muzaiten>")
 add_test(NAME test_umber_link COMMAND ${umber_display} "${Python3_EXECUTABLE}" -IB
@@ -1435,6 +1441,7 @@ set_tests_properties(
 #    the loader's initial library list, so injecting a test interposer via
 #    LD_PRELOAD aborts instrumented binaries at startup.
 set(_muzaiten_ld_preload_tests
+    test_work_limits
     test_startup_long_queue
     test_extension_switch_exclusive
     test_extension_switch_quit-during-retirement

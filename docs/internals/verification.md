@@ -53,6 +53,12 @@ isolation (`test_lastfm_build_inputs`), the draft corpus, the two focused
 legacy-migration witnesses (`test_legacy_source` and
 `test_legacy_migration_e2e`), and the multi-format file-publication matrix.
 
+`test_work_limits` counts the work behind common actions, such as the rows read
+for one page of songs or the pictures drawn while a song plays, and compares it
+with `tests/work_limits.json`. The limits are upper bounds on counts, so a slow
+machine passes. Lower a limit in the change that saves the work, and raise one
+only with the reason in the commit message.
+
 The `test_local_catalogue_browse_scale` specialist check reads artists and
 albums from synthetic Core placements without audio-file scan setup.
 
