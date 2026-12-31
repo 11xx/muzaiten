@@ -4,6 +4,17 @@ On Arch, choose `muzaiten-bin` for a packaged release or `muzaiten-git`
 to build from the development branch. Use your package manager for upgrades
 and removal.
 
+With [Nix](https://nixos.org/download/) on any distribution, run the
+development version without installing it, or add it to your profile. The
+package brings its own libraries. It ships without Last.fm credentials.
+
+```sh
+nix run github:11xx/muzaiten
+nix profile add github:11xx/muzaiten
+```
+
+Both need the `nix-command` and `flakes` features of Nix.
+
 ## Installing from source (local)
 
 You need C11 and C++26 compilers, GNU Make, CMake 4 or later, Ninja,

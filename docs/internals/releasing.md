@@ -12,11 +12,15 @@ packaging/
 ├── org.11xx.muzaiten.metainfo.xml   # AppStream metadata
 ├── org.11xx.muzaiten.svg            # scalable app icon
 ├── build-release.sh                 # build + tar a release artifact
-└── aur/
-    ├── muzaiten-git/                 # PKGBUILD + .SRCINFO (source/VCS)
-    ├── muzaiten-bin/                 # PKGBUILD + .SRCINFO (prebuilt)
-    └── muzaiten-features-clap/       # PKGBUILD + .SRCINFO (optional provider)
+├── aur/
+│   ├── muzaiten-git/                 # PKGBUILD + .SRCINFO (source/VCS)
+│   ├── muzaiten-bin/                 # PKGBUILD + .SRCINFO (prebuilt)
+│   └── muzaiten-features-clap/       # PKGBUILD + .SRCINFO (optional provider)
+└── nix/package.nix                  # built by flake.nix in the root
 ```
+
+A source tree without Git history reports `0.0.0+unknown`. A recipe that builds
+from an archive passes the version with `-DMUZAITEN_PACKAGE_VERSION=<version>`.
 
 The desktop entry, icon, and metainfo are installed by the normal CMake
 `install()` rules, so `cmake --install` (and therefore every package below) drops
