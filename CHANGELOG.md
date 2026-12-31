@@ -1188,6 +1188,13 @@
   that was offline during the upgrade play as soon as it is back, or after
   another scan if one ran without the drive. A scan keeps their ratings,
   playlists and history.
+- Extensions Manager shows whether a release is signed from the player's own
+  signature check. The header reads **Signed, managed**, **Unverified, managed**
+  or **Unverified, local**. New **Publisher** and **Signing key** rows show who
+  a release says it is from and which key signed it. A name the player has not
+  verified is marked **Unverified**, and so is a managed extension whose files
+  changed after installation. Screen readers and `muzaiten extensions status`
+  report the same check.
 - Building from source works with the headers of glibc 2.44.
 - Radio's hover card says **Radio pick** once, and Search counts one match as
   "1 match".

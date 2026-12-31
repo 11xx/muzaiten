@@ -185,6 +185,7 @@ bool mzt_ui_run_smoke_sheets(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd, int wi
 
 /* Deterministic declarative layout preset/toggle/reorder/JSON round-trip harness (--smoke-layout). */
 bool mzt_ui_run_smoke_scrobblers(mzt_renderer *rnd);
+bool mzt_ui_run_smoke_extension_trust(mzt_renderer *rnd);
 bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                              int width, int height, const char *layout_roundtrip_path);
 

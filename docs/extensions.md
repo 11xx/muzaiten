@@ -18,6 +18,24 @@ additional access, choose **Manage > Grant capabilities...**. New grants
 take effect the next time the helper starts. **Manage > Preferences...**
 appears for extensions that offer settings.
 
+## Check who published an extension
+
+Select an extension to see its verification next to its name:
+
+- **Signed, managed**: muzaiten checked the release signature against the key
+  shown under **Signing key**.
+- **Unverified, managed**: muzaiten installed the archive, but no signature
+  vouches for it. This also appears when installed files have changed.
+- **Unverified, local**: the extension comes from files already on your
+  computer.
+
+**Publisher** starts with **First-party** for a release signed with muzaiten's
+own key, **Third-party** for one signed with a key you accepted, or
+**Unverified**. The name after it is what the extension calls its publisher.
+It reads **Not declared** when the extension names none.
+A signature shows which key signed the release. It does not make the code safe
+to run.
+
 ## Sign in and choose an account
 
 Select **Open** or **Sign in...** on the extension's page. **Manage** also

@@ -7657,6 +7657,176 @@ bool mzt_ui_run_smoke_scrobblers(mzt_renderer *rnd) {
     return true;
 }
 
+typedef struct smoke_trust_case {
+    const char *name, *fields;
+    const char *trust, *publisher, *key;
+} smoke_trust_case;
+
+static bool smoke_detail_text(const umber_frame *frame, const char *text, bool prefix) {
+    size_t length = strlen(text);
+    for (uint32_t i = 0U; i < frame->count; ++i) {
+        const umber_command *c = &frame->commands[i];
+        if (c->kind == UMBER_TEXT && c->element == ID_SH_EXT_DETAIL_VP && c->text != NULL &&
+            (prefix ? c->length >= length : c->length == length) && memcmp(c->text, text, length) == 0) return true;
+    }
+    return false;
+}
+
+static bool smoke_trust_shown(mzt_ui *ui, const mzt_ipc_state *st, mzt_renderer *rnd, mzt_access *access,
+                              const smoke_trust_case *tc) {
+    const int width = 1280, height = 800;
+    umber_frame frame;
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame)) return false;
+    /* A declared publisher only appears behind the word that says it is unverified. */
+    bool reads_signed = smoke_detail_text(&frame, "Signed", true) ||
+                        smoke_frame_has_text(&frame, ID_SH_EXT_DETAIL_VP, " · Signed");
+    bool ok = reads_signed == (strncmp(tc->trust, "Signed", 6U) == 0) &&
+              smoke_detail_text(&frame, tc->trust, false) && smoke_detail_text(&frame, tc->publisher, false) &&
+              (tc->key ? smoke_detail_text(&frame, tc->key, false)
+                       : !smoke_frame_has_text(&frame, ID_SH_EXT_DETAIL_VP, "Signing key"));
+    const ush_access_tree *tree = mzt_access_build(access, ui, st, width, height, true);
+    bool described = false;
+    for (size_t i = 0U; tree != NULL && i < tree->count; ++i) {
+        if (strcmp(tree->nodes[i].id, "extensions-manager/details") == 0) {
+            described = strcmp(tree->nodes[i].description, tc->trust) == 0;
+        }
+    }
+    if (!ok || !described) {
+        fprintf(stderr, "extension trust: %s: shown %s, reads signed %s, accessible %s\n", tc->name,
+                ok ? "right" : "wrong", reads_signed ? "yes" : "no", described ? "right" : "wrong");
+    }
+    return ok && described;
+}
+
+/* The name, version and pill share the label's row, and none of them may reach into its box. */
+static bool smoke_trust_placed(mzt_ui *ui, const mzt_ipc_state *st, mzt_renderer *rnd,
+                               const smoke_trust_case *tc, int width) {
+    umber_frame frame;
+    gishur_box panel = {0};
+    const umber_command *label = NULL;
+    bool ok = mzt_ui_build_frame(ui, width, 800, st, rnd, &frame) &&
+              mzt_find_box(&ui->last_sheet_gframe, ID_SH_EXT_DETAIL_VP, &panel);
+    for (uint32_t i = 0U; ok && i < frame.count && label == NULL; ++i) {
+        const umber_command *c = &frame.commands[i];
+        if (c->kind == UMBER_TEXT && c->element == ID_SH_EXT_DETAIL_VP && c->length == strlen(tc->trust) &&
+            memcmp(c->text, tc->trust, c->length) == 0) label = c;
+    }
+    ok = label != NULL && label->w >= mzt_measure_text_w(ui, tc->trust, STYLE_SMALL) &&
+         label->x >= panel.x && label->x + label->w <= panel.x + panel.width;
+    int texts = 0, pills = 0;
+    for (uint32_t i = 0U; ok && i < frame.count; ++i) {
+        const umber_command *c = &frame.commands[i];
+        bool pill = c->kind != UMBER_TEXT && c->h == 22.0f && c->w >= 64.0f && c->w <= 136.0f;
+        if (c == label || c->element != ID_SH_EXT_DETAIL_VP || (c->kind != UMBER_TEXT && !pill) ||
+            c->y >= label->y + label->h || c->y + c->h <= label->y) continue;
+        texts += !pill;
+        pills += pill;
+        ok = c->x + c->w <= label->x || c->x >= label->x + label->w;
+    }
+    ok = ok && pills == 1 && texts >= 2;
+    if (!ok) fprintf(stderr, "extension trust: %s: label misplaced at width %d\n", tc->name, width);
+    return ok;
+}
+
+bool mzt_ui_run_smoke_extension_trust(mzt_renderer *rnd) {
+    static const smoke_trust_case demo_rows[] = {
+        {"first demo row", NULL, "Signed, managed", "First-party: Example Publisher",
+         "0123456789ABCDEF0123456789ABCDEF01234567"},
+        {"second demo row", NULL, "Signed, managed", "Third-party: Example Publisher",
+         "89ABCDEF0123456789ABCDEF0123456789ABCDEF"},
+    };
+    static const smoke_trust_case cases[] = {
+        {"signed release",
+         "\"publisher\":\"Acme\",\"source\":\"managed\",\"trust\":\"third-party\","
+         "\"publisher_fingerprint\":\"0123456789ABCDEF0123456789ABCDEF01234567\"",
+         "Signed, managed", "Third-party: Acme", "0123456789ABCDEF0123456789ABCDEF01234567"},
+        {"first-party release",
+         "\"publisher\":\"Acme\",\"source\":\"managed\",\"trust\":\"first-party\","
+         "\"publisher_fingerprint\":\"0123456789ABCDEF0123456789ABCDEF01234567\"",
+         "Signed, managed", "First-party: Acme", "0123456789ABCDEF0123456789ABCDEF01234567"},
+        {"unsigned archive without a publisher",
+         "\"publisher\":\"\",\"source\":\"managed\",\"trust\":\"Unverified\",\"publisher_fingerprint\":\"\"",
+         "Unverified, managed", "Not declared", NULL},
+        {"unsigned archive with an imitating publisher",
+         "\"publisher\":\"Signed · Managed\",\"source\":\"managed\",\"trust\":\"Unverified\","
+         "\"publisher_fingerprint\":\"\"",
+         "Unverified, managed", "Unverified: Signed · Managed", NULL},
+        {"reply without trust", "\"publisher\":\"\",\"source\":\"managed\"",
+         "Unverified, managed", "Not declared", NULL},
+        {"unknown trust value",
+         "\"publisher\":\"Acme\",\"source\":\"managed\",\"trust\":\"signed\","
+         "\"publisher_fingerprint\":\"0123456789ABCDEF0123456789ABCDEF01234567\"",
+         "Unverified, managed", "Unverified: Acme", NULL},
+        {"trust value with an embedded NUL",
+         "\"publisher\":\"\",\"source\":\"managed\",\"trust\":\"third-party\\u0000x\"",
+         "Unverified, managed", "Not declared", NULL},
+        {"long declared name",
+         "\"name\":\"An extension whose declared name is far wider than the header of the sheet\","
+         "\"version\":\"1.4\",\"state\":\"needs-attention\","
+         "\"publisher\":\"Acme\",\"source\":\"managed\",\"trust\":\"Unverified\"",
+         "Unverified, managed", "Unverified: Acme", NULL},
+        {"long declared version",
+         "\"name\":\"Fixture\",\"state\":\"needs-attention\","
+         "\"version\":\"1.0 and a declared version that is just as wide as the header\","
+         "\"publisher\":\"Acme\",\"source\":\"local\",\"trust\":\"Unverified\"",
+         "Unverified, local", "Unverified: Acme", NULL},
+        {"update available",
+         "\"publisher\":\"Acme\",\"source\":\"managed\",\"trust\":\"third-party\",\"remote_version\":\"1.5\","
+         "\"publisher_fingerprint\":\"0123456789ABCDEF0123456789ABCDEF01234567\"",
+         "Signed, managed", "Third-party: Acme", "0123456789ABCDEF0123456789ABCDEF01234567"},
+    };
+    int pair[2] = {-1, -1};
+    mzt_ui *ui = smoke_ui_create(mzt_renderer_measure_core(rnd));
+    mzt_ipc *ipc = mzt_ipc_create(), *demo = mzt_ipc_create();
+    mzt_access *access = mzt_access_create();
+    bool ok = false;
+    char wire[8192], reply[1024];
+    if (ui == NULL || ipc == NULL || demo == NULL || access == NULL ||
+        socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair) != 0 ||
+        !mzt_ipc_attach_smoke_socket(ipc, pair[0])) goto done;
+    pair[0] = -1;
+    int peer = pair[1];
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true,\"protocol_version\":2,\"multiplexed_requests\":true}") ||
+        !smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true,\"subscribed\":true}") ||
+        !smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true}") ||
+        !smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true,\"index\":0,\"total_count\":0,\"tracks\":[]}") ||
+        !smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true}")) goto done;
+    mzt_ui_set_sheet(ui, MZT_SHEET_AUTH, NULL);
+
+    ok = true;
+    for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const smoke_trust_case *tc = &cases[i];
+        (void)snprintf(reply, sizeof(reply), "\"ok\":true,\"storage_ready\":true,\"extensions\":[{\"id\":\"fixture\","
+                       "\"enabled\":true,%s%s}]", strstr(tc->fields, "\"name\"") ? ""
+                           : "\"name\":\"Fixture\",\"version\":\"1.4\",\"state\":\"ready\",", tc->fields);
+        if (!mzt_ipc_fetch_extensions_list(ipc)) ok = false;
+        (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+        if (!smoke_reply(peer, ipc, smoke_command_id(wire, "extensions-status"), reply) ||
+            !smoke_trust_shown(ui, mzt_ipc_get_state(ipc), rnd, access, tc)) ok = false;
+        /* 780 is the narrowest window that shows the details panel. */
+        if (!smoke_trust_placed(ui, mzt_ipc_get_state(ipc), rnd, tc, 1280) ||
+            !smoke_trust_placed(ui, mzt_ipc_get_state(ipc), rnd, tc, 780)) ok = false;
+    }
+
+    mzt_ipc_load_demo_fixture(demo);
+    if (!mzt_ipc_fetch_extensions_list(demo)) ok = false;
+    for (int i = 0; i < 2; ++i) {
+        ui->ext_mgr_selected = i;
+        if (!smoke_trust_shown(ui, mzt_ipc_get_state(demo), rnd, access, &demo_rows[i])) ok = false;
+    }
+
+done:
+    if (!ok) fprintf(stderr, "smoke-extension-trust: failed\n");
+    if (pair[0] >= 0) close(pair[0]);
+    if (pair[1] >= 0) close(pair[1]);
+    mzt_access_destroy(access);
+    mzt_ui_destroy(ui);
+    mzt_ipc_destroy(demo);
+    mzt_ipc_destroy(ipc);
+    return ok;
+}
+
 static bool smoke_scrobbler_removal(mzt_renderer *rnd, bool modal) {
     static const char id[] = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
     static const char server[] = "{\"id\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\",\"name\":\"Alpha\","

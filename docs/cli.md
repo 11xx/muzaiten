@@ -95,6 +95,9 @@ inspect a helper without starting it. `extensions enable ID` approves
 [unsandboxed code](extensions.md). Repeat `--grant CAPABILITY` for optional
 access. `extensions connect ID` starts the helper. `extensions update ID`
 approves local changes. `extensions check-updates ID` checks for releases.
+Both listings show `first-party` or `third-party` for a release with a checked
+signature and `Unverified` for anything else. `extensions status` also
+reads as `Unverified` when the installed files of a release have changed.
 `extensions disable ID` keeps pending reports and can require
 `--acknowledge-backlog`.
 
