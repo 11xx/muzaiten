@@ -537,6 +537,11 @@ muzaiten_add_native_test(
     LIBS testlib::runtime
 )
 muzaiten_add_native_test(
+    TARGET test_extension_message_actions
+    SOURCES test_extension_message_actions.cpp
+    LIBS testlib::runtime
+)
+muzaiten_add_native_test(
     TARGET test_index_cache
     SOURCES test_index_cache.cpp
     LIBS testlib::search testlib::db
