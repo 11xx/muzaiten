@@ -80,6 +80,7 @@ struct ActiveRating {
     std::optional<unsigned> score;
     std::optional<std::string> revision;
     RatingReason reason = RatingReason::None;
+    std::uint64_t at = 0;
 };
 
 enum class Preference { Like, Dislike };

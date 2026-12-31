@@ -1067,6 +1067,41 @@ bool trackMatchesFilter(const Track &track, const TrackFilterMatcher &matcher)
         || matcher.matches(track.filename);
 }
 
+using ReleaseRatings = std::map<std::string, ActiveRating, std::less<>>;
+
+// The ratings of the releases in these albums.
+ReleaseRatings ratedReleases(const CoreStore &core, const std::string &listener,
+    std::span<const BrowseAlbum *const> albums, const std::function<bool()> &cancelled)
+{
+    std::vector<std::string> releases;
+    for (const auto *album : albums) {
+        for (const auto &source : album->sources) {
+            if (auto release = album->releaseId(source); !release.empty()) releases.push_back(std::move(release));
+        }
+    }
+    const auto active = requireRead(core.activeRatings(listener, releases, {}, {{}, cancelled}));
+    ReleaseRatings result;
+    for (std::size_t i = 0; i < releases.size(); ++i) {
+        if (active[i].state != PersonalState::Unobserved) result.emplace(std::move(releases[i]), active[i]);
+    }
+    return result;
+}
+
+// The rating of an album lies on the releases of its songs. Songs can join an
+// album or leave it later, so the newest act among them counts.
+std::optional<ActiveRating> albumRating(const ReleaseRatings &ratings, const BrowseAlbum &album)
+{
+    if (ratings.empty()) return {};
+    const ActiveRating *newest = nullptr;
+    for (const auto &source : album.sources) {
+        const auto held = ratings.find(album.releaseId(source));
+        if (held == ratings.end()) continue;
+        if (!newest || std::tie(newest->at, newest->revision) < std::tie(held->second.at, held->second.revision))
+            newest = &held->second;
+    }
+    return newest ? std::optional(*newest) : std::nullopt;
+}
+
 std::pair<int, int> computeSliceBounds(int total, const LibraryReader::CatalogueQuery &query) noexcept
 {
     const int offset = std::clamp(query.sliceOffset.value_or(0), 0, total);
@@ -1585,23 +1620,10 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                     PersonalState state = PersonalState::Unobserved;
                     std::optional<unsigned> score;
                 };
-                std::unordered_map<std::ptrdiff_t, PersonalRatingSummary> releaseRatings;
-                std::vector<std::string> releaseSubjects;
-                std::vector<std::ptrdiff_t> releaseRows;
-                for (std::ptrdiff_t row = 0; row < static_cast<std::ptrdiff_t>(result.albums.size()); ++row) {
-                    if (cancelled()) return false;
-                    const auto &key = result.albums[row].browseId;
-                    if (!key.starts_with("release_")) continue;
-                    releaseSubjects.push_back(key);
-                    releaseRows.push_back(row);
-                }
-                if (!releaseSubjects.empty()) {
-                    const auto active = requireRead(core.activeRatings(install.listener, releaseSubjects, {}, {{}, cancelled}));
-                    for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(releaseRows.size()); ++i) {
-                        const auto &rating = active[static_cast<std::size_t>(i)];
-                        releaseRatings[releaseRows[i]] = {rating.state, rating.score};
-                    }
-                }
+                std::vector<const BrowseAlbum *> shown;
+                shown.reserve(ownedAlbums.size());
+                for (const auto &album : ownedAlbums) shown.push_back(&album);
+                const auto releaseRatings = ratedReleases(core, install.listener, shown, cancelled);
                 if (cancelled()) return false;
 
                 struct TrackEntry {
@@ -1692,9 +1714,9 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                     album.averageRating0To100 = ratingCounts[row] > 0
                         ? static_cast<int>((ratingSums[row] * 2 + ratingCounts[row]) / (static_cast<std::int64_t>(ratingCounts[row]) * 2))
                         : Rating::unset;
-                    const auto explicitIt = releaseRatings.find(row);
-                    if (explicitIt != releaseRatings.cend()) {
-                        const auto &release = explicitIt->second;
+                    const auto personal = albumRating(releaseRatings, ownedAlbums[static_cast<std::size_t>(row)]);
+                    if (personal) {
+                        const auto &release = *personal;
                         if (release.state == PersonalState::Set && release.score) {
                             album.hasUserRating = true;
                             album.effectiveRating0To100 = static_cast<int>(*release.score);
@@ -1758,16 +1780,10 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
             if (query.sortField == MusicSort::SortField::Rating) {
                 std::unordered_map<std::string_view, std::size_t> candByBrowseId;
                 candByBrowseId.reserve(candidates.size());
-                std::vector<std::string> releaseSubjects;
-                std::vector<std::size_t> releaseCandRows;
                 for (std::size_t row = 0; row < candidates.size(); ++row) {
                     const auto &pba = allBrowseAlbums[candidates[row].albIdx];
                     const std::string_view bid = mappedBrowse->string(pba.browseId);
                     if (!bid.empty()) candByBrowseId.emplace(bid, row);
-                    if (bid.starts_with("release_")) {
-                        releaseSubjects.emplace_back(bid);
-                        releaseCandRows.push_back(row);
-                    }
                 }
                 struct RatedSlot {
                     std::size_t candRow = 0;
@@ -1807,18 +1823,15 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                         ? static_cast<int>((sums[row] * 2 + counts[row]) / (static_cast<std::int64_t>(counts[row]) * 2))
                         : Rating::unset;
                 }
-                if (!releaseSubjects.empty()) {
-                    const auto install = requireRead(core.installation());
-                    const auto active = requireRead(core.activeRatings(install.listener, releaseSubjects, {}, {{}, cancelled}));
+                const auto releaseRatings = requireRead(core.allActiveRatings(
+                    requireRead(core.installation()).listener, {}, {{}, cancelled}, "release"));
+                for (std::size_t row = 0; !releaseRatings.empty() && row < candidates.size(); ++row) {
                     if (cancelled()) return {};
-                    for (std::size_t i = 0; i < releaseCandRows.size(); ++i) {
-                        auto &alb = candidates[releaseCandRows[i]].display;
-                        if (active[i].state == PersonalState::Set && active[i].score) {
-                            alb.effectiveRating0To100 = static_cast<int>(*active[i].score);
-                        } else if (active[i].state != PersonalState::Unobserved) {
-                            alb.effectiveRating0To100 = Rating::unset;
-                        }
-                    }
+                    const auto personal = albumRating(releaseRatings,
+                        muzaiten::projections::browseAlbumFromSnapshot(*mappedBrowse, candidates[row].albIdx));
+                    if (!personal) continue;
+                    candidates[row].display.effectiveRating0To100 = personal->state == PersonalState::Set && personal->score
+                        ? static_cast<int>(*personal->score) : Rating::unset;
                 }
             }
 
@@ -2078,24 +2091,11 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                 PersonalState state = PersonalState::Unobserved;
                 std::optional<unsigned> score;
             };
-            std::unordered_map<std::ptrdiff_t, PersonalRatingSummary> releaseRatings;
-            std::vector<std::string> releaseSubjects;
-            std::vector<std::ptrdiff_t> releaseRows;
-            for (std::ptrdiff_t row = 0; row < static_cast<std::ptrdiff_t>(result.albums.size()); ++row) {
-                if (cancelled()) return false;
-                if (browseAlbums[row].matching) continue;
-                const auto &key = result.albums[row].browseId;
-                if (!key.starts_with("release_")) continue;
-                releaseSubjects.push_back(key);
-                releaseRows.push_back(row);
+            std::vector<const BrowseAlbum *> shown;
+            for (const auto &view : browseAlbums) {
+                if (!view.matching) shown.push_back(view.album);
             }
-            if (!releaseSubjects.empty()) {
-                const auto active = requireRead(core.activeRatings(install.listener, releaseSubjects, {}, {{}, cancelled}));
-                for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(releaseRows.size()); ++i) {
-                    const auto &rating = active[static_cast<std::size_t>(i)];
-                    releaseRatings[releaseRows[i]] = {rating.state, rating.score};
-                }
-            }
+            const auto releaseRatings = ratedReleases(core, install.listener, shown, cancelled);
             if (cancelled()) return false;
 
             struct TrackEntry {
@@ -2202,9 +2202,10 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                 album.averageRating0To100 = ratingCounts[row] > 0
                     ? static_cast<int>((ratingSums[row] * 2 + ratingCounts[row]) / (static_cast<std::int64_t>(ratingCounts[row]) * 2))
                     : Rating::unset;
-                const auto explicitIt = releaseRatings.find(row);
-                if (explicitIt != releaseRatings.cend()) {
-                    const auto &release = explicitIt->second;
+                const auto personal = browseAlbums[row].matching ? std::nullopt
+                    : albumRating(releaseRatings, *browseAlbums[row].album);
+                if (personal) {
+                    const auto &release = *personal;
                     if (release.state == PersonalState::Set && release.score) {
                         album.hasUserRating = true;
                         album.effectiveRating0To100 = static_cast<int>(*release.score);

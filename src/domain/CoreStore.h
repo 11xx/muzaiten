@@ -683,7 +683,8 @@ public:
         std::span<const std::string> subjects, const CoreViewOptions &options = {},
         ResolvedSubjects *known = nullptr) const;
     CoreResult<std::map<std::string, ActiveRating, std::less<>>> allActiveRatings(std::string_view listener,
-        const ActiveRatingPolicy &selection = {}, const CoreViewOptions &options = {}) const;
+        const ActiveRatingPolicy &selection = {}, const CoreViewOptions &options = {},
+        std::string_view subjectKind = {}) const;
     struct ActiveRadioFlags {
         std::set<std::string, std::less<>> neverRadio;
         std::set<std::string, std::less<>> noLearn;
