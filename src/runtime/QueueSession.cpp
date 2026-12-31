@@ -3604,11 +3604,12 @@ bool QueueSession::applyTracksToBackingPlaylist(const std::vector<Track> &target
         m_playlists.rollbackBatch();
         return false;
     };
-    const std::vector<PlaylistItem> currentItems = m_playlists.items(m_queueSourcePlaylistId);
+    const auto currentItems = m_playlists.readItems(m_queueSourcePlaylistId);
+    if (!currentItems) return unchanged();
     std::unordered_map<std::string, std::vector<std::int64_t>> idsByPath;
     std::unordered_map<std::int64_t, PlaylistItem> itemById;
     std::unordered_set<std::int64_t> allCurrentIds;
-    for (const PlaylistItem &item : currentItems) {
+    for (const PlaylistItem &item : *currentItems) {
         allCurrentIds.insert(item.id);
         idsByPath[item.trackPath].push_back(item.id);
         itemById.insert_or_assign(item.id, item);

@@ -550,7 +550,7 @@ muzaiten_add_native_test(
 muzaiten_add_native_test(
     TARGET test_queue_playlist_diff
     SOURCES test_queue_playlist_diff.cpp
-    LIBS testlib::runtime
+    LIBS testlib::runtime ${MUZAITEN_SQLITE_TARGET}
 )
 muzaiten_add_native_test(
     TARGET test_saved_queue_limit

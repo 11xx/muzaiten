@@ -266,7 +266,8 @@
   the new ones in. The window says why a save was refused. It is also refused when
   another window changed the playlist meanwhile, so a song added there stays. On
   the older storage, songs that still wait for their file stay in the playlist
-  unless you choose to remove them.
+  unless you choose to remove them, and a playlist that cannot be read at that
+  moment is left as it is. Its songs could end up in it twice.
 - A stop after the album or at the end of the queue, asked for by a script or an
   extension, stays correct after a skip or a change of the queue. With shuffle
   it waits until every song was heard, and Repeat One waits until it is over.

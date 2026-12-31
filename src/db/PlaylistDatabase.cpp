@@ -588,10 +588,17 @@ bool PlaylistDatabase::deletePlaylist(std::int64_t id)
 
 std::vector<PlaylistItem> PlaylistDatabase::items(std::int64_t playlistId) const
 {
-    MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::items");
+    return readItems(playlistId).value_or(std::vector<PlaylistItem>{});
+}
+
+std::optional<std::vector<PlaylistItem>> PlaylistDatabase::readItems(std::int64_t playlistId) const
+{
+    MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::readItems");
     auto map = itemsForPlaylists({playlistId});
+    // A read that succeeds has an entry for every playlist, also for an empty one.
     const auto it = map.find(playlistId);
-    return it != map.end() ? std::move(it->second) : std::vector<PlaylistItem>{};
+    if (it == map.end()) return std::nullopt;
+    return std::move(it->second);
 }
 
 std::unordered_map<std::int64_t, std::vector<PlaylistItem>> PlaylistDatabase::itemsForPlaylists(

@@ -8,8 +8,11 @@
 #include "player/PlayerCore.h"
 #include "runtime/QueueSession.h"
 
+#include <sqlite3.h>
+
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <vector>
 
@@ -52,6 +55,22 @@ std::string titlesOf(const std::vector<Track> &tracks)
     return out;
 }
 
+bool failNextItemRead = false;
+
+// Refuses to prepare one read of the playlist items, and nothing after it.
+int refuseItemRead(void *, int action, const char *table, const char *column, const char *, const char *)
+{
+    if (!failNextItemRead || action != SQLITE_READ || std::string_view(table) != "playlist_items"
+        || std::string_view(column) != "source_text") return SQLITE_OK;
+    failNextItemRead = false;
+    return SQLITE_DENY;
+}
+
+int watchReads(sqlite3 *db, char **, const sqlite3_api_routines *)
+{
+    return sqlite3_set_authorizer(db, refuseItemRead, nullptr);
+}
+
 } // namespace
 
 class QueuePlaylistDiffTest final {
@@ -62,6 +81,7 @@ public:
         NT_CASE(duplicateTrackOccurrencesAreTrackedIndividually)
         NT_CASE(ephemeralPlayNextAndRadioDetoursAreExcludedByDefaultAndPromotable)
         NT_CASE(queueSessionDefaultsToStagedAndAppliesRevisionsAndForks)
+        NT_CASE(aFailedReadOfThePlaylistSavesNothing)
     NT_END_SUITE()
 
     void identicalListsProduceEmptyDiff()
@@ -225,6 +245,46 @@ public:
             storedTitles += item.titleSnapshot;
         }
         NT_COMPARE(storedTitles, std::string("ABC"));
+    }
+
+    void aFailedReadOfThePlaylistSavesNothing()
+    {
+        NT_VERIFY(sqlite3_auto_extension(reinterpret_cast<void (*)()>(watchReads)) == SQLITE_OK);
+        const auto forget = nt::makeScopeGuard([] {
+            sqlite3_cancel_auto_extension(reinterpret_cast<void (*)()>(watchReads));
+        });
+        nt::TempDir dir;
+        Database db("failed-read");
+        NT_VERIFY(db.open(dir.filePathString("library.sqlite")));
+        PlaylistDatabase playlists("failed-read-playlists");
+        NT_VERIFY(playlists.open(dir.filePathString("playlists.sqlite")));
+        SettingsStore state(dir.filePathString("state.sqlite"));
+        const std::int64_t playlistId = playlists.createPlaylist("Mix");
+        const std::vector<Track> base{makeTrack("A"), makeTrack("B")};
+        for (const Track &t : base) {
+            PlaylistItem item;
+            item.trackPath = t.path;
+            item.titleSnapshot = t.title;
+            NT_VERIFY(playlists.addItem(playlistId, item) > 0);
+        }
+        PlayerCore player(new StubPlaybackBackend());
+        QueueSession session(player, db, playlists, state, /*legacyPlaylists=*/true);
+        player.resetQueue(base, 0);
+        session.setQueueIdentity("queue:pl-1", "playlist", playlistId, "Mix");
+        session.setBasePlaylistTracks(base);
+
+        const std::vector<Track> edited{makeTrack("A"), makeTrack("B"), makeTrack("C")};
+        failNextItemRead = true;
+        NT_VERIFY(!session.applyTracksToBackingPlaylist(edited, "Save"));
+        NT_VERIFY2(!failNextItemRead, "The save did not read the playlist");
+        const auto titles = [&] {
+            std::string out;
+            for (const PlaylistItem &item : playlists.items(playlistId)) out += item.titleSnapshot;
+            return out;
+        };
+        NT_COMPARE(titles(), std::string("AB"));
+        NT_VERIFY(session.applyTracksToBackingPlaylist(edited, "Save again"));
+        NT_COMPARE(titles(), std::string("ABC"));
     }
 };
 
