@@ -151,7 +151,7 @@ void remapHistoryPlaces(RecordKind kind, Value &body, const std::vector<std::siz
 }
 
 void saveFullOrderChange(const Database &db, RowId row, Value &header, const Order &order,
-    const Order &previous, const Order &oldPlaces, bool undo, const std::function<bool()> &cancelled)
+    const Order &previous, const Order &oldPlaces, bool retire, bool undo, const std::function<bool()> &cancelled)
 {
     const auto checkStop = [&] {
         if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Playlist command cancelled");
@@ -237,7 +237,7 @@ void saveFullOrderChange(const Database &db, RowId row, Value &header, const Ord
         write(db, "INSERT INTO playlist_history VALUES(?1,?2,?3,?4,?5)", row, seq++, recordName(entry.kind),
             entry.recordId ? std::optional<std::string_view>(*entry.recordId) : std::nullopt, ByteView(entry.body));
     }
-    publishRevision(db, row, header, revision, "full", now, false);
+    publishRevision(db, row, header, revision, "full", now, retire);
     validatePlaylistCoordinates(db, row, header, checkStop);
 }
 
@@ -4287,8 +4287,12 @@ CoreCommandOutcome writePlaylist(const Database &db, const PlaylistCommand &comm
                 write(db, "UPDATE occurrence SET current=1,place=?2 WHERE occurrence_rid=?1",
                     *identityRow(db, order[place]), static_cast<RowId>(place));
         }
-        if (fullHistory && (undo || std::holds_alternative<ReorderPlaylistOccurrences>(command.body)))
-            saveFullOrderChange(db, row, header, order, original, oldPlaces, undo, cancelled);
+        // A full history records when each song joined and left. An edit that
+        // keeps every song leaves those records as they are.
+        const bool keepsSongs = !std::holds_alternative<AppendPlaylistOccurrences>(command.body)
+            && !std::holds_alternative<RemovePlaylistOccurrences>(command.body);
+        if (fullHistory && keepsSongs)
+            saveFullOrderChange(db, row, header, order, original, oldPlaces, retire, undo, cancelled);
         else
             saveRevision(db, row, header, std::move(order), oldPlaces, all, retire, undo, cancelled);
         if (retire) preserveRetiredInertContext(db, row, id, header, cancelled);
