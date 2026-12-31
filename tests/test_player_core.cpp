@@ -1077,6 +1077,45 @@ void PlayerCoreTest::stopAfterAlbumFollowsTheQueue()
         for (const char *path : {"/one1", "/one2", "/one3", "/one4"}) NT_VERIFY(all.contains(path));
         NT_VERIFY(heard.back().starts_with("/one"));
     }
+
+    // A last song that cannot be played ends the album too.
+    m_core->setShuffleMode(ShuffleMode::Off);
+    m_core->setRepeatMode(RepeatMode::One);
+    start();
+    m_core->armStopAfterAlbum();
+    for (int i = 0; i < 3; ++i) m_backend->finished();
+    NT_COMPARE(m_core->currentTrack().path, std::string("/one4"));
+    nt::SignalSpy stopped(m_core.get()->stopAfterTriggered);
+    m_backend->failWith("decode_error");
+    NT_TRY_COMPARE_WITH_TIMEOUT(stopped.count(), 1, 1000);
+    NT_COMPARE(m_core->currentTrack().path, std::string("/one4"));
+    NT_COMPARE(m_core->stopAfterStatus().mode, PlayerCore::StopAfterMode::None);
+
+    // The next round of Repeat All does not bring back a song that was heard.
+    m_core->setRepeatMode(RepeatMode::All);
+    m_core->setShuffleMode(ShuffleMode::Queue);
+    m_core->resetQueue(songs("one", 2));
+    m_core->playAt(0);
+    m_core->armStopAfterAlbum();
+    m_backend->finished();
+    NT_COMPARE(remaining(), 1);
+    m_core->setRepeatMode(RepeatMode::One);
+    m_core->appendTracks(songs("two", 1));
+    NT_COMPARE(remaining(), 1);
+    NT_COMPARE(playOut(), (std::vector<std::string>{"/one2"}));
+
+    // Shuffle adds no songs of its own on the way to the stop.
+    int drawn = 0;
+    m_core->setRandomTrackProvider([&drawn](int, const std::unordered_set<std::string> &) {
+        return std::vector<Track>{makeTrack("/library" + std::to_string(++drawn))};
+    });
+    m_core->setLibraryShufflePercent(100);
+    m_core->setShuffleMode(ShuffleMode::Library);
+    m_core->resetQueue(songs("one", 3));
+    m_core->playAt(0);
+    m_core->armStopAfterAlbum();
+    NT_COMPARE(playOut().size(), std::size_t(3));
+    NT_COMPARE(m_core->queue().size(), std::size_t(3));
 }
 
 void PlayerCoreTest::finishedAtEndOfQueueStops()
@@ -2955,6 +2994,39 @@ void PlayerCoreTest::previousPassesMissingFiles()
     NT_COMPARE(m_core->currentTrack().path, std::string("/y"));
 }
 
+void PlayerCoreTest::laterRequestEndsTheSearchForAnEarlierSong()
+{
+    // Previous looks past more missing songs than it does in one go.
+    std::vector<std::string> paths{"/first"};
+    for (int i = 0; i < 40; ++i) paths.push_back("/gone" + std::to_string(i));
+    paths.push_back("/last");
+    bool missing = false;
+    m_core->setPathResolver([&missing](const Track &track) {
+        return missing && track.path.starts_with("/gone") ? std::string() : track.path;
+    });
+    const int last = static_cast<int>(paths.size()) - 1;
+    const std::vector<std::pair<std::string, std::function<void()>>> requests{
+        {"pause", [&] { m_core->pause(); }}, {"seek", [&] { m_core->seekTo(1000); }}, {"stop", [&] { m_core->stop(); }}};
+    for (const auto &[name, request] : requests) {
+        missing = false;
+        m_core->resetQueue(makeTracks(paths));
+        m_core->playAt(last);
+        missing = true;
+        const auto played = m_backend->playedUrls.size();
+        m_core->previous();
+        request();
+        NT_WAIT(50);
+        NT_VERIFY2(m_backend->playedUrls.size() == played, name);
+    }
+
+    missing = false;
+    m_core->resetQueue(makeTracks(paths));
+    m_core->playAt(last);
+    missing = true;
+    m_core->previous();
+    NT_TRY_COMPARE(m_core->currentTrack().path, std::string("/first"));
+}
+
 void PlayerCoreTest::radioJitDeclinedPickIsReplacedByFreshPick()
 {
     // Caller-visible claim: when the owner declines the prepared pick (its
@@ -2994,39 +3066,6 @@ void PlayerCoreTest::radioProviderReplacementDropsPreparedPick()
     });
     m_core->setRadioActive(true);
     m_core->playAt(0);
-void PlayerCoreTest::laterRequestEndsTheSearchForAnEarlierSong()
-{
-    // Previous looks past more missing songs than it does in one go.
-    std::vector<std::string> paths{"/first"};
-    for (int i = 0; i < 40; ++i) paths.push_back("/gone" + std::to_string(i));
-    paths.push_back("/last");
-    bool missing = false;
-    m_core->setPathResolver([&missing](const Track &track) {
-        return missing && track.path.starts_with("/gone") ? std::string() : track.path;
-    });
-    const int last = static_cast<int>(paths.size()) - 1;
-    const std::vector<std::pair<std::string, std::function<void()>>> requests{
-        {"pause", [&] { m_core->pause(); }}, {"seek", [&] { m_core->seekTo(1000); }}, {"stop", [&] { m_core->stop(); }}};
-    for (const auto &[name, request] : requests) {
-        missing = false;
-        m_core->resetQueue(makeTracks(paths));
-        m_core->playAt(last);
-        missing = true;
-        const auto played = m_backend->playedUrls.size();
-        m_core->previous();
-        request();
-        NT_WAIT(50);
-        NT_VERIFY2(m_backend->playedUrls.size() == played, name);
-    }
-
-    missing = false;
-    m_core->resetQueue(makeTracks(paths));
-    m_core->playAt(last);
-    missing = true;
-    m_core->previous();
-    NT_TRY_COMPARE(m_core->currentTrack().path, std::string("/first"));
-}
-
     m_core->setRadioProvider([](int, const std::unordered_set<std::string> &) {
         return std::vector<Track>{makeTrack(std::string("/new-session"))};
     });
