@@ -32,6 +32,10 @@ more unfamiliar music. For just this session, try **Radio > Adventurous
 sets how many can be left when it starts looking for more. If your next
 song takes a while to appear, raise the threshold.
 
+**Anchor** applies to the next Radio you start. **Stay near the start**
+keeps comparing picks with the song or artist you started from. **Drift
+with what plays** lets the songs that play set the direction.
+
 Radio uses genre, year, ratings and listening history. For a closer match,
 run [sound analysis](semantic-analysis.md). When both songs have compatible
 measurements and sound comparisons, Radio uses tempo, energy and sound
