@@ -422,12 +422,10 @@ bool EventLoop::drainDueTimers()
             if (top.due > now) {
                 break;
             }
-            auto entry = it->second;
+            // A due entry stays registered until its own callback runs, so an
+            // earlier callback of the same batch can still cancel it.
+            dueEntries.push_back(it->second);
             timerHeap_.pop();
-            if (!entry->repeating) {
-                timers_.erase(it);
-            }
-            dueEntries.push_back(std::move(entry));
         }
     }
 
@@ -437,7 +435,15 @@ bool EventLoop::drainDueTimers()
 
     for (size_t i = 0; i < dueEntries.size(); ++i) {
         auto &entry = dueEntries[i];
-        if (!entry->cancelled.load(std::memory_order_acquire) && entry->callback) {
+        bool live = false;
+        {
+            std::scoped_lock lock(timerMutex_);
+            live = !entry->cancelled.load(std::memory_order_acquire);
+            if (live && !entry->repeating) {
+                timers_.erase(entry->id);
+            }
+        }
+        if (live && entry->callback) {
             entry->callback();
         }
         if (entry->repeating) {
@@ -459,9 +465,6 @@ bool EventLoop::drainDueTimers()
                     auto &rem = dueEntries[j];
                     if (rem->cancelled.load(std::memory_order_acquire)) {
                         continue;
-                    }
-                    if (!rem->repeating) {
-                        timers_.emplace(rem->id, rem);
                     }
                     if (timers_.contains(rem->id)) {
                         timerHeap_.push(TimerHeapItem{rem->due, rem->id, nextTimerSeq_++});
