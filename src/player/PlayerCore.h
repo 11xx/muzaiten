@@ -454,17 +454,14 @@ private:
                                   bool recordHistory, const PlaybackStartPlan &plan, std::uint64_t timingAttempt = 0);
     bool applyAutoNext(const AutoNext &next, bool userInitiated,
                        ResolvePurpose purpose = ResolvePurpose::Play,
-                       bool endSessionAsSkipped = false, std::uint64_t timingAttempt = 0);
+                       bool endSessionAsSkipped = false, std::uint64_t timingAttempt = 0,
+                       bool startPaused = false);
     void markVisited(int index);
     void pushHistory(int index);
     // Records a forward auto-advance from `fromIndex` to `toIndex`: pushes the
     // departing row onto the back history and consumes the matching entry from
     // the forward trail (a remembered Next), or drops the trail on a fresh pick.
     void recordForwardStep(int fromIndex, int toIndex);
-    // Navigates to `index` as an internal shuffle jump (Previous retrace / Next
-    // replay): always collapses the play-next region so the rows skipped over
-    // aren't badged, but keeps the shuffle forward trail intact.
-    void playShuffleJump(int index, std::uint64_t timingAttempt);
     // A user-selected track starts a fresh no-repeat shuffle bucket from that
     // row, but keeps back navigation meaningful by preserving history and
     // adding the row we left as the immediate Previous target.
@@ -481,6 +478,10 @@ private:
         std::int64_t restoredPositionMs = -1;
         bool preservePlayInstance = false;
     };
+    // Navigates to `index` as an internal shuffle jump (Previous retrace / Next
+    // replay): always collapses the play-next region so the rows skipped over
+    // aren't badged, but keeps the shuffle forward trail intact.
+    void playShuffleJump(int index, ServiceStart start);
     void startAt(int index, ServiceStart start, bool explicitJump, bool userInitiated, ResolvePurpose purpose);
     // A song is on its way to the backend but has not reached it yet.
     bool startIsPending() const;
