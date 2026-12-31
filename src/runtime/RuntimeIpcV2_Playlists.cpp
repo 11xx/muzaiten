@@ -6,7 +6,6 @@
 #include <format>
 #include <iterator>
 #include <map>
-#include <ranges>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -2227,17 +2226,22 @@ Json RuntimeIpcV2::handleQueuePlaylistSync(const Json &args, const std::string &
             }
             desiredIds.push_back(itemId);
         }
-        // Each removal renumbers the rows after it. Going backwards before the new
-        // rows go in keeps that short.
-        for (const PlaylistItem &item : currentItems | std::views::reverse) {
-            if (!keptIds.contains(item.id) && !db.removeItem(item.id)) return failed();
-        }
         if (!newItems.empty()) {
             const std::vector<std::int64_t> newIds = db.appendItems(playlistId, newItems);
             if (newIds.size() != newItems.size()) return failed();
             for (std::size_t i = 0; i < newIds.size(); ++i) desiredIds[newSlots[i]] = newIds[i];
         }
-        if ((!desiredIds.empty() && !db.reorderItems(playlistId, desiredIds)) || !db.commitBatch()) return failed();
+        // Each removal renumbers every row after it. The rows to remove go to the
+        // end first and leave from there, so nothing is renumbered.
+        const auto kept = desiredIds.size();
+        for (const PlaylistItem &item : currentItems) {
+            if (!keptIds.contains(item.id)) desiredIds.push_back(item.id);
+        }
+        if (!db.reorderItems(playlistId, desiredIds)) return failed();
+        for (auto last = desiredIds.size(); last > kept; --last) {
+            if (!db.removeItem(desiredIds[last - 1])) return failed();
+        }
+        if (!db.commitBatch()) return failed();
         notifyPlaylistsChanged();
     }
     return Json{
