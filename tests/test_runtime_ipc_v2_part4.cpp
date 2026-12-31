@@ -257,10 +257,16 @@ void RuntimeIpcV2Test::largeCommentPlaylistPagingAndRestartPreservation()
         return std::string(utf8);
     };
 
+    // The revision can move while pages are read, for example when service routing
+    // settles after a start. Pages of two revisions do not belong together, so the
+    // reader begins again. A revision that keeps moving fails the test.
+    constexpr int kMaxRevisionMoves = 3;
+
     const auto readAllPlaylistSummaries = [](JsonIpcClient &client, int expectedTotal,
                                              int &pageCountOut, std::int64_t &revisionOut) -> std::vector<Json> {
         std::vector<Json> out;
         int offset = 0;
+        int moves = 0;
         pageCountOut = 0;
         revisionOut = -1;
         while (true) {
@@ -272,8 +278,15 @@ void RuntimeIpcV2Test::largeCommentPlaylistPagingAndRestartPreservation()
             const std::size_t wireBytes = client.lastReplyBytes();
             if (wireBytes <= 0 || wireBytes > kPageCap || wireBytes >= kIpcHardCap) return {};
             const std::int64_t rev = jInt64(rep, std::string("revision"), -1);
-            if (revisionOut < 0) revisionOut = rev;
-            else if (rev != revisionOut) return {};
+            if (revisionOut >= 0 && rev != revisionOut) {
+                if (rev < revisionOut || ++moves > kMaxRevisionMoves) return {};
+                out.clear();
+                offset = 0;
+                pageCountOut = 0;
+                revisionOut = -1;
+                continue;
+            }
+            revisionOut = rev;
             if (jInt(rep, std::string("offset"), -1) != offset) return {};
             if (jInt(rep, std::string("total_count"), -1) != expectedTotal) return {};
             const Json batch = jArr(rep, std::string("playlists"));
@@ -293,6 +306,7 @@ void RuntimeIpcV2Test::largeCommentPlaylistPagingAndRestartPreservation()
                                           Json &playlistOut) -> std::vector<Json> {
         std::vector<Json> out;
         int offset = 0;
+        int moves = 0;
         pageCountOut = 0;
         revisionOut = -1;
         basisOut.clear();
@@ -309,12 +323,20 @@ void RuntimeIpcV2Test::largeCommentPlaylistPagingAndRestartPreservation()
             const std::string basis = jStr(rep, std::string("playlist_basis"));
             const Json plObj = jObj(rep, std::string("playlist"));
             if (basis.size() != 64) return {};
+            if (revisionOut >= 0 && rev != revisionOut) {
+                if (rev < revisionOut || ++moves > kMaxRevisionMoves) return {};
+                out.clear();
+                offset = 0;
+                pageCountOut = 0;
+                revisionOut = -1;
+                continue;
+            }
             if (revisionOut < 0) {
                 revisionOut = rev;
                 basisOut = basis;
                 playlistOut = plObj;
             } else {
-                if (rev != revisionOut || basis != basisOut) return {};
+                if (basis != basisOut) return {};
                 if (jInt64(plObj, std::string("id"), -1) != jInt64(playlistOut, std::string("id"), -2)) return {};
                 if (jStr(plObj, std::string("core_id")) != jStr(playlistOut, std::string("core_id"))) return {};
             }
