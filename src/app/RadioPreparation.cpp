@@ -465,6 +465,13 @@ std::vector<Track> RadioSources::tracksForArtist(const std::string &artist) cons
     return tracks;
 }
 
+bool RadioSources::isByArtist(const Track &track, const std::string &artist) const
+{
+    if (track.path.empty()) return false;
+    if (!m_selected) return track.albumArtistName == artist;
+    return ArtistQueryMatcher(artist).matches(track.albumArtistName, track.artistName);
+}
+
 std::vector<std::pair<std::string, int>> RadioSources::genreCountsForArtist(const std::string &artist) const
 {
     if (!m_selected) return m_library ? m_library->genreCountsForArtist(artist) : std::vector<std::pair<std::string, int>>{};
