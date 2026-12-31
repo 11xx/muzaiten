@@ -717,6 +717,17 @@ void CoreScanStore::admit(std::uint64_t run, const std::shared_ptr<ScanDelivery>
                 delivery->release();
                 return;
             }
+            if (outcome.error().code == CoreErrorCode::StaleRevision && !delivery->state().closed) {
+                // The song was read, but it changed or its drive went away before
+                // it was saved. It stays pending for the next directory scan.
+                {
+                    const std::lock_guard lock(m_unread->mutex);
+                    m_unread->files.insert(file.target.handle.file);
+                }
+                ++m_counts[run].deferred;
+                delivery->release();
+                return;
+            }
             if (outcome.error().code == CoreErrorCode::StaleRevision
                 || outcome.error().code == CoreErrorCode::ResourceRefused
                 || outcome.error().code == CoreErrorCode::Rejected) {
