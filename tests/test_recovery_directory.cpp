@@ -121,6 +121,7 @@ public:
     NT_SUITE(RecoveryDirectoryTest)
         NT_DATA_CASE(acceptsExistingParent)
         NT_CASE(refusesUnsafeChoices)
+        NT_CASE(completesInterruptedMarker)
         NT_CASE(detectsReplacementAtSavedPath)
         NT_CASE(refusesMutatedNewSegmentDuringPublication)
         NT_CASE(pausesAutomaticRetriesOnDeterministicFailure)
@@ -129,6 +130,7 @@ public:
         NT_CASE(uiConfigRestoreDetectsCorruptionWithoutOverwriting)
         NT_CASE(uiConfigRejectsSymlinksTraversalAndNonRegular)
         NT_CASE(uiConfigEmptyAndAbsentDirectoriesSucceed)
+        NT_CASE(uiConfigReplacesInterruptedFiles)
         NT_CASE(storeGenerationContainedProfileValidatesUiAndUmberPaths)
     NT_END_SUITE()
 
@@ -136,6 +138,7 @@ public:
     void acceptsExistingParent_data();
     void acceptsExistingParent();
     void refusesUnsafeChoices();
+    void completesInterruptedMarker();
     void detectsReplacementAtSavedPath();
     void refusesMutatedNewSegmentDuringPublication();
     void pausesAutomaticRetriesOnDeterministicFailure();
@@ -144,6 +147,7 @@ public:
     void uiConfigRestoreDetectsCorruptionWithoutOverwriting();
     void uiConfigRejectsSymlinksTraversalAndNonRegular();
     void uiConfigEmptyAndAbsentDirectoriesSucceed();
+    void uiConfigReplacesInterruptedFiles();
     void storeGenerationContainedProfileValidatesUiAndUmberPaths();
 
 private:
@@ -295,6 +299,21 @@ void RecoveryDirectoryTest::refusesUnsafeChoices()
         NT_VERIFY2(!nt::fileExists(path), path);
     }
     NT_COMPARE(readFileBytesStr(marker(child(badMarker))), std::string("invalid"));
+}
+
+// A folder whose marker was created but never written can still be chosen.
+void RecoveryDirectoryTest::completesInterruptedMarker()
+{
+    const auto area = (m_root / "interrupted-marker").string();
+    NT_VERIFY(mkpath(area));
+    NT_COMPARE(::mkdir(child(area).c_str(), 0700), 0);
+    NT_VERIFY(writeMarker(child(area), ""));
+    RecoveryFolder recovery(*m_owner, m_profile);
+    const auto message = recovery.choose(area);
+    NT_VERIFY2(message.empty(), message);
+    const auto identity = nt::readFile(marker(child(area)));
+    NT_VERIFY(identity.has_value());
+    NT_VERIFY2(isUuidString(*identity), *identity);
 }
 
 // Reopening a saved choice still uses the original directory after the
@@ -944,6 +963,34 @@ void RecoveryDirectoryTest::uiConfigEmptyAndAbsentDirectoriesSucceed()
     NT_COMPARE(muzaiten::native::getArrayOrEmpty(*objB, "files").size(), std::size_t{0});
     NT_VERIFY2(RecoveryFolder::restoreUiConfigSnapshot(recoveryB, emptyTarget, &err), err);
     NT_VERIFY(err.empty());
+}
+
+// A player that ends between the publication of a file and its private mode
+// must not keep every later snapshot from being made.
+void RecoveryDirectoryTest::uiConfigReplacesInterruptedFiles()
+{
+    const auto area = m_root / "ui-config-interrupted";
+    NT_VERIFY(mkpath(area));
+    const auto source = makeTestProfile(area / "source");
+    const std::string recoveryDir = (area / "recovery").string();
+    NT_COMPARE(::mkdir(recoveryDir.c_str(), 0700U), 0);
+    NT_VERIFY(writeFileBytes(source.config + "/muzaiten.conf", "first\n"));
+    std::string err;
+    NT_VERIFY2(RecoveryFolder::snapshotUiConfig(source, recoveryDir, &err), err);
+
+    const std::string published = recoveryDir + "/ui-config/config/muzaiten.conf";
+    const std::string partial = recoveryDir + "/ui-config/config/muzaiten.conf.XXXX.tmp";
+    NT_COMPARE(::chmod(published.c_str(), 0644), 0);
+    NT_VERIFY(writeFileBytes(partial, "fir", 0644U));
+    NT_VERIFY(writeFileBytes(source.config + "/muzaiten.conf", "second\n"));
+    NT_VERIFY2(RecoveryFolder::snapshotUiConfig(source, recoveryDir, &err), err);
+    NT_COMPARE(readFileBytesStr(published), std::string("second\n"));
+    NT_VERIFY(hasExactMode(published, 0600U, false));
+    NT_VERIFY(!std::filesystem::exists(partial));
+
+    // A restore still refuses files that others could have changed.
+    NT_COMPARE(::chmod(published.c_str(), 0644), 0);
+    NT_VERIFY(!RecoveryFolder::restoreUiConfigSnapshot(recoveryDir, makeTestProfile(area / "target"), &err));
 }
 
 // Isolated profile containment validates config/layouts, config/skins,

@@ -145,6 +145,12 @@ std::string folderMarker(const fs::path &folder, bool create)
     const auto name = nativeName(path);
     const std::string nameStd = name;
     auto info = recoveryMarkerFile(path);
+    if (info && create && info->st_size == 0) {
+        // Its creation was interrupted before it named the folder.
+        if (::unlink(path.c_str()) != 0)
+            throw StorePaths::Refusal(nameStd, "Cannot record the recovery directory identity.");
+        info.reset();
+    }
     if (!info && create) {
         const std::string identity = muzaiten::native::randomUuidV4();
         const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
@@ -614,7 +620,7 @@ bool collectFilteredDir(int parentFd, const char *subdirName, const fs::path &pa
     return true;
 }
 
-bool rejectUnsafeUiConfigTree(int dirFd, const fs::path &dirPath, int depth, std::string *error)
+bool rejectUnsafeUiConfigTree(int dirFd, const fs::path &dirPath, int depth, bool repairModes, std::string *error)
 {
     if (depth > kMaxUiConfigTreeDepth)
         return failUiConfig(error, std::format("UI configuration snapshot directory depth limit exceeded at {}.", nativeName(dirPath)));
@@ -636,8 +642,13 @@ bool rejectUnsafeUiConfigTree(int dirFd, const fs::path &dirPath, int depth, std
             ScopedFd subFd;
             const auto opened = openSubdirNoFollow(dirFd, rawName.c_str(), nativeName(childPath), true, subFd, error);
             if (opened != DirOpenPresence::Present) return false;
-            if (!rejectUnsafeUiConfigTree(subFd.get(), childPath, depth + 1, error)) return false;
+            if (!rejectUnsafeUiConfigTree(subFd.get(), childPath, depth + 1, repairModes, error)) return false;
         } else if (S_ISREG(st.st_mode)) {
+            // A snapshot that was interrupted between the publication of a file
+            // and its permissions leaves the default mode behind.
+            if (repairModes && st.st_nlink == 1 && (st.st_mode & 077U) != 0U
+                && ::fchmodat(dirFd, rawName.c_str(), 0600U, 0) == 0)
+                continue;
             if (st.st_nlink != 1 || (st.st_mode & 077U) != 0U)
                 return failUiConfig(error, std::format("Snapshot file {} must have private 0600 permissions.", nativeName(childPath)));
         } else {
@@ -1504,7 +1515,7 @@ bool RecoveryFolder::snapshotUiConfig(const AppPaths::Profile &sourceProfile, co
     ScopedFd uiConfigFd;
     if (!ensureSubdirNoFollow(folderFd.get(), kUiConfigDirName, nativeName(uiConfigPath), true, uiConfigFd, error))
         return false;
-    if (!rejectUnsafeUiConfigTree(uiConfigFd.get(), uiConfigPath, 0, error)) return false;
+    if (!rejectUnsafeUiConfigTree(uiConfigFd.get(), uiConfigPath, 0, true, error)) return false;
 
     std::set<std::string> keepRel{std::string(kUiConfigManifestName)};
     for (const auto &entry : entries) {
@@ -1578,7 +1589,7 @@ bool RecoveryFolder::restoreUiConfigSnapshot(const std::string &recoveryFolder, 
     if (uiDirPresence == DirOpenPresence::Missing)
         return failUiConfig(error, std::format("UI configuration snapshot directory is missing at {}.", nativeName(uiConfigPath)));
     if (uiDirPresence != DirOpenPresence::Present) return false;
-    if (!rejectUnsafeUiConfigTree(uiConfigFd.get(), uiConfigPath, 0, error)) return false;
+    if (!rejectUnsafeUiConfigTree(uiConfigFd.get(), uiConfigPath, 0, false, error)) return false;
 
     const fs::path manifestPath = uiConfigPath / kUiConfigManifestName;
     std::string manifestBytes;
