@@ -130,6 +130,7 @@ private:
     bool m_pauseFill = false;
     bool m_completedRoot = false;
     std::vector<std::string> m_incompleteRoots;
+    std::vector<std::string> m_recoveredFolders; // scanned since, inside an incomplete root
     bool m_persistedFillPaused = false;
     bool m_settling = false;
     bool m_continueFill = false;

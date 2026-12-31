@@ -255,11 +255,17 @@ void ScanService::scanDirectory(const std::string &root, int rootId)
                 }
                 m_store->whenCommitted([this, run, enumerated, indexed, skipped, wasStopped] {
                     if (wasStopped) m_pauseFill = true;
-                    else if (m_incomplete.empty()) {
-                        m_completedRoot = true;
-                        std::erase_if(m_incompleteRoots, [&](const std::string &root) { return covers(run.rootPath, root); });
-                    } else if (!std::ranges::contains(m_incompleteRoots, run.rootPath)) {
-                        m_incompleteRoots.push_back(run.rootPath);
+                    else {
+                        const auto inside = [&](const std::string &folder) { return covers(run.rootPath, folder); };
+                        std::erase_if(m_recoveredFolders, inside);
+                        if (m_incomplete.empty()) {
+                            m_completedRoot = true;
+                            std::erase_if(m_incompleteRoots, inside);
+                            if (std::ranges::any_of(m_incompleteRoots, [&](const std::string &folder) { return covers(folder, run.rootPath); }))
+                                m_recoveredFolders.push_back(run.rootPath);
+                        } else if (!std::ranges::contains(m_incompleteRoots, run.rootPath)) {
+                            m_incompleteRoots.push_back(run.rootPath);
+                        }
                     }
                     m_store->settleBindings(run.id, !wasStopped && scanError().empty() && m_incomplete.empty(),
                         [this, run, enumerated, indexed, skipped, wasStopped] {
@@ -379,10 +385,10 @@ void ScanService::pumpMetadataFill()
     }
     std::vector<std::string> paths;
     if (!m_priorityDirectory.empty()) {
-        paths = m_store->pendingPaths(m_priorityDirectory, 256, m_incompleteRoots);
+        paths = m_store->pendingPaths(m_priorityDirectory, 256, m_incompleteRoots, m_recoveredFolders);
         if (paths.empty()) m_priorityDirectory.clear();
     }
-    if (paths.empty()) paths = m_store->pendingPaths({}, 512, m_incompleteRoots);
+    if (paths.empty()) paths = m_store->pendingPaths({}, 512, m_incompleteRoots, m_recoveredFolders);
     if (paths.empty()) { endSessionIfIdle(); return; }
     startMetadataFill(paths);
 }
@@ -496,7 +502,7 @@ void ScanService::finishFill(std::int64_t enumerated, std::int64_t indexed, std:
     setSettling(false);
     const std::string error = m_fillError.empty() ? std::string() : std::format("Metadata fill stopped: {}", m_fillError);
     const bool drained = request.empty() && error.empty() && (m_store->ownsFilePlacements()
-        ? !canceled && enumerated == 0 : m_store->pendingPaths({}, 1, {}).empty());
+        ? !canceled && enumerated == 0 : m_store->pendingPaths({}, 1, {}, {}).empty());
     const auto deferred = m_store->deferredCaptures(m_fillRun);
     m_deferredInSession += deferred;
     finished({enumerated, indexed, skipped, canceled, true, false, error, drained, deferred, request});
