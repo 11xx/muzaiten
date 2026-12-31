@@ -595,6 +595,23 @@ bool IpcServer::testIsClientWatched(std::uint64_t connId) const
     return it != m_byConnId.end() && it->second != nullptr && it->second->fdWatched;
 }
 
+IpcServer::Reply IpcServer::endWith(ReplyEnding ending, muzaiten::native::AliveToken serverAlive, Reply deliver)
+{
+    if (!ending) return deliver;
+    return [ending = std::make_shared<ReplyEnding>(std::move(ending)), serverAlive = std::move(serverAlive),
+            deliver = std::move(deliver)](Json payload) {
+        if (!serverAlive) return;
+        const auto end = std::exchange(*ending, {});
+        if (!end) return; // already answered
+        deliver(end(std::move(payload)));
+    };
+}
+
+void IpcServer::setCurrentReplyEnding(ReplyEnding ending)
+{
+    if (m_handlerCall != nullptr) m_handlerCall->ending = std::move(ending);
+}
+
 IpcServer::Reply IpcServer::deferReply(DisconnectHandler onDisconnect)
 {
     return deferReply(DeferCategory::Interactive, std::move(onDisconnect));
@@ -629,7 +646,7 @@ IpcServer::Reply IpcServer::deferReply(DeferCategory category, DisconnectHandler
     const bool isMultiplexed = m_handlerCall->context.hasRequestId;
     const Json requestId = m_handlerCall->context.requestId;
     const std::uint64_t fifoSeq = m_handlerCall->fifoSeq;
-    return [server = this, serverAlive = m_alive.token(),
+    return endWith(std::move(m_handlerCall->ending), m_alive.token(), [server = this, serverAlive = m_alive.token(),
             socket = m_handlerCall->socket, socketAlive = m_handlerCall->socket->alive.token(),
             request = m_handlerCall->request, fifoSeq, isMultiplexed, requestId](Json payload) {
         if (!serverAlive || !socketAlive) {
@@ -641,7 +658,7 @@ IpcServer::Reply IpcServer::deferReply(DeferCategory category, DisconnectHandler
         } else {
             server->answer(socket, request, fifoSeq, encoded);
         }
-    };
+    });
 }
 
 IpcServer::Reply IpcServer::deferAuthUrlReply(DisconnectHandler onDisconnect)
@@ -667,7 +684,7 @@ IpcServer::Reply IpcServer::deferAuthUrlReply(DisconnectHandler onDisconnect)
     const bool isMultiplexed = m_handlerCall->context.hasRequestId;
     const Json requestId = m_handlerCall->context.requestId;
     const std::uint64_t fifoSeq = m_handlerCall->fifoSeq;
-    return [server = this, serverAlive = m_alive.token(),
+    return endWith(std::move(m_handlerCall->ending), m_alive.token(), [server = this, serverAlive = m_alive.token(),
             socket = m_handlerCall->socket, socketAlive = m_handlerCall->socket->alive.token(),
             request = m_handlerCall->request, fifoSeq, isMultiplexed, requestId](Json payload) {
         if (!serverAlive || !socketAlive) {
@@ -679,7 +696,7 @@ IpcServer::Reply IpcServer::deferAuthUrlReply(DisconnectHandler onDisconnect)
         } else {
             server->answer(socket, request, fifoSeq, encoded);
         }
-    };
+    });
 }
 
 std::uint64_t IpcServer::requester() const
