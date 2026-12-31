@@ -42,6 +42,7 @@
 #include <ctime>
 #include <filesystem>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 
 namespace {
@@ -1384,9 +1385,31 @@ std::string resolveLocalTrackRecording(CoreStore &core, const Track &track)
     return recording;
 }
 
+// Appends every field of a value, so that a field added to Track counts too.
+template <typename T>
+void appendFields(std::string &out, const T &value)
+{
+    if constexpr (std::is_arithmetic_v<T> || std::is_enum_v<T>) {
+        out.append(reinterpret_cast<const char *>(&value), sizeof(value));
+    } else if constexpr (std::is_same_v<T, std::string> || std::is_same_v<T, Bytes>) {
+        appendFields(out, value.size());
+        out.append(reinterpret_cast<const char *>(value.data()), value.size());
+    } else if constexpr (requires { value.has_value(); }) {
+        appendFields(out, value.has_value());
+        if (value) appendFields(out, *value);
+    } else if constexpr (requires { value.begin(); }) {
+        appendFields(out, value.size());
+        for (const auto &item : value) appendFields(out, item);
+    } else {
+        const auto &[...fields] = value;
+        (appendFields(out, fields), ...);
+    }
+}
+
 std::vector<QueueOccurrenceInput> queueInputs(std::span<const Track> tracks, const CorePath &path,
                                               const QueueSession::PlaylistLinks &links = {},
-                                              const std::function<std::optional<EntryProvenanceInput>(const Track &)> &provenanceFor = {})
+                                              const std::function<std::optional<EntryProvenanceInput>(const Track &)> &provenanceFor = {},
+                                              QueueSession::SavedCoreRows *saved = nullptr)
 {
     std::vector<QueueOccurrenceInput> inputs;
     inputs.reserve(tracks.size());
@@ -1402,32 +1425,65 @@ std::vector<QueueOccurrenceInput> queueInputs(std::span<const Track> tracks, con
         if (id.empty()) return false;
         auto *core = ensureReader();
         if (!core) return false;
+        if (saved) ++saved->lookups;
         const auto row = core->find(id);
         return row && *row && (*row)->kind == kind;
     };
+    decltype(QueueSession::SavedCoreRows::rows) kept;
+    std::string fields;
     for (const auto &track : tracks) {
         if (track.path.empty()) continue;
+        const auto link = mapValue(links, track.queueOccurrenceId);
+        const bool reusable = saved && !track.queueOccurrenceId.empty();
+        std::size_t source = 0;
+        if (reusable) {
+            fields.clear();
+            appendFields(fields, track);
+            appendFields(fields, link);
+            source = std::hash<std::string>{}(fields);
+            auto held = saved->rows.extract(track.queueOccurrenceId);
+            if (!held.empty() && held.mapped().source == source) {
+                PlaylistOccurrenceInput occInput{held.mapped().body};
+                if (provenanceFor) occInput.entryProvenance = provenanceFor(track);
+                inputs.push_back({track.queueOccurrenceId, std::move(occInput), held.mapped().privateHints});
+                kept.insert(std::move(held));
+                continue;
+            }
+        }
+        // Core keeps every record it holds, so an ID that was found stays valid.
+        // A scan or an extension can still supply what is missing now.
+        bool settled = true;
         auto [body, privateHints] = queueOccurrenceParts(track);
-        if (const auto id = mapValue(links, track.queueOccurrenceId); !id.empty())
-            setMember(privateHints, "playlist_occurrence", stringValue(id));
+        if (saved) ++saved->built;
+        if (!link.empty()) setMember(privateHints, "playlist_occurrence", stringValue(link));
         if (track.localFile && textMember(body, "recording").empty() && track.queueOccurrenceBody.empty()) {
+            settled = false;
             if (auto *core = ensureReader()) {
+                if (saved) ++saved->lookups;
                 if (const auto recording = resolveLocalTrackRecording(*core, track); !recording.empty()) {
                     setMember(body, "recording", stringValue(recording));
                     setMember(body, "status", stringValue("resolved"));
                 }
             }
         }
-        if (const auto bound = textMember(body, "bound_to"); !bound.empty() && !isHeld(bound, prefix(bound)))
+        if (const auto bound = textMember(body, "bound_to"); !bound.empty() && !isHeld(bound, prefix(bound))) {
             eraseMember(body, "bound_to");
-        if (const auto conn = textMember(body, "connection"); !conn.empty() && !isHeld(conn, "connection"))
+            settled = false;
+        }
+        if (const auto conn = textMember(body, "connection"); !conn.empty() && !isHeld(conn, "connection")) {
             eraseMember(body, "connection");
+            settled = false;
+        }
         const auto *hintMap = get<Value::Map>(&privateHints);
         PlaylistOccurrenceInput occInput{encodeRecord(body)};
         if (provenanceFor) occInput.entryProvenance = provenanceFor(track);
         inputs.push_back({track.queueOccurrenceId, std::move(occInput),
             hintMap && !hintMap->empty() ? encodeRecord(privateHints) : Bytes{}});
+        if (reusable && settled)
+            kept.insert_or_assign(track.queueOccurrenceId,
+                QueueSession::SavedCoreRows::Row{source, inputs.back().value.body, inputs.back().privateHints});
     }
+    if (saved) saved->rows = std::move(kept);
     return inputs;
 }
 
@@ -2251,7 +2307,7 @@ void QueueSession::saveCoreQueueState()
             m_queueSourceKind, m_queueSourcePlaylistCoreId, m_queueSourceName,
             nowEpochSecs(), {}};
         command.body = ReplaceCurrentQueue{std::move(metadata), queueInputs(m_player.queue(), m_core->ratingCorePath(), m_playlistLinks,
-            [this](const Track &track) { return queueEntryProvenanceForTrack(track); })};
+            [this](const Track &track) { return queueEntryProvenanceForTrack(track); }, &m_savedCoreRows)};
     }
     if (submitCore({newQueueIdentity(), std::move(command), {}}, true)) {
         m_savedStructureFingerprint = fingerprint;
