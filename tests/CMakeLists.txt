@@ -581,6 +581,12 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_invalidation_settlement
+    SOURCES test_invalidation_settlement.cpp
+    LIBS testlib::core testlib::domain testlib::musicdata PkgConfig::GLIB ${MUZAITEN_SQLITE_TARGET}
+)
+
+muzaiten_add_native_test(
     TARGET test_listen_history
     SOURCES test_listen_history.cpp
     LIBS testlib::scrobble

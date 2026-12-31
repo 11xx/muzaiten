@@ -294,8 +294,13 @@ scanner ownership and retain their recorded authority.
 
 History schema 2 adds `ops_pair_receipt`, keyed by the same token with the
 sequence and Core frontier, the original History outcome and optional
-diagnostic. History accepts the next contiguous event. Its receipt
-watermark can be one ahead of Core settlement after an interrupted
+diagnostic. History accepts the next contiguous events. Consecutive events
+without a request settle in batches of at most 256 events or about 4 MiB,
+with one receipt transaction and one Core transaction per batch, because
+every commit and its witness flush the disk several times. Each event keeps
+its own stamp in both stores, and a restore settles one event at a time:
+the check that discards an interrupted restore relies on both. The receipt
+watermark can be one batch ahead of Core settlement after an interrupted
 completion. Each History receipt owns the corresponding
 `ops_dirty_listen` keys `(sequence, listen_id)`. Reverse indexes select
 currently held listens by recording, file, listing, connection, lineage
