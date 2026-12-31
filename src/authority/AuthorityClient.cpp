@@ -266,8 +266,9 @@ MusicBrainzResolution AuthorityClient::resolveMusicBrainzRecording(
                 return result;
             }
             if (!cacheJsonPath.empty()) {
-                (void)native::atomicWriteFile(cacheJsonPath, std::string_view(response.body));
-                if (!response.etag.empty()) {
+                // The tag names the body beside it, so it is saved only after that body.
+                const bool bodySaved = native::atomicWriteFile(cacheJsonPath, std::string_view(response.body)).has_value();
+                if (bodySaved && !response.etag.empty()) {
                     (void)native::atomicWriteFile(cacheEtagPath, std::string_view(response.etag));
                 }
             }

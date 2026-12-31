@@ -14,6 +14,7 @@
 #undef private
 
 #include "native/EventLoop.h"
+#include "native/Fs.h"
 #include "native/Json.h"
 #include "native/Utf8.h"
 #include "native_test/NativeRuntimeFixture.h"
@@ -28,6 +29,7 @@
 
 #include <array>
 #include <atomic>
+#include <csignal>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -39,6 +41,7 @@
 #include <sqlite3.h>
 #include <string>
 #include <string_view>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <thread>
 #include <unordered_map>
@@ -495,17 +498,53 @@ Json parseObj(std::string_view text)
 class CoreAuthorityResolverTest final {
 public:
     NT_SUITE(CoreAuthorityResolverTest)
+        NT_CASE(replyThatCouldNotBeSavedIsAskedForAgain)
         NT_CASE(musicBrainzFourOutcomesRetryAndEtagCache)
         NT_CASE(interruptedLookupKeepsSavedRecords)
         NT_CASE(picardTaggedMultiCodecUnifiesUnderAuthorityUuidV8AndMahafInterop)
         NT_CASE(optInAcoustIdLookupEmitsCandidateLinksOnly)
     NT_END_SUITE()
 
+    void replyThatCouldNotBeSavedIsAskedForAgain();
     void musicBrainzFourOutcomesRetryAndEtagCache();
     void interruptedLookupKeepsSavedRecords();
     void picardTaggedMultiCodecUnifiesUnderAuthorityUuidV8AndMahafInterop();
     void optInAcoustIdLookupEmitsCandidateLinksOnly();
 };
+
+void CoreAuthorityResolverTest::replyThatCouldNotBeSavedIsAskedForAgain()
+{
+    MockAuthorityServer server;
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    const std::string stem = dir.filePathString(std::string("mb-recording-") + kUuidSame);
+    const std::string older = std::string(R"({"id":")") + kUuidSame + R"(","title":"Older Title","length":12000})";
+    NT_VERIFY(muzaiten::native::atomicWriteFile(stem + ".json", std::string_view(older)).has_value());
+    NT_VERIFY(muzaiten::native::atomicWriteFile(stem + ".etag", std::string_view("\"mb-same-v0\"")).has_value());
+
+    authority::MusicBrainzConfig config;
+    config.baseUrl = server.musicBrainzBaseUrl();
+    config.cacheDir = dir.pathString();
+    config.minIntervalMs = 0;
+    authority::AuthorityClient client;
+
+    // The file size limit stands in for a full disk: there is room for the tag and not for the reply.
+    struct rlimit limit{};
+    NT_COMPARE(::getrlimit(RLIMIT_FSIZE, &limit), 0);
+    const auto handler = ::signal(SIGXFSZ, SIG_IGN);
+    const struct rlimit small{64, limit.rlim_max};
+    NT_COMPARE(::setrlimit(RLIMIT_FSIZE, &small), 0);
+    const auto first = client.resolveMusicBrainzRecording(kUuidSame, config);
+    const int restored = ::setrlimit(RLIMIT_FSIZE, &limit);
+    (void)::signal(SIGXFSZ, handler);
+    NT_COMPARE(restored, 0);
+    NT_VERIFY(first.metadata.has_value());
+    NT_COMPARE(first.metadata->title, std::string("Authority Canonical Song"));
+
+    const auto second = client.resolveMusicBrainzRecording(kUuidSame, config);
+    NT_VERIFY(second.metadata.has_value());
+    NT_COMPARE(second.metadata->title, std::string("Authority Canonical Song"));
+}
 
 void CoreAuthorityResolverTest::musicBrainzFourOutcomesRetryAndEtagCache()
 {
