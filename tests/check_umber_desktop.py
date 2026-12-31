@@ -33,7 +33,10 @@ class Watcher(dbus.service.Object):
 
     @dbus.service.method(dbus.PROPERTIES_IFACE, in_signature="ss", out_signature="v")
     def Get(self, interface, name):
-        assert (interface, name) == (WATCHER, "IsStatusNotifierHostRegistered")
+        assert interface == WATCHER
+        if name == "RegisteredStatusNotifierItems":
+            return dbus.Array([self.registration] if self.accept and self.registration else [], signature="s")
+        assert name == "IsStatusNotifierHostRegistered"
         return dbus.Boolean(True)
 
     @dbus.service.method(WATCHER, in_signature="s", out_signature="")
@@ -151,7 +154,8 @@ def exercise(binary):
                 until(windows, "primary activation failed")
                 close()
                 until(lambda: not windows(), "second close failed")
-                watcher.StatusNotifierItemUnregistered(watcher.registration + "/StatusNotifierItem")
+                lost, watcher.registration = watcher.registration, None
+                watcher.StatusNotifierItemUnregistered(lost + "/StatusNotifierItem")
                 until(windows, "lost registration stranded a hidden client")
             close()
             until(lambda: proc.poll() is not None, f"{mode} left a running client")
