@@ -1167,7 +1167,7 @@ bool advanced(const PairedCut &cut, const PairedCut &previous)
 {
     if (cut.coreFrontier < previous.coreFrontier || cut.historyFrontier < previous.historyFrontier
         || cut.applied < previous.applied)
-        fail(CoreErrorCode::RecoveryRequired, "Paired stores are behind the published checkpoint");
+        fail(CoreErrorCode::RecoveryRequired, checkpointBehind);
     return cut.coreFrontier != previous.coreFrontier || cut.historyFrontier != previous.historyFrontier
         || cut.applied != previous.applied;
 }

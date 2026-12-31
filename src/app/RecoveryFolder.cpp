@@ -99,7 +99,7 @@ std::string plainReason(CoreErrorCode code, const std::string &detail)
     case CoreErrorCode::ResourceRefused:
         return "There is not enough disk space or memory for the copy.";
     case CoreErrorCode::RecoveryRequired:
-        if (detail == checkpointDiverged)
+        if (detail == checkpointDiverged || detail == checkpointBehind)
             return "The library was set back to an earlier state, so it does not continue the last copy. Choose another folder for new copies.";
         return "A file of the last copy is damaged, missing or changed.";
     case CoreErrorCode::UnsafePath:

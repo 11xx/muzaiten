@@ -273,6 +273,8 @@
   week later.
 - **Recovery & checkpoints...** also names the first failed attempt of a copy with
   its date.
+- After you set the library back to an earlier backup, **Recovery &
+  checkpoints...** says so and suggests another folder. It blamed a damaged file.
 - Recovery copies go on after a recovery folder did not answer for a moment, and
   no sleep or change of the clock makes the wait for the next copy longer.
 - On the older storage, a finished listen that cannot be saved at once, because
