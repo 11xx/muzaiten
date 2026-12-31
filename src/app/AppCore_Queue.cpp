@@ -607,7 +607,9 @@ std::vector<Track> AppCore::proposeRadioPicks(int count, const std::unordered_se
         : sources.flaggedPaths(Database::TrackFlag::NeverRadio);
     blockedPaths.insert(excludePaths.begin(), excludePaths.end());
     auto proposed = std::make_unique<RadioSession>(*m_radioSession);
-    auto picks = proposed->nextTracks(count, excludePaths, [&sources, &blockedPaths](const std::string &path) {
+    // The session's candidates predate a song marked while it runs, so the
+    // draw leaves blocked songs out instead of spending a pick on them.
+    auto picks = proposed->nextTracks(count, blockedPaths, [&sources, &blockedPaths](const std::string &path) {
         return sources.resolvePick(path, blockedPaths);
     });
     if (!picks.empty()) {
@@ -2068,6 +2070,10 @@ void AppCore::appendRadioBatch(int count, bool automatic)
     exclude.reserve(queue.size());
     for (const Track &track : queue) {
         exclude.insert(track.path);
+    }
+    if (!m_selectedHistory) {
+        // The session's candidates predate a song marked while it runs.
+        exclude.merge(radioSources().flaggedPaths(Database::TrackFlag::NeverRadio));
     }
     const std::uint64_t requestId = m_radioRequestId;
     const std::uint64_t sessionRevision = m_radioSessionRevision;
