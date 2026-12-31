@@ -3969,9 +3969,7 @@ std::optional<int> dispatchFront(int argc, char **argv, std::vector<char *> &cli
     return std::nullopt;
 }
 
-}
-
-int main(int argc, char **argv) try
+int runProgram(int argc, char **argv) try
 {
     if (argc > 0 && executableBasename(argv[0]) == "muzaiten-runtime") {
         setProcessName("muzaiten-runtime");
@@ -5009,4 +5007,15 @@ int main(int argc, char **argv) try
 } catch (const StoreGeneration::Refusal &refusal) {
     const std::string reason(refusal.what());
     return fail(refusal.path.empty() ? reason : std::format("{} ({})", reason, refusal.path));
+}
+
+}
+
+int main(int argc, char **argv)
+{
+    const int result = runProgram(argc, argv);
+    const bool runtime = argc > 0 && executableBasename(argv[0]) == "muzaiten-runtime";
+    if (result != 0 || runtime || (std::fflush(stdout) == 0 && std::ferror(stdout) == 0)) return result;
+    std::fputs("muzaiten: Could not write the output\n", stderr);
+    return 1;
 }

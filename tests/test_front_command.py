@@ -55,6 +55,14 @@ class FrontCommandTest(unittest.TestCase):
         self.assertEqual((process.returncode, output, error), (0, "desktop launched\n", ""))
         self.assertEqual(json.loads(self.record.read_text()), {"pid": process.pid, "args": []})
 
+    def test_lost_output_is_an_error(self):
+        for command in (("--version",), ("--json", "radio-weights", "list")):
+            with self.subTest(command=command), open("/dev/full", "w") as full:
+                result = subprocess.run([str(self.front), *command], env=self.env, text=True,
+                                        stdout=full, stderr=subprocess.PIPE, timeout=10)
+                self.assertEqual((result.returncode, result.stderr),
+                                 (1, "muzaiten: Could not write the output\n"))
+
     def test_gui_help_and_graphical_version_do_not_start_host(self):
         self.stub()
         self.env["WAYLAND_DISPLAY"] = "synthetic"
