@@ -1049,6 +1049,13 @@ typedef struct mzt_visible_row_meta {
     char listing_id[128];
 } mzt_visible_row_meta;
 
+/* A row of rating stars in the last frame, noted for screen readers. */
+typedef struct mzt_drawn_stars {
+    uint32_t command;
+    float x, y;
+    int rating;
+} mzt_drawn_stars;
+
 typedef struct mzt_active_col_spec {
     int col_kind;
     const char *label;
@@ -2314,6 +2321,8 @@ struct mzt_ui {
     /* Per-frame Umber command + clip + text scratch buffers */
     umber_command cmds[MAX_COMMANDS];
     uint32_t cmd_count;
+    mzt_drawn_stars drawn_stars[512];
+    int drawn_star_count;
     int32_t clips[MAX_CLIPS * 4];
     uint32_t clip_count;
     char text_arena[TEXT_ARENA_CAP];

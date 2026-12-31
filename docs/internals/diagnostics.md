@@ -4,8 +4,11 @@
 
 On Linux, the native accessibility bridge uses libsystemd and the atspi-2 headers.
 Visible controls expose names, roles, bounds, selection and keyboard focus. A
-modal surface owns the accessible controls until it closes. An unregistered
-desktop does not build a control tree unless an agent connection was requested.
+modal surface owns the accessible controls until it closes. Text that the frame
+draws and no control names is read from the drawing commands. It becomes the
+description of its row or control, or a label in its panel, so a screen needs no
+code of its own for it. Windows that can show a password or token are left out.
+An unregistered desktop does not build a control tree unless an agent connection was requested.
 
 The demo fixture skips ordinary session persistence. Explicit image and
 scene captures still write files.

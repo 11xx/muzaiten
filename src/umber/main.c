@@ -1931,7 +1931,7 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
             }
             if (pending_access_publish) {
                 mzt_access_host_publish(&access_host, mzt_ipc_get_state(ipc), pending_app_w, pending_app_h,
-                                        pending_off_x, pending_off_y, pending_at_rest);
+                                        pending_off_x, pending_off_y, pending_at_rest, &last_uf);
                 pending_access_publish = false;
             }
             mzt_ui_post_draw_scrub(ui);
@@ -2549,7 +2549,7 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
                         mzt_icon_bank_trace_submission(&ui->icon_bank, &uf, snap.pixel_w, snap.pixel_h);
                     }
                     if (want_access_pub) {
-                        mzt_access_host_publish(&access_host, st, pub_w, pub_h, pub_ox, pub_oy, pub_rest);
+                        mzt_access_host_publish(&access_host, st, pub_w, pub_h, pub_ox, pub_oy, pub_rest, &uf);
                     } else {
                         mzt_access_host_withdraw(&access_host);
                     }

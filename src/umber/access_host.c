@@ -101,13 +101,16 @@ void mzt_access_host_withdraw(mzt_access_host *host) {
 }
 
 void mzt_access_host_publish(mzt_access_host *host, const mzt_ipc_state *state,
-                             int width, int height, int offset_x, int offset_y, bool at_rest) {
+                             int width, int height, int offset_x, int offset_y, bool at_rest,
+                             const umber_frame *frame) {
     bool native = host->atspi && ush_atspi_active(host->atspi);
     if (!native && !host->protocol) {
         if (host->tree) mzt_access_host_withdraw(host);
         return;
     }
     if (!host->model) host->model = mzt_access_create();
+    /* Studio moves the drawn commands, and nobody listens to a mock window. */
+    if (host->model && !offset_x && !offset_y) mzt_access_use_frame(host->model, frame);
     host->tree = host->model ? mzt_access_build(host->model, host->ui, state, width, height, at_rest) : NULL;
     host->accepted = false;
     if (native) {

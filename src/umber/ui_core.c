@@ -1618,6 +1618,8 @@ void mzt_emit_stars_row(mzt_ui *ui, uint32_t elem, float x, float cy,
                         int rating0to100, float star_step, float star_draw_sz,
                         bool on_accent_sel, bool show_when_unrated, uint16_t clip) {
     if (rating0to100 <= 0 && !show_when_unrated) return;
+    if (ui->drawn_star_count < (int)(sizeof(ui->drawn_stars) / sizeof(ui->drawn_stars[0])))
+        ui->drawn_stars[ui->drawn_star_count++] = (mzt_drawn_stars){ui->cmd_count, x, cy, rating0to100};
     const mzt_theme *th = ui->theme;
     uint32_t fill_col = on_accent_sel ? th->text_on_accent : th->star_filled;
     uint32_t empty_col = on_accent_sel ? MZT_RGBA(255, 255, 255, 64) : th->star_empty;
