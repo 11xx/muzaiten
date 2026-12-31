@@ -212,13 +212,19 @@ std::expected<void, std::string> atomicWriteFile(
 
     std::filesystem::path tmpPath;
     int fd = -1;
+    std::string stem = "." + path.filename().string();
     for (int attempt = 0; attempt < 32; ++attempt) {
-        tmpPath = parentDir / ("." + path.filename().string() + "." + randomHex(8) + ".tmp");
+        tmpPath = parentDir / (stem + "." + randomHex(8) + ".tmp");
         fd = ::open(tmpPath.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode);
         if (fd >= 0) {
             break;
         }
         if (errno == EEXIST) {
+            continue;
+        }
+        if (errno == ENAMETOOLONG && !stem.empty()) {
+            // The destination's name is valid but leaves no room for a suffix.
+            stem.clear();
             continue;
         }
         return std::unexpected(errnoMessage("open temp file", tmpPath, errno));
