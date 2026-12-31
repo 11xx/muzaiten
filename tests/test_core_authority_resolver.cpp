@@ -546,6 +546,17 @@ void CoreAuthorityResolverTest::musicBrainzFourOutcomesRetryAndEtagCache()
     NT_COMPARE(muzaiten::native::getString(firstItem, "requested_entity"), expectedAuthEntity);
     NT_VERIFY(!muzaiten::native::getString(firstItem, "metadata_evidence").empty());
 
+    // After the command, --cache-dir names the lookup cache itself.
+    const std::string response = std::string("/mb-recording-") + kUuidSame + ".json";
+    NT_VERIFY2(nt::fileExists(cacheDir + response), "lookup response is not in " + cacheDir);
+
+    // Before it, --cache-dir still moves the profile's cache.
+    const std::string profileCache = state.filePathString("profile-cache");
+    NT_COMPARE(runTool(ctlBin, {"--cache-dir", profileCache, "--json", "authority", "resolve",
+        "--mbid", kUuidSame,
+        "--base-url", server.musicBrainzBaseUrl(), "--min-interval-ms", "0"}, out, err), 0);
+    NT_VERIFY2(nt::fileExists(profileCache + "/authority" + response), "profile cache is unused");
+
     // 2. second call hits 304 Not Modified via ETag cache.
     NT_COMPARE(runTool(ctlBin, {"--json", "authority", "resolve",
         "--mbid", kUuidSame,
