@@ -11241,6 +11241,83 @@ int qualifyBindingBacklog()
     return 0;
 }
 
+// A scan reads at most 32 MiB of complete files. It knows a larger FLAC file only
+// by the checksum of its audio, and so does a move of that file.
+int qualifyLargeFileMoves()
+{
+    nt::TempDir scratch;
+    const auto root = joinPath(scratch, "music"s);
+    require(scratch.isValid() && mkpath(root) && setEnvVar("MUZAITEN_STATE_ROOT", joinPath(scratch, "profile"s)),
+        "Missing private large-file fixture");
+    const auto profile = StoreGeneration::select();
+    const auto generation = d::GenerationId::mint();
+    const auto path = take(d::HistoryPath::checked(profile.profile(), generation));
+    const auto &core = path.corePath();
+    open(path, d::DomainOpen::InitializePair).reset();
+
+    struct Song { std::string name; int frequency; const char *position; bool rated; Captured first; };
+    std::vector<Song> songs{{"plain", 440, "1", false, {}}, {"rated", 660, "2", true, {}}};
+    const auto file = [&](const Song &song, int moves) { return song.name + "-" + std::to_string(moves) + ".flac"; };
+    for (const auto &song : songs) {
+        const auto original = media(root, file(song, 0), song.frequency);
+        retag(original, song.name.c_str(), song.position, {});
+        TagLib::FileRef tagged(original.c_str(), false);
+        auto tags = tagged.file()->properties();
+        tags.insert("DATE", TagLib::String("2024"));
+        require(tagged.file()->setProperties(tags).isEmpty() && tagged.file()->save(), "Could not date the private audio");
+        require(::truncate(original.c_str(), 33 * 1024 * 1024) == 0, "Could not enlarge the private audio");
+    }
+    const auto proofs = [&](const Captured &held) {
+        return coreSql(profile, generation, "SELECT w.whole,p.audio_digest FROM identity i "
+            "JOIN ops_binding_content w ON w.file_rid=i.rid LEFT JOIN ops_binding_audio_proof p ON p.file_rid=i.rid "
+            "WHERE i.public_id=?1", {held.placement.handle.file});
+    };
+    {
+        ScanRuntime runtime(profile, generation);
+        setting(runtime, "core.binding.local-move/1"s, "true"s);
+        runtime.scan(root);
+        for (auto &song : songs) {
+            song.first = capture(core, root, file(song, 0));
+            const auto proof = proofs(song.first);
+            require(proof.size() == 1 && !proof[0][0] && proof[0][1], "The large file was not known by its audio alone");
+            if (song.rated)
+                require(rateThroughRuntime(runtime, core, joinPath(root, file(song, 0)), 80).second
+                    == d::RatingIntentState::Published, "The large file could not be rated");
+        }
+        runtime.stop();
+    }
+    for (int moves = 1; moves <= 2; ++moves) {
+        for (const auto &song : songs)
+            require(renamePath(joinPath(root, file(song, moves - 1)), joinPath(root, file(song, moves))),
+                "Could not move the large file");
+        ScanRuntime runtime(profile, generation);
+        runtime.scan(root);
+        for (const auto &song : songs) {
+            const auto moved = joinPath(root, file(song, moves));
+            const auto selection = take(take(d::CoreStore::open(core)).ratingSelection(moved));
+            require(selection && selection->recording == song.first.capture.recording,
+                "The moved large file lost its recording: " + file(song, moves));
+            const rt::SourceWindow window{rt::SourceOccurrence{song.name, song.first.capture.recording,
+                rt::OccurrenceSource{song.first.placement.handle.file, {}, song.first.capture.track}, song.first.edition}};
+            expect(lookup(runtime.caller, window, {}, {}).decisions, 0, rt::SourceReason::LocalAlternative,
+                capture(core, root, file(song, moves)).placement.handle.file);
+            const auto score = 90 + moves;
+            const auto state = rateThroughRuntime(runtime, core, moved, score).second;
+            require(state == d::RatingIntentState::Published, "The rating of the moved large file was not settled: "
+                + file(song, moves) + " " + std::to_string(static_cast<int>(state)));
+            TagLib::FileRef written(moved.c_str());
+            require(!written.isNull() && written.properties().value("RATING").toString() == TagLib::String(std::to_string(score)),
+                "The rating was not written into the moved large file");
+            const auto after = take(take(d::CoreStore::open(core)).ratingSelection(moved));
+            require(after && after->recording == song.first.capture.recording,
+                "Writing a rating detached the moved large file: " + file(song, moves));
+        }
+        runtime.stop();
+    }
+    std::cout << "Large file move qualification passed\n";
+    return 0;
+}
+
 int qualifyBindingRootCoverage()
 {
     nt::TempDir scratch;
@@ -13408,6 +13485,7 @@ int main(int argc, char **argv)
         if (argc == 4 && std::string_view(argv[1]) == "--drop-binding-ack") return dropBinding(argv[2], argv[3]);
         if (argc == 3 && std::string_view(argv[1]) == "--nested-mount-regression") return nestedMountRegression(argv[2]);
         if (argc == 2 && std::string_view(argv[1]) == "--core-scan") return qualifyScan();
+        if (argc == 2 && std::string_view(argv[1]) == "--large-file-moves") return qualifyLargeFileMoves();
         if (argc == 2 && std::string_view(argv[1]) == "--binding-backlog") return qualifyBindingBacklog();
         if (argc == 2 && std::string_view(argv[1]) == "--binding-root-coverage") return qualifyBindingRootCoverage();
         if (argc == 5 && std::string_view(argv[1]) == "--binding-migration-read") return readBindingMigration(argv);

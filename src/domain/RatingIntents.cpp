@@ -159,15 +159,16 @@ std::optional<std::string> restoredRecording(const Database &db, CoreView &view,
     const auto installation = readInstallation(db);
     const auto witness = capture.witness();
     Query rows(db, R"(SELECT source.rule,source.target,previous.recording,
-            (source.capture_evidence=?2 AND source.digest=?3)
+            source.capture_evidence=?2,source.digest
         FROM ops_binding_source source
-        LEFT JOIN ops_binding_restore previous ON source.rule=?4
+        LEFT JOIN ops_binding_restore previous ON source.rule=?3
             AND previous.file_rid=source.former_rid AND previous.target=source.target
             AND previous.status='qualified'
         JOIN link_key k ON k.from_rid=source.file_rid AND k.relation='file-of' AND k.to_term=source.target
-        WHERE source.file_rid=?1 AND source.rule IN (?4,?5) AND k.state=3
-        ORDER BY source.target)", file, capture.evidence(), capture.content(),
+        WHERE source.file_rid=?1 AND source.rule IN (?3,?4) AND k.state=3
+        ORDER BY source.target)", file, capture.evidence(),
         binding::restoredBindingRule, binding::localMoveRule);
+    const auto content = currentSourceProof(db, file);
     const auto delivered = [&](std::string_view recording) {
         Query acts(db, R"(SELECT a.recording,i.delivered_native FROM ops_rating_intent i JOIN ops_rating_act a ON a.edit=i.edit
             JOIN ops_rating_publication p ON p.intent=i.intent
@@ -194,7 +195,7 @@ std::optional<std::string> restoredRecording(const Database &db, CoreView &view,
         view.budget.step();
         const auto rule = rows.text(0);
         const auto target = rows.text(1);
-        const bool currentProof = rows.integer(3) != 0;
+        const bool currentProof = rows.integer(3) != 0 && content.matches(rows.text(4));
         if (rule == binding::restoredBindingRule) {
             if (rows.null(2)) continue;
             const auto recording = rows.text(2);
