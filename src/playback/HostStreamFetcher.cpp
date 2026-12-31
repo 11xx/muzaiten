@@ -312,8 +312,6 @@ private:
         auto *ctx = session->m_workerCtx.get();
         if (ctx == nullptr) return;
         ++ctx->replyGeneration;
-        // What waits here is dropped. A finished item has nothing waiting.
-        if (ctx->pendingBytesRemaining() > 0) session->m_restReceived.store(false, std::memory_order_release);
         if (ctx->stallTimerId != 0) {
             m_loop.cancelTimer(ctx->stallTimerId);
             ctx->stallTimerId = 0;
@@ -412,7 +410,6 @@ private:
                     onRequestFinished(live, gen, resp);
                 }
             });
-        session->m_restReceived.store(false, std::memory_order_release);
         session->m_readerOpen.store(true, std::memory_order_release);
         ensureStallTimer(session);
     }
@@ -789,15 +786,6 @@ private:
         }
         ctx->requestId = 0;
         ctx->httpPaused = false;
-        if (resp.transportOk() && ctx->headersValidated) {
-            std::lock_guard lock(session->m_mutex);
-            const std::int64_t expected = session->m_request.representation.mode == StreamRepresentation::Mode::Ranged
-                ? session->m_request.representation.contentLength
-                : session->m_declaredResponseTotal;
-            session->m_restReceived.store(ctx->streamEpoch == session->m_streamEpoch && expected > 0
-                                              && session->m_buffer.windowEnd() + ctx->pendingBytesRemaining() >= expected,
-                                          std::memory_order_release);
-        }
         session->m_readerOpen.store(false, std::memory_order_release);
         ctx->requestFinished = true;
         ctx->transferHadError = !resp.transportOk();
