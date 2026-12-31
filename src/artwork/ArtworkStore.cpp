@@ -221,6 +221,13 @@ std::string normalizedArtName(std::string_view fileName, bool stripExt = true)
     return out;
 }
 
+// macOS stores a file's extra attributes beside it on network and exFAT
+// drives. "._cover.jpg" has the name of an image and none of its content.
+bool isAppleDoubleName(std::string_view fileName) noexcept
+{
+    return fileName.starts_with("._");
+}
+
 int artCandidateScore(std::string_view fileName, std::string_view albumHint)
 {
     const std::string name = normalizedArtName(fileName, true);
@@ -276,7 +283,7 @@ std::vector<std::string> rankedImagesInDir(const std::string &dirPath, std::stri
     std::vector<std::string> names;
     while (struct dirent *ent = ::readdir(d)) {
         const std::string_view n(ent->d_name);
-        if (n == "." || n == "..") continue;
+        if (n == "." || n == ".." || isAppleDoubleName(n)) continue;
         if (!isSupportedImageExtension(fileExtensionLower(n))) continue;
         names.emplace_back(n);
     }
@@ -1443,7 +1450,8 @@ std::string ArtworkStore::resolveFolderArtPath(
                 return {};
             }
             struct stat fileSt{};
-            if (::stat(cached->resolvedPath.c_str(), &fileSt) == 0 && S_ISREG(fileSt.st_mode)
+            if (!isAppleDoubleName(std::filesystem::path(cached->resolvedPath).filename().native())
+                && ::stat(cached->resolvedPath.c_str(), &fileSt) == 0 && S_ISREG(fileSt.st_mode)
                 && ::access(cached->resolvedPath.c_str(), R_OK) == 0) {
                 std::scoped_lock slock(statsMutex_);
                 ++stats_.folderProbeCacheHits;
