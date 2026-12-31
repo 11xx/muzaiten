@@ -498,6 +498,7 @@ set(MUZAITEN_PLAYBACK_SOURCES
     src/playback/DirectDeviceResolver.h
     src/playback/GStreamerInit.cpp
     src/playback/GStreamerPlaybackBackend.cpp
+    src/playback/SinkOpener.cpp
     src/playback/GstPlaybackAnalysis.cpp
     src/playback/GstPlaybackTiming.cpp
     src/playback/HostStreamFetcher.cpp

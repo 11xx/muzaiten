@@ -3,6 +3,7 @@
 #include "playback/HostStreamFetcher.h"
 #include "playback/OpeningCache.h"
 #include "playback/PlaybackBackend.h"
+#include "playback/SinkOpener.h"
 #include "core/ThreadGuard.h"
 #include "features/AudioFingerprint.h"
 #include "native/Deadline.h"
@@ -148,6 +149,11 @@ private:
     void openPlaybin(const std::string &url, State target, std::int64_t positionMs = 0,
                      const std::string &preparedNextUri = {});
     void resumeWaitingStart();
+    // Opens the audio device before the pipeline needs it. Returns false while
+    // the device has yet to answer, and sinkAnswered() or sinkTimedOut() follows.
+    bool openSink();
+    void sinkAnswered();
+    void sinkTimedOut();
     bool waitForRetirement(const std::string &url, State target, bool native);
     bool canOpenAfterRetirement(bool native) const;
     void retirementFinished(bool exclusive);
@@ -459,6 +465,10 @@ private:
     std::int64_t m_queuedSeekMs = -1;
     std::int64_t m_lastSeekMs = -1;
     muzaiten::native::NativeTimer m_seekWatchdog;
+    SinkOpener m_sinkOpener;
+    muzaiten::native::NativeTimer m_sinkTimer;
+    // A released pause wants to play again once the device is open.
+    bool m_resumeAfterSink = false;
     std::optional<std::uint64_t> m_outputFailureRevision;
     std::string m_lastErrorCode;
     std::string m_lastErrorMessage;
