@@ -22,7 +22,31 @@ bool parseInt64Strict(std::string_view s, std::int64_t &out) noexcept
     return true;
 }
 
-bool parseNumericToken(std::string_view valueStr, CompareOp &op, std::int64_t &value)
+// Reads whole or fractional kilohertz ("44.1") as hertz. Hertz are whole, so
+// at most three decimals are meaningful.
+bool parseKilohertz(std::string_view s, std::int64_t &hz) noexcept
+{
+    constexpr std::int64_t kMaxKhz = std::numeric_limits<std::int64_t>::max() / 1000 - 1;
+    const std::string_view trimmed = muzaiten::native::trim(s);
+    const std::size_t point = trimmed.find('.');
+    std::int64_t khz = 0;
+    if (!parseInt64Strict(trimmed.substr(0, point), khz) || khz < 0 || khz > kMaxKhz) return false;
+    std::int64_t fraction = 0;
+    if (point != std::string_view::npos) {
+        const std::string_view digits = trimmed.substr(point + 1);
+        if (digits.empty() || digits.size() > 3) return false;
+        for (std::size_t i = 0; i < 3; ++i) {
+            const char c = i < digits.size() ? digits[i] : '0';
+            if (c < '0' || c > '9') return false;
+            fraction = fraction * 10 + (c - '0');
+        }
+    }
+    hz = khz * 1000 + fraction;
+    return true;
+}
+
+template <typename Parse>
+bool parseNumericToken(std::string_view valueStr, CompareOp &op, std::int64_t &value, Parse parse)
 {
     std::string_view rest = valueStr;
     op = CompareOp::Ge;
@@ -44,7 +68,12 @@ bool parseNumericToken(std::string_view valueStr, CompareOp &op, std::int64_t &v
         rest.remove_prefix(1);
     }
 
-    return parseInt64Strict(rest, value);
+    return parse(rest, value);
+}
+
+bool parseNumericToken(std::string_view valueStr, CompareOp &op, std::int64_t &value)
+{
+    return parseNumericToken(valueStr, op, value, parseInt64Strict);
 }
 
 std::int64_t parseDurationMs(std::string_view s)
@@ -269,10 +298,9 @@ Term parseSingleToken(std::string_view raw)
             term.kind = TermKind::SampleRateHz;
             CompareOp op;
             std::int64_t val = 0;
-            constexpr std::int64_t kMaxKhz = std::numeric_limits<std::int64_t>::max() / 1000;
-            if (parseNumericToken(value, op, val) && val >= 0 && val <= kMaxKhz) {
+            if (parseNumericToken(value, op, val, parseKilohertz)) {
                 term.op = op;
-                term.numericValue = val * 1000;
+                term.numericValue = val;
             } else return {};
             return term;
         }
