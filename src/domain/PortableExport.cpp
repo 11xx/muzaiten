@@ -919,6 +919,9 @@ try {
     } else if (command.carrier != Carrier::Mlb)
         sortExtensions(records, context);
     writeCheckedDocument(command.carrier, header, records, command.file, context, command.sharing);
+} catch (const OutputError &error) {
+    fail(std::string_view(error.what()) == "RESOURCE-REFUSED" ? CoreErrorCode::ResourceRefused : CoreErrorCode::Storage,
+        error.message);
 } catch (const CodecError &error) {
     const std::string_view rule = error.what();
     if (rule == "RESOURCE-REFUSED") fail(CoreErrorCode::ResourceRefused, error.what());
