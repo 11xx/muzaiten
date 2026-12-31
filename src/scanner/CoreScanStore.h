@@ -38,6 +38,7 @@ public:
     void configurePipeline(ScanPipeline *pipeline, const Run &run,
         const std::shared_ptr<ScanDelivery> &delivery) override;
     void stampRoot(const Run &run, std::string error, ScanRootAvailability availability) override;
+    bool walkNeedsRecheck() const override { return m_walk && m_walk->overLimit(); }
     void settleBindings(std::uint64_t run, bool completed, std::function<void()> done) override;
     void whenCommitted(std::function<void()> done) override;
     void shutdown() override;

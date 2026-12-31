@@ -195,7 +195,7 @@ void ScanService::scanDirectory(const std::string &root, int rootId)
         m_store->cancelRun(m_fillRun);
     }
     ScanPipeline::Options options;
-    options.forceFullRescan = m_force;
+    options.forceFullRescan = m_force && !m_recheck;
     options.profile = static_cast<ScanPipeline::Profile>(profile());
     options.guessPlaceholders = m_settings.setting("scan.guessedPlaceholders", "1") != "0";
     options.excludedDirectories = excludedDirectories(m_settings);
@@ -254,7 +254,22 @@ void ScanService::scanDirectory(const std::string &root, int rootId)
                     m_store->settleBindings(run.id, !wasStopped && scanError().empty() && m_incomplete.empty(),
                         [this, run, enumerated, indexed, skipped, wasStopped] {
                             const auto committed = m_store->ownsFilePlacements() ? m_store->committedCaptures(run.id) : indexed;
-                            finishScan(run, enumerated, committed, skipped, wasStopped);
+                            const auto first = std::exchange(m_recheck, std::nullopt);
+                            if (!first && !wasStopped && !m_stopping && scanError().empty() && m_incomplete.empty()
+                                && m_store->walkNeedsRecheck()) {
+                                // Moves and identical copies need a certified directory.
+                                // The second walk finds nothing new and never repeats.
+                                m_recheck = ScanCounts{enumerated, committed, skipped};
+                                if (m_scanThread.joinable()) m_scanThread.join();
+                                m_scanOwned.reset();
+                                m_scan = nullptr;
+                                m_scanActive = false;
+                                setSettling(false);
+                                scanDirectory(run.rootPath, run.rootId);
+                                return;
+                            }
+                            if (first) finishScan(run, first->enumerated, first->indexed + committed, first->skipped, wasStopped);
+                            else finishScan(run, enumerated, committed, skipped, wasStopped);
                             if (m_scanThread.joinable()) m_scanThread.join();
                             m_scanOwned.reset();
                             m_scanActive = false;
