@@ -41,6 +41,8 @@ public:
         NT_CASE(powerOptionsReportEffectiveJobs)
         NT_CASE(cancelPersistsCompletedRowsAndRerunSkipsThem)
         NT_CASE(incrementalRescanPreservesFeatureRows)
+        NT_CASE(recordedFailuresAreRetriedOnce)
+        NT_CASE(unavailableSongsKeepTheirResults)
         NT_CASE(featurePhaseProgressAndStaleDenom)
         NT_CASE(featurePhaseCancelPreservesWrittenRows)
         NT_DATA_CASE(lateNativeCompletionCancelReportsCanceled)
@@ -66,6 +68,8 @@ public:
     void powerOptionsReportEffectiveJobs();
     void cancelPersistsCompletedRowsAndRerunSkipsThem();
     void incrementalRescanPreservesFeatureRows();
+    void unavailableSongsKeepTheirResults();
+    void recordedFailuresAreRetriedOnce();
     void featurePhaseProgressAndStaleDenom();
     void featurePhaseCancelPreservesWrittenRows();
     void lateNativeCompletionCancelReportsCanceled_data();
@@ -1418,6 +1422,106 @@ void IndexerScanTest::incrementalRescanPreservesFeatureRows()
             NT_COMPARE(meta->columnText(0), std::string("1"));
         }
     }
+}
+
+// Claim: a song that cannot be read keeps its stored results, counts as failed
+// and is tried again once it can be read. Rejects storing a failure for it.
+void IndexerScanTest::unavailableSongsKeepTheirResults()
+{
+    requireTool("ffmpeg");
+
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    NT_VERIFY(dir.mkpath("drive"));
+    const std::filesystem::path drive = dir.filePath("drive");
+    const std::string first = (drive / "first.wav").string();
+    const std::string second = (drive / "second.wav").string();
+    const std::string added = (drive / "added.wav").string();
+    ffmpeg({"-f", "lavfi", "-i", "sine=frequency=440:duration=10:sample_rate=44100", first});
+    ffmpeg({"-f", "lavfi", "-i", "sine=frequency=660:duration=15:sample_rate=44100", second});
+    const std::string library = dir.filePathString("library.sqlite");
+    const std::string state = dir.filePathString("state.sqlite");
+    const std::string features = dir.filePathString("features.sqlite");
+    createLibrary(library, {first, second});
+    for (const std::string staging : {"0", "64M"}) {
+        const std::vector<std::string> arguments{
+            "refresh", "--library", library, "--features", features, "--state", state,
+            "--staging-bytes", staging, "--json"};
+        runIndexer(arguments);
+        const auto stored = storeSnapshot(features);
+        const auto results = [&] {
+            auto db = openReadOnly(features);
+            NT_VERIFY(db.has_value());
+            return featureRows(*db);
+        };
+        const auto groups = results();
+        NT_COMPARE(groups.size(), std::size_t{2});
+
+        std::filesystem::rename(drive, dir.filePath("unmounted"));
+        const Json unmounted = runIndexer(arguments);
+        std::filesystem::rename(dir.filePath("unmounted"), drive);
+        NT_COMPARE(storeSnapshot(features), stored);
+        NT_COMPARE(results(), groups);
+        NT_COMPARE(muzaiten::native::getInt(unmounted, "scanned"), 2);
+        NT_COMPARE(muzaiten::native::getInt(unmounted, "failed"), 2);
+
+        const Json mounted = runIndexer(arguments);
+        NT_COMPARE(muzaiten::native::getInt(mounted, "failed"), 0);
+        NT_COMPARE(storeSnapshot(features), stored);
+        NT_COMPARE(results(), groups);
+    }
+
+    // A song that was never analyzed gets no row while it cannot be read.
+    ffmpeg({"-f", "lavfi", "-i", "sine=frequency=550:duration=20:sample_rate=44100", added});
+    NT_VERIFY(std::filesystem::remove(library));
+    createLibrary(library, {first, second, added});
+    const std::vector<std::string> arguments{
+        "refresh", "--library", library, "--features", features, "--state", state, "--json"};
+    std::filesystem::rename(added, dir.filePath("added.wav"));
+    NT_COMPARE(muzaiten::native::getInt(runIndexer(arguments), "failed"), 1);
+    NT_COMPARE(fileRowCount(features), 2);
+    std::filesystem::rename(dir.filePath("added.wav"), added);
+    NT_COMPARE(muzaiten::native::getInt(runIndexer(arguments), "failed"), 0);
+    NT_COMPARE(fileRowCount(features), 3);
+}
+
+// Claim: a store from before failures were verified gets one more attempt at
+// its recorded failures. A damaged file is then skipped again.
+void IndexerScanTest::recordedFailuresAreRetriedOnce()
+{
+    requireTool("ffmpeg");
+
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    const std::string tone = dir.filePathString("tone.wav");
+    const std::string damaged = dir.filePathString("damaged.wav");
+    ffmpeg({"-f", "lavfi", "-i", "sine=frequency=440:duration=10:sample_rate=44100", tone});
+    NT_VERIFY(nt::writeFile(damaged, "not audio"));
+    const std::string library = dir.filePathString("library.sqlite");
+    const std::string features = dir.filePathString("features.sqlite");
+    createLibrary(library, {tone, damaged});
+    const std::vector<std::string> arguments{
+        "refresh", "--library", library, "--features", features,
+        "--state", dir.filePathString("state.sqlite"), "--json"};
+    const Json first = runIndexer(arguments);
+    NT_COMPARE(muzaiten::native::getInt(first, "scanned"), 2);
+    NT_COMPARE(muzaiten::native::getInt(first, "failed"), 1);
+    NT_COMPARE(muzaiten::native::getInt(runIndexer(arguments), "scanned"), 0);
+    const auto stored = storeSnapshot(features);
+
+    {
+        auto db = muzaiten::native::SqliteDb::open(features);
+        NT_VERIFY(db.has_value());
+        std::string error;
+        NT_VERIFY2(execSql(*db, "UPDATE files SET status = 'decode_failed', duration_ms = NULL, decode_hash = NULL,"
+                                " chromaprint_fp = NULL, content_group_id = NULL", &error), error);
+        NT_VERIFY2(execSql(*db, "DELETE FROM meta WHERE key = 'decode_failures_verified'", &error), error);
+    }
+    const Json retried = runIndexer(arguments);
+    NT_COMPARE(muzaiten::native::getInt(retried, "scanned"), 2);
+    NT_COMPARE(muzaiten::native::getInt(retried, "failed"), 1);
+    NT_COMPARE(storeSnapshot(features), stored);
+    NT_COMPARE(muzaiten::native::getInt(runIndexer(arguments), "scanned"), 0);
 }
 
 void IndexerScanTest::featurePhaseProgressAndStaleDenom()
