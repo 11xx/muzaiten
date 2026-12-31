@@ -74,6 +74,7 @@ public:
     NT_SUITE(PreferredCopyTest)
         NT_CASE(choiceReturnsBeforeTheLibraryIsRead)
         NT_CASE(choicesCommitInOrder)
+        NT_CASE(choicesMadeJustBeforeQuittingAreKept)
     NT_END_SUITE()
 
     void init()
@@ -146,6 +147,17 @@ public:
         NT_TRY_VERIFY_WITH_TIMEOUT(third.has_value(), 10000);
         NT_VERIFY(*third);
         NT_COMPARE(preferred(), std::string{});
+    }
+
+    void choicesMadeJustBeforeQuittingAreKept()
+    {
+        std::optional<bool> first, second;
+        choose(song("one"), first);
+        choose(song("two"), second);
+        NT_VERIFY2(!first && !second, "the choices were already saved");
+        NT_VERIFY(m_runtime->shutdown());
+        startRuntime();
+        NT_COMPARE(preferred(), song("two"));
     }
 
 private:

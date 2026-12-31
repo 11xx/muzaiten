@@ -1433,6 +1433,8 @@ void AppCore::loadExtensionMetadataCache()
 
 void AppCore::saveExtensionMetadataCache(bool force)
 {
+    // A forced save promises a written file, also for what a running save holds.
+    if (force && m_extensionMetaSaver.joinable()) m_extensionMetaSaver.join();
     if (!m_extensionMetaCacheDirty) return;
     const std::int64_t now = nowEpochMs();
     // A save still running leaves the cache dirty, so the next change or the

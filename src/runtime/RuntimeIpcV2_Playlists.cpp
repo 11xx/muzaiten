@@ -4443,7 +4443,9 @@ Json RuntimeIpcV2::handlePlaylistEdit(const std::string &command, const Json &ar
                     steps.erase(steps.begin(), steps.begin() + static_cast<std::ptrdiff_t>(count));
                 };
                 for (auto it = m_playlistHistory.begin(); rows > rowLimit && it != m_playlistHistory.end();) {
-                    if (&it->second == &history) { ++it; continue; }
+                    // An undo that is still being saved has yet to take its step from the list.
+                    const bool saving = it->first.first != key && m_playlistEditsPending.contains(it->first.first);
+                    if (&it->second == &history || saving) { ++it; continue; }
                     dropOldest(it->second.undo, 0);
                     dropOldest(it->second.redo, 0);
                     it = it->second.undo.empty() && it->second.redo.empty() ? m_playlistHistory.erase(it) : std::next(it);

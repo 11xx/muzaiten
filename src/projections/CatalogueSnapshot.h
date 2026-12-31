@@ -326,7 +326,10 @@ public:
                           std::optional<bool> noLearn, std::optional<bool> contentPin);
     // Adds the stored ratings that the snapshot and this overlay do not show yet.
     // Returns whether any row changed.
-    bool applyStoredRatings(const CatalogueSnapshot &snapshot, const Search::StoredRatings &ratings);
+    // Edits newer than `readAt`, the overlay version before the ratings were
+    // read, stay as they are.
+    bool applyStoredRatings(const CatalogueSnapshot &snapshot, const Search::StoredRatings &ratings,
+                            std::uint64_t readAt = std::numeric_limits<std::uint64_t>::max());
     void clear();
     bool clearIfVersion(std::uint64_t expectedVersion);
 
