@@ -14,7 +14,7 @@ namespace {
 constexpr double kExplainThreshold = 0.15;
 constexpr std::size_t kMaxPositivePhrases = 3;
 constexpr std::size_t kMaxNegativePhrases = 2;
-constexpr std::string_view kSeparator = " \xC2\xB7 ";
+constexpr std::string_view kSeparator = ", ";
 
 std::string phraseFor(std::string_view name)
 {

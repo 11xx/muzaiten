@@ -2410,7 +2410,7 @@ void RadioTest::reasonSentencePicksTopPhrases()
     };
 
     NT_COMPARE(ReasonText::sentence(components),
-             std::string("Radio pick: matches the session's mood \u00b7 you rate it highly "
+             std::string("Radio pick: matches the session's mood, you rate it highly "
                          "(held back: heard recently)"));
 }
 
@@ -2424,7 +2424,7 @@ void RadioTest::reasonSentenceNamesFacts()
     facts.sharedGenre = "dub";
     facts.year = 1994;
     NT_COMPARE(ReasonText::sentence({{"audio", 1.1}, {"rating", 0.4}, {"history", 0.2}, {"recency", -0.6}}, facts),
-               std::string("Radio pick: sounds like \u201cNight Bus\u201d \u00b7 rated 1 star in its file \u00b7 "
+               std::string("Radio pick: sounds like \u201cNight Bus\u201d, rated 1 star in its file, "
                            "played once (held back: played 3 days ago)"));
 
     facts.ownRating = true;
@@ -2432,11 +2432,11 @@ void RadioTest::reasonSentenceNamesFacts()
     facts.plays = 23;
     // History and novelty would both say how often it was played.
     NT_COMPARE(ReasonText::sentence({{"genre", 2.0}, {"rating", 1.6}, {"history", 0.8}, {"novelty", 0.2}}, facts),
-               std::string("Radio pick: also tagged dub \u00b7 you gave it 4.5 stars \u00b7 played 23 times"));
+               std::string("Radio pick: also tagged dub, you gave it 4.5 stars, played 23 times"));
 
     facts.plays = 0;
     NT_COMPARE(ReasonText::sentence({{"era", 0.9}, {"novelty", 0.6}}, facts),
-               std::string("Radio pick: from a similar time (1994) \u00b7 no plays on record"));
+               std::string("Radio pick: from a similar time (1994), no plays on record"));
 
     facts.soundsLikeTitle = std::string(59, 'x') + "\u00e9 and more";
     NT_COMPARE(ReasonText::sentence({{"audio", 1.0}}, facts),
@@ -2488,7 +2488,7 @@ void RadioTest::reasonSentenceNamesAudio()
     };
 
     NT_COMPARE(ReasonText::sentence(components),
-             std::string("Radio pick: sounds similar \u00b7 similar energy"));
+             std::string("Radio pick: sounds similar, similar energy"));
 }
 
 void RadioTest::reasonSentenceNamesTempoAndEnergy()
@@ -2499,7 +2499,7 @@ void RadioTest::reasonSentenceNamesTempoAndEnergy()
     };
 
     NT_COMPARE(ReasonText::sentence(components),
-             std::string("Radio pick: similar energy \u00b7 matches the pace"));
+             std::string("Radio pick: similar energy, matches the pace"));
 }
 
 void RadioTest::reasonSentenceHandlesPenaltyOnly()
@@ -2510,7 +2510,7 @@ void RadioTest::reasonSentenceHandlesPenaltyOnly()
     };
 
     NT_COMPARE(ReasonText::sentence(components),
-             std::string("Radio pick (held back): often skipped early \u00b7 heard recently"));
+             std::string("Radio pick (held back): often skipped early, heard recently"));
 }
 
 void RadioTest::reasonSentenceEmptyOnEmptyInput()
@@ -2525,7 +2525,7 @@ void RadioTest::reasonBreakdownFormatsSigned()
         {"genre", 2.1},
     };
 
-    NT_COMPARE(ReasonText::breakdown(components), std::string("genre +2.1 \u00b7 recency -0.6"));
+    NT_COMPARE(ReasonText::breakdown(components), std::string("genre +2.1, recency -0.6"));
 }
 
 void RadioTest::setExplorationTakesEffectOnSubsequentPicks()
