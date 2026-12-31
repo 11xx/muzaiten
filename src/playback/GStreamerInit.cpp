@@ -2,6 +2,7 @@
 
 #include "core/StartupTiming.h"
 #include "native/Fs.h"
+#include "playback/StorageSource.h"
 
 #include <gst/gst.h>
 
@@ -116,6 +117,7 @@ void initialize(State &s)
 {
     StartupTiming::mark("gst_init_start");
     gst_init(nullptr, nullptr);
+    muzaiten::StorageSource::registerElement();
     StartupTiming::mark("gst_init_done");
     std::scoped_lock lock(s.mutex);
     s.ready.store(true, std::memory_order_release);

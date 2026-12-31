@@ -105,6 +105,11 @@ PathResolution PathResolver::resolveLocalPath(std::string_view path, PathUse use
     return resolveSourcePath(cleanPath, cleanPath, use);
 }
 
+std::vector<std::string> PathResolver::candidates(std::string_view path, PathUse use) const
+{
+    return candidatesForSourcePath(normalizedPosixPath(path), use);
+}
+
 PathResolution PathResolver::resolveMpdUri(std::string_view uri, std::string_view musicDirectory, PathUse use) const
 {
     if (uri.empty()) {

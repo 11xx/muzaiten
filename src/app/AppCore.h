@@ -9,6 +9,7 @@
 #include "extensions/ExtensionCatalogue.h"
 #include "extensions/ExtensionHost.h"
 #include "extensions/ServiceRouting.h"
+#include "fs/StorageProbe.h"
 #include "native/EventLoop.h"
 #include "native/Json.h"
 #include "native/Signal.h"
@@ -705,6 +706,7 @@ private:
     const bool m_demo;
     std::unique_ptr<LegacySource::ProfileLease> m_profileLease;
     std::unique_ptr<Database>          m_database;
+    StorageProbe                       m_playbackStorage;
     std::unique_ptr<Database> m_operationalScrobbles;
     std::unordered_map<std::string, std::string> m_retainedScrobbles;
     std::string m_scrobbleSettingsPath;

@@ -12,6 +12,7 @@
 #include "playback/OutputEndpointMonitor.h"
 #include "playback/PipeWireStreamWatch.h"
 #include "playback/PlaybackRedaction.h"
+#include "playback/StorageSource.h"
 #include "playback/SilentOutput.h"
 
 #include "native/Utf8.h"
@@ -43,6 +44,10 @@ namespace {
 
 constexpr int kRetirementWorkers = 2;
 constexpr int kTransitionTimeoutMs = 15000;
+// A sleeping disk array starts its drives one by one.
+constexpr std::chrono::milliseconds kStorageTimeout{30000};
+// A wait this long is worth showing.
+constexpr std::chrono::milliseconds kStorageNotice{300};
 
 void initializeGStreamer()
 {
@@ -4097,6 +4102,10 @@ void GStreamerPlaybackBackend::invalidateGaplessAdvanceLocked()
 void GStreamerPlaybackBackend::poll()
 {
     pollBus();
+    if (m_waitingForTargetState && m_targetState == State::Playing && m_state != State::Buffering
+        && storageWait() >= kStorageNotice) {
+        updateState(State::Buffering);
+    }
     // During a network open, preroll owns the stream. Timeline queries may
     // travel upstream and wait for the same bytes the deadline is watching.
     if (m_serviceSource && (m_waitingForTargetState || m_seekInFlight)) {
@@ -4341,6 +4350,12 @@ void GStreamerPlaybackBackend::handleTargetTransitionTimeout()
         else failServiceDelivery(false);
         return;
     }
+    if (const auto waited = storageWait(); waited > std::chrono::milliseconds::zero()) {
+        // The pipeline is in order. It has nothing to work on yet.
+        if (waited < kStorageTimeout) m_transitionTimer.start(static_cast<int>((kStorageTimeout - waited).count()) + 1);
+        else failStorage();
+        return;
+    }
     // A restore still owed its seek cannot be dropped here: its preroll may
     // complete later, and the stream would then play from zero without a report.
     if (m_nativePositionRestore || m_pendingSeekMs > 0) {
@@ -4357,6 +4372,35 @@ void GStreamerPlaybackBackend::handleTargetTransitionTimeout()
     (void)pending;
     finishTargetTransition();
     publishObservedState(stateFromGst(current));
+}
+
+std::chrono::milliseconds GStreamerPlaybackBackend::storageWait() const
+{
+    if (m_playbin == nullptr || m_dsdActive || m_serviceSource || m_softPaused) return {};
+    GstElement *source = nullptr;
+    g_object_get(m_playbin, "source", &source, nullptr);
+    if (!source) return {};
+    const auto waited = muzaiten::StorageSource::waited(source);
+    gst_object_unref(source);
+    return waited;
+}
+
+void GStreamerPlaybackBackend::failStorage()
+{
+    const std::string text = "The disk or network share with this song is not responding";
+    if (m_nativePositionRestore || m_pendingSeekMs > 0) {
+        failPositionRestore(text, "source_open_failed");
+        return;
+    }
+    m_pendingSeekMs = -1;
+    clearSeekInFlight();
+    // The storage may answer later. Nothing should start to play by itself then.
+    gst_element_set_state(m_playbin, GST_STATE_READY);
+    recordFailureState("source_open_failed", text);
+    m_targetState = State::Error;
+    finishTargetTransition();
+    updateState(State::Error);
+    errorOccurred(text, OutputFailure::None);
 }
 
 void GStreamerPlaybackBackend::publishObservedState(State observedState)
@@ -4413,6 +4457,8 @@ void GStreamerPlaybackBackend::handleMessage(GstMessage *message)
                 return !uri.empty() && std::find(m_redactedSourceUris.begin(), m_redactedSourceUris.end(), uri) != m_redactedSourceUris.end();
             });
         const std::string text = PlaybackRedaction::error(rawText, sourceUris, privateSource, output);
+        const bool fileMissing = g_error_matches(error, GST_RESOURCE_ERROR, GST_RESOURCE_ERROR_NOT_FOUND)
+            && muzaiten::StorageSource::isSource(GST_MESSAGE_SRC(message));
         rawText.clear();
         if (error != nullptr) {
             g_error_free(error);
@@ -4423,6 +4469,7 @@ void GStreamerPlaybackBackend::handleMessage(GstMessage *message)
         // Upstream elements can report a stream failure after the sink fails.
         // Keep the output diagnosis and takeover offer for this load.
         if (output == OutputFailure::None && m_outputFailureRevision == m_sourceRevision) break;
+        if (output == OutputFailure::None && m_fileFailureRevision == m_sourceRevision) break;
         if (softPausedInError()) {
             // A sink error can clarify a failed restore without reopening it.
             if (output != OutputFailure::None && m_outputFailureRevision != m_sourceRevision) {
@@ -4455,7 +4502,8 @@ void GStreamerPlaybackBackend::handleMessage(GstMessage *message)
         // Decode/parse errors (a bad frame after a seek, a transient stall) are
         // often survivable: reload the source in place before surfacing the
         // error and freezing the transport on the user.
-        if (tryRecoverFromStreamError()) {
+        if (fileMissing) m_fileFailureRevision = m_sourceRevision;
+        else if (tryRecoverFromStreamError()) {
             technicalInfoChanged("Recovered from pipeline error: " + text);
             break;
         }
