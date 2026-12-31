@@ -15,6 +15,7 @@
 #include "domain/PairProtocol.h"
 #include "domain/PortableExport.h"
 #include "domain/SourceIndexWriter.h"
+#include "musicdata/TypeId.h"
 
 #include <cassert>
 #include <condition_variable>
@@ -1731,6 +1732,51 @@ void DomainCoordinator::backfillFileSummaries(muzaiten::native::AliveToken reque
             if (self.alive() && result && *result < limit) fileSummaryBackfillNeeded = false;
             if (reply) reply(std::move(result));
         }, pendingCore);
+}
+
+void DomainCoordinator::forgetEndedQueues(muzaiten::native::AliveToken requester, std::size_t keep,
+    std::size_t batch, std::function<void(CoreResult<bool>)> reply)
+{
+    assertFrontend();
+    if (phase != Phase::Ready || pendingCore >= maxPending || pendingHistory >= maxPending) {
+        if (reply) reply(std::unexpected(admissionError(phase == Phase::Ready, true)));
+        return;
+    }
+    ++pendingCore;
+    ++pendingHistory;
+    markHistoryActive();
+    auto result = std::make_shared<CoreResult<bool>>();
+    lanes->pair([keep, batch, result](CoreStore *core, const PairProtocol::HistoryCall &peer) {
+        *result = detail::storeResult([&] {
+            if (!core) detail::fail(CoreErrorCode::Unopened, "Core writer lane is unavailable");
+            const auto due = detail::settledQueueCount(PairProtocol::sql(*core), keep);
+            if (due == 0 || due < batch) return false;
+            ForgetEndedQueues command{keep, {}};
+            peer([&](HistoryStore &history) {
+                const auto &sql = PairProtocol::sql(history);
+                std::vector<std::string> tables;
+                detail::Query names(sql, "SELECT name FROM sqlite_master WHERE type='table'");
+                while (names.next()) tables.emplace_back(names.text(0));
+                for (const auto &table : tables)
+                    command.mentioned.merge(detail::occurrenceMentions(sql, table, {}));
+            });
+            bool invalidated = false;
+            const auto id = "forget-ended-queues:" + musicdata::TypeId::mint("revision").format();
+            CoreCommand cleanup{id, QueueCommand{std::move(command)}, {}};
+            (void)detail::checkedResult(core->execute(cleanup, {}, invalidated));
+            return true;
+        });
+    }, [this, life = m_alive.token(), interest = resolveInterest(requester), result, reply = std::move(reply)]
+        (std::optional<CoreError> error) {
+        if (!life.alive()) return;
+        --pendingCore;
+        --pendingHistory;
+        if (interest.alive() && reply) reply(error ? CoreResult<bool>(std::unexpected(dispatcherError(error))) : std::move(*result));
+        if (life.alive()) {
+            propagate();
+            scheduleHistoryIdleClose();
+        }
+    });
 }
 
 void DomainCoordinator::releaseIdleMemory()

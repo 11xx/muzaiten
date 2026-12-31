@@ -282,6 +282,14 @@ struct PushQueueBacklog {
 };
 struct RemoveQueueSnapshots { std::vector<std::string> keys; };
 struct TrimQueueBacklogs { std::int64_t regularLimit, radioLimit; };
+// Deletes songs that left the queue before its newest `keep` changes, and songs
+// of automatic lists that ended before the newest `keep`. Only the paired writer
+// issues it, because `mentioned` has to name every occurrence that History
+// refers to.
+struct ForgetEndedQueues {
+    std::size_t keep = 0;
+    std::set<std::string> mentioned;
+};
 
 struct AppendQueueOccurrences {
     std::string extension, connection;
@@ -294,7 +302,8 @@ struct AppendQueueOccurrences {
 
 struct QueueCommand {
     std::variant<ReplaceCurrentQueue, UpdateQueueCursor, SaveNamedQueue,
-        PushQueueBacklog, RemoveQueueSnapshots, TrimQueueBacklogs, AppendQueueOccurrences> body;
+        PushQueueBacklog, RemoveQueueSnapshots, TrimQueueBacklogs, AppendQueueOccurrences,
+        ForgetEndedQueues> body;
 };
 
 struct ProposeListingLink {

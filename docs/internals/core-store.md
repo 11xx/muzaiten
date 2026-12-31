@@ -740,6 +740,17 @@ saved copy has its own occurrence IDs. Editing the current queue preserves
 the IDs of surviving rows, including repeated recordings. Removed rows become
 former occurrences.
 
+Shortly after startup, once 50 changes older than the newest 100 are due, the
+app has the store delete the songs that only those older changes name and that
+nothing else refers to. A song stays when a listen, a personal event, an
+annotation, evidence or an imported document names it. One new opening order
+lists the older songs that stay, so a recovery copy still defines each of them.
+Automatic and radio lists that ended are cleaned in the same way, except the
+newest 100. Documents and identities stay, because recovery chains protect
+them, and a deleted song that is queued again gets a new ID. Both writers are
+held during the check and the delete. The freed pages are reused, so the file
+stops growing for a while and doesn't shrink.
+
 `ops_queue_doc` holds the queue's role, lookup key, cursor, play-next boundary,
 source playlist and name, and ring order. At most one current document is
 active. Ring eviction retires saved documents in its own ring. Cursor-only
