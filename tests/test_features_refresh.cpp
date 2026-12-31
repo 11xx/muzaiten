@@ -52,6 +52,7 @@ public:
         NT_CASE(replacingAnalyzedFileWithOversizedClearsFileFeatures)
         NT_DATA_CASE(semanticProviderCancelEmitsTerminalResult)
         NT_CASE(semanticProviderCancelWithPinnedWalReaderFinishesUnderDeadline)
+        NT_CASE(incompleteNeighborsAreRebuiltWithoutNewEmbeddings)
         NT_CASE(decodeBudgetBoundsReservationsWithoutChangingResults)
         NT_CASE(refreshCheckpointsWalToZero)
     NT_END_SUITE()
@@ -77,6 +78,7 @@ public:
     void semanticProviderCancelEmitsTerminalResult_data();
     void semanticProviderCancelEmitsTerminalResult();
     void semanticProviderCancelWithPinnedWalReaderFinishesUnderDeadline();
+    void incompleteNeighborsAreRebuiltWithoutNewEmbeddings();
     void decodeBudgetBoundsReservationsWithoutChangingResults();
     void refreshCheckpointsWalToZero();
 };
@@ -2572,6 +2574,66 @@ sys.exit(2)
                        muzaiten::native::getObjectOrEmpty(completeTerminal, "result"), "semantic"),
                    "state"),
                std::string("ready"));
+}
+
+// Claim: a refresh that adds no embedding still builds the neighbors when the
+// active embeddings have no completed graph, and leaves a completed one alone.
+void IndexerScanTest::incompleteNeighborsAreRebuiltWithoutNewEmbeddings()
+{
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    const std::string library = dir.filePathString("library.sqlite");
+    const std::string features = dir.filePathString("features.sqlite");
+    createLibrary(library, {});
+    const std::string provider = dir.filePathString("provider");
+    NT_VERIFY(nt::writeFile(provider, R"PY(#!/usr/bin/env python3
+import json, sqlite3, sys
+
+request = json.load(sys.stdin)
+operation = request["operation"]
+result = {"capability": "clap", "protocol_versions": [1], "operations": ["capabilities", "scan", "neighbors"]}
+if operation != "capabilities":
+    db = sqlite3.connect(request["parameters"]["features"])
+    if operation == "scan":
+        result = {"embedded": 0}
+    else:
+        db.execute("INSERT INTO analysis_neighbor_graph VALUES(2)")
+        db.commit()
+        result = {"rebuilt": True}
+    db.close()
+print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "event": "result", "result": result}))
+)PY"));
+    NT_COMPARE(::chmod(provider.c_str(), 0700), 0);
+
+    const auto neighbors = [&] {
+        const Json report = runIndexer({
+            "refresh", "--library", library, "--features", features,
+            "--state", dir.filePathString("state.sqlite"),
+            "--semantic", "--provider", provider, "--json"});
+        return muzaiten::native::getObjectOrEmpty(muzaiten::native::getObjectOrEmpty(report, "semantic"), "neighbors");
+    };
+    const auto change = [&](const std::string &sql) {
+        auto db = muzaiten::native::SqliteDb::open(features);
+        NT_VERIFY(db.has_value());
+        std::string error;
+        NT_VERIFY2(execSql(*db, sql, &error), error);
+    };
+
+    // No embeddings, and a store whose graph was never marked.
+    NT_VERIFY(!muzaiten::native::getBool(neighbors(), "rebuilt"));
+    change("INSERT INTO semantic_generations(id, capability, model, checkpoint_sha256, feature_revision,"
+           " vector_dim, created_at, active)"
+           " VALUES(1, 'clap', 'm', 'a', 'r', 2, 0, 0), (2, 'clap', 'm', 'b', 'r', 2, 0, 1)");
+    change("INSERT INTO embeddings(content_group_id, generation_id, dim, vector)"
+           " VALUES(1, 2, 2, x'00'), (2, 2, 2, x'00')");
+    NT_VERIFY(!muzaiten::native::getBool(neighbors(), "rebuilt"));
+
+    change("CREATE TABLE analysis_neighbor_graph(generation_id INTEGER PRIMARY KEY)");
+    change("INSERT INTO analysis_neighbor_graph VALUES(1)");
+    NT_VERIFY(muzaiten::native::getBool(neighbors(), "rebuilt"));
+    NT_VERIFY(!muzaiten::native::getBool(neighbors(), "rebuilt"));
+    change("DELETE FROM analysis_neighbor_graph WHERE generation_id = 2");
+    NT_VERIFY(muzaiten::native::getBool(neighbors(), "rebuilt"));
 }
 
 // Claim: the decoded-memory budget bounds what admitted tracks reserve
