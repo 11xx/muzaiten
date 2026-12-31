@@ -1421,6 +1421,7 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
     d->confirm_track_count = -1;
     d->confirm_is_core = false;
     d->radio_delete_pending = false;
+    d->genre_reset_pending = false;
     d->stop_after_dirty = false;
     radio_reset_live_state(d);
     d->ranking_draft_dirty = false;
@@ -8767,7 +8768,8 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
     }
     case MZT_DLG_GENRE_CURATION: {
         dlg_footer_emit_close_right(ui, &fb, &elem, "Close", DLG_BTN_SECONDARY);
-        dlg_footer_emit_btn_right(ui, &fb, &elem, "Reset", 72.0f, DLG_BTN_QUIET, true,
+        dlg_footer_emit_btn_right(ui, &fb, &elem, d->genre_reset_pending ? "Remove all?" : "Reset",
+                                  d->genre_reset_pending ? 100.0f : 72.0f, DLG_BTN_QUIET, true,
                                   DACT_GENRE_RESET, 0, 0);
         if (d->genre_tab == 2) {
             dlg_footer_emit_btn_right(ui, &fb, &elem, "Hide/Show", 104.0f, DLG_BTN_SECONDARY,
@@ -10274,6 +10276,7 @@ static bool dlg_save_playlist_date(mzt_ui *ui, SDL_Window *win) {
 static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_ipc *ipc, SDL_Window *win) {
     mzt_dialog_state *d = &ui->dlg;
     const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
+    if (h->action_id != DACT_GENRE_RESET) d->genre_reset_pending = false;
 
     switch (h->action_id) {
     case DACT_REMOTE_PUSH:
@@ -11448,7 +11451,13 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         }
         return true;
     case DACT_GENRE_RESET:
-        if (ipc != NULL) (void)mzt_ipc_genre_curation_set(ipc, "reset", NULL, NULL, false);
+        /* Resetting removes every alias and ignored genre, so it takes a second press. */
+        if (!d->genre_reset_pending) {
+            d->genre_reset_pending = true;
+            return true;
+        }
+        if (ipc != NULL && mzt_ipc_genre_curation_set(ipc, "reset", NULL, NULL, false)) d->selected_genre_idx = -1;
+        d->genre_reset_pending = false;
         return true;
 
     /* 10. Audio Analysis */
