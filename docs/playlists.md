@@ -33,8 +33,10 @@ Restore saved queue...**.
 
 To edit the playlist directly, return to its saved order before dragging
 tracks. Press **Ctrl+Z** to undo and **Ctrl+Shift+Z** to redo. **Ctrl+U**
-removes duplicates. [Keyboard shortcuts](umber.md#keyboard-shortcuts)
-cover both panes.
+removes duplicates. A song goes only when the same recording, file or
+service track is already in the list. Songs that merely share a title or a
+file name stay, and so do approximate matches.
+[Keyboard shortcuts](umber.md#keyboard-shortcuts) cover both panes.
 
 ## Import a track list
 
