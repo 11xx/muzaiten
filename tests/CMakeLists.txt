@@ -1066,6 +1066,12 @@ muzaiten_add_native_test(
     LIBS testlib::playlist
 )
 
+muzaiten_add_native_test(
+    TARGET test_playlist_export
+    SOURCES test_playlist_export.cpp
+    LIBS testlib::playlist
+)
+
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 add_test(NAME test_extension_service_exchange
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/extension_service_exchange.py
