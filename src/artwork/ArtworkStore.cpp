@@ -1527,12 +1527,16 @@ ResolveResult ArtworkStore::materializeOrHitContent(const std::string &contentId
     if (!isValidSha256Hex(contentId)) {
         return {};
     }
+    // The image exists. Failing to store a rendition says nothing about it.
+    ResolveResult notStored;
+    notStored.status = ResolveStatus::TransientMissing;
 
     // 1. Check which canonical tiers (<= requestedTier) are missing.
     std::vector<int> missingTiers;
     std::optional<RenditionRow> existingRequested;
     {
         std::scoped_lock lock(dbMutex_);
+        if (!persistent_) return notStored;
         existingRequested = findRenditionLocked(contentId, requestedTier);
         if (existingRequested && !fileExistsNonEmpty(joinPath(storeDir_, existingRequested->relPath))) {
             existingRequested.reset();
@@ -1606,7 +1610,7 @@ ResolveResult ArtworkStore::materializeOrHitContent(const std::string &contentId
         return sup;
     }
 
-    if (written.empty()) return {};
+    if (written.empty()) return notStored;
 
     // 5. Commit metadata rows and enforce unified pool budget via LRU eviction.
     std::optional<RenditionRow> finalRow;
@@ -1637,7 +1641,7 @@ ResolveResult ArtworkStore::materializeOrHitContent(const std::string &contentId
         }
         return makeReadyResult(*finalRow, newlyMaterialized, readBytes);
     }
-    return {};
+    return notStored;
 }
 
 void ArtworkStore::executeLocalResolve(const Job &job, ResolveResult &out)
@@ -1771,7 +1775,7 @@ void ArtworkStore::readLocalSource(const Job &job, const std::string &dir, Resol
 
         ResolveResult res = materializeOrHitContent(
             contentId, raw, tier, /*isExtensionDelivery=*/false, job.clearEpoch, job.readBytes);
-        if (res.status == ResolveStatus::Ready || res.status == ResolveStatus::Superseded) {
+        if (res.status != ResolveStatus::DefinitiveMissing) {
             if (res.status == ResolveStatus::Ready) {
                 res.localSourceKind = isEmbedded ? LocalArtSourceKind::Embedded : LocalArtSourceKind::Sidecar;
                 res.localSourcePath = fsPath;
