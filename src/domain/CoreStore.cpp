@@ -39,6 +39,7 @@
 #include "scanner/DirectoryExclusion.h"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstdio>
 #include <fcntl.h>
@@ -56,6 +57,69 @@
 
 namespace muzaiten::domain {
 namespace detail {
+
+bool StatementCache::reusable(std::string_view sql)
+{
+    using namespace std::string_view_literals;
+    const auto start = sql.find_first_not_of(" \t\r\n");
+    if (start == std::string_view::npos) return false;
+    sql.remove_prefix(start);
+    return std::ranges::any_of(std::array{"SELECT"sv, "INSERT"sv, "UPDATE"sv, "DELETE"sv, "WITH"sv, "REPLACE"sv},
+        [&](std::string_view verb) { return sql.starts_with(verb); });
+}
+
+sqlite3_stmt *StatementCache::take(std::string_view sql)
+{
+    const std::scoped_lock lock(m_mutex);
+    const auto found = m_bySql.find(sql);
+    if (found == m_bySql.end()) return nullptr;
+    auto *statement = *found->second;
+    m_idle.erase(found->second);
+    m_bySql.erase(found);
+    return statement;
+}
+
+void StatementCache::give(sqlite3_stmt *statement)
+{
+    sqlite3_stmt *surplus = statement;
+    if (sqlite3_reset(statement) == SQLITE_OK && sqlite3_clear_bindings(statement) == SQLITE_OK) {
+        const std::scoped_lock lock(m_mutex);
+        if (!m_closed) {
+            surplus = nullptr;
+            m_idle.push_front(statement);
+            m_bySql.emplace(sqlite3_sql(statement), m_idle.begin());
+            if (m_idle.size() > maxIdle) {
+                const auto oldest = std::prev(m_idle.end());
+                surplus = *oldest;
+                auto [entry, last] = m_bySql.equal_range(sqlite3_sql(surplus));
+                while (entry != last && entry->second != oldest) ++entry;
+                m_bySql.erase(entry);
+                m_idle.erase(oldest);
+            }
+        }
+    }
+    sqlite3_finalize(surplus);
+}
+
+void StatementCache::clear()
+{
+    Idle idle;
+    {
+        const std::scoped_lock lock(m_mutex);
+        m_bySql.clear();
+        idle.swap(m_idle);
+    }
+    for (auto *statement : idle) sqlite3_finalize(statement);
+}
+
+void StatementCache::close()
+{
+    {
+        const std::scoped_lock lock(m_mutex);
+        m_closed = true;
+    }
+    clear();
+}
 
 Database::Database(const std::filesystem::path &file, DatabaseAccess access,
     std::optional<CacheProfile> profile)
@@ -79,8 +143,6 @@ Database::Database(const std::filesystem::path &file, DatabaseAccess access,
     handle.reset(connection);
     check(status);
     check(sqlite3_busy_timeout(get(), 1500));
-    reuse = writable;
-    if (writable) check(sqlite3_db_config(get(), SQLITE_DBCONFIG_ENABLE_QPSG, 1, nullptr));
     check(installRecordPacking(get()));
     const auto effective = profile.value_or(writable ? CacheProfile::WritableOwner : CacheProfile::TransientReader);
     const char *cachePragma = "PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA cache_size=-2048";
