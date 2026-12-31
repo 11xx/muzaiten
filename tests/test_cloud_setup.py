@@ -47,8 +47,19 @@ class CloudSetupTest(unittest.TestCase):
         target = self.root / "toolchain"
         target.mkdir()
         self.assertEqual(self.run_setup(target)[1], 1)
-        (target / "stamp").write_text("older\n")
+        (target / "stamp").write_text("0" * 64 + "  -\n")
+        (target / "usr/bin").mkdir(parents=True)
+        (target / "usr/bin/gcc-16").write_text("")
         self.assertEqual(self.run_setup(target)[1], 1)
+
+    def test_a_directory_that_only_resembles_a_toolchain_is_refused(self):
+        for stamp in ("older\n", "0" * 64 + "  -\n"):
+            with self.subTest(stamp=stamp), tempfile.TemporaryDirectory(dir=self.root) as target:
+                (Path(target) / "stamp").write_text(stamp)
+                (Path(target) / "notes").write_text("keep\n")
+                errors, downloads = self.run_setup(target)
+                self.assertEqual(downloads, 0, "the installation went ahead")
+                self.assertIn("not a toolchain", errors)
 
 
 if __name__ == "__main__":
