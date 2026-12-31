@@ -30,7 +30,7 @@ When a name has several readings, try the original spelling too.
 | `codec:alac` | Apple Lossless audio, including files named .m4a |
 | `year:>=2000 rating:80` | Songs from 2000 onward rated at least 80 out of 100 |
 | `dur:>3:30` | Songs longer than three and a half minutes |
-| `khz:>=96`, `hz:=44100`, `kbps:>320`, `ch:=2` | Sample rate, bitrate or channel count |
+| `khz:>=96`, `khz:=44.1`, `hz:=44100`, `kbps:>320`, `ch:=2` | Sample rate, bitrate or channel count |
 
 With numbers and durations, use `=` for an exact value. A bare one means
 “at least”.

@@ -40,6 +40,7 @@ public:
         NT_CASE(quotedValueEscapedQuote)
         NT_CASE(quoteFieldValueRoundTrips)
         NT_CASE(bareDurationDefaultsToGeAndRejectsOverflow)
+        NT_CASE(sampleRateAcceptsFractionalKilohertz)
     NT_END_SUITE()
 
     void emptyQuery()
@@ -395,6 +396,25 @@ public:
         NT_VERIFY(SearchQuery::parse("dur:-5").terms.empty());
         NT_VERIFY(SearchQuery::parse("dur:9999999999999999:00").terms.empty());
         NT_VERIFY(SearchQuery::parse("khz:99999999999999999").terms.empty());
+    }
+
+    void sampleRateAcceptsFractionalKilohertz()
+    {
+        // Rates are shown as "44.1 kHz", so that is how they are typed.
+        const auto rate = [](std::string_view query) {
+            const SearchQuery q = SearchQuery::parse(query);
+            return q.terms.size() == 1 && q.terms[0].kind == TermKind::SampleRateHz
+                ? q.terms[0].numericValue : std::int64_t{-1};
+        };
+        NT_COMPARE(rate("khz:44.1"), std::int64_t{44100});
+        NT_COMPARE(rate("sr:=88.2"), std::int64_t{88200});
+        NT_COMPARE(rate("khz:>=22.05"), std::int64_t{22050});
+        NT_COMPARE(rate("khz:11.025"), std::int64_t{11025});
+        NT_COMPARE(rate("khz:96"), std::int64_t{96000});
+        NT_COMPARE(SearchQuery::parse("khz:=44.1").terms.at(0).op, CompareOp::Eq);
+
+        for (const std::string_view invalid : {"khz:44.", "khz:.1", "khz:44.1000", "khz:44.x", "khz:44.1.0", "khz:-1"})
+            NT_VERIFY2(SearchQuery::parse(invalid).terms.empty(), std::string(invalid));
     }
 };
 
