@@ -7585,11 +7585,12 @@ void mzt_ext_prefs_save(const mzt_ui *ui) {
     mzt_paths_state_dir_umber(&ui->paths, sdir, sizeof(sdir));
     if (sdir[0] == '\0') return;
     if (!mzt_paths_mkdir_p(sdir, 0700)) return;
-    char path[PATH_MAX], tmp[PATH_MAX];
-    int n1 = snprintf(path, sizeof(path), "%s/extensions_prefs.json", sdir);
-    int n2 = snprintf(tmp, sizeof(tmp), "%s/extensions_prefs.json.tmp", sdir);
-    if (n1 < 0 || (size_t)n1 >= sizeof(path) || n2 < 0 || (size_t)n2 >= sizeof(tmp)) return;
-    FILE *fp = fopen(tmp, "wb");
+    char path[PATH_MAX];
+    int n = snprintf(path, sizeof(path), "%s/extensions_prefs.json", sdir);
+    if (n < 0 || (size_t)n >= sizeof(path)) return;
+    char *text = NULL;
+    size_t len = 0U;
+    FILE *fp = open_memstream(&text, &len);
     if (fp == NULL) return;
 
     char qbuf[512];
@@ -7630,11 +7631,9 @@ void mzt_ext_prefs_save(const mzt_ui *ui) {
         fputs("]", fp);
     }
     fputs("}}\n", fp);
-    if (fclose(fp) == 0) {
-        (void)rename(tmp, path);
-    } else {
-        (void)unlink(tmp);
-    }
+    bool complete = ferror(fp) == 0;
+    if (fclose(fp) == 0 && complete) (void)ush_file_write_atomic(path, text, len);
+    free(text);
 }
 
 void mzt_ext_hits_clear(mzt_ui *ui) {
