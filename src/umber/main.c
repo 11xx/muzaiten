@@ -1267,8 +1267,8 @@ static bool show_main_window(mzt_renderer *rnd, SDL_Window *win) {
 }
 
 static bool hide_to_tray(mzt_renderer *rnd, SDL_Window *win, mzt_ui *ui,
-                         mzt_window_state *state, bool persist_session, const mzt_tray *tray) {
-    if (!ush_tray_is_available(tray->item)) return false;
+                         mzt_window_state *state, bool persist_session, mzt_tray *tray) {
+    if (!mzt_tray_shown(tray)) return false;
     if (persist_session) {
         capture_window_state(win, state);
         mzt_ui_update_session(ui, state, mzt_now_ms(), true);
@@ -2030,7 +2030,7 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
             if (ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
                 win != NULL && ev.window.windowID == main_win_id) {
                 if (link == MZT_LINK_UP && persist_session && window_visible &&
-                    !window_state.tray_explained && ush_tray_is_available(tray.item)) {
+                    !window_state.tray_explained && mzt_tray_shown(&tray)) {
                     mzt_ui_cancel_interaction(ui, win);
                     ui->tray_prompt_until = SDL_GetTicks() + 8000;
                     ui->tray_quit_selected = false;
@@ -2248,7 +2248,7 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
             if (action != MZT_DESKTOP_IDLE) dirty = true;
         }
 
-        if (ui->tray_prompt_until && (link != MZT_LINK_UP || !ush_tray_is_available(tray.item))) {
+        if (ui->tray_prompt_until && (link != MZT_LINK_UP || !mzt_tray_shown(&tray))) {
             ui->tray_prompt_until = 0;
             dirty = true;
         } else if (ui->tray_prompt_until && SDL_GetTicks() >= ui->tray_prompt_until &&
@@ -2315,7 +2315,7 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
                 }
             }
             /* Registration loss may arrive without a user action. */
-            if (running && !window_visible && !ush_tray_is_available(tray.item)) {
+            if (running && !window_visible && !mzt_tray_shown(&tray)) {
                 window_visible = show_main_window(rnd, win);
                 dirty = true;
                 if (!window_visible) {

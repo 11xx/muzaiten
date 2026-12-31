@@ -3,6 +3,10 @@
 #include <png.h>
 #include <stdio.h>
 #include <string.h>
+#if MUZAITEN_HAVE_SDBUS
+#include <systemd/sd-bus.h>
+#include <unistd.h>
+#endif
 
 static SDL_Surface *desktop_icon(void) {
     static const unsigned char png[] = {
@@ -87,6 +91,80 @@ void mzt_tray_update(mzt_tray *tray, bool showing, bool always_visible, bool pla
             snprintf(tray->last_detail, sizeof(tray->last_detail), "%s", detail);
         }
     }
+}
+
+#if MUZAITEN_HAVE_SDBUS
+/* Microseconds left, or 0 when the time is up. */
+static uint64_t time_left(Uint64 end) {
+    const Uint64 now = SDL_GetTicks();
+    return now < end ? (end - now) * 1000U : 0U;
+}
+
+static sd_bus_message *ask(sd_bus *bus, Uint64 end, const char *to, const char *path, const char *face,
+                           const char *method, const char *a, const char *b) {
+    sd_bus_message *call = NULL, *reply = NULL;
+    const uint64_t limit = time_left(end);
+    /* A limit of 0 would mean the default of 25 seconds. */
+    if (limit && sd_bus_message_new_method_call(bus, &call, to, path, face, method) >= 0 &&
+        sd_bus_message_append(call, b ? "ss" : "s", a, b) >= 0)
+        (void)sd_bus_call(bus, call, limit, NULL, &reply);
+    sd_bus_message_unref(call);
+    return reply;
+}
+
+static bool is_own_item(sd_bus *bus, Uint64 end, const char *item) {
+    char name[256];
+    uint32_t pid = 0;
+    snprintf(name, sizeof(name), "%.*s", (int)strcspn(item, "/"), item);
+    sd_bus_message *reply = ask(bus, end, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                                "GetConnectionUnixProcessID", name, NULL);
+    const bool own = reply && sd_bus_message_read(reply, "u", &pid) > 0 && pid == (uint32_t)getpid();
+    sd_bus_message_unref(reply);
+    return own;
+}
+
+/* A tray shows icons, and its list has the one of this process. */
+static bool ask_shown(void) {
+    static const char watcher[] = "org.kde.StatusNotifierWatcher", path[] = "/StatusNotifierWatcher",
+                      props[] = "org.freedesktop.DBus.Properties";
+    const Uint64 end = SDL_GetTicks() + 2000;
+    sd_bus *bus = NULL;
+    int owned = 0, host = 0;
+    bool own = false;
+    if (sd_bus_open_user(&bus) < 0) return false;
+    /* Asking the watcher itself could start one. */
+    sd_bus_message *reply = ask(bus, end, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                                "NameHasOwner", watcher, NULL);
+    if (reply) (void)sd_bus_message_read(reply, "b", &owned);
+    sd_bus_message_unref(reply);
+    reply = owned ? ask(bus, end, watcher, path, props, "Get", watcher, "IsStatusNotifierHostRegistered") : NULL;
+    if (reply) (void)sd_bus_message_read(reply, "v", "b", &host);
+    sd_bus_message_unref(reply);
+    reply = host ? ask(bus, end, watcher, path, props, "Get", watcher, "RegisteredStatusNotifierItems") : NULL;
+    const char *item = NULL;
+    if (reply && sd_bus_message_enter_container(reply, 'v', "as") > 0 &&
+        sd_bus_message_enter_container(reply, 'a', "s") > 0)
+        while (!own && sd_bus_message_read(reply, "s", &item) > 0) own = is_own_item(bus, end, item);
+    sd_bus_message_unref(reply);
+    sd_bus_flush_close_unref(bus);
+    return own;
+}
+#else
+static bool ask_shown(void) { return false; }
+#endif
+
+bool mzt_tray_shown(mzt_tray *tray) {
+    if (!tray || !tray->item) return false;
+    if (ush_tray_is_available(tray->item)) return true;
+    /* The tray item stops waiting after a quarter of a second and never asks
+     * again, so a tray that was busy at the start counts as missing. Ask it
+     * here, and again now and then, because the item does not tell when such
+     * a tray goes away. */
+    if (SDL_GetTicks() >= tray->asked_until) {
+        tray->asked_shown = ask_shown();
+        tray->asked_until = SDL_GetTicks() + (tray->asked_shown ? 5000 : 1000);
+    }
+    return tray->asked_shown;
 }
 
 mzt_tray_action mzt_tray_poll(mzt_tray *tray, int *volume_delta) {

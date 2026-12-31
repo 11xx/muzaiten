@@ -126,7 +126,8 @@ To save an image of a view, see [PNG and JPEG XL capture](internals/diagnostics.
 
 With a working tray and a connected player, closing the window hides it
 and the music keeps playing. Click the tray icon or run `muzaiten gui`
-to return. Without a tray, closing exits the desktop.
+to return. Without a tray, or with one that gives no answer for two seconds,
+closing exits the desktop.
 
 **Help > Quit** and **Quit** in the tray stop the player too. **Ctrl+Q**
 and closing without a tray leave a [separately started player](cli.md#start-and-stop-the-player)
