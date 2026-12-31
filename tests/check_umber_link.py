@@ -23,7 +23,7 @@ try:
     import dbus.mainloop.glib
     import dbus.service
     from gi.repository import GLib
-    from Xlib import X, display, error, protocol
+    from Xlib import X, XK, display, error, protocol
     from Xlib.ext import xtest
 except ImportError as missing:
     print("SKIP", missing)
@@ -107,7 +107,13 @@ class Session:
         window, = self.shown()
         window.set_input_focus(X.RevertToParent, X.CurrentTime)
         self.display.sync()
-        sp.run(["xdotool", "key", "--delay", "90", *names], check=True)
+        # Send the base keycode directly. Some xdotool versions add Alt to F10.
+        for name in names:
+            code = self.display.keysym_to_keycode(XK.string_to_keysym(name))
+            assert code and self.display.keycode_to_keysym(code, 0) == XK.string_to_keysym(name), name
+            xtest.fake_input(self.display, X.KeyPress, code)
+            xtest.fake_input(self.display, X.KeyRelease, code)
+            self.display.sync()
 
     def close_window(self, first=None):
         state = self.lock.parent / "umber/session.state"
