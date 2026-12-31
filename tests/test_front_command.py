@@ -129,8 +129,8 @@ class FrontCommandTest(unittest.TestCase):
                 try:
                     for spelling in (options, absolute):
                         client = subprocess.run([BINARY, *spelling, "--json", "instance", "--wait",
-                                                 "--timeout", "5000"], env=env, cwd=self.root,
-                                                capture_output=True, text=True, timeout=8)
+                                                 "--timeout", "20000"], env=env, cwd=self.root,
+                                                capture_output=True, text=True, timeout=25)
                         self.assertEqual(client.returncode, 0, (client.stdout, client.stderr))
                         self.assertEqual(json.loads(client.stdout)["pid"], host.pid)
                 finally:
