@@ -1230,6 +1230,9 @@ muzaiten_add_native_test(
 )
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
+add_test(NAME test_session_umask
+    COMMAND ${Python3_EXECUTABLE} -IB ${CMAKE_CURRENT_SOURCE_DIR}/test_session_umask.py
+)
 add_test(NAME test_extension_service_exchange
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/extension_service_exchange.py
 )
