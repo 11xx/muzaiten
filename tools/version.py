@@ -10,8 +10,12 @@ import subprocess
 
 
 def describe(root: Path) -> dict:
+    # A listing laid out in columns or a signature report would hide the tags
+    # and the commit time from the parsing below.
+    settings = ["-c", "column.tag=never", "-c", "log.showSignature=false"]
+
     def git(*args: str) -> str:
-        return subprocess.check_output(["git", "-C", str(root), *args], text=True,
+        return subprocess.check_output(["git", *settings, "-C", str(root), *args], text=True,
                                        stderr=subprocess.DEVNULL).strip()
 
     try:
