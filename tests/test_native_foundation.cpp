@@ -2084,6 +2084,50 @@ void testSockets()
 //     LruCache, BinaryStream, Log
 // ---------------------------------------------------------------------------
 
+// A reply arrives as one long line in small pieces. Reading it has to take time
+// in proportion to its length, not to the square of it.
+void testSocketReadsLongLineInOnePass()
+{
+    constexpr size_t kLineBytes = 48 * 1024 * 1024;
+    TempDir temp;
+    const std::string path = (temp.path / "long.sock").string();
+    UnixServerSocket server;
+    CHECK(server.listen(path));
+    UnixClientSocket client;
+    CHECK(client.connect(path, 1000));
+    const int peer = server.acceptNonBlocking();
+    CHECK(peer >= 0);
+
+    std::jthread writer([peer]() {
+        const std::string piece(64 * 1024, 'x');
+        size_t left = kLineBytes;
+        while (left > 0) {
+            const ssize_t n = ::send(peer, piece.data(), std::min(left, piece.size()), MSG_NOSIGNAL);
+            if (n > 0) {
+                left -= static_cast<size_t>(n);
+                continue;
+            }
+            if (errno != EAGAIN && errno != EINTR) {
+                break;
+            }
+            pollfd pfd{peer, POLLOUT, 0};
+            (void)::poll(&pfd, 1, 100);
+        }
+        (void)::send(peer, "\nnext\n", 6, MSG_NOSIGNAL);
+    });
+    const auto started = std::chrono::steady_clock::now();
+    const auto line = client.readLine(kLineBytes, 60000);
+    const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - started).count();
+    const auto next = client.readLine(64, 5000);
+    writer.join();
+    ::close(peer);
+
+    CHECK(line.has_value() && line->size() == kLineBytes);
+    CHECK(next.has_value() && *next == "next");
+    CHECK_MSG(took < 3000, std::to_string(took) + " ms");
+}
+
 void testSignal()
 {
     Signal<int, std::string> sig;
@@ -2863,6 +2907,7 @@ int main()
         {"NetAddr", &testNetAddr},
         {"Atomic write of the longest file name", &testAtomicWriteOfLongestFileName},
         {"Sockets", &testSockets},
+        {"Socket reads a long line in one pass", &testSocketReadsLongLineInOnePass},
         {"Signal", &testSignal},
         {"TCP connect reaches the second address", &testTcpConnectReachesSecondAddress},
         {"EventLoop additions and NativeTimer", &testEventLoopAdditionsAndNativeTimer},
