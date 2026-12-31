@@ -12,16 +12,22 @@
 #include <chrono>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace {
 constexpr int maxListensPerImport = 99;
+// The longest wait between two tries to save an accepted delivery locally.
+constexpr int maxAckRetryDelayMs = 60000;
 constexpr int maxConsecutiveSubmissionFailures = 3;
-// Minimum seconds between "playing_now" resubmissions on play/resume, to
+constexpr int retryIntervalMs = 60 * 1000;
+// Listens refused one after another before the drain waits for the next retry.
+constexpr int maxRefusedInARow = 3;
+// Minimum milliseconds between "playing_now" resubmissions on play/resume, to
 // prevent play-pause spam from flooding ListenBrainz with update requests.
-constexpr std::int64_t kPlayingNowResubmitMinSecs = 30;
-// Minimum seconds between eager "playing_now" updates for new track starts.
+constexpr std::int64_t kPlayingNowResubmitMinMs = 30 * 1000;
+// Minimum milliseconds between eager "playing_now" updates for new track starts.
 // Rapid skips are coalesced so only the latest selected track is submitted.
-constexpr std::int64_t kTrackStartPlayingNowMinSecs = 10;
+constexpr std::int64_t kTrackStartPlayingNowMinMs = 10 * 1000;
 
 std::string trackTitle(const Track &track)
 {
@@ -45,19 +51,56 @@ void addStringIfPresent(muzaiten::native::Json &object, std::string_view key, st
     }
 }
 
-void addArrayIfPresent(muzaiten::native::Json &object, std::string_view key, std::string_view value)
+bool isMusicBrainzId(std::string_view text) noexcept
 {
-    std::string trimmed = muzaiten::native::trimUnicode(value);
-    if (!trimmed.empty()) {
-        object[std::string(key)] = muzaiten::native::Json::array({std::move(trimmed)});
+    constexpr std::size_t length = 36;
+    if (text.size() != length) return false;
+    for (std::size_t i = 0; i < length; ++i) {
+        const char ch = text[i];
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (ch != '-') return false;
+        } else if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The MusicBrainz IDs in one tag value. Tag formats without lists join several
+// IDs with a separator. The server refuses a whole submission for one malformed
+// ID, and a listen is complete without them, so other text is left out.
+std::vector<std::string> musicBrainzIds(std::string_view value)
+{
+    constexpr std::string_view separators("/;,|+& \t\r\n\0", 11);
+    std::vector<std::string> ids;
+    while (!value.empty()) {
+        const std::size_t end = value.find_first_of(separators);
+        const std::string_view candidate = value.substr(0, end);
+        if (isMusicBrainzId(candidate) && std::ranges::find(ids, candidate) == ids.end()) {
+            ids.emplace_back(candidate);
+        }
+        if (end == std::string_view::npos) break;
+        value.remove_prefix(end + 1);
+    }
+    return ids;
+}
+
+void addMusicBrainzId(muzaiten::native::Json &object, std::string_view key, std::string_view value)
+{
+    if (auto ids = musicBrainzIds(value); !ids.empty()) {
+        object[std::string(key)] = std::move(ids.front());
     }
 }
 
-std::int64_t currentWallSecs() noexcept
+void addMusicBrainzIds(muzaiten::native::Json &object, std::string_view key, std::string_view value)
 {
-    return std::chrono::duration_cast<std::chrono::seconds>(
-               std::chrono::system_clock::now().time_since_epoch())
-        .count();
+    muzaiten::native::Json array = muzaiten::native::Json::array();
+    for (std::string &id : musicBrainzIds(value)) {
+        array.push_back(std::move(id));
+    }
+    if (!array.empty()) {
+        object[std::string(key)] = std::move(array);
+    }
 }
 
 bool parsePositiveInt64(std::string_view text, std::int64_t &out) noexcept
@@ -73,6 +116,13 @@ bool parsePositiveInt64(std::string_view text, std::int64_t &out) noexcept
     return true;
 }
 
+// The server read the submission and objected to its content. Other client
+// errors are about the address or the account and affect every listen alike.
+bool refusesContent(int status) noexcept
+{
+    return status == 400 || status == 413 || status == 422;
+}
+
 } // namespace
 
 ListenBrainzScrobbler::ListenBrainzScrobbler(muzaiten::native::EventLoop *loop)
@@ -80,11 +130,18 @@ ListenBrainzScrobbler::ListenBrainzScrobbler(muzaiten::native::EventLoop *loop)
     , m_retryTimer(*m_loop)
     , m_pendingAckRetryTimer(*m_loop)
     , m_trackStartPlayingNowTimer(*m_loop)
+    , m_batchLimit(maxListensPerImport)
 {
-    m_retryTimer.setInterval(60000);
-    m_pendingAckRetryTimer.setInterval(50);
+    m_retryTimer.setInterval(retryIntervalMs);
+    m_pendingAckRetryTimer.setSingleShot(true);
     m_trackStartPlayingNowTimer.setSingleShot(true);
-    m_retryTimer.onTimeout([this]() { uploadBacklog(); });
+    m_retryTimer.onTimeout([this]() {
+        // A rate limit stretches the interval once, not for later retries.
+        if (m_retryTimer.interval() != retryIntervalMs) {
+            m_retryTimer.start(retryIntervalMs);
+        }
+        drainBacklog(/*retryRefused=*/false);
+    });
     m_pendingAckRetryTimer.onTimeout([this]() { retryPendingAckPersistence(); });
     m_trackStartPlayingNowTimer.onTimeout([this]() { submitPendingTrackStartPlayingNow(); });
 }
@@ -208,9 +265,25 @@ void ListenBrainzScrobbler::retainUnpersistedAck(const std::shared_ptr<InFlightL
         return;
     }
     inFlight->ackPersisted = false;
-    if (!m_pendingAckRetryTimer.isActive()) {
-        m_pendingAckRetryTimer.start();
+    scheduleAckRetry(*inFlight);
+    reportAckFailure(*inFlight);
+}
+
+void ListenBrainzScrobbler::scheduleAckRetry(InFlightListen &inFlight)
+{
+    if (m_pendingAckRetryTimer.isActive()) {
+        return;
     }
+    m_pendingAckRetryTimer.start(inFlight.ackRetryDelayMs);
+    inFlight.ackRetryDelayMs = std::min(inFlight.ackRetryDelayMs * 2, maxAckRetryDelayMs);
+}
+
+void ListenBrainzScrobbler::reportAckFailure(InFlightListen &inFlight)
+{
+    if (inFlight.ackFailureReported) {
+        return;
+    }
+    inFlight.ackFailureReported = true;
     submissionFailed(m_destinationId, "Could not save scrobble delivery");
 }
 
@@ -236,6 +309,8 @@ void ListenBrainzScrobbler::retryPendingAckPersistence()
     } else if (saved == PendingAckWriteResult::StaleEpoch) {
         m_pendingAckRetryTimer.stop();
         m_inFlightListen.reset();
+    } else {
+        scheduleAckRetry(*m_inFlightListen);
     }
 }
 
@@ -316,9 +391,8 @@ bool ListenBrainzScrobbler::settlePersistedAck()
                 retained->completed = std::move(partial);
                 retained->ackPersisted = false;
                 m_inFlightListen = std::move(retained);
-                if (!m_pendingAckRetryTimer.isActive()) {
-                    m_pendingAckRetryTimer.start();
-                }
+                scheduleAckRetry(*m_inFlightListen);
+                m_inFlightListen->ackFailureReported = true;
             }
             submissionFailed(m_destinationId, "Could not save scrobble delivery");
             return false;
@@ -387,6 +461,9 @@ void ListenBrainzScrobbler::applyConfiguration(ScrobblePermit permit, const std:
         (void)clearDurablePendingAck();
     }
 
+    if (currentRoute() != newRoute) {
+        m_rateLimit = muzaiten::native::Deadline(0);
+    }
     m_destinationId = destinationId;
     m_displayName = displayName;
     m_apiRoot = apiRoot;
@@ -396,6 +473,9 @@ void ListenBrainzScrobbler::applyConfiguration(ScrobblePermit permit, const std:
     m_historyPath = historyStr;
     m_deliveryPath = delivery;
     m_consecutiveFailures = 0;
+    m_batchLimit = maxListensPerImport;
+    m_refusedInARow = 0;
+    m_refusedIds.clear();
     m_history.select(history, delivery, destinationId);
     if (retireExistingRoute) {
         (void)clearDurablePendingAck();
@@ -418,7 +498,8 @@ void ListenBrainzScrobbler::applyConfiguration(ScrobblePermit permit, const std:
         return;
     }
 
-    m_retryTimer.start();
+    m_retryTimer.start(m_rateLimit.hasExpired()
+        ? retryIntervalMs : static_cast<int>(m_rateLimit.remainingTimeMs()) + 10);
     if (m_inFlightListen && m_inFlightListen->completed.has_value()) {
         settleCompletedListen();
         return;
@@ -491,15 +572,26 @@ void ListenBrainzScrobbler::resendNowPlaying()
     }
     // Rate-limit to avoid flooding ListenBrainz when the user rapidly toggles
     // play/pause or the offline switch.
-    const std::int64_t now = currentWallSecs();
-    if (now - m_lastPlayingNowSecs >= kPlayingNowResubmitMinSecs) {
+    if (!m_lastPlayingNow.isValid() || m_lastPlayingNow.elapsedMs() >= kPlayingNowResubmitMinMs) {
         submitPlayingNow(m_currentTrack);
     }
 }
 
 void ListenBrainzScrobbler::uploadBacklog()
 {
-    if (!canUpload() || m_listenSubmissionInFlight
+    drainBacklog(/*retryRefused=*/true);
+}
+
+void ListenBrainzScrobbler::drainBacklog(bool retryRefused)
+{
+    if (!canUpload()) {
+        return;
+    }
+    // Runs until a read shows that nothing waits, so an idle player sleeps.
+    if (!m_retryTimer.isActive()) {
+        m_retryTimer.start();
+    }
+    if (m_listenSubmissionInFlight
         || (m_inFlightListen && m_inFlightListen->requestId != 0)) {
         return;
     }
@@ -512,7 +604,7 @@ void ListenBrainzScrobbler::uploadBacklog()
     if (!m_history.ensureOpen() || !canUpload()) {
         return;
     }
-    if (!settlePersistedAck()) {
+    if (!settlePersistedAck() || !m_rateLimit.hasExpired()) {
         return;
     }
 
@@ -525,8 +617,14 @@ void ListenBrainzScrobbler::uploadBacklog()
         if (!canUpload()) {
             return;
         }
-        const auto batchRead = m_history.readUnsentBatch(m_destinationId, maxListensPerImport);
-        if (!batchRead || batchRead->rows.empty() || !canUpload()) {
+        // Refused listens stay in the queue, so read past them.
+        const auto batchRead = m_history.readUnsentBatch(
+            m_destinationId, m_batchLimit + static_cast<int>(m_refusedIds.size()));
+        if (!batchRead || !canUpload()) {
+            return;
+        }
+        if (batchRead->rows.empty()) {
+            m_retryTimer.stop();
             return;
         }
         submittedEpoch = batchRead->epoch;
@@ -536,6 +634,12 @@ void ListenBrainzScrobbler::uploadBacklog()
         // every valid listen behind them forever.
         std::vector<std::string> skippedIds;
         for (const ScrobbleDeliveryStore::Listen &row : rows) {
+            if (static_cast<int>(submittedIds.size()) >= m_batchLimit) {
+                break;
+            }
+            if (m_refusedIds.contains(row.id)) {
+                continue;
+            }
             if (!hasMinimumMetadata(row.track, /*warn=*/false)) {
                 skippedIds.push_back(row.id);
                 continue;
@@ -576,7 +680,13 @@ void ListenBrainzScrobbler::uploadBacklog()
             }
         }
         if (skippedIds.empty() && listens.empty()) {
-            return;
+            if (!retryRefused || m_refusedIds.empty()) {
+                // Only refused listens are left, and a retry skips those.
+                m_retryTimer.stop();
+                return;
+            }
+            retryRefused = false;
+            m_refusedIds.clear();
         }
     }
     if (!canUpload()) {
@@ -662,7 +772,7 @@ ScrobbleTestResult ListenBrainzScrobbler::testResult(int status, const std::stri
 
 void ListenBrainzScrobbler::submitPlayingNow(const Track &track)
 {
-    if (!canUpload() || !hasMinimumMetadata(track)) {
+    if (!canUpload() || !m_rateLimit.hasExpired() || !hasMinimumMetadata(track)) {
         return;
     }
 
@@ -673,15 +783,14 @@ void ListenBrainzScrobbler::submitPlayingNow(const Track &track)
         {"payload", std::move(payload)},
     };
     if (submitPayload(body, SubmissionKind::PlayingNow)) {
-        m_lastPlayingNowSecs = currentWallSecs();
+        m_lastPlayingNow.start();
         m_announcedPlayingNowPath = track.path;
     }
 }
 
 void ListenBrainzScrobbler::submitPlayingNowForTrackStart(const Track &track)
 {
-    const std::int64_t now = currentWallSecs();
-    if (m_lastPlayingNowSecs == 0 || now - m_lastPlayingNowSecs >= kTrackStartPlayingNowMinSecs) {
+    if (!m_lastPlayingNow.isValid() || m_lastPlayingNow.elapsedMs() >= kTrackStartPlayingNowMinMs) {
         m_hasPendingTrackStartPlayingNow = false;
         m_trackStartPlayingNowTimer.stop();
         submitPlayingNow(track);
@@ -691,7 +800,7 @@ void ListenBrainzScrobbler::submitPlayingNowForTrackStart(const Track &track)
     m_pendingTrackStartPlayingNow = track;
     m_hasPendingTrackStartPlayingNow = true;
     const std::int64_t delayMs = std::max<std::int64_t>(
-        1, (kTrackStartPlayingNowMinSecs - (now - m_lastPlayingNowSecs)) * 1000);
+        1, kTrackStartPlayingNowMinMs - m_lastPlayingNow.elapsedMs());
     m_trackStartPlayingNowTimer.start(static_cast<int>(delayMs));
 }
 
@@ -831,11 +940,11 @@ muzaiten::native::Json ListenBrainzScrobbler::additionalInfoObject(const Track &
     if (std::string trimmedArtist = muzaiten::native::trimUnicode(display.artistName); !trimmedArtist.empty()) {
         additionalInfo["artist_names"] = muzaiten::native::Json::array({std::move(trimmedArtist)});
     }
-    addArrayIfPresent(additionalInfo, "artist_mbids", track.musicBrainz.artistId);
-    addStringIfPresent(additionalInfo, "release_mbid", track.musicBrainz.releaseId);
-    addStringIfPresent(additionalInfo, "recording_mbid", track.musicBrainz.recordingId);
-    addStringIfPresent(additionalInfo, "track_mbid", track.musicBrainz.trackId);
-    addArrayIfPresent(additionalInfo, "work_mbids", track.musicBrainz.workId);
+    addMusicBrainzIds(additionalInfo, "artist_mbids", track.musicBrainz.artistId);
+    addMusicBrainzId(additionalInfo, "release_mbid", track.musicBrainz.releaseId);
+    addMusicBrainzId(additionalInfo, "recording_mbid", track.musicBrainz.recordingId);
+    addMusicBrainzId(additionalInfo, "track_mbid", track.musicBrainz.trackId);
+    addMusicBrainzIds(additionalInfo, "work_mbids", track.musicBrainz.workId);
     if (track.trackNumber > 0) {
         additionalInfo["tracknumber"] = std::to_string(track.trackNumber);
     }
@@ -891,8 +1000,11 @@ void ListenBrainzScrobbler::settleCompletedListen()
             return;
         }
         if (status == 429) {
-            m_retryTimer.start(hasRateLimitResetIn
-                ? static_cast<int>((std::min<std::int64_t>(rateLimitResetInSecs, 86400) + 1) * 1000) : 60000);
+            waitForRateLimit(hasRateLimitResetIn ? std::optional(rateLimitResetInSecs) : std::nullopt);
+            return;
+        }
+        if (refusesContent(status)) {
+            handleRefusedListens(outcome.submittedIds, status);
             return;
         }
         submissionFailed(m_destinationId, message);
@@ -908,9 +1020,8 @@ void ListenBrainzScrobbler::settleCompletedListen()
     }
 
     m_consecutiveFailures = 0;
-    if (m_enabled && m_retryTimer.interval() != 60000) {
-        m_retryTimer.start(60000);
-    }
+    m_refusedInARow = 0;
+    m_batchLimit = std::min(m_batchLimit * 2, maxListensPerImport);
     if (!outcome.submittedIds.empty() || outcome.settledCount > 0) {
         if (!outcome.submittedIds.empty()) {
             int settledNow = 0;
@@ -924,7 +1035,7 @@ void ListenBrainzScrobbler::settleCompletedListen()
                 if (m_inFlightListen == inFlight) {
                     m_inFlightListen.reset();
                 }
-                uploadBacklog();
+                drainBacklog(/*retryRefused=*/false);
                 return;
             }
             if (settled == DeliverySettlement::Failed) {
@@ -937,14 +1048,14 @@ void ListenBrainzScrobbler::settleCompletedListen()
                     if (m_inFlightListen == inFlight) {
                         m_inFlightListen.reset();
                     }
-                    uploadBacklog();
+                    drainBacklog(/*retryRefused=*/false);
                     return;
                 }
                 inFlight->ackPersisted = (saved == PendingAckWriteResult::Saved);
-                if (!inFlight->ackPersisted && !m_pendingAckRetryTimer.isActive()) {
-                    m_pendingAckRetryTimer.start();
+                if (!inFlight->ackPersisted) {
+                    scheduleAckRetry(*inFlight);
                 }
-                submissionFailed(m_destinationId, "Could not save scrobble delivery");
+                reportAckFailure(*inFlight);
                 return;
             }
             outcome.settledCount += settledNow;
@@ -964,7 +1075,7 @@ void ListenBrainzScrobbler::settleCompletedListen()
                              m_history.pendingCount(m_destinationId));
         }
         // Keep draining until the backlog is empty.
-        uploadBacklog();
+        drainBacklog(/*retryRefused=*/false);
         return;
     }
     m_pendingAckRetryTimer.stop();
@@ -974,6 +1085,23 @@ void ListenBrainzScrobbler::settleCompletedListen()
     }
     if (m_inFlightListen == inFlight) {
         m_inFlightListen.reset();
+    }
+}
+
+void ListenBrainzScrobbler::handleRefusedListens(const std::vector<std::string> &submittedIds, int status)
+{
+    if (submittedIds.size() > 1) {
+        m_batchLimit = static_cast<int>(submittedIds.size() / 2);
+        drainBacklog(/*retryRefused=*/false);
+        return;
+    }
+    m_refusedIds.insert(submittedIds.begin(), submittedIds.end());
+    submissionFailed(m_destinationId, m_displayName + " refused one listen (" + std::to_string(status)
+                                          + "). It stays pending.");
+    // A server that refuses everything is asked again at the retry interval,
+    // not once for every listen in the backlog.
+    if (++m_refusedInARow < maxRefusedInARow) {
+        drainBacklog(/*retryRefused=*/false);
     }
 }
 
@@ -1004,8 +1132,7 @@ void ListenBrainzScrobbler::handleSubmissionFinished(const muzaiten::native::Htt
             if (const auto resetHeader = response.header("X-RateLimit-Reset-In")) {
                 parsedResetIn = parsePositiveInt64(*resetHeader, resetInSecs);
             }
-            m_retryTimer.start(parsedResetIn
-                ? static_cast<int>((std::min<std::int64_t>(resetInSecs, 86400) + 1) * 1000) : 60000);
+            waitForRateLimit(parsedResetIn ? std::optional(resetInSecs) : std::nullopt);
             return;
         }
         submissionFailed(m_destinationId, message);
@@ -1030,9 +1157,6 @@ void ListenBrainzScrobbler::handleSubmissionFinished(const muzaiten::native::Htt
     }
 
     m_consecutiveFailures = 0;
-    if (m_enabled && m_retryTimer.interval() != 60000) {
-        m_retryTimer.start(60000);
-    }
     if (kind == SubmissionKind::Listen && !submittedIds.empty() && m_history.isOpen()) {
         int settledCount = 0;
         if (m_history.settleDelivered(m_destinationId, submittedIds, &settledCount) == DeliverySettlement::Failed) {
@@ -1045,6 +1169,16 @@ void ListenBrainzScrobbler::handleSubmissionFinished(const muzaiten::native::Htt
         // Keep draining until the backlog is empty.
         uploadBacklog();
     }
+}
+
+void ListenBrainzScrobbler::waitForRateLimit(std::optional<std::int64_t> resetInSecs)
+{
+    constexpr std::int64_t maxWaitSecs = 86400;
+    const int waitMs = resetInSecs
+        ? static_cast<int>((std::min(*resetInSecs, maxWaitSecs) + 1) * 1000) : retryIntervalMs;
+    m_rateLimit = muzaiten::native::Deadline(waitMs);
+    // The timer must not fire just before the deadline.
+    m_retryTimer.start(waitMs + 10);
 }
 
 void ListenBrainzScrobbler::disableScrobbling(const std::string &message)
