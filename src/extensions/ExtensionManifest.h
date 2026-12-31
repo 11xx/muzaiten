@@ -1,7 +1,11 @@
 #pragma once
 
 #include "extensions/ExtensionTypes.h"
+#include "native/FileAccessLimit.h"
 
+#include <expected>
+#include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -33,6 +37,11 @@ struct ExtensionManifest {
     std::string fingerprint;
     bool valid = false;
 };
+// For a program of an extension that promises to work with its own files: its
+// package and the system to read, and `own` to write.
+std::expected<std::shared_ptr<const muzaiten::native::FileAccessLimit>, std::string> limitToOwnFiles(
+    const ExtensionManifest &manifest, std::vector<std::filesystem::path> own);
+
 namespace ExtensionManifestReader {
 ExtensionManifest read(const std::string &path);
 // Discovery returns descriptors. Approval and launch use a fully fingerprinted read.

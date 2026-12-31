@@ -97,6 +97,10 @@ struct ExtensionStatus {
     std::string publisherFingerprint, remoteVersion, releaseHold, autoUpdateReason, failedVersion, rollbackReason, reviewDigest;
     bool autoUpdate = false, autoUpdateEligible = false;
     std::string id, name, version, publisher, executable;
+    // The manifest promises to work with its own files only.
+    bool ownFilesOnly = false;
+    // What the host enforces on this computer: "own" or "all".
+    std::string fileAccess() const;
     std::string recommendationLabel;
     std::vector<std::string> capabilities, optionalCapabilities, availableOptional, granted;
     std::vector<ExtensionReadiness> readiness;

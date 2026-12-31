@@ -291,10 +291,11 @@ ExtensionActivationCheckResult ExtensionActivationCheckRunner::parseOutput(
             "self_check_" + reason, playerRevision, exitCode};
 }
 
-void ExtensionActivationCheckRunner::start(const std::string &executable, const ExtensionActivationCheck &check,
-                                           int timeoutOverrideMs,
+void ExtensionActivationCheckRunner::start(const ExtensionManifest &manifest, int timeoutOverrideMs,
                                            std::function<void(ExtensionActivationCheckResult)> done)
 {
+    const auto &executable = manifest.status.executable;
+    const auto &check = manifest.activationCheck;
     if (m_running) cancel();
     m_done = std::move(done);
     m_stdout.clear();
@@ -357,6 +358,16 @@ void ExtensionActivationCheckRunner::start(const std::string &executable, const 
         {"MUZAITEN_EXTENSION_STATE_DIR", stateDir.string()},
         {"MUZAITEN_EXTENSION_CACHE_DIR", cacheDir.string()},
     };
+    if (manifest.status.fileAccess() == "own") {
+        auto limit = limitToOwnFiles(manifest, {root});
+        if (!limit) {
+            m_tempDir.reset();
+            complete({ExtensionActivationCheckResult::Outcome::Failed, "launch_failed",
+                      "self_check_launch_failed", {}, -1});
+            return;
+        }
+        spec.fileAccess = std::move(*limit);
+    }
 #ifdef MUZAITEN_RELEASE_FIXTURES
     if (const char *rawBaseUrl = std::getenv("MUZAITEN_FIXTURE_SELF_CHECK_BASE_URL")) {
         const std::string_view fixtureBaseUrl(rawBaseUrl);

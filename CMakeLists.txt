@@ -926,6 +926,7 @@ add_library(muzaiten_native STATIC
     src/native/BackgroundHttpClient.cpp
     src/native/Crypto.cpp
     src/native/EventLoop.cpp
+    src/native/FileAccessLimit.cpp
     src/native/Fs.cpp
     src/native/HttpClient.cpp
     src/native/Json.cpp

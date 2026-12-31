@@ -3725,6 +3725,9 @@ void ExtensionHost::releaseCommand(const std::string &operation, Json args, std:
                         if (!added.empty()) {
                             hold = std::string("Approve new capabilities: ") + joinStrings(added, ", ");
                             reviewDigest = muzaiten::native::getString(record, "installed_digest");
+                        } else if (entry->manifest.status.ownFilesOnly && !manifest.status.ownFilesOnly) {
+                            hold = std::string("The new version is no longer limited to its own files. Approve it to update.");
+                            reviewDigest = muzaiten::native::getString(record, "installed_digest");
                         } else if (d->mediaBusy(*entry) || entry->opening || entry->removing || entry->updating) {
                             d->pendingUpdates.insert(ext);
                             hold = std::string("Deferred until the extension is idle");
@@ -3942,9 +3945,7 @@ void ExtensionHost::releaseCommand(const std::string &operation, Json args, std:
 
                 d->activationCheck = std::make_unique<ExtensionActivationCheckRunner>(d->loop);
                 d->activationCheckIsRemote = (operation != std::string("install"));
-                const std::string stagedExecutable = manifest.status.executable;
-                const ExtensionActivationCheck checkSpec = manifest.activationCheck;
-                d->activationCheck->start(stagedExecutable, checkSpec, d->timing.activationCheckTimeoutOverrideMs,
+                d->activationCheck->start(manifest, d->timing.activationCheckTimeoutOverrideMs,
                     [this, id, ext, operation, automatic, allowOfflineActivation, prior, staged,
                      cleanupStaged, activateStaged = std::move(activateStaged), continuation, &errors]
                     (ExtensionActivationCheckResult checkResult) mutable {

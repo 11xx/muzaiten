@@ -3,7 +3,8 @@
 An extension is an independently distributed executable described by a
 `*.extension.json` manifest. The host starts at most one active session per enabled extension
 and communicates through UTF-8 JSONL on standard input and output. Extensions
-run as the user with the user's permissions. There is no security sandbox.
+run as the user with the user's permissions. There is no complete security
+sandbox. A manifest can ask for a [file limit](#file-limit).
 Each extension owns its credentials, network requests, provider rules and
 provider-facing reporting. The host implements no provider client.
 
@@ -208,6 +209,34 @@ application's `data/extensions-data/<id>`, `state/extensions/<id>` and
 The helper inherits only `HOME`, `PATH`, `LANG`, `LC_*` and `XDG_*`. The host
 sets the three extension directories and can add `MUZAITEN_PLAYBACK_TIMING`.
 This environment filtering is not a sandbox.
+
+### File limit
+
+A manifest with `"file_access": "own"` promises that the extension works with
+its own files. The host then starts it under a Landlock limit that covers the
+extension and every program it starts, and that they cannot lift. Another value
+makes the manifest invalid.
+
+| Path | Access |
+| --- | --- |
+| The three extension directories | read, write, run |
+| The directory of the manifest, and the executable | read, run |
+| `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/opt`, `/etc`, `/nix/store`, `/gnu/store`, `/proc` and the resolver files under `/run` | read, run |
+| `/dev/null`, `/dev/zero`, `/dev/random`, `/dev/urandom` | read, write |
+| Everything else | none |
+
+`TMPDIR` names the cache directory, because `/tmp` is out of reach. From
+Landlock version 6 on, the extension also cannot signal processes outside its
+own tree. The network, and sockets that are reached by a path, stay open, so
+the limit is not a complete sandbox. If the kernel has Landlock and the limit
+cannot be applied, the extension does not start.
+
+`file_access` in an extension's status reports what the host enforces: `own`
+under the limit, and `all` without the field or on a kernel without Landlock.
+The field is part of the manifest and so of the approval fingerprint. An
+automatic update that drops it waits for the listener. The `activation_check`
+of a new version runs under the same limit, with its temporary directories in
+place of the three extension directories.
 
 ## Framing and lifecycle
 
@@ -1315,7 +1344,7 @@ muzaiten extensions invoke example.fixture favorites '{"text":"example"}'
 muzaiten extensions disable example.fixture --acknowledge-backlog
 ```
 
-Enabling is authorization to run the fingerprinted local program without a
+Enabling is authorization to run the fingerprinted local program without a complete
 sandbox. A GUI must present that fact when requesting enablement. A GUI disable
 confirmation must show the backlog and pass `acknowledge_backlog` only after
 an explicit user acknowledgement.

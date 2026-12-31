@@ -487,6 +487,16 @@ bool ExtensionProcess::start()
     spec.inheritEnvironment = false;
     spec.newProcessGroup = true;
     spec.killOnParentDeath = true;
+    if (m_manifest.status.fileAccess() == "own") {
+        auto limit = limitToOwnFiles(m_manifest, {m_data, m_state, m_cache});
+        if (!limit) {
+            fail("extension_file_limit_failed");
+            return false;
+        }
+        spec.fileAccess = std::move(*limit);
+        // The shared temporary directory is out of reach.
+        spec.env.emplace_back("TMPDIR", m_cache);
+    }
     if (environ != nullptr) {
         for (char **entry = environ; *entry != nullptr; ++entry) {
             const std::string_view sv(*entry);

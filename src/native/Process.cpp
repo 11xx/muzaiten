@@ -293,6 +293,10 @@ std::expected<SpawnedChild, std::string> spawnChild(const ProcessSpec &spec)
             }
         }
 
+        if (spec.fileAccess != nullptr) {
+            if (const int refused = spec.fileAccess->apply(); refused != 0) writeChildErrAndExit(errPipe[1], refused);
+        }
+
         ::execve(execPathPtr, argvPtrs.data(), envPtrs.data());
         writeChildErrAndExit(errPipe[1], errno);
     }

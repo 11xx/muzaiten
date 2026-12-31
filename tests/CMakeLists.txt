@@ -657,6 +657,13 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_file_access_limit
+    SOURCES test_file_access_limit.cpp
+    LIBS testlib::runtime testlib::domain
+    TIMEOUT 60
+)
+
+muzaiten_add_native_test(
     TARGET test_curation_dialog_data
     SOURCES test_curation_dialog_data.cpp
     LIBS testlib::reco testlib::sql
