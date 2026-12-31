@@ -1248,6 +1248,37 @@ void testExtensionMultiSizeAliasNoDowngrade()
     std::cout << "PASS testExtensionMultiSizeAliasNoDowngrade\n";
 }
 
+// Giving a cover its read permission back is enough to show it.
+void testUnreadableCoverIsNotAMissingCover()
+{
+    if (::geteuid() == 0) {
+        std::cout << "SKIP testUnreadableCoverIsNotAMissingCover: root reads every file\n";
+        return;
+    }
+    TempDir tmp;
+    StoreConfig cfg;
+    cfg.cacheDir = (tmp.path / "cache").string();
+    cfg.workerThreads = 1;
+    const fs::path album = tmp.path / "album";
+    const fs::path image = album / "cover.png";
+    const auto cover = makeSolidPngBytes(300, 300, 220, 20, 20);
+    writeFileBytes(image, cover);
+    fs::permissions(image, fs::perms::none);
+    {
+        ArtworkStore store(cfg);
+        CHECK(resolveLocalSync(store, album.string(), "", 256).status == ResolveStatus::TransientMissing);
+        fs::permissions(image, fs::perms::owner_read);
+        CHECK(resolveLocalSync(store, album.string(), "", 256).contentId == sha256Hex(cover));
+    }
+    // An album without any image is still settled at once.
+    const fs::path bare = tmp.path / "bare";
+    fs::create_directories(bare);
+    ArtworkStore store(cfg);
+    CHECK(resolveLocalSync(store, bare.string(), "", 256).status == ResolveStatus::DefinitiveMissing);
+    CHECK(resolveLocalSync(store, bare.string(), "", 256).status == ResolveStatus::DefinitiveMissing);
+    std::cout << "PASS testUnreadableCoverIsNotAMissingCover\n";
+}
+
 // 11. probeByContentId exact tier miss vs allowLowerTierFallback returning largest live lower tier.
 void testProbeByContentIdLowerTierFallback()
 {
@@ -1686,6 +1717,7 @@ int main()
     testExtensionOwnershipAndSelection();
     testIndexMaintenance();
     testExtensionMultiSizeAliasNoDowngrade();
+    testUnreadableCoverIsNotAMissingCover();
     testProbeByContentIdLowerTierFallback();
     testExtensionSubjectAliasPrivacyAndReplacement();
     testAdditiveSubjectAliasMigration();
