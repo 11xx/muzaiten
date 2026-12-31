@@ -245,6 +245,9 @@ public:
         NT_CASE(genreAbsentWithEmptyIdfMap)
         NT_CASE(dspClapAvailabilitySuppressesGenre)
         NT_CASE(genreFallbackActivatesWhenDspClapIsIncomplete)
+        NT_CASE(closenessScaleGivesAnalyzedSongsTheirShare)
+        NT_CASE(closenessScaleKeepsTagsWithoutSoundComparison)
+        NT_CASE(closenessScaleLeavesUnanalyzedPoolsAlone)
         NT_CASE(mixedDspClapAvailabilityFallsBackToGenre)
         NT_CASE(scoringWeightsJsonOverridesDefaults)
         NT_CASE(scoringWeightsJsonRoundTripsAllFields)
@@ -396,6 +399,9 @@ public:
     void genreAbsentWithEmptyIdfMap();
     void dspClapAvailabilitySuppressesGenre();
     void genreFallbackActivatesWhenDspClapIsIncomplete();
+    void closenessScaleGivesAnalyzedSongsTheirShare();
+    void closenessScaleKeepsTagsWithoutSoundComparison();
+    void closenessScaleLeavesUnanalyzedPoolsAlone();
     void mixedDspClapAvailabilityFallsBackToGenre();
     void scoringWeightsJsonOverridesDefaults();
     void scoringWeightsJsonRoundTripsAllFields();
@@ -894,6 +900,104 @@ void RadioTest::dspClapAvailabilitySuppressesGenre()
     NT_VERIFY(hasComponent(scored, std::string("tempo")));
     NT_VERIFY(hasComponent(scored, std::string("energy")));
     NT_VERIFY(hasComponent(scored, std::string("audio")));
+}
+
+void RadioTest::closenessScaleGivesAnalyzedSongsTheirShare()
+{
+    // Half of 400 songs are analyzed. One in five of either half belongs with
+    // the seed: by sound among the analyzed, by tag among the others.
+    std::unordered_map<std::int64_t, std::vector<float>> embeddings;
+    std::vector<TrackScorer::Candidate> pool;
+    std::unordered_set<std::string> analyzed;
+    std::unordered_set<std::string> close;
+    for (int i = 0; i < 400; ++i) {
+        const bool hasSound = i % 2 == 0;
+        const bool belongs = (i / 2) % 5 == 0;
+        const std::string path = "/" + padInt(i, 3);
+        TrackScorer::Candidate candidate = makeCandidate(
+            path, "artist " + padInt(i, 3), {belongs ? std::string("dub") : std::string("pop")},
+            1980 + (i * 7) % 41);
+        if (hasSound) {
+            candidate.contentGroupId = i;
+            candidate.tempoBpm = belongs ? 120.0 : 95.0;
+            candidate.energy = belongs ? 0.5 : 0.3;
+            const float x = (belongs ? 0.95F : 0.6F) - 0.0005F * static_cast<float>(i);
+            embeddings.emplace(i, std::vector<float>{x, std::sqrt(1.0F - x * x)});
+            analyzed.insert(path);
+        }
+        if (belongs) {
+            close.insert(path);
+        }
+        pool.push_back(std::move(candidate));
+    }
+    TrackScorer::Candidate seed = makeCandidate("/seed", "seed artist", {"dub"}, 2000, -1, false, {}, {},
+                                                120.0, 0.5, 1000);
+    embeddings.emplace(1000, std::vector<float>{1.0F, 0.0F});
+
+    std::mt19937_64 rng(11);
+    RadioSession session(pool, {}, {{"dub", 6.0}, {"pop", 1.0}}, seed, 30, 1'900'000'000, &rng, {}, embeddings);
+    const std::vector<Track> picks = session.nextTracks(40, {}, [](const std::string &path) {
+        Track track;
+        track.path = path;
+        return track;
+    });
+    NT_COMPARE(picks.size(), std::size_t(40));
+    int analyzedPicks = 0;
+    int closePicks = 0;
+    for (const Track &pick : picks) {
+        analyzedPicks += analyzed.contains(pick.path) ? 1 : 0;
+        closePicks += close.contains(pick.path) ? 1 : 0;
+    }
+    NT_VERIFY2(analyzedPicks >= 10 && analyzedPicks <= 30, std::to_string(analyzedPicks));
+    NT_COMPARE(closePicks, 40);
+}
+
+void RadioTest::closenessScaleKeepsTagsWithoutSoundComparison()
+{
+    // Everything is measured and nothing has a sound comparison. A song of
+    // another genre at the seed's exact tempo must not beat one of its genre.
+    std::vector<TrackScorer::Candidate> pool;
+    for (int i = 0; i < 40; ++i) {
+        const bool sameGenre = i % 2 == 0;
+        pool.push_back(makeCandidate("/" + padInt(i, 2), "artist " + padInt(i, 2),
+                                     {sameGenre ? std::string("dub") : std::string("pop")}, 0, -1, false, {}, {},
+                                     sameGenre ? 100.0 : 120.0, sameGenre ? 0.3 : 0.5, i));
+    }
+    TrackScorer::SeedContext context;
+    context.genresFolded = {"dub"};
+    context.genreIdf = {{"dub", 4.0}, {"pop", 1.0}};
+    context.contextTempoBpm = 120.0;
+    context.contextEnergy = 0.5;
+    const TrackScorer::Weights weights = TrackScorer::defaultWeights();
+    const TrackScorer::ClosenessScale scale = TrackScorer::closenessScale(pool, context, weights);
+    context.closenessScale = &scale;
+
+    const TrackScorer::Scored dub = TrackScorer::score(pool.at(0), {}, context, weights);
+    const TrackScorer::Scored pop = TrackScorer::score(pool.at(1), {}, context, weights);
+    NT_VERIFY(hasComponent(dub, "genre"));
+    NT_VERIFY(componentValue(dub, "tempo") < 0.0);
+    NT_VERIFY(componentValue(pop, "tempo") > 0.0);
+    NT_VERIFY(dub.score > pop.score);
+}
+
+void RadioTest::closenessScaleLeavesUnanalyzedPoolsAlone()
+{
+    std::vector<TrackScorer::Candidate> pool;
+    for (int i = 0; i < 40; ++i) {
+        pool.push_back(makeCandidate("/" + padInt(i, 2), "artist " + padInt(i, 2),
+                                     {i % 3 == 0 ? std::string("dub") : std::string("pop")}, 1980 + i));
+    }
+    TrackScorer::SeedContext context;
+    context.genresFolded = {"dub"};
+    context.genreIdf = {{"dub", 2.0}, {"pop", 1.0}};
+    context.year = 2000;
+    TrackScorer::SeedContext scaled = context;
+    const TrackScorer::ClosenessScale scale =
+        TrackScorer::closenessScale(pool, context, TrackScorer::defaultWeights());
+    scaled.closenessScale = &scale;
+    for (const TrackScorer::Candidate &candidate : pool) {
+        NT_COMPARE(TrackScorer::score(candidate, {}, scaled).score, TrackScorer::score(candidate, {}, context).score);
+    }
 }
 
 void RadioTest::genreFallbackActivatesWhenDspClapIsIncomplete()

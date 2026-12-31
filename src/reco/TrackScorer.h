@@ -58,6 +58,24 @@ struct RadioSessionDecay {
     double ratingDecayFloor = 0.2;
 };
 
+// How close the songs of one pool are to the current context. Tags and sound
+// measure closeness in units of their own: a shared genre can reach the full
+// reward, while the sound of two unrelated songs is already half alike. The
+// scale lets a song that is among the closest by sound earn what a song that is
+// among the closest by tags earns, so neither kind of evidence crowds the other
+// out of a partly analyzed library.
+struct ClosenessScale {
+    struct Spread {
+        double mean = 0.0;
+        double deviation = 0.0; // 0 = the pool does not tell songs apart by this signal
+    };
+    Spread tempo;
+    Spread energy;
+    Spread audio;
+    std::vector<double> bySound; // ascending combined closeness of songs compared by sound
+    std::vector<double> byTags;  // ascending genre closeness, 0 to 1, of all other songs
+};
+
 // The rolling mood context a candidate is scored against.
 struct SeedContext {
     std::vector<std::string> genresFolded;          // seed + last few played tracks (folded)
@@ -76,6 +94,8 @@ struct SeedContext {
     double contextEnergy = -1.0;
     std::vector<float> audioCentroid;       // L2-normalized; empty = unknown
     const std::unordered_map<std::int64_t, std::vector<float>> *embeddingsByGroup = nullptr;
+    // Null scores every pair by itself, without knowing the rest of the pool.
+    const ClosenessScale *closenessScale = nullptr;
     std::int64_t nowSecs = 0;
     int exploration0To100 = 30;        // conservative .. exploratory
     // One-based radio pick number. RadioSession advances it for every queued
@@ -154,6 +174,10 @@ bool weightValue(const Weights &weights, std::string_view key, double *value);
 bool setWeightValue(Weights &weights, std::string_view key, double value);
 Weights weightsFromJson(std::string_view json, std::string *error = nullptr);
 std::string weightsToJson(const Weights &weights);
+
+// Measures `pool` against the context. Its own closenessScale is ignored.
+ClosenessScale closenessScale(const std::vector<Candidate> &pool, const SeedContext &seed,
+                              const Weights &weights);
 
 Scored score(const Candidate &candidate, const Affinity &affinity, const SeedContext &seed);
 Scored score(const Candidate &candidate, const Affinity &affinity, const SeedContext &seed,

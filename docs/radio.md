@@ -36,7 +36,9 @@ Radio uses genre, year, ratings and listening history. For a closer match,
 run [sound analysis](semantic-analysis.md). When both songs have compatible
 measurements and sound comparisons, Radio uses tempo, energy and sound
 similarity in place of genre tags. With incomplete analysis it falls back
-to genre. You can still start Radio without downloading anything.
+to genre. While a library is only partly analyzed, both kinds of songs have
+the same chance to come up. You can still start Radio without downloading
+anything.
 
 ## Taste profiles
 
