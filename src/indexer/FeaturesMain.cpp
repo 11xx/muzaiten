@@ -8,7 +8,9 @@
 #include "native/Utf8.h"
 #include "app/StoreGeneration.h"
 #include "core/AllocatorTuning.h"
+#include "db/Database.h"
 #include "db/SqlUtil.h"
+#include "domain/CoreStore.h"
 #include "features/AnalysisSource.h"
 #include "features/AudioFingerprint.h"
 #include "features/FeatureStoreIndexes.h"
@@ -21,6 +23,7 @@
 #include "native/Json.h"
 #include "native/Process.h"
 #include "native/SqliteDb.h"
+#include "musicdata/ReaderRules.h"
 #include "projections/FeaturesProjection.h"
 #include "fs/MediaProbe.h"
 #include "indexer/DecodeGate.h"
@@ -28,6 +31,8 @@
 #include "indexer/FeaturesPack.h"
 #include "indexer/PcmBuffer.h"
 #include "indexer/StagingBuffer.h"
+#include "runtime/LocalCatalogue.h"
+#include "scanner/LibraryScanner.h"
 #include "core/Version.h"
 
 #include "native/BinaryStream.h"
@@ -123,6 +128,9 @@ enum class Power {
 
 struct RefreshOptions {
     StoreFile libraryPath;
+    // Set when the selected generation supplies the songs. The library file
+    // then holds only the source folders and the scan settings.
+    std::shared_ptr<const muzaiten::domain::CorePath> corePath;
     std::string featuresPath;
     StoreFile statePath;
     std::string providerPath;
@@ -1075,6 +1083,65 @@ std::vector<Candidate> loadCandidates(const StoreFile &library, int limit)
         };
         candidate.durationMs = std::max<std::int64_t>(0, query.columnInt64(3));
         candidates.push_back(std::move(candidate));
+    }
+    return candidates;
+}
+
+// Songs of the selected generation: files the scanner placed in enabled source
+// folders, then files carried over from the older library that no scan has
+// placed yet. Both record the size and modification time that the older
+// library records, so results from before the change of storage still match.
+std::vector<Candidate> loadCoreCandidates(const muzaiten::domain::CorePath &corePath, const StoreFile &library, int limit)
+{
+    using namespace muzaiten::domain;
+    namespace musicdata = muzaiten::musicdata;
+    const auto require = [](const auto &result) {
+        if (!result) fail(std::format("reading the selected library: {}", result.error().detail));
+    };
+
+    EventLoop loop;
+    const muzaiten::native::EventLoopScope loopScope(&loop);
+    Database profile("features-songs");
+    if (!profile.openReadOnly(library.path()))
+        fail(std::format("opening library {}: {}", library.path(), profile.lastError()));
+    const auto roots = LocalCatalogue::configuredLocalRoots(profile, {});
+    const auto excluded = profile.effectiveExcludedDirectories();
+
+    const auto core = CoreStore::open(corePath);
+    require(core);
+
+    std::map<std::string, Candidate> songs;
+    require(core->visitLocalFileSummaries(roots, [&](const CoreStore::LocalFileSummaryRow &row) {
+        const std::string path = LocalCatalogue::representablePath(row.path);
+        if (path.empty() || !LibraryScanner::isSupportedAudioFile(path)) return;
+        Candidate song{path, row.signature.mtimeSeconds, row.signature.size};
+        song.durationMs = std::max<std::int64_t>(0, row.durationMs);
+        songs.insert_or_assign(path, std::move(song));
+    }, {}, &excluded));
+    const auto inRoots = [&roots](const std::string &path) {
+        return !roots || std::ranges::any_of(*roots, [&path](const std::string &root) {
+            return path.starts_with(root == "/" ? root : root + '/');
+        });
+    };
+    require(core->visitBridgedLocalFiles([&](std::string_view, std::string_view locator, std::string_view,
+                                             const musicdata::Value &columns) {
+        const auto path = muzaiten::native::localPathFromFileUrl(locator);
+        const auto number = [&columns](std::string_view key) {
+            const auto *value = musicdata::get<std::uint64_t>(musicdata::member(columns, key));
+            return value && std::in_range<std::int64_t>(*value) ? static_cast<std::int64_t>(*value) : std::int64_t{0};
+        };
+        if (!path || songs.contains(*path) || *path != musicdata::textMember(columns, "path")
+            || !musicdata::textMember(columns, "scan_error").empty() || number("missing") != 0
+            || !LibraryScanner::isSupportedAudioFile(*path) || !inRoots(*path)) return;
+        Candidate song{*path, number("file_mtime"), number("file_size")};
+        song.durationMs = number("duration_ms");
+        songs.emplace(*path, std::move(song));
+    }));
+
+    std::vector<Candidate> candidates;
+    for (auto &[path, song] : songs) {
+        if (limit > 0 && candidates.size() == static_cast<std::size_t>(limit)) break;
+        candidates.push_back(std::move(song));
     }
     return candidates;
 }
@@ -3427,7 +3494,9 @@ Json runNativeRefresh(const RefreshOptions &options)
         return payload;
     }
 
-    const std::vector<Candidate> candidates = loadCandidates(options.libraryPath, options.limit);
+    const std::vector<Candidate> candidates = options.corePath
+        ? loadCoreCandidates(*options.corePath, options.libraryPath, options.limit)
+        : loadCandidates(options.libraryPath, options.limit);
     const auto [pending, skipped] = splitPending(database, candidates);
     // Ungrouped successful rows that predate this process (for example after
     // canceling between file analysis and grouping) have lost their previous
@@ -4128,8 +4197,7 @@ ProviderOptions parseProviderOptions(std::vector<std::string> arguments, bool qu
     if (queryCommand && muzaiten::native::trimUnicode(options.text).empty()) {
         failWithCode(2, "query needs non-empty text");
     }
-    const auto domain = queryCommand ? StoreGeneration::DomainSelection::Enabled : StoreGeneration::DomainSelection::Unavailable;
-    const auto generation = StoreGeneration::process({toStdString(options.featuresPath), toStdString(statePath)}, domain);
+    const auto generation = StoreGeneration::process({toStdString(options.featuresPath), toStdString(statePath)});
     if (options.featuresPath.empty()) options.featuresPath = generation.features(false);
     options.statePath = statePath.empty() ? generation.settings() : generation.inputFile(toStdString(statePath));
     return options;
@@ -4405,10 +4473,11 @@ RefreshOptions parseRefresh(std::vector<std::string> arguments)
         failWithCode(2, "refresh accepts only one of --json and --progress=jsonl");
     }
     const auto generation = StoreGeneration::process(
-        {toStdString(options.featuresPath), toStdString(libraryPath), toStdString(statePath)},
-        StoreGeneration::DomainSelection::Unavailable);
+        {toStdString(options.featuresPath), toStdString(libraryPath), toStdString(statePath)});
     if (options.featuresPath.empty()) options.featuresPath = generation.features();
     options.libraryPath = libraryPath.empty() ? generation.library() : generation.inputFile(toStdString(libraryPath));
+    // An isolated profile can still name another library file to analyze.
+    if (options.libraryPath.path() == generation.library(false).path()) options.corePath = generation.selectedCore();
     options.statePath = statePath.empty() ? generation.settings() : generation.inputFile(toStdString(statePath));
     return options;
 }
@@ -4449,8 +4518,7 @@ StatusOptions parseStatus(std::vector<std::string> arguments, bool semanticOnlyA
     }
     // Diagnostics only read, so resolving their defaults creates no directory.
     const auto generation = StoreGeneration::process(
-        {toStdString(options.featuresPath), toStdString(statePath)},
-        StoreGeneration::DomainSelection::Unavailable);
+        {toStdString(options.featuresPath), toStdString(statePath)});
     if (options.featuresPath.empty() && !options.semanticOnly) {
         options.featuresPath = generation.features(false);
     }

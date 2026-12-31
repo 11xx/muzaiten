@@ -556,8 +556,7 @@ muzaiten::native::Json run(std::vector<std::string> arguments)
             fail(2, std::format("Unknown pack option: {}.", option));
         }
     }
-    const auto generation = StoreGeneration::process(
-        {featuresPath}, StoreGeneration::DomainSelection::Unavailable);
+    const auto generation = StoreGeneration::process({featuresPath});
     // Validate all input before even opening the store. Rejections cannot migrate it.
     const std::vector<Json> incoming = operation == "import" ? readPack(path) : std::vector<Json>{};
     if (featuresPath.empty()) {
