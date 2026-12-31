@@ -7,6 +7,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "preset trial line %d: %s\n", __LINE__, #expr); abort(); } } while (0)
 
@@ -74,6 +76,21 @@ int main(void) {
     expect("opening a layout file", session(own_path, -1, 299.0f), 205.0f);
     expect("trying a layout file", session(NULL, -1, 0.0f), 271.0f);
     expect("returning to the file", session(own_path, -1, 0.0f), 299.0f);
+
+    /* Adjustments that cannot be read are not replaced by those of another layout. */
+    {
+        char state[PATH_MAX];
+        mzt_paths_workspace_state_file(&paths, state, sizeof(state));
+        CHECK(chmod(state, 0) == 0);
+        if (access(state, R_OK) != 0) {
+            mzt_layout_config other;
+            mzt_workspace_load_result loaded;
+            CHECK(mzt_workspace_load(&paths, NULL, MZT_PRESET_CLASSIC, &other, &loaded, err, sizeof(err)));
+            CHECK(loaded.workspace_locked);
+        }
+        CHECK(chmod(state, 0600) == 0);
+        expect("a file that could not be read", session(own_path, -1, 0.0f), 299.0f);
+    }
 
     /* An edited file still wins over adjustments made against its earlier contents. */
     own.artist_sidebar_width = 219.0f;
