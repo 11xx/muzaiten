@@ -9,6 +9,7 @@
 #include "native/EventLoop.h"
 #include "native/Fs.h"
 #include "native/Json.h"
+#include "native/ScopeGuard.h"
 #include "playback/GStreamerInit.h"
 #include "playback/OutputEndpointMonitor.h"
 #include "player/PlayerCore.h"
@@ -17,6 +18,7 @@
 #include "native_test/NativeTest.h"
 #include "native_test/NativeTestSupport.h"
 
+#include <gst/audio/audio.h>
 #include <gst/gst.h>
 
 #include <algorithm>
@@ -178,6 +180,35 @@ bool writeToneWav(const std::string &path, double frequencyHz, int durationMs)
     return nt::writeFile(path, buf);
 }
 
+// Stereo DSD64 in the DSF container, filled with the DSD idle pattern.
+bool writeSilentDsf(const std::string &path, int seconds)
+{
+    constexpr std::uint64_t rate = 2822400;
+    constexpr std::uint64_t block = 4096;
+    constexpr std::uint64_t channels = 2;
+    const std::uint64_t samples = rate * static_cast<std::uint64_t>(seconds);
+    const std::uint64_t audio = (samples / 8 + block - 1) / block * block * channels;
+    std::string dsf;
+    const auto put = [&dsf](std::uint64_t value, int width) {
+        for (int i = 0; i < width; ++i) dsf.push_back(static_cast<char>((value >> (8 * i)) & 0xFFu));
+    };
+    dsf += "DSD ";
+    put(28, 8);
+    put(28 + 52 + 12 + audio, 8);
+    put(0, 8);
+    dsf += "fmt ";
+    put(52, 8);
+    for (const std::uint64_t field : {std::uint64_t{1}, std::uint64_t{0}, std::uint64_t{2}, channels, rate,
+                                      std::uint64_t{1}}) put(field, 4);
+    put(samples, 8);
+    put(block, 4);
+    put(0, 4);
+    dsf += "data";
+    put(12 + audio, 8);
+    dsf.append(audio, '\x69');
+    return nt::writeFile(path, dsf);
+}
+
 // The initial response delivers 1.5 seconds of PCM. A flushing seek must
 // request a new byte range before it can preroll at the requested position.
 class RangeAudioServer final {
@@ -310,6 +341,7 @@ public:
         NT_CASE(directOpenWaitsForItsCard)
         NT_DATA_CASE(exclusiveSourceReplacement)
         NT_CASE(nativeDsdStartWaitsForItsCard)
+        NT_DATA_CASE(exclusivePauseClosesTheDevice)
         NT_CASE(shortSuccessorCannotCancelPendingHandoff)
         NT_CASE(lateStopSuppressionCancelsConsumedSuccessor)
         NT_CASE(gaplessHandoffsCommitEverySuccessorAtZero)
@@ -1979,6 +2011,59 @@ public:
         backend.stop();
         NT_COMPARE(backend.state(), PlaybackBackend::State::Stopped);
         NT_VERIFY(!backend.hasSource());
+    }
+
+    void exclusivePauseClosesTheDevice_data()
+    {
+        nt::addRow("bit-perfect", false);
+        nt::addRow("native-dsd", true);
+    }
+
+    // ALSA's null device opens and closes like a card without being one. It
+    // takes audio as fast as it comes, so the song is loaded paused.
+    void exclusivePauseClosesTheDevice()
+    {
+        const auto dsd = nt::fetch<bool>();
+        nt::TempDir dir;
+        const auto path = dir.filePathString(dsd ? "tone.dsf" : "tone.wav");
+        NT_VERIFY(dsd ? writeSilentDsf(path, 10) : writeToneWav(path, 440.0, 10'000));
+        ::unsetenv("MUZAITEN_DEMO_SILENT_AUDIO");
+        const auto restore = muzaiten::native::makeScopeGuard([] {
+            ::setenv("MUZAITEN_DEMO_SILENT_AUDIO", "1", 1);
+        });
+        GStreamerPlaybackBackend backend;
+        PlaybackProfile profile;
+        profile.mode = "bit-perfect";
+        profile.device = "null";
+        backend.setProfile(profile);
+        if (dsd) {
+            if (!backend.dsdSupport().nativePassthrough) NT_SKIP("no native DSD plugins");
+            backend.setOutputMode(PlaybackBackend::OutputMode::NativeDsd, "null");
+        }
+        const auto deviceOpen = [&backend] {
+            auto *ring = GST_AUDIO_BASE_SINK(backend.m_audioSink)->ringbuffer;
+            return ring != nullptr && gst_audio_ring_buffer_device_is_open(ring);
+        };
+        backend.loadPaused(fileUrlStd(path));
+        NT_COMPARE(backend.m_dsdActive, dsd);
+        NT_TRY_VERIFY(backend.state() == PlaybackBackend::State::Paused && !backend.m_waitingForTargetState);
+        NT_VERIFY(deviceOpen());
+        backend.seek(4'000);
+        NT_TRY_VERIFY(backend.position() == 4'000 && !backend.m_seekInFlight);
+
+        backend.pause();
+        NT_COMPARE(backend.state(), PlaybackBackend::State::Paused);
+        NT_VERIFY(!deviceOpen());
+        const auto held = backend.resumePosition();
+        NT_VERIFY(std::abs(held - 4'000) < 100);
+
+        nt::SignalSpy finished(backend.finished);
+        nt::SignalSpy errors(backend.errorOccurred);
+        backend.resume();
+        NT_TRY_COMPARE(finished.count(), std::size_t{1});
+        NT_COMPARE(errors.count(), std::size_t{0});
+        NT_VERIFY(backend.position() >= held);
+        backend.stop();
     }
 
     void shortSuccessorCannotCancelPendingHandoff()
