@@ -65,6 +65,8 @@ For a playlist, choose **Portable .mzt** in the format selector.
 Enter the absolute path of a new file. An MZT can refer to songs outside your library. These
 files carry records and references. Keep a separate copy of the audio.
 Read [what a sharing copy includes](data-safety.md#sharing) before sending one.
+If an export fails, for example on a full drive, no file is saved. If an
+incomplete one can't be removed, the message names it.
 
 Imported queues appear as saved queues. A competing playlist order can
 arrive as a proposal while your current order stays in place. Use the

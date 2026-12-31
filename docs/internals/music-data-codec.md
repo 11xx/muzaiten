@@ -283,6 +283,8 @@ and recompute the carried tiers, inventory, and coverage after redaction.
 File outputs stage on the destination filesystem with mode 0600. The tool
 checks the written bytes before publishing by atomic create-if-absent.
 Both a pre-existing destination and a concurrent winner keep their contents.
+Without hard links the bytes are copied into an exclusively created
+destination. A failed copy removes it if the name still holds that file.
 An invalid document or chain exits 1, standalone I/O or destination conflict exits 2,
 resource exhaustion exits 3, and cancellation before publication exits 4.
 

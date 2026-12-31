@@ -54,6 +54,12 @@ add_test(NAME test_musicdata_adapter_views
     COMMAND "${Python3_EXECUTABLE}" -BE "${CMAKE_CURRENT_SOURCE_DIR}/check_adapter_views.py"
             "$<TARGET_FILE:mdm-conform>" "$<TARGET_FILE:test_musicdata_codec>" "${MUZAITEN_MUSICDATA_CONTRACT}")
 
+add_executable(test_musicdata_incomplete_export test_incomplete_export.cpp)
+set_target_properties(test_musicdata_incomplete_export PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+target_link_libraries(test_musicdata_incomplete_export PRIVATE testlib::musicdata PkgConfig::GLIB)
+target_compile_options(test_musicdata_incomplete_export PRIVATE ${MUZAITEN_TEST_CXX_OPT_FLAGS})
+add_test(NAME test_musicdata_incomplete_export COMMAND test_musicdata_incomplete_export)
+
 add_test(NAME test_musicdata_adapter_library_views
     COMMAND "${Python3_EXECUTABLE}" -BE "${CMAKE_CURRENT_SOURCE_DIR}/check_adapter_library_views.py"
             "$<TARGET_FILE:mdm-conform>" "$<TARGET_FILE:test_musicdata_codec>" "${MUZAITEN_MUSICDATA_CONTRACT}"

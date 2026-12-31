@@ -35,11 +35,29 @@ std::function<bool()> shareCancellation(std::function<bool()> first, std::functi
     return [state = std::move(state)] { return (*state)(); };
 }
 
+const char *outputRule(int code)
+{
+    return code == ENOSPC || code == EDQUOT || code == EFBIG ? "RESOURCE-REFUSED" : "TRANSFORM-IO";
+}
+
+[[noreturn]] void refuseOutput(int code, const std::string &remains = "Nothing was saved.")
+{
+    const std::string reason = code == ENOSPC || code == EDQUOT ? "There is not enough free space for this file. "
+        : code == EFBIG ? "The file is too large for this drive. " : "The file could not be written. ";
+    throw OutputError(outputRule(code), reason + remains);
+}
+
 void checkOutputIo(bool ok)
 {
-    if (ok) return;
-    const int code = errno;
-    throw CodecError(code == ENOSPC || code == EDQUOT || code == EFBIG ? "RESOURCE-REFUSED" : "TRANSFORM-IO");
+    if (!ok) refuseOutput(errno);
+}
+
+// Every byte is in place under the chosen name, so the file stays.
+void checkConfirmed(bool ok, const std::filesystem::path &path)
+{
+    if (!ok)
+        throw OutputError(outputRule(errno), "The drive did not confirm that " + path.string()
+            + " is complete. Check the file before you rely on it.");
 }
 
 bool lacksHardLinks(int code)
@@ -89,6 +107,20 @@ bool writeAllDescriptor(int fd, const char *data, std::size_t size)
         written += static_cast<std::size_t>(n);
     }
     return true;
+}
+
+// Removes the file this process created, which the open descriptor identifies. Another file that
+// took the name in the meantime stays. Returns whether the created file is gone.
+bool removeCreated(int fd, const std::filesystem::path &path)
+{
+    struct stat created{}, named{};
+    if (::fstat(fd, &created) != 0)
+        return false;
+    if (::lstat(path.c_str(), &named) != 0)
+        return errno == ENOENT;
+    if (named.st_dev != created.st_dev || named.st_ino != created.st_ino)
+        return true;
+    return ::unlink(path.c_str()) == 0;
 }
 
 }
@@ -330,9 +362,6 @@ void OutputStage::publish(std::ostream *destinationStream)
                 errno = openErrno;
                 checkOutputIo(false);
             }
-            auto closeDst = [&] {
-                if (dstFd >= 0) ::close(dstFd);
-            };
             bool copyOk = (std::fseek(file, 0, SEEK_SET) == 0);
             std::array<char, 16384> chunk;
             std::uint64_t left = bytes;
@@ -356,25 +385,27 @@ void OutputStage::publish(std::ostream *destinationStream)
                 } while (syncRc != 0 && errno == EINTR);
                 copyOk = (syncRc == 0);
             }
-            const int copyErrno = errno;
-            const bool dstClosed = (::close(dstFd) == 0);
+            int copyErrno = errno;
+            // Some network mounts report a failed write only when a descriptor closes.
+            // The original stays open so that the file can still be identified.
+            if (const int written = copyOk ? ::dup(dstFd) : -1; copyOk && (written < 0 || ::close(written) != 0)) {
+                copyErrno = errno;
+                copyOk = false;
+            }
+            const bool removed = copyOk || removeCreated(dstFd, destination);
+            const auto closed = ::close(dstFd);
             const int closeErrno = errno;
-            (void)closeDst;
             const auto stagedClosed = std::fclose(std::exchange(file, nullptr));
-            if (!copyOk) {
-                errno = copyErrno;
-                checkOutputIo(false);
-            }
-            if (!dstClosed) {
-                errno = closeErrno;
-                checkOutputIo(false);
-            }
-            checkOutputIo(stagedClosed == 0);
+            if (!copyOk)
+                refuseOutput(copyErrno, removed ? "Nothing was saved."
+                    : "Delete the incomplete file " + destination.string() + " before you try again.");
+            if (closed != 0) errno = closeErrno;
+            checkConfirmed(closed == 0 && stagedClosed == 0, destination);
         } else {
             const auto closed = std::fclose(std::exchange(file, nullptr));
-            checkOutputIo(closed == 0);
+            checkConfirmed(closed == 0, destination);
         }
-        checkOutputIo(syncParentDirectory(destination));
+        checkConfirmed(syncParentDirectory(destination), destination);
     }
     context.report.emittedBytes = bytes;
 }
