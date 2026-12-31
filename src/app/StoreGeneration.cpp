@@ -962,6 +962,10 @@ StoreGeneration StoreGeneration::select(const std::vector<std::string> &explicit
     auto request = storeRequest();
     const bool ordinary = profile.root.empty();
     const auto parent = child(profile.data, "generations");
+    // The profile lease keeps the selection and the receipts steady from here to the return.
+    std::shared_ptr<LegacySource::ProfileLease> selectorLease;
+    if (request == "core" && domain != DomainSelection::LegacyBridge)
+        selectorLease = std::make_shared<LegacySource::ProfileLease>(StoreGeneration(profile), false);
     if (request == "core") {
         request = "selected";
         if (!entryPresent(child(parent, selectedGenerationName))) {
@@ -975,14 +979,12 @@ StoreGeneration StoreGeneration::select(const std::vector<std::string> &explicit
             request = "legacy";
         }
     }
-    // The profile lease keeps the receipts steady from here to the return.
     std::optional<InspectedLegacyAdoption> inspected;
     const auto checkInterrupted = [&](bool opensLegacyStores) {
         inspected = inspectLegacyAdoption(profile, opensLegacyStores);
         if (inspected->status == LegacyAdoption::Interrupted)
             throw Refusal(parent, "Finish the interrupted legacy adoption before opening the library");
     };
-    std::shared_ptr<LegacySource::ProfileLease> selectorLease;
     if (domain != DomainSelection::LegacyBridge) {
         if (ordinary && request.empty()) {
             // Hold the source lease while choosing and using either side of the switch.
@@ -994,7 +996,7 @@ StoreGeneration StoreGeneration::select(const std::vector<std::string> &explicit
                 refuseLostSelection(profile);
             }
         } else if (request.empty() || request == "legacy") {
-            selectorLease = std::make_shared<LegacySource::ProfileLease>(StoreGeneration(profile), false);
+            if (!selectorLease) selectorLease = std::make_shared<LegacySource::ProfileLease>(StoreGeneration(profile), false);
             checkInterrupted(true);
         }
     }

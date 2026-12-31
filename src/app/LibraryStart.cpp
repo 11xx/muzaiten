@@ -2,7 +2,6 @@
 
 #include "app/LegacyReturn.h"
 #include "app/LegacyUpgrade.h"
-#include "app/ShutdownSignalGuard.h"
 #include "app/StartupStorage.h"
 #include "core/ConsoleWriter.h"
 #include "core/Version.h"
@@ -14,6 +13,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstdlib>
 #include <filesystem>
 #include <mutex>
@@ -68,18 +68,20 @@ bool needsUpgradeRun(const AppPaths::Profile &profile)
 class Start {
 public:
     Start(muzaiten::native::EventLoop &loop, const Options &options)
-        : m_loop(loop), m_options(options), m_server(&loop), m_watchdog(loop), m_signals([this] { stop(); })
+        : m_loop(loop), m_options(options), m_server(&loop), m_watchdog(loop)
     {
         // A stop in the middle of a long write ends like a kill, which every
         // step of the upgrade allows for.
         m_watchdog.setSingleShot(true);
         m_watchdog.setInterval(8000);
         m_watchdog.onTimeout([] { std::_Exit(1); });
+        m_options.onSignal = [this] { stop(); };
         m_server.setHandler([this](const std::string &command, const Json &args) { return answer(command, args); });
     }
 
     ~Start()
     {
+        m_options.onSignal = nullptr;
         for (const auto &reply : m_stopReplies)
             reply(Json{{"requested", true}, {"drained", true}, {"clean", true}, {"exit_code", 0}, {"pid", pid()}});
     }
@@ -112,7 +114,12 @@ public:
         m_closed = Json{{"state", "closed"}, {"reason", reason}, {"detail", detail}, {"older_library", older}};
         listen();
         m_loop.run();
-        return m_olderChosen && !m_stopping;
+        if (!m_olderChosen) return false;
+        // The player that follows has no memory of a signal, so from here one ends this process at once.
+        (void)::signal(SIGTERM, SIG_DFL);
+        (void)::signal(SIGINT, SIG_DFL);
+        // A stop that came with the choice wins.
+        return !stopping();
     }
 
 private:
@@ -120,7 +127,6 @@ private:
     const Options &m_options;
     IpcServer m_server;
     muzaiten::native::NativeTimer m_watchdog;
-    ShutdownSignalGuard m_signals;
     std::vector<IpcServer::Reply> m_stopReplies;
     Json m_closed;
     bool m_olderChosen = false;
@@ -244,7 +250,7 @@ std::optional<StoreGeneration> open(muzaiten::native::EventLoop &loop, const Opt
             if (!StoreGeneration::holdsOlderStores(profile)) StoreGeneration::createIfRequested();
             auto generation = StoreGeneration::process();
             if (start->stopping()) return std::nullopt;
-            if (kept || outcome.status == Status::Upgraded)
+            if (outcome.status == Status::Upgraded || (kept && !LegacyUpgrade::dismissed(profile, reason)))
                 notice = Json{{"state", std::string(LegacyUpgrade::statusName(outcome.status))}, {"reason", reason}, {"detail", detail}};
             if (kept) muzaiten::core::ConsoleWriter(stderr) << "The library was not upgraded: " << detail << '\n';
             return generation;

@@ -98,6 +98,11 @@ Outcome run(const Options &options);
 // alone until it is requested. Returns false when it cannot be stored.
 bool recordOldStorageChoice(const AppPaths::Profile &profile);
 
+// Remembers that the listener has read why the library was not upgraded. The
+// same reason is then not shown again by this application version.
+bool recordDismissal(const AppPaths::Profile &profile, const std::string &reason);
+bool dismissed(const AppPaths::Profile &profile, const std::string &reason);
+
 // The private workspace of the adoption. Its lineage registry and the
 // preparation receipt remain after an upgrade.
 std::filesystem::path workspace(const AppPaths::Profile &profile);

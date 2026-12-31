@@ -5,6 +5,7 @@
 #include "native/EventLoop.h"
 #include "native/Json.h"
 
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -23,6 +24,8 @@ struct Options {
     bool probe = false;
     // The arguments of this process, to start it again on the older library.
     std::vector<std::string> arguments = {};
+    // What the caller's signal guard calls. Set while this start can stop.
+    std::function<void()> &onSignal;
 };
 
 // The caller owns the profile's instance lock and holds no StoreGeneration.

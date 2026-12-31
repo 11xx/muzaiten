@@ -114,6 +114,21 @@ the upgrade treats like a kill. `--startup-probe`, `--no-upgrade` and
 [`check_upgrade_at_start.py`](../../tests/bridge/check_upgrade_at_start.py)
 stops and kills a start in every phase.
 
+One signal guard lasts from before the upgrade to the end of the player, so a
+signal between the two reaches the runtime. The parent is read when the process
+starts. Before the player starts again on the older library, signals get their
+default action back and the loop runs once more, so a stop wins over
+`library-open-older`.
+
+`library-notice-dismiss` for `refused` and `failed` writes the reason and the
+application version as `dismissed` into `legacy-upgrade/state.json`. A start
+that ends with the same reason in the same version then reports it only on
+stderr. A library that stays `closed` is never remembered.
+
+A `core` request outside the player takes the profile lease before it looks for
+a selection. A command that waits while the player upgrades therefore opens
+the upgraded library.
+
 ### Removal of the older databases
 
 [`OlderDatabases`](../../src/app/OlderDatabases.h) removes the four originals

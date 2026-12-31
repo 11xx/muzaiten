@@ -174,6 +174,8 @@ void startTiming(StartupTiming::Clock::time_point mainEntry)
 int runMuzaitenRuntime(int argc, char *argv[])
 {
     const auto mainEntry = StartupTiming::Clock::now();
+    // The desktop that started this player. It can end at any time from here.
+    const pid_t parent = ::getppid();
     if (const char *timing = std::getenv("MUZAITEN_STARTUP_TIMING");
         timing != nullptr && std::string_view(timing) == "1" && !enableTrace()) {
         return 1;
@@ -268,12 +270,18 @@ int runMuzaitenRuntime(int argc, char *argv[])
         };
         muzaiten::native::Json libraryNotice;
         std::optional<StoreGeneration> opened;
+        // One guard for the whole life of the player. A signal that finds no
+        // stop to call waits in the guard until the loop runs again.
+        std::function<void()> onSignal;
+        std::optional<ShutdownSignalGuard> signals;
+        const auto guardSignals = [&] { signals.emplace([&onSignal] { if (onSignal) onSignal(); }); };
         if (!checkStorage && StoreGeneration::coreRequested()) {
             // One owner from the first look at the older library to the end of the player.
             const auto home = AppPaths::resolveProfile();
             StoreGeneration::checkCoreStart(home);
             if (!own(AppPaths::stateDir(home, true))) return 1;
-            opened = LibraryStart::open(loop, {home, desktopChild, startupProbe || optNoUpgrade, arguments}, libraryNotice);
+            guardSignals();
+            opened = LibraryStart::open(loop, {home, desktopChild, startupProbe || optNoUpgrade, arguments, onSignal}, libraryNotice);
             if (!opened) {
                 StartupTiming::mark("runtime_exit");
                 return 0;
@@ -343,10 +351,13 @@ int runMuzaitenRuntime(int argc, char *argv[])
 
         // Parent death must not repeat a SIGTERM whose handler has already reset.
         // Keep the bootstrap signal until the event loop can observe the parent.
-        const pid_t parent = ::getppid();
         int parentFd = -1;
 #ifdef SYS_pidfd_open
         if (desktopChild) parentFd = static_cast<int>(::syscall(SYS_pidfd_open, parent, 0u));
+        if (parentFd >= 0 && ::getppid() != parent) {
+            ::close(parentFd); // The number may name another process by now. The poll below ends the player.
+            parentFd = -1;
+        }
 #endif
         const auto closeParent = muzaiten::native::makeScopeGuard([&loop, parentFd] {
             if (parentFd >= 0) {
@@ -367,7 +378,9 @@ int runMuzaitenRuntime(int argc, char *argv[])
             if (::prctl(PR_SET_PDEATHSIG, 0) != 0) return 1;
         }
 
-        ShutdownSignalGuard shutdownSignals(requestShutdown);
+        onSignal = requestShutdown;
+        if (!signals) guardSignals();
+        const auto endSignals = muzaiten::native::makeScopeGuard([&signals] { signals.reset(); });
 
         conns.push_back(host.quitRequested.connectScoped(alive.token(), requestShutdown));
         conns.push_back(host.environmentReady.connectScoped(alive.token(), [](const RuntimeEnvironment &env) {

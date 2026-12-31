@@ -1,4 +1,5 @@
 #include "app/AppCoreInternal.h"
+#include "app/LegacyUpgrade.h"
 #include <cassert>
 #include <charconv>
 #include <cstdlib>
@@ -1965,6 +1966,9 @@ Json AppCore::dispatchIpcCommand(const std::string &command, const Json &args,
         return ipcRuntimeInfo();
     }
     if (command == "library-notice-dismiss") {
+        const auto state = nj::getString(m_libraryNotice, "state");
+        if (state == "refused" || state == "failed")
+            (void)LegacyUpgrade::recordDismissal(m_stores.profile(), nj::getString(m_libraryNotice, "reason"));
         m_libraryNotice = {};
         return Json{{"dismissed", true}};
     }

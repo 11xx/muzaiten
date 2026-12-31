@@ -274,6 +274,40 @@ class Outcomes(Profile):
         self.assertFalse(self.opens())
         self.assertEqual((self.upgrade["state"], self.upgrade["reason"]), ("failed", reason))
 
+    def test_a_reason_that_was_read_stays_away_until_it_changes(self):
+        self.seed()
+        record = self.root / "data/legacy-upgrade/state.json"
+        for state, faults in (("refused", {"UPGRADE_FAULT_FREE": str(1 << 20)}),
+                              ("failed", {"UPGRADE_FAULT_AT": "150", "UPGRADE_FAULT_KIND": "error"})):
+            with self.subTest(state):
+                # Not read yet, or another reason than the one read last.
+                self.assertFalse(self.opens(**faults))
+                again = faults if state == "refused" else {}
+                with self.player(**again) as player:
+                    self.assertEqual(player.ready()["upgrade"]["state"], state)
+                    self.assertTrue(player.once("library-notice-dismiss")["ok"])
+                self.assertFalse(self.opens(**again))
+                self.assertIsNone(self.upgrade)
+                self.assertIn("was not upgraded", self.said())
+        # Another version of the application says it once more.
+        body = json.loads(record.read_text())
+        body["dismissed"]["version"] = "older"
+        record.write_text(json.dumps(body))
+        self.assertFalse(self.opens())
+        self.assertEqual(self.upgrade["state"], "failed")
+
+    def test_a_command_beside_the_upgrade_writes_to_the_library_in_use(self):
+        self.seed()
+        waits = self.trial / "waits"
+        with subprocess.Popen([str(base.CTL), "genre-alias", "set", "shoegazing", "shoegaze"],
+                              env=self.environment(UPGRADE_FAULT_LEASE=str(waits))) as command:
+            until(waits.exists, "the command")
+            self.assertEqual(call(CALLER, self.root)["status"], "upgraded")
+            waits.unlink()
+            self.assertEqual(command.wait(timeout=20), 0)
+        self.assertEqual(originals(self.root), self.before)
+        self.assertIn("shoegaze", self.cli("genre-alias", "list"))
+
     def test_a_choice_for_the_older_library_is_kept(self):
         self.seed()
         subprocess.run([CALLER, "--choose-old"], env=self.environment(None), check=True, timeout=20)
@@ -324,6 +358,11 @@ class Outcomes(Profile):
         self.assertEqual(profile.fingerprint(self.root / "data/generations"), self.generations)
         with self.player(window=True) as player:
             self.assertEqual(player.closed()["reason"], reason)
+            # A stop that comes with the choice wins.
+            with socket.socket(socket.AF_UNIX) as peer:
+                peer.connect(str(self.socket))
+                peer.sendall(b'{"command":"library-open-older","args":{}}\n{"command":"runtime-shutdown","args":{"wait":true}}\n')
+                player.quits()
 
     def used(self):
         self.seed()
@@ -399,6 +438,48 @@ class Interrupted(Profile):
                     self.socket = self.socket.with_name(f"muzaiten-{digest[:8]}.sock")
                     self.seed()
                     self.interrupt(phase, how)
+
+    def test_a_stop_between_the_library_and_the_player_is_not_lost(self):
+        """The line about a missed upgrade is written after the last look for a stop."""
+        self.seed()
+        for how in ("signal", "window"):
+            with self.subTest(how):
+                reader, writer = os.pipe()
+                size = fcntl.fcntl(writer, fcntl.F_SETPIPE_SZ, 4096)
+                os.write(writer, b"x" * size)
+                program = [str(base.APP), "--desktop-child"]
+                # The desktop asks for a signal when it ends, as this parent does.
+                parent = """
+import ctypes, subprocess, sys
+child = subprocess.Popen(sys.argv[1:],
+                         preexec_fn=lambda: ctypes.CDLL(None).prctl(1, 15))
+print(child.pid, flush=True)
+child.wait()
+"""
+                command = program if how == "signal" else [sys.executable, "-IB", "-c", parent, *program]
+                env = self.environment(UPGRADE_FAULT_FREE=str(1 << 20))
+                with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=writer) as process:
+                    os.close(writer)
+                    pid = process.pid if how == "signal" else int(process.stdout.readline())
+                    until(lambda: "pipe" in Path(f"/proc/{pid}/wchan").read_text(), "the line")
+                    process.terminate()
+                    time.sleep(0.2)
+                    with os.fdopen(reader, "rb") as said:
+                        # Ends when the last process that can write has ended.
+                        os.set_blocking(said.fileno(), False)
+                        text = b""
+
+                        def ended():
+                            nonlocal text
+                            text += said.read() or b""
+                            return not Path(f"/proc/{pid}").exists() or "Z" in Path(f"/proc/{pid}/stat").read_text().split(")")[-1]
+                        try:
+                            until(ended, "the end of the player", 12)
+                        finally:
+                            if not ended():
+                                os.kill(pid, 9)
+                        text += said.read() or b""
+                    self.assertIn(b"was not upgraded", text)
 
     def test_a_step_that_does_not_end_is_cut_off(self):
         """The last resort of a stop is as safe as a kill, also in the middle of the switch."""
