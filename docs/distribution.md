@@ -12,7 +12,7 @@ Python 3 and pkg-config. Install the development files for these libraries.
 - GStreamer 1.x including app, audio and pbutils, GLib and GObject
 - FFmpeg (libavformat, libavcodec and libavutil), TagLib and Chromaprint
 - SDL3, FreeType, HarfBuzz, Vulkan headers, libpng, libjpeg, libjxl and libjxl_threads
-- SQLite 3.31 or later, libsystemd, libsecret, libsodium 1.0.13 or later,
+- SQLite 3.37 or later, libsystemd, libsecret, libsodium 1.0.13 or later,
   libcurl, utf8proc, zlib and zstd
 
 The default build includes its rendering stack. Optional dependencies
