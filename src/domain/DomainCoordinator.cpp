@@ -716,6 +716,7 @@ private:
 struct DomainCoordinator::RuntimeEvents {
     struct Entry {
         std::uint64_t serial;
+        std::uint64_t batch;
         HistoryRuntimeRecord event;
         std::shared_ptr<std::atomic_bool> cancelled;
         muzaiten::native::AliveToken interest;
@@ -723,10 +724,11 @@ struct DomainCoordinator::RuntimeEvents {
         CoreResult<void> result = {};
     };
 
-    std::vector<Entry> take(std::uint64_t through)
+    std::vector<Entry> take(std::uint64_t batch, std::uint64_t through = std::numeric_limits<std::uint64_t>::max())
     {
         const std::scoped_lock lock(mutex);
-        const auto end = std::ranges::find_if(waiting, [&](const Entry &entry) { return entry.serial > through; });
+        const auto end = std::ranges::find_if(waiting,
+            [&](const Entry &entry) { return entry.batch > batch || entry.serial > through; });
         std::vector<Entry> taken(std::make_move_iterator(waiting.begin()), std::make_move_iterator(end));
         waiting.erase(waiting.begin(), end);
         return taken;
@@ -735,6 +737,8 @@ struct DomainCoordinator::RuntimeEvents {
     std::mutex mutex;
     std::deque<Entry> waiting;
     std::uint64_t serial = 0; // frontend only
+    std::uint64_t batch = 0; // frontend only
+    std::uint64_t activity = 0; // frontend only, the History activity after the last event
     std::size_t bytes = 0; // frontend only
 };
 
@@ -794,9 +798,15 @@ DomainCoordinator::DomainCoordinator(HistoryPath path, DomainOpen mode, Ready re
     , opened(std::move(ready))
     , historyIdleTimer(*m_loop)
     , historyIdleCloseMs(resolveHistoryIdleCloseMs())
+    , walRetryTimer(*m_loop)
 {
     historyIdleTimer.setSingleShot(true);
     historyIdleTimer.onTimeout([this]() { closeIdleHistory(); });
+    walRetryTimer.setSingleShot(true);
+    walRetryTimer.onTimeout([this]() {
+        propagationNeeded = true;
+        propagate();
+    });
     start(std::move(path), mode);
 }
 
@@ -1372,6 +1382,7 @@ CoreResult<DomainRequest> DomainCoordinator::submit(muzaiten::native::AliveToken
             return finish(std::move(error));
         // Core may have committed or published while the peer snapshot opened.
         // Retry once with both writers fenced at the same point.
+        ++runtimeEvents->batch;
         lanes->pair([append, attempt, stop](CoreStore *core, const PairProtocol::HistoryCall &peer) {
             auto prepared = detail::storeResult([&] {
                 detail::checkCancelled(stop);
@@ -1408,26 +1419,29 @@ CoreResult<DomainRequest> DomainCoordinator::submit(muzaiten::native::AliveToken
     if (bytes > CatalogueBatch::maxBytes - runtimeEvents->bytes) return std::unexpected(admissionError(true, true));
     runtimeEvents->bytes += bytes;
     const auto serial = ++runtimeEvents->serial;
+    // An event never overtakes other History work that was queued before it.
+    if (historyActivityEpoch->load(std::memory_order_relaxed) != runtimeEvents->activity) ++runtimeEvents->batch;
+    const auto number = runtimeEvents->batch;
     auto cancelled = std::make_shared<std::atomic_bool>(false);
     {
         const std::scoped_lock lock(runtimeEvents->mutex);
-        runtimeEvents->waiting.push_back({serial, std::move(event), cancelled, resolveInterest(requester), std::move(reply)});
+        runtimeEvents->waiting.push_back({serial, number, std::move(event), cancelled, resolveInterest(requester), std::move(reply)});
     }
-    // The first task to run writes every waiting event in one transaction. The
-    // others keep their place in the queue, so close still drains them all.
+    // The first task to run writes every event of its batch in one transaction.
+    // The others keep their place in the queue, so close still drains them all.
     const auto batch = std::make_shared<std::vector<RuntimeEvents::Entry>>();
     dispatch<void>(lanes->history, m_alive.token(),
-        [events = runtimeEvents, batch](HistoryStore &store, const auto &) -> CoreResult<void> {
-            *batch = events->take(std::numeric_limits<std::uint64_t>::max());
+        [events = runtimeEvents, batch, number](HistoryStore &store, const auto &) -> CoreResult<void> {
+            *batch = events->take(number);
             if (batch->empty()) return {};
             std::vector<HistoryStore::RuntimeWrite> writes;
             writes.reserve(batch->size());
             for (auto &entry : *batch)
                 writes.push_back({entry.event, [&entry] { return entry.cancelled->load(); }, entry.result});
             return store.appendRuntime(writes);
-        }, [life = m_alive.token(), events = runtimeEvents, batch, serial](CoreResult<void> result) {
+        }, [life = m_alive.token(), events = runtimeEvents, batch, number, serial](CoreResult<void> result) {
             // A lane that could not open its store has taken nothing.
-            if (!result && batch->empty()) *batch = events->take(serial);
+            if (!result && batch->empty()) *batch = events->take(number, serial);
             for (auto &entry : *batch) {
                 events->bytes -= sizeof(entry) + entry.event.id.size() + entry.event.kind.size() + entry.event.body.size();
                 if (!entry.interest.alive() || !entry.reply) continue;
@@ -1435,6 +1449,7 @@ CoreResult<DomainRequest> DomainCoordinator::submit(muzaiten::native::AliveToken
                 if (!life.alive()) return;
             }
         }, pendingEvents);
+    runtimeEvents->activity = historyActivityEpoch->load(std::memory_order_relaxed);
     return DomainRequest(cancelled);
 }
 
@@ -1616,19 +1631,24 @@ void DomainCoordinator::propagate()
     propagationQueued = true;
     markHistoryActive();
     auto pairedCut = frontierReceiver.alive() && frontierObserver ? std::make_shared<std::optional<PairedCut>>() : nullptr;
-    lanes->pair([pairedCut](CoreStore *core, const PairProtocol::HistoryCall &peer) {
+    const auto walPending = std::make_shared<bool>(false);
+    lanes->pair([pairedCut, walPending](CoreStore *core, const PairProtocol::HistoryCall &peer) {
         if (!core) return;
         (void)detail::storeResult([&] {
-            PairProtocol::recover(*core, peer);
+            const auto recovered = detail::storeResult([&] { PairProtocol::recover(*core, peer); });
+            *walPending = PairProtocol::walPending(*core, peer);
+            if (!recovered) return;
             if (pairedCut) {
                 peer([&](HistoryStore &historyStore) {
                     *pairedCut = PairProtocol::cut(*core, historyStore);
                 });
             }
         });
-    }, [this, life = m_alive.token(), pairedCut](const std::optional<CoreError> &) {
+    }, [this, life = m_alive.token(), pairedCut, walPending](const std::optional<CoreError> &) {
         if (!life.alive() || phase != Phase::Ready) return;
         propagationQueued = false;
+        walRetryMs = *walPending ? std::clamp(walRetryMs * 2, 1000, 60000) : 0;
+        if (walRetryMs > 0) walRetryTimer.start(walRetryMs);
         if (pairedCut && *pairedCut) updatePairedCut(**pairedCut);
         if (life.alive()) {
             propagate();
@@ -1784,6 +1804,7 @@ void DomainCoordinator::flush(muzaiten::native::AliveToken requester, std::funct
         *success &= ok;
         if (--*remaining == 0 && interest.alive() && done) done(*success);
     };
+    ++runtimeEvents->batch;
     lanes->core.flush(acknowledge);
     lanes->history.flush(acknowledge);
 }
@@ -1867,6 +1888,7 @@ void DomainCoordinator::close(std::function<void()> done)
 void DomainCoordinator::stop(CoreError reason)
 {
     historyIdleTimer.stop();
+    walRetryTimer.stop();
     phase = Phase::Closing;
     openingCancelled->store(true);
     if (reading) reading->store(true);

@@ -167,11 +167,13 @@ public:
         NT_CASE(flacKeepsItsRating)
         NT_CASE(mp3KeepsItsRating)
         NT_CASE(replacedSongLosesTheMove)
+        NT_CASE(sameSoundOnAnotherDiscLosesTheMove)
     NT_END_SUITE()
 
     void flacKeepsItsRating() { editMovedSong(".flac"); }
     void mp3KeepsItsRating() { editMovedSong(".mp3"); }
     void replacedSongLosesTheMove();
+    void sameSoundOnAnotherDiscLosesTheMove();
 
 private:
     void editMovedSong(const std::string &extension);
@@ -215,6 +217,26 @@ void CoreRetagAfterMoveTest::replacedSongLosesTheMove()
 
     const fs::path other = library.media.filePath("other.mp3");
     NT_VERIFY(writeSong(other) && setTag(other, "TITLE", "Another Song") && setTag(other, "TRACKNUMBER", "7"));
+    fs::rename(other, second);
+    NT_VERIFY(library.scan());
+    NT_VERIFY(library.rated(second) != recording);
+    NT_VERIFY(library.fixture.shutdown());
+}
+
+// Two discs can hold the same sound, such as a hidden silent track.
+void CoreRetagAfterMoveTest::sameSoundOnAnotherDiscLosesTheMove()
+{
+    Library library;
+    const auto first = library.root / "first.flac", second = library.root / "second.flac";
+    NT_VERIFY(writeSong(first));
+    NT_VERIFY(library.start() && library.scan());
+    const auto recording = library.recording(first);
+    fs::rename(first, second);
+    NT_VERIFY(library.scan());
+    NT_COMPARE(library.rated(second), recording);
+
+    const fs::path other = library.media.filePath("other.flac");
+    NT_VERIFY(writeSong(other) && setTag(other, "DISCNUMBER", "2") && setTag(other, "TRACKNUMBER", "9"));
     fs::rename(other, second);
     NT_VERIFY(library.scan());
     NT_VERIFY(library.rated(second) != recording);

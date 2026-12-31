@@ -695,15 +695,19 @@ void baseline(const Database &db, const WitnessState &state, const WriteWitness 
 
 // A reader that opened during an import can keep a store in rollback mode. The
 // store stays correct there, but its readers and writer then block each other.
+bool usesWal(const Database &db)
+{
+    Query mode(db, "PRAGMA journal_mode");
+    return mode.next() && mode.text(0) == "wal";
+}
+
 void resumeWal(const Database &db)
 {
-    {
-        Query mode(db, "PRAGMA journal_mode");
-        if (mode.next() && mode.text(0) == "wal") return;
-    }
+    if (usesWal(db)) return;
     db.check(sqlite3_busy_timeout(db.get(), 0));
-    (void)storeResult([&] { db.configureWal(true); });
+    const auto resumed = storeResult([&] { db.configureWal(true); });
     db.check(sqlite3_busy_timeout(db.get(), 1500));
+    if (!resumed && resumed.error().code != CoreErrorCode::Busy) throw Failure{resumed.error()};
 }
 
 std::vector<EventRef> checkedWatermarks(const Database &core, RowId settled, RowId admitted, RowId applied)
@@ -893,6 +897,13 @@ void PairProtocol::recover(CoreStore &core, const HistoryCall &history, const St
     }
 }
 
+bool PairProtocol::walPending(const CoreStore &core, const HistoryCall &history)
+{
+    bool pending = !usesWal(sql(core));
+    history([&](HistoryStore &store) { pending |= !usesWal(sql(store)); });
+    return pending;
+}
+
 CrossStoreOutcome PairProtocol::execute(CoreStore &core, const HistoryCall &history,
     const CrossStoreCommand &command, const std::function<bool()> &cancelled)
 {
@@ -978,23 +989,30 @@ PortableImportOutcome PairProtocol::importPortable(CoreStore &core, const Histor
         readers.emplace(mainFile ? std::string(mainFile) : std::string{});
     }
     bool historyRollback = false, coreRollback = false, attached = false;
-    // The transaction has already ended either way, so the result does not
-    // depend on this. Recovery retries a switch that a reader has blocked.
+    // Every step is tried. Recovery repeats a switch that a reader has blocked,
+    // and any other failure is returned.
     const auto restore = [&] {
-        const auto runStep = [](auto &&step) {
-            try {
-                step();
-            } catch (...) {
-            }
+        std::optional<CoreError> failure;
+        const auto runStep = [&](auto &&step) {
+            const auto done = storeResult(step);
+            if (!done && !failure) failure = done.error();
+        };
+        const auto runSwitch = [&](auto &&step) {
+            const auto done = storeResult(step);
+            if (!done && done.error().code != CoreErrorCode::Busy && !failure) failure = done.error();
         };
         if (attached) runStep([&] { db.exec("DETACH DATABASE imported_history"); });
-        if (coreRollback) runStep([&] { db.configureWal(true); });
+        if (coreRollback) runSwitch([&] { db.configureWal(true); });
         if (historyRollback)
-            runStep([&] { history([](HistoryStore &other) { sql(other).configureWal(true); }); });
+            runSwitch([&] { history([](HistoryStore &other) { sql(other).configureWal(true); }); });
+        return failure;
     };
     PortableImportOutcome outcome;
     try {
         if (pairedCommit) {
+            // An earlier import can have failed to detach.
+            if (Query(db, "SELECT 1 FROM pragma_database_list WHERE name='imported_history'").next())
+                db.exec("DETACH DATABASE imported_history");
             history([&](HistoryStore &other) {
                 rollbackMode(sql(other), "PRAGMA journal_mode=DELETE");
             });
@@ -1015,14 +1033,18 @@ PortableImportOutcome PairProtocol::importPortable(CoreStore &core, const Histor
         checkCancelled(stop);
         core.commitSources(tx, catalogue, stop);
     } catch (...) {
-        restore();
+        (void)restore();
         throw;
     }
-    restore();
+    if (const auto failure = restore()) throw Failure{*failure};
     // The import is durable. A reader that blocks settlement in rollback mode
-    // leaves it to the next recovery.
+    // leaves it to the next recovery, which needs both stores acknowledged as
+    // they are now. A restored checkpoint has no later recovery.
     const auto settled = storeResult([&] { recover(core, history, {}, choice != nullptr); });
-    if (!settled && settled.error().code != CoreErrorCode::Busy) throw Failure{settled.error()};
+    if (!settled) {
+        if (choice || settled.error().code != CoreErrorCode::Busy) throw Failure{settled.error()};
+        flushWitnesses(core, history);
+    }
     return outcome;
 }
 

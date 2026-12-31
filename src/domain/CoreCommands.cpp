@@ -4021,11 +4021,7 @@ bool adHocContentMatches(const RetiredAdHocFile &retired, const binding::AdHocCo
     const bool sameWhole = retired.content.whole && current.whole && *retired.content.whole == *current.whole;
     if (!sameAudio && !sameWhole) return false;
     if (sameAudio && current.audio->basis == binding::ContentBasis::FlacStreamInfoMd5) {
-        const auto bytesPerSample = static_cast<std::uint64_t>((current.audio->bitDepth + 7) / 8);
-        const auto samples = current.audio->frames * current.audio->channels;
-        const auto uncompressed = bytesPerSample > 0 && samples <= std::numeric_limits<std::uint64_t>::max() / bytesPerSample
-            ? samples * bytesPerSample : std::numeric_limits<std::uint64_t>::max();
-        if (binding::FileContentProof::isZeroMd5(current.audio->sha256, uncompressed)) return false;
+        if (binding::FileContentProof::isSilentFlac(*current.audio)) return false;
     } else if (binding::FileContentProof::isSilentWaveFile(currentNativePath)) {
         return false;
     }

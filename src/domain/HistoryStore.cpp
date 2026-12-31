@@ -1102,35 +1102,43 @@ CoreResult<void> HistoryStore::appendRuntime(std::span<const RuntimeWrite> event
 {
     return storeResult([&] {
         const auto &sql = connection(true).sql;
-        Transaction tx(sql);
-        bool changed = false;
-        for (const auto &[event, cancelled, result] : events) {
-            const auto refuse = [&](CoreErrorCode code, const char *detail) {
-                result = std::unexpected(CoreError{code, detail});
-            };
-            if (event.id.empty() || !oneOf(event.kind, "play-event/1|org.muzaiten.queue-removal/1|org.muzaiten.radio-pick/1|org.muzaiten.forget-behavior/1")) {
-                refuse(CoreErrorCode::Rejected, "Invalid History event");
-                continue;
+        const auto written = [&] {
+            Transaction tx(sql);
+            std::vector<const RuntimeWrite *> inserted;
+            for (const auto &entry : events) {
+                const auto &[event, cancelled, result] = entry;
+                result = {};
+                const auto refuse = [&](CoreErrorCode code, const char *detail) {
+                    result = std::unexpected(CoreError{code, detail});
+                };
+                if (event.id.empty() || !oneOf(event.kind, "play-event/1|org.muzaiten.queue-removal/1|org.muzaiten.radio-pick/1|org.muzaiten.forget-behavior/1")) {
+                    refuse(CoreErrorCode::Rejected, "Invalid History event");
+                    continue;
+                }
+                if (cancelled && cancelled()) {
+                    refuse(CoreErrorCode::Cancelled, "History write cancelled");
+                    continue;
+                }
+                const ByteView body(reinterpret_cast<const std::uint8_t *>(event.body.data()), event.body.size());
+                Query previous(sql, "SELECT kind,body FROM history_runtime WHERE event_id=?1", event.id);
+                if (previous.next()) {
+                    if (previous.text(0) != event.kind || !std::ranges::equal(previous.bytes(1), body))
+                        refuse(CoreErrorCode::Rejected, "History event ID reused");
+                    continue;
+                }
+                write(sql, "INSERT INTO history_runtime(event_id,kind,body) VALUES(?1,?2,?3)", event.id, event.kind, body);
+                historyFrontier(sql, true);
+                inserted.push_back(&entry);
             }
-            if (cancelled && cancelled()) {
-                refuse(CoreErrorCode::Cancelled, "History write cancelled");
-                continue;
-            }
-            const ByteView body(reinterpret_cast<const std::uint8_t *>(event.body.data()), event.body.size());
-            Query previous(sql, "SELECT kind,body FROM history_runtime WHERE event_id=?1", event.id);
-            if (previous.next()) {
-                if (previous.text(0) != event.kind || !std::ranges::equal(previous.bytes(1), body))
-                    refuse(CoreErrorCode::Rejected, "History event ID reused");
-                continue;
-            }
-            write(sql, "INSERT INTO history_runtime(event_id,kind,body) VALUES(?1,?2,?3)", event.id, event.kind, body);
-            historyFrontier(sql, true);
-            changed = true;
-        }
-        if (changed) {
+            if (inserted.empty()) return true;
+            if (std::ranges::any_of(inserted, [](const auto *entry) { return entry->cancelled && entry->cancelled(); })) return false;
             recordStamp(sql);
             tx.commit();
-        }
+            return true;
+        };
+        // An event cancelled before the commit leaves no trace, so the others
+        // are written again without it.
+        while (!written()) {}
         PairProtocol::publish(*this);
     });
 }

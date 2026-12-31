@@ -240,6 +240,9 @@ private:
     bool destroying = false;
     muzaiten::native::NativeTimer historyIdleTimer;
     int historyIdleCloseMs = 30000;
+    // Repeats a switch to WAL that a reader blocks, less often each time.
+    muzaiten::native::NativeTimer walRetryTimer;
+    int walRetryMs = 0;
     std::shared_ptr<std::atomic<std::uint64_t>> historyActivityEpoch = std::make_shared<std::atomic<std::uint64_t>>(0);
     std::shared_ptr<std::atomic<std::uint64_t>> coreCommitEpochCounter = std::make_shared<std::atomic<std::uint64_t>>(0);
     std::shared_ptr<std::atomic_bool> reading, importing;

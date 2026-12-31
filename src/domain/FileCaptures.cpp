@@ -760,7 +760,7 @@ bool differentStreams(const Value &first, const Value &second)
 }
 
 bool replacement(const Database &db, RowId file, const Query &old, const CompleteFileCapture &command,
-    const Value &recording, const Value &comparison, const Value &stream, bool sameArchive)
+    const Value &recording, const Value &comparison, const Value &stream, bool sameArchive, bool otherSlot)
 {
     Query proof(db, R"(SELECT whole,pcm,rate,frames,file_device,file_inode FROM ops_binding_content
         WHERE file_rid=?1)", file);
@@ -822,8 +822,36 @@ bool replacement(const Database &db, RowId file, const Query &old, const Complet
     const bool replacedInode = hasPriorProof && !proof.null(4) && !proof.null(5)
         && (!muzaiten::fs_identity::deviceStringsMatchPersisted(proof.text(4), std::to_string(command.witness.device))
             || proof.text(5) != std::to_string(command.witness.inode));
-    return replacedInode && !hasWhole && !sameAudio && !sameMbid
+    // The audio of a retitled FLAC file proves the song, except for silence and
+    // for a file that now names another place on the release.
+    const bool sameSong = samePcm || (sameAudioProof && !otherSlot
+        && !binding::FileContentProof::isSilentFlac(*command.content->audio()));
+    return replacedInode && !hasWhole && !sameSong && !sameMbid
         && (oldTitle != newTitle || (oldMbid && !newMbid));
+}
+
+// Whether the file is the one whose content was stored, or a rewritten copy with
+// the same content. Asked before the new content takes the place of the stored one.
+bool sameStoredContent(const Database &db, RowId file, const CompleteFileCapture &command)
+{
+    Query proof(db, "SELECT whole,pcm,rate,frames,file_device,file_inode FROM ops_binding_content WHERE file_rid=?1", file);
+    if (!proof.next()) return false;
+    if (!proof.null(4) && !proof.null(5)
+        && muzaiten::fs_identity::deviceStringsMatchPersisted(proof.text(4), std::to_string(command.witness.device))
+        && proof.text(5) == std::to_string(command.witness.inode))
+        return true;
+    if (!command.content) return false;
+    const auto &[whole, pcm, audio] = std::tie(command.content->whole(), command.content->pcm(), command.content->audio());
+    if (whole && !proof.null(0) && proof.text(0) == whole->sha256) return true;
+    if (pcm && !proof.null(1) && proof.text(1) == pcm->sha256 && proof.integer(2) == pcm->sampleRate
+        && static_cast<std::uint64_t>(proof.integer(3)) == pcm->frames)
+        return true;
+    if (!audio || !Query(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ops_binding_audio_proof'").next())
+        return false;
+    return Query(db, R"(SELECT 1 FROM ops_binding_audio_proof WHERE file_rid=?1 AND audio_basis=?2 AND audio_digest=?3
+            AND rate=?4 AND frames=?5 AND channels=?6 AND bit_depth=?7)", file, binding::audioBasisName(audio->basis),
+        audio->sha256, RowId(audio->sampleRate), static_cast<RowId>(audio->frames), RowId(audio->channels),
+        RowId(audio->bitDepth)).next();
 }
 
 // A carried capture has no content proof. Its file is the recorded one while
@@ -1115,13 +1143,20 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
         && (!oldEvidenceRid || *oldEvidenceRid > *reconcile->evidenceRid);
     const bool reconcileDiffers = reconciling
         && (!held || old.text(1) != reconcile->recording || oldTrack != targetTrack || postAuthCapture);
+    auto oldAssigned = held ? decodeRecord(old.bytes(0)) : object();
+    const auto &place = prepared->releasePosition();
+    const bool otherSlot = oldTrack && place && textMember(oldAssigned,
+        "track/" + std::to_string(place->medium) + "/" + std::to_string(place->track)) != *oldTrack;
     const bool detached = held && (reconcileDiffers
         || (recordingPolicy == CaptureRecordingPolicy::Automatic
             && (carried
                 ? carriedReplacement(db, old, command, file.path, prepared->recordingFields(), priorComparison, stream)
-                : replacement(db, file.rid, old, command, prepared->recordingFields(), priorComparison, stream, sameArchive))));
+                : replacement(db, file.rid, old, command, prepared->recordingFields(), priorComparison, stream, sameArchive,
+                    otherSlot))));
     const bool retained = held && !detached;
-    auto oldAssignments = held ? decodeRecord(old.bytes(0)) : object();
+    const bool keepsMoves = retained && recordingPolicy == CaptureRecordingPolicy::Automatic
+        && sameStoredContent(db, file.rid, command);
+    auto oldAssignments = std::move(oldAssigned);
     auto retractedRecordings = loadRetractedRecordings(oldAssignments);
     auto discardedEvidence = loadDiscardedEvidence(oldAssignments);
     auto assignments = retained ? std::move(oldAssignments) : object();
@@ -1192,8 +1227,7 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
             }
         }
         saveBindingContent(db, file.rid, version, command);
-        if (recordingPolicy == CaptureRecordingPolicy::Automatic)
-            advanceBindingMoves(db, file.rid, old.text(3), old.text(3));
+        if (keepsMoves) advanceBindingMoves(db, file.rid, old.text(3), old.text(3));
         queueBindingFile(db, target.handle.file);
         commit.changedLocalFiles.push_back(target.handle.file);
         return {{target.handle.file, version}, std::string(old.text(1)), std::string(old.text(3))};
@@ -1362,8 +1396,7 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
     upsertFileSummary(db, file.rid, version, file.path, tags.duration,
         bytes(tags.archive), tags.archiveSize);
     saveBindingContent(db, file.rid, version, command);
-    if (retained && recordingPolicy == CaptureRecordingPolicy::Automatic)
-        advanceBindingMoves(db, file.rid, old.text(3), ids.recording.evidence);
+    if (keepsMoves) advanceBindingMoves(db, file.rid, old.text(3), ids.recording.evidence);
     indexBindingCapture(db, file.rid);
     commit.changedLocalFiles.push_back(target.handle.file);
     return {{target.handle.file, version}, ids.recording.subject, ids.recording.evidence};

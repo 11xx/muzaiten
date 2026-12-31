@@ -1260,12 +1260,14 @@ std::unordered_map<std::string, TrackScorer::Affinity> resolveHistoryAffinityFal
     };
 
     // A file or path that has left the library still counts for its recording.
+    // Each recording is handed to its songs once, however many files it had.
+    std::unordered_map<std::string, TrackScorer::Affinity> unmatched;
     for (const auto &[fid, entry] : fallback.byFile) {
         if (const auto it = fileToPath.find(fid); it != fileToPath.end()) {
             if (!noLearnPaths.contains(it->second)) mergeAffinity(result[it->second], entry.affinity);
             continue;
         }
-        contributeByRecording(entry.canonicalRecording, entry.affinity);
+        mergeAffinity(unmatched[entry.canonicalRecording], entry.affinity);
     }
     for (const auto &[p, entry] : fallback.byPath) {
         if (const auto it = pathToTrack.find(p); it != pathToTrack.end()) {
@@ -1273,9 +1275,10 @@ std::unordered_map<std::string, TrackScorer::Affinity> resolveHistoryAffinityFal
             if (!noLearnPaths.contains(targetPath)) mergeAffinity(result[targetPath], entry.affinity);
             continue;
         }
-        contributeByRecording(entry.canonicalRecording, entry.affinity);
+        mergeAffinity(unmatched[entry.canonicalRecording], entry.affinity);
     }
-    for (const auto &[canon, aff] : fallback.byRecording) contributeByRecording(canon, aff);
+    for (const auto &[canon, aff] : fallback.byRecording) mergeAffinity(unmatched[canon], aff);
+    for (const auto &[canon, aff] : unmatched) contributeByRecording(canon, aff);
 
     if (delta && !delta->isEmpty()) {
         applyLiveDelta(result, tracks, noLearnPaths, fileToPath, recToTracks, pathToTrack, *delta);
