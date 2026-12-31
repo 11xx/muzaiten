@@ -4431,13 +4431,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         commit.changedLocalFiles.push_back(defer->target.handle.file);
         outcome = {readInstallation(db).frontier, true, false, {}};
     } else if (clearPending) {
-        // A file whose capture still matches is playable again without a read.
-        Query captured(db, R"(SELECT i.public_id FROM ops_file_placement p JOIN identity i ON i.rid=p.file_rid
-            JOIN ops_file_capture c ON c.file_rid=p.file_rid WHERE p.present=1 AND p.pending=1
-                AND c.byte_size=p.byte_size AND c.mtime_seconds=p.mtime_seconds
-                AND c.mtime_nanoseconds IS p.mtime_nanoseconds)");
-        while (captured.next()) commit.changedLocalFiles.emplace_back(captured.text(0));
-        const bool changed = clearPendingFileCaptures(db, cancelled);
+        const bool changed = clearPendingFileCaptures(db, commit.changedLocalFiles, cancelled);
         outcome = {readInstallation(db).frontier, changed, false, {}};
     } else if (finish) {
         commit.changedFileRoot = finishFileScan(db, *finish);

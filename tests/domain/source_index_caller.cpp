@@ -11287,6 +11287,46 @@ void discardedReread(muzaiten::test::ProcessCoordinator &process, const d::Histo
     require(playable(), "The discarded reread left the file unavailable after a restart");
 }
 
+// Many pending reads are discarded in pages, so that other work reaches the writer.
+void discardInPages()
+{
+    const auto restoreRoot = nt::ScopedEnv::preserve("MUZAITEN_STATE_ROOT");
+    nt::TempDir scratch;
+    require(scratch.isValid() && setEnvVar("MUZAITEN_STATE_ROOT", joinPath(scratch, "profile"s)),
+        "Missing isolated discard profile");
+    const auto profile = StoreGeneration::select();
+    const auto generation = d::GenerationId::mint();
+    const auto path = take(d::HistoryPath::checked(profile.profile(), generation));
+    const auto pending = [&] {
+        return coreSql(profile, generation,
+            "SELECT count(*) FROM ops_file_placement WHERE present=1 AND pending=1").at(0).at(0).value();
+    };
+    auto owner = open(path, d::DomainOpen::InitializePair);
+    const auto scan = take(submit<d::CoreCommandOutcome>(*owner, d::CoreCommand{
+        "discard-root", d::BeginFileScan{"/synthetic/music"}, {}}));
+    for (unsigned made = 0; made < 3 * d::maxFilePlacementPage;) {
+        ScanFileChanges files;
+        for (; files.size() < maxScanFileChanges && made < 3 * d::maxFilePlacementPage; ++made)
+            files.push_back({std::to_string(made) + ".flac", {}, ScanFileSignature{1, 1, 0}, false});
+        take(submit<d::CoreCommandOutcome>(*owner, d::CoreCommand{"discard-files-" + std::to_string(made),
+            d::UpdateFilePlacements{*scan.fileScan, std::move(files)}, {}}));
+    }
+    require(pending() == std::to_string(3 * d::maxFilePlacementPage), "The new files were not pending");
+    require(take(submit<d::CoreCommandOutcome>(*owner, d::CoreCommand{"discard-page",
+        d::ClearPendingFileCaptures{}, {}})).changed && pending() == std::to_string(2 * d::maxFilePlacementPage),
+        "One command did not discard exactly one page");
+    owner.reset();
+
+    ScanRuntime runtime(profile, generation);
+    std::atomic_int discarded{0};
+    runtime.caller.post([&](AppCore &core) {
+        core.scanService()->discardPendingFill([&](bool ok, const std::string &) { discarded = ok ? 1 : -1; });
+    });
+    require(nt::waitFor([&] { return discarded.load() != 0; }, 10000) && discarded.load() == 1 && pending() == "0",
+        "The discard did not reach the last page");
+    runtime.stop();
+}
+
 int qualifyScan()
 {
     nt::TempDir scratch;
@@ -11586,6 +11626,7 @@ int qualifyScan()
             "Second local recording identity changed at restart");
         reopened.stop();
     }
+    discardInPages();
     owner = open(path, d::DomainOpen::ExistingPair);
     discardedReread(owner, path, dirPath(album), capture(corePath, dirPath(album), "a.flac"));
     owner.reset();
