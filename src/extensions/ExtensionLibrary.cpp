@@ -274,7 +274,9 @@ CoreResult<Json> occurrenceJsonFromCore(const CorePlaylistOccurrence &row, const
         connField, effectiveListing, core);
     if (!owned) return std::unexpected(owned.error());
     if (!*owned) return Json::object();
-    std::string itemId = ref ? ref->item : std::string{};
+    // A row added by listing alone names the listing in its media address.
+    const bool namesListing = ref && ref->item == effectiveListing;
+    std::string itemId = ref && !namesListing ? ref->item : std::string{};
     if (itemId.empty() && !effectiveListing.empty()) {
         if (const auto held = core.find(effectiveListing); held && *held) {
             try {
@@ -288,7 +290,7 @@ CoreResult<Json> occurrenceJsonFromCore(const CorePlaylistOccurrence &row, const
     const Value *display = member(body, "display");
     const auto *durationPtr = get<std::uint64_t>(member(display, "duration_ms"));
     Track displayTrack;
-    displayTrack.path = !mediaUri.empty()
+    displayTrack.path = !mediaUri.empty() && !namesListing
         ? mediaUri
         : (!itemId.empty() ? MediaRef{extField.empty() ? extensionId : extField, itemId}.toUri() : std::string{});
     displayTrack.title = coreText(display, "title");
