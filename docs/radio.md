@@ -2,7 +2,8 @@
 
 While a song is playing, choose **Radio > Start radio from current track**.
 The song keeps playing from the same place and muzaiten fills the queue
-from your library. Hover over a pick to see why it came up.
+from your library. Hover over a pick to see why it came up, for example
+the song it sounds like, the stars you gave it or how often you played it.
 
 **Radio > Stop radio** keeps the songs already in the queue. To go back
 to what you were playing before, open **Queue > Restore saved queue...**

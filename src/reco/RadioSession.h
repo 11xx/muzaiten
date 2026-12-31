@@ -2,6 +2,7 @@
 
 #include "core/Track.h"
 #include "native/Json.h"
+#include "reco/ReasonText.h"
 #include "reco/TrackScorer.h"
 
 #include <cstdint>
@@ -28,6 +29,7 @@ public:
     struct PickReason {
         std::string path;
         std::vector<TrackScorer::Component> components;
+        ReasonText::Facts facts;
     };
 
     // The seed candidate anchors the mood: its genres are always part of the
@@ -118,6 +120,9 @@ public:
     // Stored scorer components for a pick made this session. Empty when unknown.
     std::vector<TrackScorer::Component> reasonComponentsFor(const std::string &path) const;
 
+    // What was true of a pick when it was made. Empty facts when unknown.
+    ReasonText::Facts reasonFactsFor(const std::string &path) const;
+
     // Pick explanations in generation order. Deliberately live-only: restored
     // sessions resume sequencing but do not resurrect pre-restart explanations.
     std::vector<PickReason> pickReasons() const;
@@ -174,6 +179,7 @@ private:
     double rollingTempoBpm() const;
     double rollingEnergy() const;
     std::vector<float> rollingAudioCentroid() const;
+    ReasonText::Facts factsFor(const TrackScorer::Candidate &candidate) const;
     // Score-ordered eligible candidates for the current context, honoring the hard
     // constraints (excludePaths + the per-batch recent-artist list).
     void recordPick(const TrackScorer::Candidate &candidate, const TrackScorer::Scored &scored,
@@ -216,5 +222,7 @@ private:
     std::unordered_set<std::string> m_usedPaths;           // never pick/repeat a path twice
     std::unordered_set<std::string> m_usedSongKeys;        // never pick/repeat a song twice through duplicate files
     std::unordered_map<std::string, std::vector<TrackScorer::Component>> m_pickReasons;
+    std::unordered_map<std::string, ReasonText::Facts> m_pickFacts;
+    std::vector<std::pair<std::string, std::string>> m_heardTitles; // path and title of the last songs heard
     std::vector<std::string> m_pickReasonOrder;
 };

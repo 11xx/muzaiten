@@ -3278,7 +3278,7 @@ Json AppCore::dispatchIpcCommand(const std::string &command, const Json &args,
                 Json pick{
                     {"path", TrackJson::publicPath(reason.path)},
                     {"components", reasonComponentsJson(reason.components)},
-                    {"sentence", ReasonText::sentence(reason.components)},
+                    {"sentence", ReasonText::sentence(reason.components, reason.facts)},
                     {"breakdown", ReasonText::breakdown(reason.components)},
                 };
                 if (const auto it = queuedTracks.find(reason.path); it != queuedTracks.end()) {
