@@ -4616,6 +4616,8 @@ void GStreamerPlaybackBackend::handleMessage(GstMessage *message)
             }
             break;
         }
+        // Several elements report the same broken file. The song has failed once.
+        if (output == OutputFailure::None && m_state == State::Error && m_targetState == State::Error) break;
         // A sequential stream whose demuxer sought past the retained window (for
         // example, reading trailing WebM Cues on a file larger than the buffer),
         // or a GStreamer HTTP source whose server refused a Range seek, recovers

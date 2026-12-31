@@ -1830,6 +1830,7 @@ public:
         nt::SignalSpy errors(backend.errorOccurred);
         backend.play(fileUrlStd(broken));
         NT_TRY_COMPARE(backend.state(), PlaybackBackend::State::Error);
+        NT_WAIT(200); // Further reports about the same file arrive after the first.
         NT_COMPARE(errors.count(), std::size_t{1});
         const std::string message = backend.lastErrorMessage();
         NT_VERIFY(!message.empty());
