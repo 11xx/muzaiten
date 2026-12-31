@@ -6409,6 +6409,27 @@ CoreResult<std::vector<ActivePreference>> CoreStore::activePreferences(std::stri
     });
 }
 
+CoreResult<CoreStore::LegacyAlbumRatings> CoreStore::legacyAlbumRatings() const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        LegacyAlbumRatings ratings;
+        Query rows(db->sql, R"(SELECT r.body FROM evidence e JOIN record r ON r.rid=e.rid
+            WHERE e.subject_rid=(SELECT rid FROM identity WHERE public_id=?1) AND e.kind=?2
+            AND EXISTS(SELECT 1 FROM principal_trust t WHERE t.origin_rid=e.origin_rid AND t.basis='predecessor')
+            ORDER BY e.rid)", readInstallation(db->sql).listener, legacyAlbumRatingKind);
+        while (rows.next()) {
+            const auto body = musicdata::decodeRecord(rows.bytes(0));
+            const auto *fact = musicdata::member(body, "value");
+            const auto *score = fact ? musicdata::get<std::uint64_t>(musicdata::member(*fact, "rating")) : nullptr;
+            if (!score || *score > 100) continue;
+            ratings.insert_or_assign({std::string(musicdata::textMember(*fact, "album_artist")), std::string(musicdata::textMember(*fact, "album"))},
+                static_cast<unsigned>(*score));
+        }
+        return ratings;
+    });
+}
+
 CoreResult<std::map<std::string, ActiveRating, std::less<>>> CoreStore::allActiveRatings(std::string_view listener,
     const ActiveRatingPolicy &selection, const CoreViewOptions &options, std::string_view subjectKind) const
 {
