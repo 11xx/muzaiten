@@ -1,4 +1,5 @@
 #include "scanner/CoreScanStore.h"
+#include "domain/CoreStore.h"
 
 #include "core/ScanReadWitness.h"
 #include "db/Database.h"

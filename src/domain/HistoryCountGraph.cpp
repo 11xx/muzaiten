@@ -1,4 +1,5 @@
 #include "domain/HistoryCountGraph.h"
+#include "domain/CoreStore.h"
 
 #include "domain/HistoryRecords.h"
 #include "domain/PairProtocol.h"

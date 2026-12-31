@@ -1,4 +1,5 @@
 #include "ProcessCoordinator.h"
+#include "domain/CoreStore.h"
 #include "native_test/NativeRuntimeFixture.h"
 #include "native_test/NativeTestSupport.h"
 #include "musicdata/ReaderRules.h"

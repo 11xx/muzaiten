@@ -1,4 +1,5 @@
 #include "ProcessCoordinator.h"
+#include "domain/CoreStore.h"
 #include "domain/binding/LocalFileBinding.h"
 #include "musicdata/Twin.h"
 #include "musicdata/TypeId.h"

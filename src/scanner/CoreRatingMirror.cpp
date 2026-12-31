@@ -1,4 +1,5 @@
 #include "scanner/CoreRatingMirror.h"
+#include "domain/CoreStore.h"
 
 #include "core/ScanReadWitness.h"
 

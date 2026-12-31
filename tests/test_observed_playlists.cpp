@@ -1,4 +1,5 @@
 #include "NativeTest.h"
+#include "domain/CoreStore.h"
 #include "NativeTestSupport.h"
 #include "domain/DomainStoreFixture.h"
 #include "domain/ProcessCoordinator.h"

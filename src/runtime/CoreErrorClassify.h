@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/AsyncResult.h"
-#include "domain/CoreStore.h"
+#include "domain/CoreTypes.h"
 #include "native/Utf8.h"
 
 #include <string>

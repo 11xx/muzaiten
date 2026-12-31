@@ -1,7 +1,9 @@
 # Core store
 
 `muzaiten_domain` provides the C++26 catalogue interface in
-[`CoreStore.h`](../../src/domain/CoreStore.h). The [domain coordinator](domain-coordinator.md)
+[`CoreStore.h`](../../src/domain/CoreStore.h) and the records it returns in
+[`CoreTypes.h`](../../src/domain/CoreTypes.h). A header that only names those
+records includes the second. The [domain coordinator](domain-coordinator.md)
 creates a paired installation. The conformance adapter has its own database.
 
 ## Store selection

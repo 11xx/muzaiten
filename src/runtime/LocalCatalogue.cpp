@@ -1,4 +1,5 @@
 #include "runtime/LocalCatalogue.h"
+#include "domain/CoreStore.h"
 
 #include "core/FileRatingObservation.h"
 #include "core/MediaRef.h"

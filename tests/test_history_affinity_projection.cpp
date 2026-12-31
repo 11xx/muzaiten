@@ -1,4 +1,5 @@
 #include "app/AppPaths.h"
+#include "domain/CoreStore.h"
 #include "domain/DomainCommands.h"
 #include "domain/DomainCoordinator.h"
 #include "domain/HistoryStore.h"

@@ -1,4 +1,5 @@
 #include "domain/CheckpointRestore.h"
+#include "domain/CoreStore.h"
 #include "app/StoreGeneration.h"
 #include "core/FileIdentity.h"
 #include "native/Json.h"

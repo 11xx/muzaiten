@@ -1,4 +1,5 @@
 #include "extensions/ExtensionHostInternal.h"
+#include "domain/CoreStore.h"
 
 namespace {
 using muzaiten::extension_host_detail::approvalKey;

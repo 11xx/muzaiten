@@ -1,4 +1,5 @@
 #include "reco/SelectedRadioLibrary.h"
+#include "domain/CoreStore.h"
 
 #include "core/GenreTags.h"
 #include "db/AsyncStoreWorker.h"

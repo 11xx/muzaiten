@@ -1,4 +1,5 @@
 #include "projections/HistoryAffinityProjection.h"
+#include "domain/CoreStore.h"
 
 #include "app/AppPaths.h"
 #include "core/AllocatorTuning.h"

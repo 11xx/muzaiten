@@ -1,4 +1,5 @@
 #include "domain/HistoryCountsInternal.h"
+#include "domain/CoreStore.h"
 
 #include "domain/DomainCoordinator.h"
 #include "domain/HistoryCountGraph.h"

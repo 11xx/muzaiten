@@ -1,6 +1,6 @@
 #pragma once
 
-#include "domain/CoreStore.h"
+#include "domain/CoreTypes.h"
 #include "domain/HistoryStore.h"
 #include "projections/MappedProjection.h"
 #include "reco/TrackScorer.h"

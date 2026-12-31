@@ -1,4 +1,5 @@
 #include "preview_caller.h"
+#include "domain/CoreStore.h"
 
 #include "domain/binding/RecordingBinding.h"
 #include "native/Json.h"

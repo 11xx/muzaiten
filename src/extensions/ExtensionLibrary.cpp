@@ -1,4 +1,5 @@
 #include "extensions/ExtensionLibrary.h"
+#include "domain/CoreStore.h"
 
 #include "core/MediaRef.h"
 #include "musicdata/CodecError.h"

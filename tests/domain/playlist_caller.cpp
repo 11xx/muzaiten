@@ -1,4 +1,5 @@
 #include "ProcessCoordinator.h"
+#include "domain/CoreStore.h"
 
 #include "domain/CoreSql.h"
 #include "musicdata/TransformRecords.h"

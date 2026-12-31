@@ -1,4 +1,5 @@
 #include "runtime/RuntimeIpcV2Internal.h"
+#include "domain/CoreStore.h"
 #include "runtime/FilesListing.h"
 #include "runtime/StorageWorker.h"
 #include <cassert>

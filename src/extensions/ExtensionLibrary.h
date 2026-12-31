@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/Track.h"
-#include "domain/CoreStore.h"
+#include "domain/CoreTypes.h"
 #include "domain/DomainCommands.h"
 #include "extensions/ExtensionTypes.h"
 #include "extensions/ServiceRouting.h"

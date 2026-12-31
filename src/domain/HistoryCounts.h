@@ -1,6 +1,6 @@
 #pragma once
 
-#include "domain/CoreStore.h"
+#include "domain/CoreTypes.h"
 
 #include <map>
 

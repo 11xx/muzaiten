@@ -1,4 +1,5 @@
 #include "domain/binding/LocalFileBinding.h"
+#include "domain/CoreStore.h"
 
 #include "domain/CoreSql.h"
 #include "core/ScanReadWitness.h"

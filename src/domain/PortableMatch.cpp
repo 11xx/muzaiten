@@ -1,4 +1,5 @@
 #include "domain/PortableMatch.h"
+#include "domain/CoreStore.h"
 
 #include "domain/CoreGraph.h"
 #include "domain/CoreSchema.h"

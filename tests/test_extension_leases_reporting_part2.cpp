@@ -1,4 +1,5 @@
 #include "test_extension_leases_reporting_common.h"
+#include "domain/CoreStore.h"
 
 using namespace ext_leases_test;
 
