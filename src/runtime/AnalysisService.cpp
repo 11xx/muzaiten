@@ -193,11 +193,11 @@ void AnalysisService::scheduleKill(SemanticStatusProcess *process, int graceMs)
     });
 }
 
-void AnalysisService::start(const std::string &binary, int power)
+void AnalysisService::start(const std::string &binary, int power, bool force)
 {
     if (m_stopping) return;
     if (running()) { notice("Audio analysis is already running", 5000); return; }
-    m_binary = binary; m_power = std::clamp(power, 0, 2);
+    m_binary = binary; m_power = std::clamp(power, 0, 2); m_force = force;
     if (binary.empty()) { notice("muzaiten was not found next to the app or on PATH", 8000); return; }
     if (m_indexes) {
         m_waiting = true;
@@ -236,8 +236,10 @@ void AnalysisService::start(const std::string &binary, int power)
         retireProcess(process);
     };
     process->setProgram(binary);
-    process->setArguments({"features", "refresh", "--library", m_database.path(), "--state", m_settings.path(),
-                           "--features", m_featuresPath, "--power", m_status.power, "--progress=jsonl"});
+    std::vector<std::string> arguments{"features", "refresh", "--library", m_database.path(), "--state", m_settings.path(),
+                                       "--features", m_featuresPath, "--power", m_status.power, "--progress=jsonl"};
+    if (m_force) arguments.push_back("--force");
+    process->setArguments(std::move(arguments));
     statusChanged(status());
     notice("Starting audio analysis...", 0);
     process->start();
@@ -276,7 +278,7 @@ void AnalysisService::restartWithPower(int power)
 void AnalysisService::setIndexMaintenanceRunning(bool value)
 {
     m_indexes = value;
-    if (!value && std::exchange(m_waiting, false) && !m_stopping) start(m_binary, m_power);
+    if (!value && std::exchange(m_waiting, false) && !m_stopping) start(m_binary, m_power, m_force);
 }
 
 void AnalysisService::readOutput(SemanticStatusProcess *process, std::string &buffer, bool analysis)
@@ -358,7 +360,7 @@ void AnalysisService::finishAnalysis(int exitCode, SemanticStatusProcess::ExitSt
         checkpointFeaturesWalIfPresent(m_featuresPath);
     m_process = nullptr; m_status = {};
     statusChanged(status()); finished(m_result, error, canceled);
-    if (restart) start(m_binary, m_power);
+    if (restart) start(m_binary, m_power, m_force);
 }
 
 bool AnalysisService::requestSemanticStatus(const std::string &binary, std::uint64_t generation)

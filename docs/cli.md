@@ -187,7 +187,8 @@ muzaiten features query 'quiet piano' --device cpu --json
 Status with `--semantic-only` checks the provider without reading analysis
 results. Refresh defaults to `turbo` (all hardware threads). `balanced`
 uses half with a minimum of two, `background` a quarter with a minimum of
-one. Add `--semantic` for sound comparisons after [setup](semantic-analysis.md).
+one. `--force` measures every song again, including those with a result.
+Add `--semantic` for sound comparisons after [setup](semantic-analysis.md).
 Use `--progress=jsonl` for progress or `--json` for one result. Query
 returns a text vector and accepts `auto`, `cpu` or `cuda` for this call.
 Use `semantic-search` to get songs. If refresh or status refuses the
