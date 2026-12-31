@@ -672,6 +672,13 @@ typedef struct mzt_library_upgrade {
     bool older_library;
 } mzt_library_upgrade;
 
+/* The databases from before an upgrade that are still beside this library. */
+typedef struct mzt_older_library {
+    bool present, removable, removing;
+    int64_t bytes;
+    char folder[512], go_back[1024], message[768];
+} mzt_older_library;
+
 typedef struct mzt_legacy_adoption {
     bool loaded;
     bool detected;
@@ -1561,6 +1568,7 @@ typedef struct mzt_ipc_state {
 
     mzt_legacy_adoption legacy_adoption;
     mzt_library_upgrade upgrade;
+    mzt_older_library older;
 
     mzt_link_root *link_roots;
     size_t link_root_count;
@@ -2194,6 +2202,8 @@ bool mzt_ipc_analysis_cancel(mzt_ipc *c);
 bool mzt_ipc_semantic_search_status(mzt_ipc *c);
 bool mzt_ipc_semantic_search_query(mzt_ipc *c, const char *query, int limit);
 bool mzt_ipc_checkpoints_list(mzt_ipc *c);
+bool mzt_ipc_older_library_status(mzt_ipc *c);
+bool mzt_ipc_older_library_remove(mzt_ipc *c);
 bool mzt_ipc_recovery_folder_set(mzt_ipc *c, const char *path);
 bool mzt_ipc_checkpoint_restore(mzt_ipc *c, const char *id, const char *path,
                                 const char *destination, bool accept_prefix);

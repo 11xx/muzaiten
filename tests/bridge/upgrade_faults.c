@@ -9,6 +9,8 @@
  *                    64 MiB are free when somebody looks, as after a failed
  *                    step removed its files.
  *                    stall keeps this call waiting for a minute.
+ * UPGRADE_FAULT_UNLINK  the end of a path. The process ends before it removes
+ *                    that file.
  * UPGRADE_FAULT_DELAY_US how long each call waits, so that a test can follow
  *                    a small upgrade.
  * UPGRADE_FAULT_FREE the free bytes that every file system reports, or only
@@ -164,9 +166,17 @@ int renameat2(int from_directory, const char *from, int to_directory, const char
     return real(from_directory, from, to_directory, to, flags);
 }
 
+static void before_unlink(const char *path)
+{
+    const char *name = getenv("UPGRADE_FAULT_UNLINK");
+    const size_t length = strlen(path), end = name ? strlen(name) : 0;
+    if (end && length >= end && strcmp(path + length - end, name) == 0) kill(getpid(), SIGKILL);
+}
+
 int unlink(const char *path)
 {
     REAL(int, "unlink", const char *);
+    before_unlink(path);
     SPOIL(path_below(AT_FDCWD, path), 'u');
     return real(path);
 }
@@ -174,6 +184,7 @@ int unlink(const char *path)
 int unlinkat(int directory, const char *path, int flags)
 {
     REAL(int, "unlinkat", int, const char *, int);
+    before_unlink(path);
     SPOIL(path_below(directory, path), 'u');
     return real(directory, path, flags);
 }

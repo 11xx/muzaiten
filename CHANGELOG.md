@@ -4,6 +4,11 @@
 
 ### Added
 
+- After an upgrade of the library, **Settings > Recovery & checkpoints...**
+  shows the older databases with their size. **Remove...** deletes them once
+  the current library passed a check and each file still holds what was
+  upgraded. Going back is not possible afterwards. **Copy command** copies the
+  command that goes back to them with your changes.
 - `muzaiten legacy-bridge go-back` returns an upgraded library to the older
   databases with the changes made since: ratings, playlists, queues, listens,
   settings and songs they refer to. `--preview` lists by kind what goes back and

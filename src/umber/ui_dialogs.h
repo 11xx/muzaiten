@@ -137,7 +137,13 @@ typedef enum mzt_confirm_action {
     MZT_CONFIRM_REMOVE_MISSING,
     MZT_CONFIRM_DELETE_SELECTION,
     MZT_CONFIRM_REMOVE_SCROBBLER,
+    MZT_CONFIRM_REMOVE_OLDER,
 } mzt_confirm_action;
+
+/* These start with Cancel selected and ignore a double click. */
+static inline bool mzt_confirm_is_final(mzt_confirm_action action) {
+    return action == MZT_CONFIRM_REMOVE_SCROBBLER || action == MZT_CONFIRM_REMOVE_OLDER;
+}
 
 typedef struct mzt_confirm_playlist {
     int64_t id;

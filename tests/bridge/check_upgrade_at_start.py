@@ -98,7 +98,7 @@ class Profile(unittest.TestCase):
         if slow:
             # In microseconds for each change of a file, about a thousand of them.
             extra = {"UPGRADE_FAULT_DELAY_US": str(slow)}
-        if slow or "UPGRADE_FAULT_FREE" in env or "UPGRADE_FAULT_AT" in env:
+        if slow or "UPGRADE_FAULT_FREE" in env or "UPGRADE_FAULT_AT" in env or "UPGRADE_FAULT_UNLINK" in env:
             env.update(extra, LD_PRELOAD=str(FAULTS), UPGRADE_FAULT_ROOT=str(self.root))
         return env
 
@@ -419,11 +419,12 @@ class Interrupted(Profile):
         self.assertTrue(self.opens())
 
 
-@unittest.skipUnless(os.environ.get("DISPLAY") and display, "needs an X display and python-xlib")
-class Window(Profile):
-    """The desktop, which starts the player as its child. Only the class with a display runs it."""
+class Desktop(Profile):
+    """The window, which starts the player as its child."""
 
     def setUp(self):
+        if not (os.environ.get("DISPLAY") and display):
+            self.skipTest("needs an X display and python-xlib")
         super().setUp()
         self.display = display.Display()
         self.addCleanup(self.display.close)
@@ -455,14 +456,25 @@ class Window(Profile):
                 process.wait(timeout=12)
 
     def card(self):
-        return self.ask("ui-state").get("overlay_active")
+        return self.ask("ui-state")["overlay_active"]
 
     def ask(self, command):
-        """Asks the window itself."""
+        """Asks the window itself, which wants to hear which library it shows."""
+        for _ in range(100):
+            generation = Player(self, None).info().get("generation")
+            named = {"store_generation": generation} if generation else {}
+            reply = self.request(command, timeout_ms=3000, **named)
+            # The window learns of a new player a moment later than the socket.
+            if "error" not in reply:
+                return reply
+            time.sleep(0.05)
+        self.fail((command, reply))
+
+    def request(self, command, **args):
         with socket.socket(socket.AF_UNIX) as peer:
             peer.settimeout(5)
             peer.connect(str(self.control))
-            peer.sendall(json.dumps({"command": command, "args": {"timeout_ms": 3000}}).encode() + b"\n")
+            peer.sendall(json.dumps({"command": command, "args": args}).encode() + b"\n")
             return json.loads(peer.makefile("rb").readline())
 
     def close(self, desktop):
@@ -480,6 +492,16 @@ class Window(Profile):
             xtest.fake_input(self.display, event, code)
         self.display.sync()
 
+    def click(self, x, y):
+        """In the coordinates of the window, which may lie partly outside the screen."""
+        place = self.shown().translate_coords(self.display.screen().root, 0, 0)
+        xtest.fake_input(self.display, X.MotionNotify, x=int(x) - place.x, y=int(y) - place.y)
+        for event in (X.ButtonPress, X.ButtonRelease):
+            xtest.fake_input(self.display, event, 1)
+        self.display.sync()
+
+
+class Window(Desktop):
     def test_the_window_shows_the_upgrade_and_then_the_library(self):
         self.seed()
         with self.desktop(slow=2000) as desktop:
@@ -537,13 +559,8 @@ class Window(Profile):
             self.assertEqual(desktop.closed()["state"], "closed")
             # The button is at the lower right of the card, which is in the middle.
             size = self.shown().get_geometry()
-            place = self.shown().translate_coords(self.display.screen().root, 0, 0)
-            left, top = -place.x + size.width // 2 + 170, -place.y + size.height // 2
             for below in range(40, 180, 10):
-                xtest.fake_input(self.display, X.MotionNotify, x=left, y=top + below)
-                for event in (X.ButtonPress, X.ButtonRelease):
-                    xtest.fake_input(self.display, event, 1)
-                self.display.sync()
+                self.click(size.width // 2 + 170, size.height // 2 + below)
                 time.sleep(0.1)
                 if desktop.upgrade().get("state") != "closed":
                     break

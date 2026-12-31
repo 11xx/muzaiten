@@ -571,6 +571,7 @@ set(MUZAITEN_RUNTIME_SOURCES
     src/app/LegacyReturnChanges.cpp
     src/app/LegacyUpgrade.cpp
     src/app/LibraryStart.cpp
+    src/app/OlderDatabases.cpp
     src/runtime/AnalysisService.cpp
     src/runtime/ArtworkTelemetry.cpp
     src/runtime/CoreClient.cpp

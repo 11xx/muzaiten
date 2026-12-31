@@ -137,6 +137,8 @@ typedef enum req_kind {
     REQ_CHECKPOINT_MUTATE,
     REQ_LEGACY_STATUS,
     REQ_LEGACY_RUN,
+    REQ_OLDER_STATUS,
+    REQ_OLDER_REMOVE,
     REQ_LINK_ROOTS_LIST,
     REQ_LINK_ROOTS_APPLY,
     REQ_PLAYLIST_IMPORT,
@@ -1809,6 +1811,7 @@ static void disconnect_cleanup(mzt_ipc *c, mzt_conn_state state) {
     c->st.scan_settling = false;
     clear_detail_owners(c);
     interrupt_pending_actions(c);
+    c->st.older = (mzt_older_library){0};
     if (c->portable != NULL) {
         portable_transfer_free(c->portable);
         c->portable = NULL;
@@ -10994,6 +10997,10 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
             s->semantic.searching = false;
             copy_str(s->semantic.message, sizeof(s->semantic.message), err);
         }
+        if (pr.kind == REQ_OLDER_REMOVE) {
+            s->older.removing = false;
+            copy_str(s->older.message, sizeof(s->older.message), err);
+        }
         if (pr.kind == REQ_LEGACY_RUN) {
             s->legacy_adoption.running = false;
             copy_str(s->legacy_adoption.message, sizeof(s->legacy_adoption.message), err);
@@ -11905,6 +11912,20 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
                  mzt_json_str(mzt_json_get(msg, "message"),
                               pr.aux_str[0] != '\0' ? pr.aux_str : "Recovery state updated."));
         s->dialog_notice_is_error = false;
+        break;
+    case REQ_OLDER_STATUS: {
+        mzt_older_library *older = &c->st.older;
+        older->present = mzt_json_bool(mzt_json_get(msg, "present"), false);
+        older->removing = mzt_json_bool(mzt_json_get(msg, "removing"), false);
+        older->removable = mzt_json_bool(mzt_json_get(msg, "removable"), false);
+        older->bytes = mzt_json_i64(mzt_json_get(msg, "bytes"), 0);
+        copy_str(older->folder, sizeof(older->folder), mzt_json_str(mzt_json_get(msg, "folder"), ""));
+        copy_str(older->go_back, sizeof(older->go_back), mzt_json_str(mzt_json_get(msg, "go_back"), ""));
+        break;
+    }
+    case REQ_OLDER_REMOVE:
+        c->st.older = (mzt_older_library){0};
+        mzt_ipc_push_notice(c, "older-library-remove", "The older library was removed.", NULL, false, false, 6000);
         break;
     case REQ_LEGACY_STATUS:
         apply_legacy_adoption_reply(c, msg);
@@ -19908,6 +19929,20 @@ bool mzt_ipc_legacy_adoption_run(mzt_ipc *c, bool adopt_ratings, bool adopt_play
              "{\"command\":\"legacy-adoption-run\",\"args\":{\"adopt_ratings\":%s,\"adopt_playlists\":%s}}",
              adopt_ratings ? "true" : "false", adopt_playlists ? "true" : "false");
     return send_json_line(c, line, REQ_LEGACY_RUN, 0, 0);
+}
+
+bool mzt_ipc_older_library_status(mzt_ipc *c) {
+    if (c->st.conn != MZT_CONN_CONNECTED) return false;
+    if (!c->st.older.removing) c->st.older.message[0] = '\0';
+    return send_json_line(c, "{\"command\":\"older-library-status\",\"args\":{}}", REQ_OLDER_STATUS, 0, 0);
+}
+
+bool mzt_ipc_older_library_remove(mzt_ipc *c) {
+    if (c->st.conn != MZT_CONN_CONNECTED || c->st.older.removing) return false;
+    c->st.older.message[0] = '\0';
+    c->st.older.removing = send_json_line(c, "{\"command\":\"older-library-remove\",\"args\":{}}", REQ_OLDER_REMOVE, 0, 0);
+    c->st.state_version++;
+    return c->st.older.removing;
 }
 
 void mzt_ipc_dismiss_upgrade(mzt_ipc *c) {

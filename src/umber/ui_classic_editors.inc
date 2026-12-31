@@ -844,6 +844,53 @@ static uint32_t dlg_emit_ckpt_points_card(mzt_ui *ui, const mzt_ipc_state *ipc, 
     return elem;
 }
 
+/* The databases from before an upgrade: their size, the way back and their removal. */
+static uint32_t dlg_emit_older_library_card(mzt_ui *ui, const mzt_older_library *older, uint32_t elem,
+                                            float bx, float *io_y, float bw, uint16_t bclip) {
+    const mzt_theme *th = ui->theme;
+    const float x = bx + 12.0f, w = bw - 24.0f, remove_w = 88.0f, copy_w = 118.0f;
+    char size[24];
+    mzt_format_bytes((uint64_t)older->bytes, size);
+    *io_y += 4.0f;
+    dlg_ed_section_hdr(ui, elem++, bx, *io_y, bw, "Older library", size, bclip);
+    *io_y += 22.0f;
+
+    const char *what = mzt_arena_printf(ui, "The databases from before the upgrade are still in %s. "
+                                            "The library you use now works without them.", older->folder);
+    const char *state = older->removing ? "Checking and removing the older library..."
+        : older->message[0] ? older->message
+        : !older->removable ? "Start Muzaiten once more before you remove them." : NULL;
+    const char *back = "To go back to them with your changes, quit Muzaiten and run this command. "
+                       "With --preview at the end it only shows what goes back.";
+    const float text_w = w - remove_w - 12.0f, back_w = w - copy_w - 12.0f;
+    /* Measured first, because the card lies below its text. */
+    float first = dlg_paragraph(ui, NULL, 0.0f, 0.0f, text_w, what, STYLE_SMALL, 0U, bclip);
+    if (state != NULL) first += 4.0f + dlg_paragraph(ui, NULL, 0.0f, 0.0f, text_w, state, STYLE_SMALL_BOLD, 0U, bclip);
+    const float second = older->go_back[0]
+        ? 4.0f + dlg_paragraph(ui, NULL, 0.0f, 0.0f, back_w, back, STYLE_SMALL, 0U, bclip)
+              + dlg_paragraph(ui, NULL, 0.0f, 0.0f, back_w, older->go_back, STYLE_SMALL_BOLD, 0U, bclip) : 0.0f;
+    gishur_box card = dlg_ed_box(bx, *io_y, bw, first + 20.0f + (second > 0.0f ? second + 20.0f : 0.0f));
+    dlg_ed_card(ui, elem++, &card, th->border_subtle, bclip);
+
+    float y = dlg_paragraph(ui, &elem, x, *io_y + 10.0f, text_w, what, STYLE_SMALL, th->text_primary, bclip);
+    if (state != NULL)
+        (void)dlg_paragraph(ui, &elem, x, y + 4.0f, text_w, state, STYLE_SMALL_BOLD,
+                            older->message[0] ? th->err_text : th->text_secondary, bclip);
+    gishur_box remove = dlg_ed_box(bx + bw - remove_w - 12.0f, *io_y + 10.0f, remove_w, 26.0f);
+    dlg_emit_btn_ex(ui, elem++, &remove, "Remove...", false, false, older->removable && !older->removing, bclip,
+                    DACT_OLDER_REMOVE, 0, 0, true);
+    if (second > 0.0f) {
+        const float top = *io_y + first + 20.0f;
+        mzt_emit_fill_xywh(ui, elem++, bx + 1.0f, top, bw - 2.0f, 1.0f, 0.0f, th->border_subtle, bclip);
+        y = dlg_paragraph(ui, &elem, x, top + 10.0f, back_w, back, STYLE_SMALL, th->text_primary, bclip);
+        (void)dlg_paragraph(ui, &elem, x, y + 4.0f, back_w, older->go_back, STYLE_SMALL_BOLD, th->text_secondary, bclip);
+        gishur_box copy = dlg_ed_box(bx + bw - copy_w - 12.0f, top + 10.0f, copy_w, 26.0f);
+        dlg_emit_btn_ex(ui, elem++, &copy, "Copy command", false, false, !older->removing, bclip, DACT_OLDER_COPY, 0, 0, true);
+    }
+    *io_y += card.height + 6.0f;
+    return elem;
+}
+
 static uint32_t dlg_emit_checkpoint_restore_body(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t elem,
                                                  float bx, float *io_y, float bw, uint16_t bclip) {
     const mzt_theme *th = ui->theme;
@@ -870,6 +917,7 @@ static uint32_t dlg_emit_checkpoint_restore_body(mzt_ui *ui, const mzt_ipc_state
     dlg_emit_btn(ui, elem++, &browse, "Parent...", false, false, bclip,
                  DACT_PICK_PATH, 1, MZT_PICKER_FOLDER, true);
     *io_y += 60.0f;
+    if (ipc != NULL && ipc->older.present) elem = dlg_emit_older_library_card(ui, &ipc->older, elem, bx, io_y, bw, bclip);
     return elem;
 }
 

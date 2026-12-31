@@ -734,6 +734,7 @@ private:
     muzaiten::native::Json handleRecoveryFolderSet(const muzaiten::native::Json &args);
     muzaiten::native::Json handleLegacyAdoptionStatus();
     muzaiten::native::Json handleLegacyAdoptionRun(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleOlderLibraryRemove();
     muzaiten::native::Json handleUiLegacySettingsExport();
 
     muzaiten::native::Json radioStatusJson() const;
@@ -845,6 +846,8 @@ private:
     bool m_libraryChangedPending = false;
     bool m_deferredSearchRebuildAfterScan = false;
     std::map<std::pair<std::uint64_t, int>, LibraryReadSlot> m_libraryReadSlots;
+
+    bool m_olderLibraryRemoving = false;
 
     // Resident SearchWorker (lazy).
     struct SearchRunner {

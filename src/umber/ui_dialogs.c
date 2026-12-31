@@ -171,6 +171,8 @@ enum {
     /* 13. Legacy Adoption */
     DACT_LEGACY_RUN,
     DACT_LIBRARY_OPEN_OLDER,
+    DACT_OLDER_REMOVE,
+    DACT_OLDER_COPY,
 
     /* 14. Link Roots */
     DACT_LINK_SELECT,
@@ -1578,7 +1580,10 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
         dlg_focus_input(ui, 0, win);
         break;
     case MZT_DLG_CHECKPOINT_RESTORE:
-        if (ipc != NULL) (void)mzt_ipc_checkpoints_list(ipc);
+        if (ipc != NULL) {
+            (void)mzt_ipc_checkpoints_list(ipc);
+            (void)mzt_ipc_older_library_status(ipc);
+        }
         if (st != NULL && st->recovery_folder[0] != '\0') {
             (void)p6_text_input_set_text(&d->inputs[0], st->recovery_folder);
         }
@@ -2461,10 +2466,17 @@ void mzt_dialogs_confirm(mzt_ui *ui, mzt_confirm_action action, const mzt_playli
              playlist != NULL ? playlist->name : "");
     d->confirm_track_count = playlist != NULL ? playlist->track_count : -1;
     d->confirm_is_core = playlist != NULL ? playlist->is_core : false;
+    d->confirm_remove_selected = false;
     if (action == MZT_CONFIRM_REMOVE_SCROBBLER) {
         d->confirm_scrobbler = (mzt_scrobbler_dest){0};
         d->confirm_scrobble_rev = st != NULL ? st->scrobble_push_rev : 0U;
-        d->confirm_remove_selected = false;
+        return;
+    }
+    if (action == MZT_CONFIRM_REMOVE_OLDER) {
+        char size[24];
+        mzt_format_bytes(st != NULL ? (uint64_t)st->older.bytes : 0U, size);
+        snprintf(d->confirm_text, sizeof(d->confirm_text), "This deletes the databases from before the upgrade (%s). "
+                 "Going back to the older library is not possible afterwards.", size);
         return;
     }
     if (action == MZT_CONFIRM_DELETE_PLAYLIST) {
@@ -4308,6 +4320,8 @@ static void dlg_desired_size(mzt_ui *ui, const mzt_ipc_state *ipc, float *out_w,
     case MZT_DLG_CONFIRM_ACTION:
         if (d->confirm_action == MZT_CONFIRM_REMOVE_SCROBBLER) {
             w = 480.0f; h = 268.0f;
+        } else if (d->confirm_action == MZT_CONFIRM_REMOVE_OLDER) {
+            w = 460.0f; h = 216.0f;
         } else if (d->confirm_action == MZT_CONFIRM_DELETE_PLAYLIST ||
                    d->confirm_action == MZT_CONFIRM_DELETE_SELECTION) {
             w = 416.0f; h = 198.0f;
@@ -7502,6 +7516,8 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
             : mzt_dialog_title(d->active);
     if (d->active == MZT_DLG_CONFIRM_ACTION && d->confirm_action == MZT_CONFIRM_REMOVE_SCROBBLER) {
         dialog_title = "Remove scrobbler";
+    } else if (d->active == MZT_DLG_CONFIRM_ACTION && d->confirm_action == MZT_CONFIRM_REMOVE_OLDER) {
+        dialog_title = "Remove the older library?";
     } else if (d->active == MZT_DLG_CONFIRM_ACTION &&
                (d->confirm_action == MZT_CONFIRM_DELETE_PLAYLIST || d->confirm_action == MZT_CONFIRM_DELETE_SELECTION)) {
         dialog_title = dlg_delete_confirm_title(d);
@@ -7643,6 +7659,12 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         if (d->confirm_action == MZT_CONFIRM_DELETE_PLAYLIST ||
             d->confirm_action == MZT_CONFIRM_DELETE_SELECTION) {
             y = dlg_emit_delete_playlist_body(ui, &elem, bx, y, bw, bclip);
+            break;
+        }
+        if (d->confirm_action == MZT_CONFIRM_REMOVE_OLDER) {
+            y = dlg_paragraph(ui, &elem, bx, y + 6.0f, bw, d->confirm_text, STYLE_SMALL, th->text_primary, bclip) + 8.0f;
+            y = dlg_paragraph(ui, &elem, bx, y, bw, "The library you use now and your music files stay as they are.",
+                              STYLE_SMALL, th->text_secondary, bclip);
             break;
         }
         dlg_emit_wrapped_2lines(ui, elem++, bx, y + 6.0f, bw, d->confirm_text,
@@ -8681,7 +8703,7 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         break;
     }
     case MZT_DLG_CONFIRM_ACTION: {
-        if (d->confirm_action == MZT_CONFIRM_REMOVE_SCROBBLER) {
+        if (mzt_confirm_is_final(d->confirm_action)) {
             dlg_footer_emit_pair_right(ui, &fb, &elem,
                                        "Cancel", d->confirm_remove_selected ? DLG_BTN_SECONDARY : DLG_BTN_PRIMARY,
                                        "Remove", d->confirm_remove_selected ? DLG_BTN_DESTRUCTIVE : DLG_BTN_DESTRUCTIVE_QUIET,
@@ -10510,6 +10532,11 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         } else if (ipc != NULL && st != NULL && st->connection_generation == d->confirm_connection) {
             if (d->confirm_action == MZT_CONFIRM_CLEAR_QUEUE) {
                 (void)mzt_ipc_queue_clear(ipc);
+            } else if (d->confirm_action == MZT_CONFIRM_REMOVE_OLDER) {
+                if (!mzt_ipc_older_library_remove(ipc))
+                    mzt_ui_set_notice_ex(ui, "Could not ask the player to remove the older library.", true, false, 5000);
+                mzt_dialogs_open(ui, MZT_DLG_CHECKPOINT_RESTORE, ipc, win);
+                return true;
             } else if (d->confirm_action == MZT_CONFIRM_DELETE_PLAYLIST) {
                 (void)mzt_ipc_playlist_delete(ipc, d->confirm_id, d->workflow_key);
             } else if (d->confirm_action == MZT_CONFIRM_DELETE_SELECTION) {
@@ -11626,6 +11653,12 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         return true;
 
     /* 13. Legacy Adoption */
+    case DACT_OLDER_REMOVE:
+        mzt_dialogs_confirm(ui, MZT_CONFIRM_REMOVE_OLDER, NULL, ipc, win);
+        return true;
+    case DACT_OLDER_COPY:
+        if (st != NULL && SDL_SetClipboardText(st->older.go_back)) mzt_ui_set_notice(ui, "Command copied.");
+        return true;
     case DACT_LIBRARY_OPEN_OLDER:
         if (!mzt_ipc_open_older_library(ipc))
             mzt_ui_set_notice_ex(ui, "The player did not answer. Try again.", true, false, 5000);
@@ -12915,7 +12948,7 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
             return true;
         }
     }
-    if (d->active == MZT_DLG_CONFIRM_ACTION && d->confirm_action == MZT_CONFIRM_REMOVE_SCROBBLER) {
+    if (d->active == MZT_DLG_CONFIRM_ACTION && mzt_confirm_is_final(d->confirm_action)) {
         if (key == SDLK_TAB) {
             d->confirm_remove_selected = !d->confirm_remove_selected;
             return true;

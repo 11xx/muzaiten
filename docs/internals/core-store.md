@@ -114,6 +114,31 @@ the upgrade treats like a kill. `--startup-probe`, `--no-upgrade` and
 [`check_upgrade_at_start.py`](../../tests/bridge/check_upgrade_at_start.py)
 stops and kills a start in every phase.
 
+### Removal of the older databases
+
+[`OlderDatabases`](../../src/app/OlderDatabases.h) removes the four originals
+and their SQLite companions on request of `older-library-remove`, while the
+upgraded library is open. It is the only code that deletes them.
+
+- The library has to be a bridge with a `Settled` adoption, which opens without
+  the originals. A new library and one without an adoption use some of the same
+  names and are refused, as is a name that belongs to an open store.
+- A file identifies itself by its contents. The adoption receipt holds the
+  digests of each converted database and WAL. A difference, a link, a second
+  name, a foreign owner, a hot journal or a lock refuses all of it before
+  anything is removed.
+- `PRAGMA quick_check` reads every store of the upgraded library first.
+- The library database goes first, each main file before its companions, and
+  the directory is synced after each file. With the first one gone, `legacy`,
+  `rollback` and `go-back` refuse, so no request opens a part of the older
+  library. The remaining files still identify themselves, so a run that was cut
+  off is repeated without a record of its own.
+
+`older-library-status` reports size and state from names alone and only when an
+adoption exists.
+[`check_older_databases.py`](../../tests/bridge/check_older_databases.py) kills
+the player before each file and puts something else in the place of each.
+
 ## Path and installation
 
 `CorePath::checked` takes a selected installation profile and a locally minted

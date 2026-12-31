@@ -1,6 +1,7 @@
 #include "runtime/RuntimeIpcV2Internal.h"
 #include "runtime/FilesListing.h"
 #include "runtime/StorageWorker.h"
+#include "app/OlderDatabases.h"
 #include <cassert>
 #include <charconv>
 #include <cstdlib>
@@ -2174,6 +2175,12 @@ std::optional<Json> RuntimeIpcV2::dispatch(const std::string &command, const Jso
     if (command == "recovery-folder-set") return handleRecoveryFolderSet(args);
     if (command == "legacy-adoption-status") return handleLegacyAdoptionStatus();
     if (command == "legacy-adoption-run") return handleLegacyAdoptionRun(args);
+    if (command == "older-library-status") {
+        Json status = OlderDatabases::status(m_core.m_stores);
+        status["removing"] = m_olderLibraryRemoving;
+        return status;
+    }
+    if (command == "older-library-remove") return handleOlderLibraryRemove();
     if (command == "ui-legacy-settings-export") return handleUiLegacySettingsExport();
 
     matched = false;
@@ -5500,6 +5507,37 @@ Json RuntimeIpcV2::handleLegacyAdoptionRun(const Json &args)
         {"message",
          "Close the player and runtime. Inspect the same profile offline with muzaiten legacy-bridge inspect."},
     };
+}
+
+Json RuntimeIpcV2::handleOlderLibraryRemove()
+{
+    if (m_olderLibraryRemoving) return makeError("The older databases are being removed already", "busy");
+    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+    if (!reply) {
+        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return Json::object();
+        return makeError("Deferred IPC reply is unavailable");
+    }
+    m_olderLibraryRemoving = true;
+    auto *ownerLoop = m_loop;
+    const auto alive = m_alive.token();
+    // Reading every file once takes a while in a large library.
+    muzaiten::native::ThreadPool::global().submitDetached(
+        [this, ownerLoop, alive, stores = m_core.m_stores, reply = std::move(reply)]() mutable {
+            Json out;
+            try {
+                out = OlderDatabases::remove(stores, [alive] { return !alive.alive(); });
+            } catch (const StoreGeneration::Refusal &refusal) {
+                out = makeError(refusal.path.empty() ? std::string(refusal.what())
+                    : std::string(refusal.what()) + " (" + refusal.path + ")", "refused");
+            } catch (const std::exception &error) {
+                out = makeError(error.what(), "refused");
+            }
+            muzaiten::native::postGuarded(*ownerLoop, alive, [this, reply = std::move(reply), out = std::move(out)]() mutable {
+                m_olderLibraryRemoving = false;
+                reply(std::move(out));
+            });
+        });
+    return Json::object();
 }
 
 Json RuntimeIpcV2::handleUiLegacySettingsExport()

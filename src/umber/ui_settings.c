@@ -25,7 +25,7 @@ static const category pages[MZT_SETTINGS_PAGES] = {
     {"Search", "ranking relevance", MZT_IMG_NAV_SEARCH, MZT_DLG_RANKING},
     {"Shortcuts", "keyboard keybindings focus order", MZT_IMG_KEY, MZT_DLG_KEYBINDINGS},
     {"Scrobbling", "history listens scrobblers server address last.fm listenbrainz offline threshold seconds backfill", MZT_IMG_NAV_HISTORY, MZT_DLG_NONE},
-    {"Recovery", "directory backup checkpoint restore", MZT_IMG_FOLDER_OUTLINE, MZT_DLG_CHECKPOINT_RESTORE},
+    {"Recovery", "directory backup checkpoint restore older library remove go back upgrade", MZT_IMG_FOLDER_OUTLINE, MZT_DLG_CHECKPOINT_RESTORE},
     {"Panel order", "library panes sidebar artist album grid tracks arrangement", MZT_IMG_SORT, MZT_DLG_PANEL_ORDER},
     {"Artwork cache", "cover art disk space budget", MZT_IMG_DISC, MZT_DLG_ARTWORK_CACHE},
     {"Audio analysis", "semantic search provider features", MZT_IMG_WAVE, MZT_DLG_AUDIO_ANALYSIS},
