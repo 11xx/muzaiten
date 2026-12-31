@@ -111,6 +111,7 @@ class RadioStartPreparationTest final {
 public:
     NT_SUITE(RadioStartPreparationTest)
         NT_CASE(seededStartMatchesSynchronousPreparation)
+        NT_CASE(earlySkipRedrawsOnlyWaitingRadioSongs)
         NT_CASE(secondStartDiscardsEarlierPreparation)
         NT_CASE(stopDiscardsPreparation)
         NT_CASE(libraryChangeDiscardsArtistPreparation)
@@ -230,6 +231,65 @@ public:
         }
         core.stopRadio();
         core.m_radioSessionFactory = {};
+    }
+
+    // Claim: an early skip reaches the running session, and only the Radio
+    // songs that wait are drawn again. Rejects a session that keeps drawing
+    // towards the skipped song, one that touches a song the listener queued,
+    // and a redraw that shows up in the listener's undo history.
+    void earlySkipRedrawsOnlyWaitingRadioSongs()
+    {
+        nt::RuntimeFixture runtime([] { return new FakePlayback; });
+        NT_VERIFY2(runtime.start(), runtime.startupError().c_str());
+        AppCore &core = runtime.core();
+        std::vector<Track> tracks;
+        populateLibrary(core, &tracks);
+        core.database()->setSetting("radio.batchSize", "8");
+        core.database()->setSetting("radio.refillThreshold", "2");
+        NT_VERIFY(core.startRadio(tracks.at(3).path));
+        NT_TRY_VERIFY_WITH_TIMEOUT(core.m_radioSession != nullptr && !core.radioLoading()
+                                     && core.player()->queue().size() == 8, 10000);
+
+        // The first pick plays, and the listener adds a song of their own.
+        core.player()->next();
+        NT_COMPARE(core.player()->queueIndex(), 1);
+        Track own;
+        own.path = "/queued-by-the-listener.flac";
+        core.player()->appendTracks({own});
+        NT_TRY_VERIFY_WITH_TIMEOUT(!core.m_radioTopUpInProgress && core.player()->queue().size() == 9, 10000);
+        const std::string skipped = core.player()->currentTrack().path;
+        const std::string following = core.player()->queue().at(2).path;
+        const std::uint64_t mutations = core.m_radioSession->mutationGeneration();
+
+        core.player()->next();
+        NT_TRY_VERIFY_WITH_TIMEOUT(!core.m_radioTopUpInProgress && !core.m_radioRedrawWanted
+                                     && core.m_radioSession->mutationGeneration() > mutations + 5, 10000);
+
+        const auto &queue = core.player()->queue();
+        NT_COMPARE(core.player()->currentTrack().path, following);
+        NT_COMPARE(queue.size(), std::size_t(9));
+        NT_COMPARE(std::ranges::count(queue, own.path, &Track::path), 1);
+        // What was drawn again stands behind the listener's song.
+        NT_COMPARE(queue.at(3).path, own.path);
+        std::unordered_set<std::string> distinct;
+        for (const Track &track : queue) {
+            distinct.insert(track.path);
+        }
+        NT_COMPARE(distinct.size(), queue.size());
+
+        bool found = false;
+        const Json state = core.m_radioSession->constraintState();
+        for (const Json &outcome : muzaiten::native::getArrayOrEmpty(state, "outcomes")) {
+            if (muzaiten::native::getString(outcome, "path") == skipped) {
+                found = true;
+                NT_VERIFY(muzaiten::native::getBool(outcome, "skipped", false));
+            }
+        }
+        NT_VERIFY(found);
+        // The listener's last change was adding their song, so that is what undo takes back.
+        NT_VERIFY(core.player()->undoQueueEdit());
+        NT_COMPARE(std::ranges::count(core.player()->queue(), own.path, &Track::path), 0);
+        core.stopRadio();
     }
 
     // Claim: when a second start supersedes one still preparing, only the

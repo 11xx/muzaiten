@@ -96,6 +96,15 @@ public:
     // per-session album counts.
     void notePlayed(const Track &track);
 
+    // Report that a song already passed to notePlayed() was rejected early. It
+    // leaves the rolling context, and later picks lean away from what sets the
+    // skipped songs of this session apart from the heard ones.
+    void noteSkipped(const Track &track);
+
+    // Give back picks that were queued and never became current. Repeat, album
+    // and depth limits forget them, so a later batch may choose them again.
+    void returnPicks(const std::vector<std::string> &paths);
+
     // A selected aggregate seed belongs to the session snapshot. An empty name
     // deactivates its score term for future picks.
     void setTasteProfile(const std::string &name, TasteProfile profile);
@@ -157,6 +166,25 @@ private:
         double weight = 0.0;
     };
 
+    struct Outcome {
+        std::string path;
+        bool skipped = false;
+    };
+
+    // What the skips of this session say about the next pick. Empty without a skip.
+    struct SkipLean {
+        std::vector<float> direction; // from the heard songs towards the skipped ones
+        double mean = 0.0;            // of the pool along that direction
+        double deviation = 0.0;       // 0 = no usable direction
+        double trust = 0.0;           // 0 to 1, grows with the number of skips
+        std::vector<std::pair<const TrackScorer::Candidate *, double>> skipped; // weight fades with later plays
+    };
+    SkipLean skipLean() const;
+    double leanFor(const TrackScorer::Candidate &candidate, const SkipLean &lean) const;
+    // Scores one candidate against the context and the skips of this session.
+    TrackScorer::Scored scoreCandidate(const TrackScorer::Candidate &candidate,
+                                       const TrackScorer::SeedContext &context, const SkipLean &lean) const;
+
     TrackScorer::SeedContext movingContext(const TrackScorer::Candidate *anchor) const;
     TrackScorer::SeedContext permanentMultiContext(const TrackScorer::Candidate *anchor,
                                                    const std::vector<std::string> &recentArtists) const;
@@ -212,6 +240,7 @@ private:
     std::vector<std::vector<std::string>> m_playedGenres;  // last 3 played tracks' folded genres
     std::vector<PlayedScalars> m_playedScalars;            // last 3 played tracks' known acoustic scalars
     std::vector<std::int64_t> m_playedContentGroups;       // last 3 played tracks' feature groups (-1 = unknown)
+    std::vector<Outcome> m_outcomes;                       // recent songs that became current, oldest first
     std::unordered_map<std::string, int> m_albumCounts;    // albumKey -> tracks committed this session
     std::unordered_set<std::string> m_usedPaths;           // never pick/repeat a path twice
     std::unordered_set<std::string> m_usedSongKeys;        // never pick/repeat a song twice through duplicate files

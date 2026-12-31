@@ -47,6 +47,9 @@ std::string phraseFor(std::string_view name)
     if (name == "skips") {
         return "often skipped early";
     }
+    if (name == "session skips") {
+        return "like songs you just skipped";
+    }
     if (name == "same-artist") {
         return "artist just played";
     }
@@ -89,6 +92,10 @@ std::string sentence(const std::vector<TrackScorer::Component> &components)
             continue;
         }
         if (std::abs(component.value) < kExplainThreshold) {
+            continue;
+        }
+        if (component.name == "session skips" && component.value > 0.0) {
+            // Being unlike a skipped song is a reason to rank it, not to play it.
             continue;
         }
         if (component.value > 0.0) {

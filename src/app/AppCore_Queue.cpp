@@ -2058,7 +2058,34 @@ void AppCore::setRadioAdventurous(bool on)
     // No session yet: just arms the next startRadio (consumed + reset there).
 }
 
-void AppCore::appendRadioBatch(int count, bool automatic)
+std::vector<std::string> AppCore::waitingRadioPicks() const
+{
+    std::vector<std::string> paths;
+    const auto &queue = m_player->queue();
+    for (int row = std::max(0, m_player->queueIndex() + 1); row < static_cast<int>(queue.size()); ++row) {
+        const std::string &path = queue[static_cast<std::size_t>(row)].path;
+        if (m_radioPickPaths.contains(path)) {
+            paths.push_back(path);
+        }
+    }
+    return paths;
+}
+
+void AppCore::noteRadioSkip(const ListenHistoryStore::PlayEvent &event)
+{
+    if (!m_radioSession || m_player == nullptr
+        || !(event.source == "radio" || (m_radioShuffleSessionActive && event.source == "library_shuffle"))
+        || event.outcome != "skipped" || !RadioSession::isEarlySkip(event.playedMs, event.durationMs)) {
+        return;
+    }
+    // The song that follows has not reached the session yet. It does so before
+    // the queued refill check runs, and that check replaces the waiting picks.
+    m_radioSession->noteSkipped(event.track);
+    ++m_radioSessionRevision;
+    m_radioRedrawWanted = m_player->radioActive() && m_radioBatchSize > 1;
+}
+
+void AppCore::appendRadioBatch(int count, bool automatic, const std::vector<std::string> &replacing)
 {
     if (m_shutdownStarted) return;
     if (!m_radioSession || m_player == nullptr || count <= 0 || m_radioTopUpInProgress) {
@@ -2070,10 +2097,14 @@ void AppCore::appendRadioBatch(int count, bool automatic)
     for (const Track &track : queue) {
         exclude.insert(track.path);
     }
+    for (const std::string &path : replacing) {
+        exclude.erase(path);
+    }
     const std::uint64_t requestId = m_radioRequestId;
     const std::uint64_t sessionRevision = m_radioSessionRevision;
     const std::uint64_t queueRevision = m_radioQueueRevision;
     auto session = std::make_shared<RadioSession>(*m_radioSession);
+    session->returnPicks(replacing);
     auto candidatePicks = std::make_shared<std::vector<Track>>();
     m_radioTopUpInProgress = true;
     setRadioLoading(true);
@@ -2083,7 +2114,7 @@ void AppCore::appendRadioBatch(int count, bool automatic)
             placeholder.path = path;
             return placeholder;
         });
-    }, [this, session, candidatePicks, exclude, requestId, sessionRevision, queueRevision,
+    }, [this, session, candidatePicks, exclude, requestId, sessionRevision, queueRevision, replacing,
         automatic, intent = m_playbackIntent] {
         // A newer radio start owns both the loading indicator and the shared
         // in-progress flag. Its batch may already be running, so an older
@@ -2098,6 +2129,7 @@ void AppCore::appendRadioBatch(int count, bool automatic)
         }
         if (sessionRevision != m_radioSessionRevision || queueRevision != m_radioQueueRevision
             || m_player == nullptr || !m_player->radioActive() || !m_radioSession) {
+            m_radioRedrawWanted = m_radioRedrawWanted || !replacing.empty();
             if (m_player != nullptr && m_player->radioActive() && m_radioSession) {
                 maybeTopUpRadioQueue();
                 if (!m_radioTopUpInProgress) {
@@ -2114,12 +2146,19 @@ void AppCore::appendRadioBatch(int count, bool automatic)
             ? std::unordered_set<std::string>{}
             : sources.flaggedPaths(Database::TrackFlag::NeverRadio);
         blockedPaths.insert(exclude.begin(), exclude.end());
+        const std::unordered_set<std::string> replaced(replacing.begin(), replacing.end());
+        std::vector<int> replacedRows;
         std::vector<std::string> orderedPendingPaths;
         const auto &liveQueue = m_player->queue();
         const int firstPendingRow = std::max(0, m_player->queueIndex() + 1);
         for (int row = firstPendingRow; row < static_cast<int>(liveQueue.size()); ++row) {
             const std::string &path = liveQueue[static_cast<std::size_t>(row)].path;
-            if (m_radioPickPaths.contains(path)) {
+            if (!m_radioPickPaths.contains(path)) {
+                continue;
+            }
+            if (replaced.contains(path)) {
+                replacedRows.push_back(row);
+            } else {
                 orderedPendingPaths.push_back(path);
             }
         }
@@ -2136,11 +2175,23 @@ void AppCore::appendRadioBatch(int count, bool automatic)
             picks.push_back(resolved);
             orderedPendingPaths.push_back(resolved.path);
         }
+        if (picks.empty() && !replacedRows.empty()) {
+            // Nothing took their place, so the waiting picks stay.
+            setRadioLoading(false);
+            return;
+        }
         session->retainPendingPaths(orderedPendingPaths);
 
         m_radioSession = std::make_unique<RadioSession>(*session);
         ++m_radioSessionRevision;
-        recordRadioPicks(picks);
+        // A pick drawn again was recorded when it was first drawn.
+        std::vector<Track> newPicks;
+        std::ranges::copy_if(picks, std::back_inserter(newPicks),
+                             [&](const Track &track) { return !replaced.contains(track.path); });
+        recordRadioPicks(newPicks);
+        for (const std::string &path : replacing) {
+            m_radioPickPaths.erase(path);
+        }
         for (const Track &track : picks) {
             m_radioPickPaths.insert(track.path);
         }
@@ -2149,6 +2200,11 @@ void AppCore::appendRadioBatch(int count, bool automatic)
             // single-JIT injection signal without mirroring into a playlist.
             if (m_queueSession) m_queueSession->beginGeneratedBatch("radio", false);
             m_player->injectTracks(picks);
+        }
+        if (!replacedRows.empty()) {
+            // The new picks stand behind the old ones, so the queue never runs
+            // dry in between. Undo belongs to the listener's own changes.
+            m_player->removeRows(replacedRows, "radio");
         }
         saveRadioSessionState();
         setRadioLoading(false);
@@ -2165,6 +2221,15 @@ void AppCore::maybeTopUpRadioQueue()
         return; // pure JIT mode: no queued-ahead rows to keep topped up
     }
     const int remaining = static_cast<int>(m_player->queue().size()) - 1 - m_player->queueIndex();
+    if (std::exchange(m_radioRedrawWanted, false)) {
+        const auto waiting = waitingRadioPicks();
+        if (!waiting.empty()) {
+            const int count = static_cast<int>(waiting.size());
+            appendRadioBatch(remaining > m_radioRefillThreshold ? count : std::max(count, m_radioBatchSize),
+                             true, waiting);
+            return;
+        }
+    }
     if (remaining > m_radioRefillThreshold) {
         return;
     }

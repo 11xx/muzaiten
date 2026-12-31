@@ -245,6 +245,9 @@ public:
         NT_CASE(genreAbsentWithEmptyIdfMap)
         NT_CASE(dspClapAvailabilitySuppressesGenre)
         NT_CASE(genreFallbackActivatesWhenDspClapIsIncomplete)
+        NT_CASE(skippedSongLeavesTheRollingContext)
+        NT_CASE(sessionLeansAwayFromSkippedSongs)
+        NT_CASE(returnedPicksCanBeChosenAgain)
         NT_CASE(mixedDspClapAvailabilityFallsBackToGenre)
         NT_CASE(scoringWeightsJsonOverridesDefaults)
         NT_CASE(scoringWeightsJsonRoundTripsAllFields)
@@ -396,6 +399,9 @@ public:
     void genreAbsentWithEmptyIdfMap();
     void dspClapAvailabilitySuppressesGenre();
     void genreFallbackActivatesWhenDspClapIsIncomplete();
+    void skippedSongLeavesTheRollingContext();
+    void sessionLeansAwayFromSkippedSongs();
+    void returnedPicksCanBeChosenAgain();
     void mixedDspClapAvailabilityFallsBackToGenre();
     void scoringWeightsJsonOverridesDefaults();
     void scoringWeightsJsonRoundTripsAllFields();
@@ -894,6 +900,93 @@ void RadioTest::dspClapAvailabilitySuppressesGenre()
     NT_VERIFY(hasComponent(scored, std::string("tempo")));
     NT_VERIFY(hasComponent(scored, std::string("energy")));
     NT_VERIFY(hasComponent(scored, std::string("audio")));
+}
+
+namespace {
+
+Track pathOnlyTrack(const std::string &path)
+{
+    Track track;
+    track.path = path;
+    return track;
+}
+
+} // namespace
+
+void RadioTest::skippedSongLeavesTheRollingContext()
+{
+    // The skipped song would add its genre to the context, and only a song of
+    // that genre could then score for genre.
+    const std::unordered_map<std::string, double> idf{{"dub", 4.0}, {"polka", 4.0}};
+    const std::vector<TrackScorer::Candidate> pool{
+        makeCandidate("/heard", "a", {"polka"}), makeCandidate("/candidate", "b", {"polka"})};
+    const auto polkaScore = [&](bool skipped) {
+        std::mt19937_64 rng(3);
+        RadioSession session(pool, {}, idf, makeCandidate("/seed", "s", {"dub"}), 0, 1'900'000'000, &rng);
+        session.notePlayed(pathOnlyTrack("/heard"));
+        if (skipped) {
+            session.noteSkipped(pathOnlyTrack("/heard"));
+        }
+        NT_COMPARE(session.nextTracks(1, {}, pathOnlyTrack).size(), std::size_t(1));
+        return componentValue(session.reasonComponentsFor("/candidate"), "genre");
+    };
+    NT_VERIFY(polkaScore(false) > 0.0);
+    NT_COMPARE(polkaScore(true), 0.0);
+}
+
+void RadioTest::sessionLeansAwayFromSkippedSongs()
+{
+    // Half of the pool points one way from the seed and half the other. After
+    // two skips on one side the session prefers the other, and a restored
+    // session still knows it.
+    std::unordered_map<std::int64_t, std::vector<float>> embeddings{{1000, {1.0F, 0.0F}}};
+    std::vector<TrackScorer::Candidate> pool;
+    for (int i = 0; i < 60; ++i) {
+        const float side = (i % 2 == 0 ? 0.4F : -0.4F) + 0.002F * static_cast<float>(i % 7);
+        embeddings.emplace(i, std::vector<float>{std::sqrt(1.0F - side * side), side});
+        pool.push_back(makeCandidate("/" + padInt(i, 2), "artist " + padInt(i, 2), {}, 0, -1, false, {}, {}, 100.0, 0.5, i));
+    }
+    const TrackScorer::Candidate seed = makeCandidate("/seed", "s", {}, 0, -1, false, {}, {}, 100.0, 0.5, 1000);
+    const auto otherSide = [](const std::vector<Track> &picks) {
+        return std::ranges::count_if(picks, [](const Track &track) { return (track.path.back() - '0') % 2 == 1; });
+    };
+
+    std::mt19937_64 rng(5);
+    RadioSession session(pool, {}, {}, seed, 0, 1'900'000'000, &rng, {}, embeddings);
+    for (const char *path : {"/00", "/02"}) {
+        session.notePlayed(pathOnlyTrack(path));
+        session.noteSkipped(pathOnlyTrack(path));
+    }
+    const Json state = session.constraintState();
+    NT_COMPARE(otherSide(session.nextTracks(10, {}, pathOnlyTrack)), 10);
+
+    RadioSession restored(pool, {}, {}, seed, 0, 1'900'000'000, &rng, {}, embeddings);
+    restored.restoreConstraintState(state);
+    NT_COMPARE(otherSide(restored.nextTracks(10, {}, pathOnlyTrack)), 10);
+}
+
+void RadioTest::returnedPicksCanBeChosenAgain()
+{
+    std::vector<TrackScorer::Candidate> pool;
+    for (int i = 0; i < 4; ++i) {
+        pool.push_back(makeCandidate("/" + std::to_string(i), "artist " + std::to_string(i), {}));
+    }
+    std::mt19937_64 rng(7);
+    RadioSession session(pool, {}, {}, makeCandidate("/seed", "s", {}), 30, 1'900'000'000, &rng);
+    const std::vector<Track> picks = session.nextTracks(4, {}, pathOnlyTrack);
+    NT_COMPARE(picks.size(), std::size_t(4));
+    NT_VERIFY(session.nextTracks(1, {}, pathOnlyTrack).empty());
+
+    // The first pick was heard, so only the other three can come back.
+    session.notePlayed(picks.front());
+    std::vector<std::string> paths;
+    for (const Track &pick : picks) {
+        paths.push_back(pick.path);
+    }
+    session.returnPicks(paths);
+    const std::vector<Track> again = session.nextTracks(4, {}, pathOnlyTrack);
+    NT_COMPARE(again.size(), std::size_t(3));
+    NT_COMPARE(std::ranges::count(again, picks.front().path, &Track::path), 0);
 }
 
 void RadioTest::genreFallbackActivatesWhenDspClapIsIncomplete()
