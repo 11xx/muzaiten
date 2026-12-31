@@ -28,6 +28,10 @@ In **Radio > Radio customization...**, raise **Exploration** to hear
 more unfamiliar music. For just this session, try **Radio > Adventurous
 (this session)**. Use **Refresh** in the customization window for new picks.
 
+Skip a Radio song early and Radio leans away from it for the rest of the
+session. The Radio songs that wait in the queue are chosen again. Songs you
+added yourself stay.
+
 **Batch size** sets how many songs Radio adds at a time. **Refill threshold**
 sets how many can be left when it starts looking for more. If your next
 song takes a while to appear, raise the threshold.

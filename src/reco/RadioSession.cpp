@@ -57,6 +57,17 @@ constexpr int kMaxFailedResolutionsPerCall = 64;
 // ListenHistoryStore::trackAffinities: the scrobble threshold is half a
 // track's duration, capped at 4 minutes for very long tracks.
 constexpr std::int64_t kMaxScrobbleThresholdMs = 4 * 60 * 1000;
+// How many recent songs speak for and against a direction, how fast a skip fades
+// with each later song, and what a full match with the skipped songs costs.
+constexpr std::size_t kMaximumOutcomes = 24;
+constexpr double kSkipFade = 0.9;
+constexpr double kSkipDirectionPenalty = 1.0;
+constexpr double kSkipGenrePenalty = 1.0;
+constexpr double kSkipArtistPenalty = 0.5;
+constexpr double kMaximumSkipPenalty = 2.0;
+// Skips needed for half of the full trust in a direction.
+constexpr double kSkipTrustHalf = 2.0;
+constexpr std::string_view kSkipLeanComponent = "session skips";
 constexpr double kAnchorContextHalfLifePicks = 8.0;
 constexpr double kConfirmedContextDecayPicks = 3.0;
 constexpr double kPendingContextWeight = 0.5;
@@ -448,6 +459,15 @@ std::vector<std::int64_t> groupListFromJson(const Json *value)
 }
 
 constexpr double kMinimumAudioCentroidNorm = 1e-12;
+
+double along(const std::vector<float> &embedding, const std::vector<float> &direction)
+{
+    double sum = 0.0;
+    for (std::size_t i = 0; i < embedding.size(); ++i) {
+        sum += static_cast<double>(embedding[i]) * static_cast<double>(direction[i]);
+    }
+    return sum;
+}
 
 const std::vector<float> *candidateEmbedding(
     const TrackScorer::Candidate &candidate,
@@ -1105,6 +1125,7 @@ std::vector<Track> RadioSession::nextTracks(int count, const std::unordered_set<
 
     std::unordered_set<std::string> failedPaths;
     int failedResolutions = 0;
+    const SkipLean lean = skipLean();
 
     if (m_contextMode == ContextMode::PermanentAnchor && m_anchors.size() <= 1) {
         // A batch-local recent-artist list so a multi-pick call throttles within
@@ -1146,9 +1167,7 @@ std::vector<Track> RadioSession::nextTracks(int count, const std::unordered_set<
             if (lookupCount(m_albumCounts, candidate.albumKey) >= kAlbumCap) {
                 continue;
             }
-            batchScored.emplace_back(
-                TrackScorer::score(candidate, lookupAffinity(m_affinities, candidate.path), baseContext, m_weights),
-                &candidate);
+            batchScored.emplace_back(scoreCandidate(candidate, baseContext, lean), &candidate);
         }
         if (batchScored.empty()) {
             return result;
@@ -1319,9 +1338,7 @@ std::vector<Track> RadioSession::nextTracks(int count, const std::unordered_set<
             if (lookupCount(m_albumCounts, candidate.albumKey) >= kAlbumCap) {
                 continue;
             }
-            scored.emplace_back(
-                TrackScorer::score(candidate, lookupAffinity(m_affinities, candidate.path), context, m_weights),
-                &candidate);
+            scored.emplace_back(scoreCandidate(candidate, context, lean), &candidate);
         }
         if (scored.empty()) {
             break;
@@ -1379,6 +1396,179 @@ std::vector<Track> RadioSession::nextTracks(int count, const std::unordered_set<
         }
     }
     return result;
+}
+
+TrackScorer::Scored RadioSession::scoreCandidate(const TrackScorer::Candidate &candidate,
+                                                 const TrackScorer::SeedContext &context,
+                                                 const SkipLean &lean) const
+{
+    TrackScorer::Scored scored =
+        TrackScorer::score(candidate, lookupAffinity(m_affinities, candidate.path), context, m_weights);
+    if (const double value = leanFor(candidate, lean); value != 0.0) {
+        scored.score += value;
+        scored.components.push_back({std::string(kSkipLeanComponent), value});
+    }
+    return scored;
+}
+
+RadioSession::SkipLean RadioSession::skipLean() const
+{
+    SkipLean lean;
+    std::vector<double> heardSum;
+    std::vector<double> skippedSum;
+    int heardCount = 0;
+    int skippedCount = 0;
+    if (const std::vector<float> *embedding = candidateEmbedding(m_seed, m_embeddingsByGroup)) {
+        addEmbedding(heardSum, heardCount, *embedding);
+    }
+    double weight = 1.0;
+    for (auto outcome = m_outcomes.rbegin(); outcome != m_outcomes.rend(); ++outcome, weight *= kSkipFade) {
+        const auto it = m_byPath.find(outcome->path);
+        if (it == m_byPath.end()) {
+            continue;
+        }
+        if (outcome->skipped) {
+            lean.skipped.emplace_back(&it->second, weight);
+        }
+        if (const std::vector<float> *embedding = candidateEmbedding(it->second, m_embeddingsByGroup)) {
+            if (outcome->skipped) {
+                addEmbedding(skippedSum, skippedCount, *embedding);
+            } else {
+                addEmbedding(heardSum, heardCount, *embedding);
+            }
+        }
+    }
+    if (heardCount == 0 || skippedCount == 0 || heardSum.size() != skippedSum.size()) {
+        return lean;
+    }
+
+    // Everything in a session is close to everything else, so closeness to a
+    // skipped song alone would push the session away from its own seed. The
+    // difference between the two groups keeps only what they do not share.
+    lean.direction.reserve(heardSum.size());
+    for (std::size_t i = 0; i < heardSum.size(); ++i) {
+        lean.direction.push_back(static_cast<float>(skippedSum[i] / skippedCount - heardSum[i] / heardCount));
+    }
+    double count = 0.0;
+    double squares = 0.0;
+    for (const TrackScorer::Candidate &candidate : m_pool) {
+        const std::vector<float> *embedding = candidateEmbedding(candidate, m_embeddingsByGroup);
+        if (embedding == nullptr || embedding->size() != lean.direction.size()) {
+            continue;
+        }
+        const double value = along(*embedding, lean.direction);
+        if (!std::isfinite(value)) {
+            continue;
+        }
+        count += 1.0;
+        const double delta = value - lean.mean;
+        lean.mean += delta / count;
+        squares += delta * (value - lean.mean);
+    }
+    const double deviation = count > 1.0 ? std::sqrt(squares / count) : 0.0;
+    lean.deviation = deviation > 1e-9 ? deviation : 0.0;
+    lean.trust = static_cast<double>(skippedCount) / (static_cast<double>(skippedCount) + kSkipTrustHalf);
+    return lean;
+}
+
+double RadioSession::leanFor(const TrackScorer::Candidate &candidate, const SkipLean &lean) const
+{
+    if (lean.skipped.empty()) {
+        return 0.0;
+    }
+    double artist = 0.0;
+    double genre = 0.0;
+    const auto rarity = [&](const std::string &name) {
+        const auto it = m_genreIdf.find(name);
+        return it != m_genreIdf.end() ? it->second : 0.0;
+    };
+    for (const auto &[skipped, weight] : lean.skipped) {
+        if (!candidate.artistFolded.empty() && candidate.artistFolded == skipped->artistFolded) {
+            artist += weight;
+            continue;
+        }
+        // A genre of the starting song is wanted, whoever else carries it.
+        double shared = 0.0;
+        double all = 0.0;
+        for (const std::string &name : skipped->genresFolded) {
+            const double value = rarity(name);
+            all += value;
+            if (std::ranges::contains(candidate.genresFolded, name)
+                && !std::ranges::contains(m_seed.genresFolded, name)) {
+                shared += value;
+            }
+        }
+        genre += all > 0.0 ? weight * shared / all : 0.0;
+    }
+
+    double value = 0.0;
+    const std::vector<float> *embedding = lean.deviation > 0.0
+        ? candidateEmbedding(candidate, m_embeddingsByGroup) : nullptr;
+    if (embedding != nullptr && embedding->size() == lean.direction.size()) {
+        const double place = (along(*embedding, lean.direction) - lean.mean) / lean.deviation;
+        value = std::isfinite(place)
+            ? -kSkipDirectionPenalty * lean.trust * std::clamp(place / 3.0, -1.0, 1.0) : 0.0;
+    } else {
+        value = -kSkipGenrePenalty * genre;
+    }
+    return std::max(-kMaximumSkipPenalty, value - kSkipArtistPenalty * artist);
+}
+
+void RadioSession::noteSkipped(const Track &track)
+{
+    const auto outcome = std::find_if(m_outcomes.rbegin(), m_outcomes.rend(), [&](const Outcome &entry) {
+        return entry.path == track.path && !entry.skipped;
+    });
+    if (outcome == m_outcomes.rend()) {
+        return;
+    }
+    ++m_mutationGeneration;
+    outcome->skipped = true;
+    // notePlayed() ran when the song started, before anyone knew it would be
+    // rejected. The artist stays among the recent ones: it was just heard.
+    std::erase_if(m_confirmedContext, [&](const ConfirmedContextEntry &entry) { return entry.path == track.path; });
+    if (outcome == m_outcomes.rbegin()) {
+        if (!m_playedGenres.empty()) {
+            m_playedGenres.pop_back();
+        }
+        if (!m_playedScalars.empty()) {
+            m_playedScalars.pop_back();
+        }
+        if (!m_playedContentGroups.empty()) {
+            m_playedContentGroups.pop_back();
+        }
+    }
+}
+
+void RadioSession::returnPicks(const std::vector<std::string> &paths)
+{
+    for (const std::string &path : paths) {
+        const auto it = m_byPath.find(path);
+        if (it == m_byPath.end() || !m_usedPaths.contains(path)
+            || std::ranges::contains(m_outcomes, path, &Outcome::path)) {
+            continue;
+        }
+        ++m_mutationGeneration;
+        // A better copy may stand in the queue for the pool's own row, and both
+        // were marked as used.
+        const std::string songKey = it->second.songKey;
+        std::erase_if(m_usedPaths, [&](const std::string &used) {
+            const auto other = m_byPath.find(used);
+            return used == path
+                || (!songKey.empty() && other != m_byPath.end() && other->second.songKey == songKey);
+        });
+        if (!songKey.empty()) {
+            m_usedSongKeys.erase(songKey);
+        }
+        if (const auto count = m_albumCounts.find(it->second.albumKey);
+            count != m_albumCounts.end() && --count->second <= 0) {
+            m_albumCounts.erase(count);
+        }
+        m_generatedPickCount = std::max(0, m_generatedPickCount - 1);
+        std::erase(m_pendingPaths, path);
+        std::erase(m_pickReasonOrder, path);
+        m_pickReasons.erase(path);
+    }
 }
 
 void RadioSession::aliasResolvedPath(const std::string &candidatePath, const std::string &resolvedPath)
@@ -1491,6 +1681,10 @@ void RadioSession::notePlayed(const Track &track)
     ++m_mutationGeneration;
     if (m_contextMode == ContextMode::MovingContext) {
         std::erase(m_pendingPaths, track.path);
+    }
+    m_outcomes.push_back({track.path});
+    if (m_outcomes.size() > kMaximumOutcomes) {
+        m_outcomes.erase(m_outcomes.begin());
     }
     const auto display = track.persistedDisplayFields(Track::Destination::Private);
     pushRecentArtist(m_recentArtists, FoldKey::fold(display.artistName), kThrottleArtists);
@@ -1628,7 +1822,13 @@ Json RadioSession::constraintState() const
         playedScalars.push_back(std::move(object));
     }
 
+    Json outcomes = Json::array();
+    for (const Outcome &outcome : m_outcomes) {
+        outcomes.push_back(Json{{"path", outcome.path}, {"skipped", outcome.skipped}});
+    }
+
     Json state{
+        {"outcomes", std::move(outcomes)},
         {"usedSongKeys", stringSetToJson(m_usedSongKeys)},
         {"usedPaths", stringSetToJson(m_usedPaths)},
         {"albumGroupCounts", std::move(albumCounts)},
@@ -1759,6 +1959,22 @@ void RadioSession::restoreConstraintState(const Json &stateObj)
         }
         while (static_cast<int>(m_playedScalars.size()) > kThrottleArtists) {
             m_playedScalars.erase(m_playedScalars.begin());
+        }
+    }
+    if (const Json *rows = muzaiten::native::getArray(state, "outcomes")) {
+        m_outcomes.clear();
+        for (const Json &row : *rows) {
+            if (!row.is_object()) {
+                continue;
+            }
+            const std::string path = muzaiten::native::getString(row, "path");
+            if (!path.empty()) {
+                m_outcomes.push_back({path, muzaiten::native::getBool(row, "skipped", false)});
+            }
+        }
+        if (m_outcomes.size() > kMaximumOutcomes) {
+            m_outcomes.erase(m_outcomes.begin(),
+                             m_outcomes.end() - static_cast<std::ptrdiff_t>(kMaximumOutcomes));
         }
     }
     if (const Json *v = muzaiten::native::findField(state, "playedContentGroups")) {

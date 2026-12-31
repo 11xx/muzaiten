@@ -687,6 +687,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
     m_playEventRecorder = new PlayEventRecorder();
     m_nativeConns.push_back(m_playEventRecorder->playEventReady.connectScoped(m_alive.token(),
             [this](ListenHistoryStore::PlayEvent event) {
+                noteRadioSkip(event);
                 if (!m_selectedHistory) {
                     m_historyWriter->recordPlayEvent(event);
                     return;

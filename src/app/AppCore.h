@@ -667,7 +667,12 @@ private:
     // Generates up to `count` fresh picks from a snapshot of the rolling
     // context on a worker, resolves the chosen paths on the runtime thread, then
     // queues them via PlayerCore::injectTracks. Stale snapshots are discarded.
-    void appendRadioBatch(int count, bool automatic = false);
+    // `replacing` names queued picks that nobody has heard: the batch may choose
+    // them again, and they leave the queue once it has arrived.
+    void appendRadioBatch(int count, bool automatic = false, const std::vector<std::string> &replacing = {});
+    std::vector<std::string> waitingRadioPicks() const;
+    // Tells the running session about a Radio song that was rejected early.
+    void noteRadioSkip(const ListenHistoryStore::PlayEvent &event);
 
     // Runs prepare(RadioSources) on a worker over RadioWorkerStores, then
     // finish(RadioPrepared<Result>) on the runtime thread.
@@ -1146,6 +1151,7 @@ private:
     // with a 1-row queue, which would otherwise trip maybeTopUpRadioQueue and
     // double-append ahead of the deliberate initial batch.
     bool              m_radioTopUpInProgress = false;
+    bool              m_radioRedrawWanted = false; // a skip changed what should wait in the queue
     // radioLoading() is m_radioBatchLoading (a start or batch is generating
     // picks for the current session) or m_radioStartPreparing (an artist or
     // pool start is preparing a session that is not current yet).
