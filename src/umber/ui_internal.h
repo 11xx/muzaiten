@@ -1442,7 +1442,7 @@ struct mzt_ui {
     bool library_music_explorer;
     char explorer_expanded_album[128];
     char explorer_expanded_album_key[256];
-    char selected_facet[128];
+    char selected_facet[192];
     char selected_album[128];
     char selected_album_key[256];
     mzt_local_source locate_source;
@@ -2149,7 +2149,7 @@ struct mzt_ui {
     char *live_lib_artist_filter_sent;
     char *live_lib_album_filter_sent;
     char *live_lib_track_filter_sent;
-    char live_lib_facet_sent[128];
+    char live_lib_facet_sent[192];
     char live_lib_album_sent[256];
     int live_lib_artist_req_off;
     int live_lib_album_req_off;
@@ -2251,7 +2251,7 @@ struct mzt_ui {
     char *cat_cache_artist_filter;
     char *cat_cache_album_filter;
     char *cat_cache_track_filter;
-    char cat_cache_facet[128];
+    char cat_cache_facet[192];
     char cat_cache_album[128];
     char cat_cache_album_key[256];
     bool cat_cache_valid;
