@@ -7545,9 +7545,11 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
     float avail_grid_h = sm.album_h - 18.0f;
     if (avail_grid_h > 110.0f && tile_h > avail_grid_h) {
         tile_h = floorf(avail_grid_h);
-        cover_sz = tile_h - meta_h - 8.0f;
-        if (cover_sz < 64.0f) cover_sz = 64.0f;
-        if (cover_sz + 16.0f < tile_w) tile_w = floorf(cover_sz + 16.0f);
+        float fit_sz = fmaxf(64.0f, tile_h - meta_h - 8.0f);
+        if (fit_sz < cover_sz) {
+            cover_sz = fit_sz;
+            if (cover_sz + 16.0f < tile_w) tile_w = floorf(cover_sz + 16.0f);
+        }
     }
     int album_cols = (int)floorf((sm.album_w - 20.0f + 10.0f) / (tile_w + 10.0f));
     if (album_cols < 1) album_cols = 1;
