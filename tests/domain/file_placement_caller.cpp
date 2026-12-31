@@ -64,6 +64,8 @@ T await(auto start)
 enum class Fault { None, DenyCommit, LostAck, Migration };
 std::atomic<Fault> fault{Fault::None};
 thread_local bool touched = false;
+// No installation here adopted an older library, so nothing looks for its files.
+std::atomic_int olderLookups{0};
 std::atomic_int reads{0}, writes{0}, receipts{0}, sourceWrites{0}, narrowSteps{0};
 
 int instrument(sqlite3 *db, char **, const sqlite3_api_routines *)
@@ -94,6 +96,9 @@ int instrument(sqlite3 *db, char **, const sqlite3_api_routines *)
                 return 0;
             }
             if (sql.starts_with("BEGIN")) touched = false;
+            if (sql.contains("p.mtime_nanoseconds IS NULL") || sql.contains("FROM ops_file_locator at")
+                || sql.starts_with("SELECT p.file_rid,c.observed_at IS 0 FROM ops_file_root"))
+                ++olderLookups;
             if (sql.starts_with("SELECT p.relative_path")) ++reads;
             if (sql.starts_with("INSERT INTO ops_file_placement") || sql.starts_with("UPDATE ops_file_placement")) {
                 ++writes;
@@ -814,7 +819,9 @@ int main(int argc, char **argv)
     muzaiten::native::EventLoop loop;
     muzaiten::native::EventLoopScope loopScope(&loop);
     try {
-        return run(argc, argv);
+        const int status = run(argc, argv);
+        require(olderLookups == 0, "An ordinary library was searched for files of an older one");
+        return status;
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 1;

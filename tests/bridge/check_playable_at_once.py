@@ -71,6 +71,11 @@ class Session:
     def queue(self):
         return self.ask("queue")["tracks"]
 
+    def listed(self):
+        """Path and rating of every row, so that a song listed twice shows."""
+        rows = ((row["path"], row.get("rating")) for row in self.ask("library-tracks")["tracks"])
+        return sorted(rows, key=lambda row: (row[0], row[1] or 0))
+
     def found(self, query):
         return {row["title"] for row in self.ask("search", query=query)["results"]}
 
@@ -111,6 +116,10 @@ class PlayableAtOnce(unittest.TestCase):
         song(self.other, 770, title=OTHER, artist="Night Market", album="Lanterns", date="2019", genre="Folk")
         write_minimal_png(album / "cover.png", 32, 32)
 
+    def identify(self, path, frequency, recording, **tags):
+        song(path, frequency, artist="The Quay", album_artist="The Quay", album="Coastline", date="2011", genre="Folk",
+             MUSICBRAINZ_TRACKID=recording, **tags)
+
     def generation(self, name):
         return dict(self.env, MUZAITEN_STORE_GENERATION=name)
 
@@ -147,10 +156,11 @@ class PlayableAtOnce(unittest.TestCase):
                     process.terminate()
                     process.wait(timeout=10)
 
-    def older_library(self):
+    def older_library(self, *folders):
         """Scan and use a library with the older stores."""
         with self.runtime("legacy") as listener:
-            listener.ask("library-roots-add", path=str(self.media))
+            for folder in (self.media, *folders):
+                listener.ask("library-roots-add", path=str(folder))
             listener.scan(root=str(self.media))
             self.assertEqual(set(listener.tracks()), {FIRST, SECOND, THIRD, OTHER})
             listener.ask("rate", path=str(self.second), rating=80)
@@ -271,6 +281,77 @@ class PlayableAtOnce(unittest.TestCase):
             listener.playing("Evening Tide")
             self.assertNotIn(THIRD, listener.tracks())
 
+    def test_replaced_song_with_another_recording_id(self):
+        self.identify(self.second, 550, "11111111-1111-4111-8111-111111111111", title=SECOND, track=1)
+        self.older_library()
+        self.upgrade()
+        before = self.files()[str(self.second)][1]
+        self.identify(self.second, 880, "22222222-2222-4222-8222-222222222222", title="Evening Tide", track=1)
+        with self.runtime() as listener:
+            listener.scan(root=str(self.media))
+            self.assertIn((str(self.second), None), listener.listed())
+        self.assertNotEqual(self.files()[str(self.second)][1], before)
+
+    def scan_nested(self, folder):
+        self.older_library(self.second.parent)
+        self.upgrade()
+        carried = self.assert_unread()
+        with self.runtime() as listener:
+            before = listener.listed()
+            self.assertEqual([path for path, _ in before], sorted(carried))
+            listener.scan(root=str(folder))
+            self.assertEqual(listener.listed(), before)
+        scanned = self.files()
+        self.assertEqual({path: ids[:2] for path, ids in scanned.items()}, {path: ids[:2] for path, ids in carried.items()})
+        self.assertEqual({path for path, ids in scanned.items() if ids[2]},
+                         {path for path in carried if Path(path).is_relative_to(folder)})
+        self.assertEqual(self.rows("SELECT count(*) FROM ops_file_placement"), [(4,)])
+
+    def test_nested_folders_list_each_song_once(self):
+        self.scan_nested(self.media)
+
+    def test_inner_folder_scanned_alone(self):
+        self.scan_nested(self.second.parent)
+
+    def test_only_a_scanned_file_is_fingerprinted(self):
+        self.older_library()
+        self.upgrade()
+        song(self.second, 880, seconds=19, title="Evening Tide", track=1, artist="The Quay", album="Coastline")
+        for selection in (("--path", self.second), ("--all",)):
+            self.cli("identity", "fingerprint", *selection)
+        self.assertEqual(self.rows("SELECT count(*) FROM ops_chromaprint_index"), [(0,)])
+        with self.runtime() as listener:
+            listener.scan(root=str(self.media))
+        self.assertEqual(self.cli("identity", "fingerprint", "--all")["admitted"], 4)
+
+    def test_drive_missing_during_the_first_scan(self):
+        self.older_library()
+        self.upgrade()
+        carried = self.assert_unread()
+        away = self.trial / "away"
+        # The drive holds the whole library, or is mounted inside a folder that stays readable.
+        for name in (".", "Coastline"):
+            with self.subTest(folder=name), self.runtime() as listener:
+                folder = self.media / name
+                before = listener.listed()
+                folder.rename(away)
+                folder.mkdir()
+                listener.ask("library-scan-start", root=str(self.media))
+                until(lambda: listener.ask("library-scan-status")["idle"], "the scan of the empty folder")
+                folder.rmdir()
+                away.rename(folder)
+                if name == "Coastline":
+                    listener.scan(root=str(self.media))
+                self.assertEqual(listener.listed(), before)
+                self.assertEqual({path: ids[:2] for path, ids in self.files().items()},
+                                 {path: ids[:2] for path, ids in carried.items()})
+                self.assertEqual([row["path"] for row in listener.queue()],
+                                 [str(p) for p in (self.second, self.third, self.other)])
+                self.assertEqual([row["path"] for row in listener.playlist()[1]], [str(self.first), str(self.other)])
+                listener.ask("queue-jump", occurrence=listener.queue()[0]["occurrence_id"])
+                listener.playing(SECOND)
+                listener.ask("stop")
+
     def test_a_failed_read_leaves_the_song_available(self):
         self.older_library()
         self.upgrade()
@@ -383,15 +464,23 @@ class PlayableAtOnce(unittest.TestCase):
             self.assertEqual([(row["selection_key"], row["track_count"]) for row in albums],
                              [(row["selection_key"], row["track_count"]) for row in scanned])
 
+    def forget_places(self, where="1"):
+        """Return files to an adoption that placed none of them."""
+        with closing(sqlite3.connect(self.core)) as db, db:
+            chosen = [row[0] for row in db.execute(f"SELECT file_rid FROM ops_file_placement WHERE {where}")]
+            for table in ("ops_file_summary", "ops_binding_scan_recording", "ops_file_capture", "ops_file_placement"):
+                db.executemany(f"DELETE FROM {table} WHERE file_rid=?", ((file,) for file in chosen))
+            db.execute("DELETE FROM ops_file_root WHERE root NOT IN (SELECT root FROM ops_file_placement)")
+
     def test_installation_adopted_without_placements(self):
         self.older_library()
         self.upgrade()
         carried = self.assert_unread()
-        with closing(sqlite3.connect(self.core)) as db, db:
-            for table in ("ops_file_summary", "ops_binding_scan_recording", "ops_file_capture", "ops_file_placement",
-                          "ops_file_root"):
-                db.execute(f"DELETE FROM {table}")
+        self.forget_places()
         self.assertEqual(self.files(), {})
+        # Core alone holds what this needs.
+        for store in (*(self.root / "data").glob("*.sqlite*"), *(self.root / "state").glob("*.sqlite*")):
+            store.rename(self.trial / store.name)
         with self.runtime() as listener:
             # A search that comes first may see an empty index.
             listener.found("lantern")
@@ -403,6 +492,38 @@ class PlayableAtOnce(unittest.TestCase):
                   == [str(p) for p in (self.second, self.third, self.other)], "the restored queue")
             listener.ask("play-file", path=str(self.first))
             listener.playing(FIRST)
+        # An interruption leaves some files placed. The next start adds the rest, once.
+        records = "SELECT kind,count(*) FROM record GROUP BY kind"
+        held = self.rows(records)
+        self.forget_places("relative_path LIKE '%/b.flac' OR relative_path LIKE '%/one.mp3'")
+        self.assertEqual(len(self.files()), 2)
+        with self.runtime():
+            until(lambda: len(self.files()) == 4, "the remaining files")
+        self.assertEqual(self.assert_unread(), carried)
+        placed = self.rows("SELECT * FROM ops_file_placement ORDER BY file_rid")
+        with self.runtime() as listener:
+            self.assertEqual(len(listener.listed()), 4)
+        self.assertEqual(self.rows("SELECT * FROM ops_file_placement ORDER BY file_rid"), placed)
+        self.assertEqual(self.rows(records), held)
+
+    def test_installation_scanned_in_part(self):
+        self.older_library()
+        self.upgrade()
+        carried = self.assert_unread()
+        self.forget_places()
+        # Scan one folder as a version did that did not know the older files.
+        with closing(sqlite3.connect(self.core)) as db, db:
+            db.execute("UPDATE principal_trust SET basis='withheld' WHERE basis='predecessor'")
+        with self.runtime() as listener:
+            listener.scan(root=str(self.other.parent))
+        with closing(sqlite3.connect(self.core)) as db, db:
+            db.execute("UPDATE principal_trust SET basis='predecessor' WHERE basis='withheld'")
+        apart, = self.files().values()
+        self.assertNotEqual(apart[0], carried[str(self.other)][0])
+        with self.runtime() as listener:
+            until(lambda: len(self.files()) == 4, "the unscanned files")
+            until(lambda: len(listener.listed()) == 4, "the library")
+        self.assertEqual(self.files(), {**carried, str(self.other): apart})
 
     def test_checkpoint_and_export_before_a_scan(self):
         self.older_library()

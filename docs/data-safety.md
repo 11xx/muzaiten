@@ -23,9 +23,11 @@ both files.
 After a library from an older version is upgraded, you can play, rate and
 search its songs before the first scan. This needs the library folder to be
 enabled and the file to have the size and modification time that the older
-version recorded. A changed or missing file is skipped with a message. If its
-drive was offline, reconnect it and play the song. If the file changed or
-moved, scan the library. A rating you give before that scan stays in the
+version recorded. The player checks this when it prepares a song, which can be
+while the one before it still plays. A changed or missing file is skipped with
+a message. If its drive was offline, reconnect it and play the song. If you
+scanned while the drive was offline, or the file changed or moved, scan the
+library. A rating you give before that scan stays in the
 library. To write it to the file afterwards, use **Review pending
 ratings...** and **Apply to file**.
 

@@ -44,8 +44,8 @@ std::optional<FileTagCapture> carriedTags(const musicdata::Value &evidence);
 // placement yet and whose file and recording Core holds without dispute.
 std::vector<std::string> legacyFilesToCarry(const Database &db, std::span<const std::string> enabledRoots,
     const std::function<bool()> &cancelled);
-// Places the older library's file at this path, so that a scan reads it under
-// its own identity.
+// Places the older library's file at this path under this root, so that a scan
+// reads it under its own identity. A carried file moves here from another root.
 bool carryLegacyFileAt(const Database &db, std::string_view root, std::string_view path);
 // Places those files and returns the IDs of the ones placed.
 std::vector<std::string> carryLegacyFiles(const Database &db, const CarryLegacyFiles &command,

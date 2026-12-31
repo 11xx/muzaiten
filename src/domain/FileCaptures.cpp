@@ -1292,24 +1292,31 @@ struct LegacyFile {
     FileTagCapture tags;
 };
 
-// The deepest enabled root that contains the path.
+// The outermost enabled root that contains the path. The scan of all folders
+// walks that one and none inside it.
 std::string_view enabledRoot(std::span<const std::string> roots, std::string_view path)
 {
     std::string_view best;
     for (const auto &root : roots)
-        if (root.size() > best.size() && path.starts_with(root == "/" ? root : root + '/')) best = root;
+        if ((best.empty() || root.size() < best.size()) && path.starts_with(root == "/" ? root : root + '/')) best = root;
     return best;
 }
 
-bool placedAt(const Database &db, std::string_view path)
+struct PlacedFile {
+    RowId file;
+    bool carried;
+};
+
+// The placement of an absolute path under any root.
+std::optional<PlacedFile> placedAt(const Database &db, std::string_view path)
 {
     for (auto slash = path.rfind('/'); slash != path.npos; slash = slash ? path.rfind('/', slash - 1) : path.npos) {
-        if (Query(db, R"(SELECT 1 FROM ops_file_root r JOIN ops_file_placement p ON p.root=r.root
-                WHERE r.absolute_path=?1 AND p.relative_path=?2)",
-                path.substr(0, slash ? slash : 1), path.substr(slash + 1)).next())
-            return true;
+        Query row(db, R"(SELECT p.file_rid,c.observed_at IS 0 FROM ops_file_root r JOIN ops_file_placement p ON p.root=r.root
+            LEFT JOIN ops_file_capture c ON c.file_rid=p.file_rid WHERE r.absolute_path=?1 AND p.relative_path=?2)",
+            path.substr(0, slash ? slash : 1), path.substr(slash + 1));
+        if (row.next()) return PlacedFile{row.integer(0), row.integer(1) != 0};
     }
-    return false;
+    return {};
 }
 
 std::optional<LegacyFile> legacyFile(const Database &db, std::span<const std::string> roots, const Value &evidence)
@@ -1485,6 +1492,12 @@ std::vector<std::string> carryLegacyFiles(const Database &db, const CarryLegacyF
 
 bool carryLegacyFileAt(const Database &db, std::string_view root, std::string_view path)
 {
+    if (const auto held = placedAt(db, path)) {
+        if (!held->carried) return false;
+        write(db, "UPDATE ops_file_placement SET root=?2,relative_path=?3 WHERE file_rid=?1", held->file,
+            placeRoot(db, std::string(root)), path.substr(root.size() + (root == "/" ? 0 : 1)));
+        return true;
+    }
     Query rows(db, R"(SELECT i.public_id,r.body FROM ops_file_locator at
         JOIN link_key k ON k.from_rid=at.file_rid AND k.relation='file-of' AND k.state=3
         JOIN evidence e ON e.subject_rid=k.to_rid AND e.kind=?2

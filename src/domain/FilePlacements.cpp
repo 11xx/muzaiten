@@ -55,8 +55,13 @@ FilePlacementHandle assignPlacement(const Database &db, RowId root, std::string_
     return {file, 1};
 }
 
-// Carried files whose recorded place may be stale. A carried file no scan has
-// seen is the only placement without nanoseconds. A new path takes over such a
+// Whether this installation adopted an older library.
+bool adoptedLibrary(const Database &db)
+{
+    return Query(db, "SELECT 1 FROM principal_trust WHERE basis='predecessor' LIMIT 1").next();
+}
+
+// Carried files whose recorded place may be stale. A new path takes over such a
 // file when the recorded place is empty and size and time point to one file.
 // The read that follows still compares the audio.
 class MovedCarriedFiles {
@@ -97,8 +102,10 @@ private:
     void load()
     {
         files.emplace();
+        // A carried file no scan has seen is the only placement without
+        // nanoseconds, so the narrow placement rows find it.
         Query rows(db, R"(SELECT p.byte_size,p.mtime_seconds,p.file_rid,p.version,i.public_id,r.absolute_path,p.relative_path
-            FROM ops_file_placement p JOIN ops_file_capture c ON c.file_rid=p.file_rid
+            FROM ops_file_placement p CROSS JOIN ops_file_capture c ON c.file_rid=p.file_rid
             JOIN identity i ON i.rid=p.file_rid JOIN ops_file_root r ON r.root=p.root
             WHERE p.mtime_nanoseconds IS NULL AND c.observed_at=0)");
         while (rows.next())
@@ -375,6 +382,7 @@ PlacementUpdate updateFilePlacements(const Database &db, const UpdateFilePlaceme
     PlacementUpdate result;
     result.handles.reserve(command.files.size());
     std::set<std::string_view> paths;
+    std::optional<bool> adopted;
     MovedCarriedFiles moved(db);
     for (const auto &change : command.files) {
         if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "File placement command cancelled");
@@ -386,10 +394,11 @@ PlacementUpdate updateFilePlacements(const Database &db, const UpdateFilePlaceme
             || (before && before->handle.version != *change.expectedVersion))
             fail(CoreErrorCode::StaleRevision, "File placement version changed");
 
-        if (!before && carryLegacyFileAt(db, rootPath, rootPath + (rootPath == "/" ? "" : "/") + path))
+        if (!before && !adopted) adopted = adoptedLibrary(db);
+        if (!before && *adopted && carryLegacyFileAt(db, rootPath, rootPath + (rootPath == "/" ? "" : "/") + path))
             before = readFilePlacement(db, command.scan.root, path);
         if (!before) {
-            if (auto handle = moved.claim(command.scan.root, path, *change.signature)) {
+            if (auto handle = *adopted ? moved.claim(command.scan.root, path, *change.signature) : std::nullopt) {
                 result.changedLocalFiles.push_back(handle->file);
                 result.handles.push_back(std::move(*handle));
                 result.changed = true;

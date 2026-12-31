@@ -2395,12 +2395,19 @@ CoreCommandOutcome admitFileChromaprint(const Database &db, const AdmitFileChrom
     RowId fileRid = 0;
     std::string nativePath;
     {
-        Query managed(db, R"(SELECT i.rid, r.absolute_path, p.relative_path
+        Query managed(db, R"(SELECT i.rid, r.absolute_path, p.relative_path, c.observed_at IS 0,
+                w.file_device,w.file_inode,w.ctime_seconds,w.ctime_nanoseconds,c.byte_size,c.mtime_seconds,c.mtime_nanoseconds
             FROM identity i
             JOIN ops_file_placement p ON p.file_rid=i.rid
             JOIN ops_file_root r ON r.root=p.root
+            LEFT JOIN ops_file_capture c ON c.file_rid=p.file_rid
+            LEFT JOIN ops_binding_content w ON w.file_rid=c.file_rid AND w.version=c.version
             WHERE i.public_id=?1 AND p.present=1)", command.file);
         if (managed.next()) {
+            const auto captured = readNativeCapture(managed, 4,
+                {managed.integer(8), managed.integer(9), static_cast<int>(managed.integer(10))});
+            if (managed.integer(3) || (captured && !scanWitnessMatchesPersisted(*captured, command.witness)))
+                fail(CoreErrorCode::StaleRevision, "A scan has not read this version of the audio file");
             fileRid = managed.integer(0);
             nativePath = std::string(managed.text(1));
             const auto rel = managed.text(2);

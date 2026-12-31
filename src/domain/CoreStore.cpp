@@ -7401,6 +7401,7 @@ CoreResult<std::vector<CoreStore::LocalChromaprintCandidate>> CoreStore::localFi
         if (db->writable) snapshot.emplace(db->sql, false);
 
         if (db->version >= scannerSourceSchemaVersion) {
+            // A carried file waits for the scan that reads it.
             const char *managedSql = db->version >= bindingSchemaVersion
                 ? R"(SELECT i.public_id, r.absolute_path, p.relative_path,
                         COALESCE(c.recording, ''), COALESCE(w.duration, 0),
@@ -7408,9 +7409,9 @@ CoreResult<std::vector<CoreStore::LocalChromaprintCandidate>> CoreStore::localFi
                     FROM ops_file_placement p
                     JOIN identity i ON i.rid=p.file_rid
                     JOIN ops_file_root r ON r.root=p.root
-                    LEFT JOIN ops_file_capture c ON c.file_rid=p.file_rid AND c.version=p.version
+                    LEFT JOIN ops_file_capture c ON c.file_rid=p.file_rid AND (c.version=p.version OR c.observed_at=0)
                     LEFT JOIN ops_binding_content w ON w.file_rid=p.file_rid AND w.version=p.version
-                    WHERE p.present=1
+                    WHERE p.present=1 AND c.observed_at IS NOT 0
                       AND NOT EXISTS (SELECT 1 FROM ops_file_root_unavailable u WHERE u.root=p.root)
                     ORDER BY r.absolute_path, p.relative_path)"
                 : R"(SELECT i.public_id, r.absolute_path, p.relative_path,
@@ -7419,8 +7420,8 @@ CoreResult<std::vector<CoreStore::LocalChromaprintCandidate>> CoreStore::localFi
                     FROM ops_file_placement p
                     JOIN identity i ON i.rid=p.file_rid
                     JOIN ops_file_root r ON r.root=p.root
-                    LEFT JOIN ops_file_capture c ON c.file_rid=p.file_rid AND c.version=p.version
-                    WHERE p.present=1
+                    LEFT JOIN ops_file_capture c ON c.file_rid=p.file_rid AND (c.version=p.version OR c.observed_at=0)
+                    WHERE p.present=1 AND c.observed_at IS NOT 0
                       AND NOT EXISTS (SELECT 1 FROM ops_file_root_unavailable u WHERE u.root=p.root)
                     ORDER BY r.absolute_path, p.relative_path)";
             Query managed(db->sql, managedSql);

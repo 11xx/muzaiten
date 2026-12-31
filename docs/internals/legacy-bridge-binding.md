@@ -401,7 +401,8 @@ and preserves playlist edits, order, removal history and playback witnesses.
 ### Carried files
 
 Preparation places every file that the legacy library scanned without an
-error and did not mark missing, under each enabled root. The placement holds
+error and did not mark missing, under the outermost enabled root that contains
+it, which is the root that a scan of all folders walks. The placement holds
 the assigned legacy file and recording IDs, the recorded size and the
 modification time in whole seconds, which is the legacy resolution. It opens
 no media file, so an absent drive neither delays nor changes the result.
@@ -410,26 +411,31 @@ A carried capture has `observed_at` 0 in `ops_file_capture`. Its evidence is
 the private library-row record, its archive is composed from the columns of
 that record, and it has no row in `ops_binding_content`. Core has read no
 content for it. Local move and restore previews, recording bindings, tag
-writes and content matches require a content row and ignore it.
+writes, sound analysis, audio fingerprints and content matches require a
+scanned file and ignore it. A fingerprint is also refused when the file differs
+from the version that the scan read.
 
 Browse, search, playlists, the queue and Radio list carried files from the
 record and open no file. Playback compares the size and the modification time
-of the one file it is about to open. A changed or missing file is refused with
+of a file when it prepares it. The next song is prepared while the current one
+plays and is not compared again at the change of songs. A changed or missing file is refused with
 the reason, and serves again when it equals its record or a scan has read it.
 A failed walk of a root that still holds carried files does not mark the root
 unavailable.
 
 A scan reads every carried file once and replaces its capture under the same
 file and recording IDs. At a path without a placement it first looks for a
-carried legacy file of that path. It then looks for a single carried file with
+carried legacy file of that path, also under another root. It then looks for a single carried file with
 the same size and modification time whose recorded path is empty while its
-root is not. A changed file keeps its recording while the stated recording ID
-agrees or, without one, while the duration and stream parameters do. Another
+root is not. An installation without an adoption skips both lookups. A changed
+file keeps its recording while the stated recording ID agrees or, when either
+side states none, while the duration and stream parameters do. Another
 song at the path gets another recording. Browse keeps the unread files of an
 album beside the ones that the scan has read.
 
 Runtime start carries the files of an adoption that has none, and of a root
-enabled later, from the library-row evidence in Core. It skips a path that a
+enabled later, from the library-row evidence in Core. It works in the
+background in batches, and a start after an interruption adds the rest. It skips a path that a
 scan placed and a file whose binding is disputed. The legacy databases,
 `confirm` and `recover-matches` are not needed for this.
 

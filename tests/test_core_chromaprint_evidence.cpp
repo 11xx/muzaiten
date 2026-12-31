@@ -204,6 +204,14 @@ int sqlInt(const std::string &dbPath, const std::string &sql)
     return sqlite3_column_int(stmt, 0);
 }
 
+bool sqlExec(const std::string &dbPath, const char *sql)
+{
+    sqlite3 *db = nullptr;
+    const auto closeDb = nt::makeScopeGuard([&] { sqlite3_close(db); });
+    return sqlite3_open_v2(dbPath.c_str(), &db, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK
+        && sqlite3_busy_timeout(db, 5000) == SQLITE_OK && sqlite3_exec(db, sql, nullptr, nullptr, nullptr) == SQLITE_OK;
+}
+
 bool createSyntheticFeaturesDb(const std::string &dbPath, const std::string &audioPath,
     std::int64_t mtimeSeconds, std::int64_t fileSize, std::int64_t durationMs, const std::vector<std::uint8_t> &rawFp)
 {
@@ -635,6 +643,25 @@ public:
     // Audio file bytes and mtime remain completely untouched.
     NT_COMPARE(fileSha256(flac), digestBefore);
     NT_COMPARE(scanPathWitness(flacNative), witnessBefore);
+
+    // A file replaced since its scan waits for the next one, and so does a file
+    // that no scan has read.
+    const auto refused = [&](const ScanReadWitness &live) {
+        auto command = admitCmd;
+        command.witness = live;
+        command.fingerprint.back() ^= 1;
+        const auto outcome = submitCoreCommand(fixture,
+            domain::CoreCommand{md::TypeId::mint("cmd").format(), std::move(command), std::nullopt});
+        return !outcome && outcome.error().code == domain::CoreErrorCode::StaleRevision
+            && sqlInt(coreDb, "SELECT count(*) FROM evidence WHERE kind='chromaprint/1'") == 1;
+    };
+    NT_VERIFY(sqlExec(coreDb, "UPDATE ops_file_capture SET observed_at=0"));
+    NT_VERIFY(refused(*witnessBefore));
+    NT_VERIFY(sqlExec(coreDb, "UPDATE ops_file_capture SET observed_at=1"));
+    NT_VERIFY(writeChordFlac(flac, "Replaced Song", "Another Artist", "Another Album"));
+    const auto replaced = scanPathWitness(flacNative);
+    NT_VERIFY(replaced && replaced != witnessBefore);
+    NT_VERIFY(refused(*replaced));
 
     NT_VERIFY(fixture.shutdown());
 }
