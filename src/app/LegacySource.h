@@ -23,6 +23,9 @@ std::unordered_map<std::string, std::string> readSettledScrobbleSettings(
 // Settles an active adoption, keeping what the pair still reads from the old
 // databases. The caller owns the profile lock. Throws when it cannot.
 void settleAdoption(const StoreGeneration &generation);
+// Whether the scrobbler sign-ins of the old library, while that is in place,
+// are all kept in the copy that a settled adoption reads.
+bool keepsScrobbleSettings(const StoreGeneration &generation);
 
 // The reason given for a store that another program holds open.
 inline constexpr std::string_view storeInUse = "An active SQLite connection owns the source";

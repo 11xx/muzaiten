@@ -127,7 +127,13 @@ upgraded library is open. It is the only code that deletes them.
   digests of each converted database and WAL. A difference, a link, a second
   name, a foreign owner, a hot journal or a lock refuses all of it before
   anything is removed.
-- `PRAGMA quick_check` reads every store of the upgraded library first.
+- `PRAGMA quick_check` reads every store of the upgraded library first. The kept
+  copy of the scrobbler sign-ins has to equal those in the old library.
+- When one of the data and state directories is the usual one in the account's
+  home and the other is not, a second library may use the usual one with the
+  same bytes. That refuses all of it. `--data-dir` or `--state-dir` alone never
+  gets this far, because an ordinary profile opens an adoption only at its
+  configured paths.
 - The library database goes first, each main file before its companions, and
   the directory is synced after each file. With the first one gone, `legacy`,
   `rollback` and `go-back` refuse, so no request opens a part of the older

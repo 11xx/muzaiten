@@ -160,7 +160,7 @@ library stays in use.
 ### Remove the older library
 
 The older databases stay until you remove them. Open **Settings > Recovery &
-checkpoints...** and find **Older library**, which shows their size and folder.
+checkpoints...** and find **Older library**, which shows their size and folders.
 It is only there while an upgraded library still has older databases beside it.
 **Copy command** copies the command for going back.
 
@@ -174,7 +174,11 @@ older file with the record of the upgrade. It removes nothing when:
 - the current library does not pass its check, or was not started once since it
   was upgraded
 - an older database changed after the upgrade, because it may hold something
-  the current library does not have
+  the current library does not have. Both libraries then stay
+- the scrobbler sign-ins from the older library are not kept in the current one.
+  Start Muzaiten once more, which copies them again
+- only one of the data and state directories is the usual one in your home
+  directory, because another library may use it too
 - another program uses the older library
 - a link, a directory or another file has the name of a database
 

@@ -880,6 +880,18 @@ Profile xdgProfile()
         xdgDir("XDG_CACHE_HOME", "/.cache"), xdgDir("XDG_CONFIG_HOME", "/.config")};
 }
 
+std::string sharedUsualDir(const Profile &profile)
+{
+    const passwd *account = ::getpwuid(::getuid());
+    for (const auto &home : {homeDirPath(), std::string(account && account->pw_dir ? account->pw_dir : "")}) {
+        std::error_code ec;
+        const bool data = std::filesystem::equivalent(profile.data, joinPath(home + "/.local/share", kAppSubdir), ec);
+        const bool state = std::filesystem::equivalent(profile.state, joinPath(home + "/.local/state", kAppSubdir), ec);
+        if (data != state) return data ? profile.data : profile.state;
+    }
+    return {};
+}
+
 Profile ordinaryProfile()
 {
     const auto defaults = xdgProfile();

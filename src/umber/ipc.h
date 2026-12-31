@@ -676,7 +676,7 @@ typedef struct mzt_library_upgrade {
 typedef struct mzt_older_library {
     bool present, removable, removing;
     int64_t bytes;
-    char folder[512], go_back[1024], message[768];
+    char folders[1024], go_back[1024], message[768];
 } mzt_older_library;
 
 typedef struct mzt_legacy_adoption {

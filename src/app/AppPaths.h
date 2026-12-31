@@ -42,6 +42,9 @@ struct Profile {
 Profile resolveProfile();
 Profile ordinaryProfile();
 Profile xdgProfile();
+// The data or state folder when it is the usual one in the account's home while
+// the other is not. A second library may then use it as well. Else empty.
+std::string sharedUsualDir(const Profile &profile);
 void useProcessProfile(const Profile &profile);
 // Observe pending path configuration for cancellation of stale UI requests.
 std::string requestedDataDir();

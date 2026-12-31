@@ -11000,6 +11000,8 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         if (pr.kind == REQ_OLDER_REMOVE) {
             s->older.removing = false;
             copy_str(s->older.message, sizeof(s->older.message), err);
+            /* Part of it may be gone. The message stays beside what is left. */
+            (void)send_json_line(c, "{\"command\":\"older-library-status\",\"args\":{}}", REQ_OLDER_STATUS, 0, 0);
         }
         if (pr.kind == REQ_LEGACY_RUN) {
             s->legacy_adoption.running = false;
@@ -11919,7 +11921,10 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         older->removing = mzt_json_bool(mzt_json_get(msg, "removing"), false);
         older->removable = mzt_json_bool(mzt_json_get(msg, "removable"), false);
         older->bytes = mzt_json_i64(mzt_json_get(msg, "bytes"), 0);
-        copy_str(older->folder, sizeof(older->folder), mzt_json_str(mzt_json_get(msg, "folder"), ""));
+        const mzt_json *folders = mzt_json_get(msg, "folders");
+        const char *second = mzt_json_str(mzt_json_at(folders, 1U), NULL);
+        snprintf(older->folders, sizeof(older->folders), "%s%s%s", mzt_json_str(mzt_json_at(folders, 0U), ""),
+                 second != NULL ? " and " : "", second != NULL ? second : "");
         copy_str(older->go_back, sizeof(older->go_back), mzt_json_str(mzt_json_get(msg, "go_back"), ""));
         break;
     }

@@ -410,9 +410,10 @@ Opened prepare(const StoreGeneration &generation, const Layout &layout, const st
     if (!receipt) refuse(receiptPath, "Invalid legacy adoption receipt");
     if (nj::getString(nj::getObjectOrEmpty(*receipt, "input"), "source_digest")
         != nj::getString(opened.source->preview(), "source_digest"))
-        refuse(layout.data, "The older library changed after the upgrade, so the changes made since cannot be told apart. "
-            "The current library keeps working. Put the four older databases back as they were at the upgrade to try "
-            "again, or use legacy-bridge rollback to open the older library without the newer changes.");
+        refuse(layout.data, "The older library changed after the upgrade ("
+            + LegacySource::changedSinceAdoption(generation, *opened.source)
+            + "), so the changes made since cannot be told apart. Both libraries stay. The current library keeps working. "
+            "Put the four older databases back as they were at the upgrade to try again, or use legacy-bridge rollback to open the older library without the newer changes.");
 
     const auto anchorId = detail::checkedResult(GenerationId::parse(anchor));
     const auto selectedPath = detail::checkedResult(HistoryPath::checked(profile, selected->generation));

@@ -2475,8 +2475,8 @@ void mzt_dialogs_confirm(mzt_ui *ui, mzt_confirm_action action, const mzt_playli
     if (action == MZT_CONFIRM_REMOVE_OLDER) {
         char size[24];
         mzt_format_bytes(st != NULL ? (uint64_t)st->older.bytes : 0U, size);
-        snprintf(d->confirm_text, sizeof(d->confirm_text), "This deletes the databases from before the upgrade (%s). "
-                 "Going back to the older library is not possible afterwards.", size);
+        snprintf(d->confirm_text, sizeof(d->confirm_text), "This deletes the databases from before the upgrade (%s) in %s. "
+                 "Going back to the older library is not possible afterwards.", size, st != NULL ? st->older.folders : "");
         return;
     }
     if (action == MZT_CONFIRM_DELETE_PLAYLIST) {
@@ -4321,7 +4321,8 @@ static void dlg_desired_size(mzt_ui *ui, const mzt_ipc_state *ipc, float *out_w,
         if (d->confirm_action == MZT_CONFIRM_REMOVE_SCROBBLER) {
             w = 480.0f; h = 268.0f;
         } else if (d->confirm_action == MZT_CONFIRM_REMOVE_OLDER) {
-            w = 460.0f; h = 216.0f;
+            w = 460.0f;
+            h = 164.0f + dlg_paragraph(ui, NULL, 0.0f, 0.0f, w - 28.0f, d->confirm_text, STYLE_SMALL, 0U, 0U);
         } else if (d->confirm_action == MZT_CONFIRM_DELETE_PLAYLIST ||
                    d->confirm_action == MZT_CONFIRM_DELETE_SELECTION) {
             w = 416.0f; h = 198.0f;

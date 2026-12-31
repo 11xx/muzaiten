@@ -14837,6 +14837,9 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
         if (ui->dlg.active != MZT_DLG_NONE) {
             if (ui->dlg.active == MZT_DLG_KEYBINDINGS && ui->dlg.kb_capturing && ev->key.repeat)
                 return true;
+            /* A key held since before the question decides nothing. */
+            if (ui->dlg.active == MZT_DLG_CONFIRM_ACTION && mzt_confirm_is_final(ui->dlg.confirm_action) && ev->key.repeat)
+                return true;
             return mzt_dialogs_handle_key(ui, key, mod, ipc, win);
         }
 

@@ -98,15 +98,15 @@ class Profile(unittest.TestCase):
         if slow:
             # In microseconds for each change of a file, about a thousand of them.
             extra = {"UPGRADE_FAULT_DELAY_US": str(slow)}
-        if slow or "UPGRADE_FAULT_FREE" in env or "UPGRADE_FAULT_AT" in env or "UPGRADE_FAULT_UNLINK" in env:
+        if slow or any(name.startswith("UPGRADE_FAULT_") for name in env):
             env.update(extra, LD_PRELOAD=str(FAULTS), UPGRADE_FAULT_ROOT=str(self.root))
         return env
 
     @contextmanager
-    def player(self, generation="core", window=False, slow=0, **extra):
+    def player(self, generation="core", window=False, slow=0, arguments=(), **extra):
         env = self.environment(generation, slow, **extra)
         with (self.trial / "runtime.log").open("wb") as log:
-            process = subprocess.Popen([str(base.APP), *(["--desktop-child"] if window else [])], env=env, stdout=log, stderr=log)
+            process = subprocess.Popen([str(base.APP), *(["--desktop-child"] if window else []), *map(str, arguments)], env=env, stdout=log, stderr=log)
         try:
             yield Player(self, process)
         finally:
@@ -485,19 +485,24 @@ class Desktop(Profile):
         self.display.sync()
         return desktop.quits()
 
-    def key(self, name):
-        self.shown().set_input_focus(X.RevertToParent, X.CurrentTime)
-        code = self.display.keysym_to_keycode(XK.string_to_keysym(name))
-        for event in (X.KeyPress, X.KeyRelease):
-            xtest.fake_input(self.display, event, code)
+    def press(self, name, event=X.KeyPress if display else None):
+        xtest.fake_input(self.display, event, self.display.keysym_to_keycode(XK.string_to_keysym(name)))
         self.display.sync()
 
-    def click(self, x, y):
+    def release(self, name):
+        self.press(name, X.KeyRelease)
+
+    def key(self, name):
+        self.shown().set_input_focus(X.RevertToParent, X.CurrentTime)
+        self.press(name)
+        self.release(name)
+
+    def click(self, x, y, button=1):
         """In the coordinates of the window, which may lie partly outside the screen."""
         place = self.shown().translate_coords(self.display.screen().root, 0, 0)
         xtest.fake_input(self.display, X.MotionNotify, x=int(x) - place.x, y=int(y) - place.y)
         for event in (X.ButtonPress, X.ButtonRelease):
-            xtest.fake_input(self.display, event, 1)
+            xtest.fake_input(self.display, event, button)
         self.display.sync()
 
 

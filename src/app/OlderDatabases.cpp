@@ -136,8 +136,8 @@ void identify(const Database &database, const Json &copies, std::vector<Held> &f
         throw Refusal(database.path, "The record of the upgrade does not describe this database, so nothing was removed");
 
     const auto changed = [](const std::string &path) {
-        return Refusal(path, "The older library changed after the upgrade and may hold something the current one does not, "
-            "so nothing was removed");
+        return Refusal(path, "This file of the older library changed after the upgrade and may hold something the current "
+            "library does not. Both libraries stay.");
     };
     auto main = hold(database.path, true);
     auto wal = hold(database.path + "-wal"), shm = hold(database.path + "-shm"), journal = hold(database.path + "-journal");
@@ -219,6 +219,7 @@ Json status(const StoreGeneration &generation)
     if (adoption != Adoption::Settled && adoption != Adoption::Active) return result;
     std::int64_t bytes = 0;
     int files = 0, whole = 0;
+    std::vector<std::string> folders;
     for (const auto &database : databases(generation)) {
         for (const auto *suffix : suffixes) {
             const auto found = entry(database.path + suffix);
@@ -226,12 +227,14 @@ Json status(const StoreGeneration &generation)
             ++files;
             bytes += S_ISREG(found->st_mode) ? found->st_size : 0;
             whole += *suffix == '\0' ? 1 : 0;
+            if (auto folder = fs::path(database.path).parent_path().string(); !std::ranges::contains(folders, folder))
+                folders.push_back(std::move(folder));
         }
     }
     if (files == 0) return result;
-    result = Json{{"present", true}, {"files", files}, {"bytes", bytes}, {"folder", generation.profile().data},
+    result = Json{{"present", true}, {"files", files}, {"bytes", bytes}, {"folders", folders},
         {"removable", adoption == Adoption::Settled}, {"complete", whole == 4}};
-    if (whole == 4) result["go_back"] = returnCommand(generation.profile());
+    if (whole == 4 && adoption == Adoption::Settled) result["go_back"] = returnCommand(generation.profile());
     return result;
 }
 
@@ -245,14 +248,22 @@ Json remove(const StoreGeneration &generation, const Stopped &stopped)
     if (StoreGeneration::legacyAdoption(profile) != Adoption::Settled)
         throw Refusal(profile.data, "The current library still needs the older databases. Quit Muzaiten and start it again.");
 
+    if (const auto shared = AppPaths::sharedUsualDir(profile); !shared.empty())
+        throw Refusal(shared, "Another library may use the settings or databases in this folder too, so nothing was removed");
+
     const auto receiptPath = fs::path(profile.data) / "generations" / muzaiten::domain::legacyAdoptionName;
     const auto receipt = nj::parseJsonObject(nj::readFileText(receiptPath, 1024 * 1024).value_or(std::string()));
     if (!receipt) throw Refusal(receiptPath.string(), "The record of the upgrade cannot be read");
     const auto copies = nj::getObjectOrEmpty(
         nj::getObjectOrEmpty(nj::getObjectOrEmpty(*receipt, "preview"), "source"), "copies");
+    // Read before the files are locked. Their own state says more when it refuses.
+    const bool signInsKept = LegacySource::keepsScrobbleSettings(generation);
     std::vector<Held> files;
     for (const auto &database : databases(generation)) identify(database, copies, files, stopped);
     if (files.empty()) throw Refusal(profile.data, "The older databases are gone already");
+    if (!signInsKept)
+        throw Refusal(profile.data, "The current library does not hold your scrobbler sign-ins yet, so nothing was removed. "
+            "Quit Muzaiten and start it again first.");
     checkUpgraded(generation, files, stopped);
     checkStopped(stopped);
     for (const auto &file : files)

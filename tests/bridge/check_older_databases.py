@@ -40,6 +40,9 @@ os._exit(0)
         self.assertEqual(call(start.CALLER, self.root)["status"], "upgraded")
         self.before = originals(self.root)
 
+    def folders(self, files):
+        return sorted({str((self.root / name).parent) for name in files})
+
     def left(self):
         return sorted(str(path.relative_to(self.root)) for main in MAIN
                       for path in (self.root / main).parent.glob(Path(main).name + "*"))
@@ -92,6 +95,7 @@ class Removal(Upgraded):
                     self.assertEqual((status["present"], status["removable"], status["files"]), (True, True, len(files)))
                     self.assertEqual(status["bytes"], sum((self.root / name).stat().st_size for name in files))
                     self.assertIn("legacy-bridge go-back", status["go_back"])
+                    self.assertEqual(sorted(status["folders"]), [str(self.root / "data"), str(self.root / "state")])
                     reply = self.remove(player)
                     self.assertEqual((reply.get("removed"), reply.get("bytes")), (len(files), status["bytes"]), reply)
                     self.assertEqual(self.left(), [])
@@ -146,7 +150,9 @@ class Removal(Upgraded):
                     self.assertEqual(self.left(), sorted(files[position:]))
                 with self.running() as player:
                     self.assertTrue(player.info()["generation"])
-                    self.assertEqual(self.status(player)["files"], len(files) - position)
+                    status = self.status(player)
+                    self.assertEqual(status["files"], len(files) - position)
+                    self.assertEqual(sorted(status["folders"]), self.folders(self.left()))
                     self.assertEqual(self.remove(player).get("removed"), len(files) - position)
                     self.assertEqual(self.left(), [])
 
@@ -204,10 +210,95 @@ class Refusals(Upgraded):
 
     def test_a_later_change_in_the_older_library_keeps_it(self):
         self.upgrade()
-        with start.connect(self.root / MAIN[0]) as db, db:
-            db.execute("DELETE FROM user_track_ratings")
+        with start.connect(self.root / MAIN[2]) as db, db:
+            db.execute("DELETE FROM listens")
         with self.running() as player:
             self.refuses(player, "changed after the upgrade")
+            reply = self.remove(player)["error"]
+            self.assertIn("Both libraries stay", reply)
+            self.assertIn(str(self.root / MAIN[2]), reply)
+        said = self.cli("legacy-bridge", "go-back", expected=2, generation="legacy")
+        self.assertIn("changed after the upgrade (history.sqlite)", said)
+        self.assertIn("Both libraries stay", said)
+
+    def test_sign_ins_that_are_not_kept_keep_them(self):
+        self.seed()
+        with start.connect(self.root / MAIN[0]) as db, db:
+            # Of a destination that does not exist, so nothing is ever sent.
+            db.execute("INSERT INTO app_settings(key,value,updated_at) VALUES('scrobble.destination.none.token','synthetic','2026')")
+        self.assertEqual(call(start.CALLER, self.root)["status"], "upgraded")
+        with self.running() as player:
+            pair, = pairs(self.root)
+            kept = pair / "bridge-runtime/state/.legacy-scrobble-settings.cache"
+            whole = kept.read_bytes()
+            self.assertIn(b"synthetic", whole)
+            for damage in (whole.replace(b"synthetic", b"other"), whole[:-9], None):
+                with self.subTest(damage=damage):
+                    kept.unlink() if damage is None else kept.write_bytes(damage)
+                    self.refuses(player, "scrobbler sign-ins")
+                    if damage is None:
+                        kept.touch(mode=0o600)
+            player.process.terminate()
+            player.quits()
+        # The next start takes them from the older library again.
+        with self.running() as player:
+            self.assertIn(b"synthetic", kept.read_bytes())
+            self.assertTrue(self.remove(player)["ok"])
+
+    def test_a_folder_that_another_library_may_use_keeps_them(self):
+        home, own = self.trial / "account", self.trial / "own"
+        usual = {"data": home / ".local/share/muzaiten", "state": home / ".local/state/muzaiten"}
+        shared = {name: value for name, value in self.env.items() if not name.startswith(("XDG_", "MUZAITEN_STATE_ROOT"))}
+        shared |= {"HOME": str(home), "XDG_RUNTIME_DIR": self.env["XDG_RUNTIME_DIR"]}
+        moved = {"data": own / "share/muzaiten", "state": own / "local/muzaiten"}
+        variables = {"data": {"XDG_DATA_HOME": str(own / "share")}, "state": {"XDG_STATE_HOME": str(own / "local")}}
+
+        def config(*names):
+            path = home / ".config/muzaiten/muzaiten.conf"
+            path.parent.mkdir(mode=0o700, parents=True)
+            path.write_text("[paths]\n" + "".join(f"{name}={moved[name]}\n" for name in names))
+
+        cases = (("the variable of the data folder", ("data",), variables["data"], (), True),
+                 ("the variable of the state folder", ("state",), variables["state"], (), True),
+                 ("the configured data folder", ("data",), {}, (), True),
+                 ("both variables", ("data", "state"), variables["data"] | variables["state"], (), False),
+                 ("both configured", ("data", "state"), {}, (), False),
+                 ("the usual folders", (), {}, (), False),
+                 # A start with these does not open an upgraded library at all.
+                 ("the data option", ("data",), {}, ("--data-dir", moved["data"]), None),
+                 ("the state option", ("state",), {}, ("--state-dir", moved["state"]), None))
+        for case, away, extra, arguments, refused in cases:
+            with self.subTest(case):
+                for old in (home, own, self.root):
+                    shutil.rmtree(old, ignore_errors=True)
+                self.root.mkdir(mode=0o700)
+                self.seed()
+                places = {name: moved[name] if name in away else usual[name] for name in usual}
+                for name, place in places.items():
+                    place.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    (self.root / name).rename(place)
+                if "configured" in case:
+                    config(*away)
+                files = [places[Path(name).parent.name] / Path(name).name for name in MAIN]
+                before = [path.read_bytes() for path in files]
+                self.env = shared | extra
+                digest = base.hashlib.sha1(str(places["state"]).encode()).hexdigest()
+                self.socket = Path(self.env["XDG_RUNTIME_DIR"]) / f"muzaiten-{digest[:8]}.sock"
+                with self.player(arguments=arguments) as player:
+                    if refused is None:
+                        self.assertNotEqual(player.process.wait(timeout=20), 0)
+                        self.assertIn("configured installation paths", self.said())
+                    else:
+                        self.assertTrue(player.ready()["generation"])
+                        reply = self.remove(player)
+                        self.assertEqual(reply["ok"], not refused, reply)
+                    if refused:
+                        self.assertIn("Another library may use the settings", reply["error"])
+                        self.assertIn(str(places["state" if away == ("data",) else "data"]), reply["error"])
+                if refused is False:
+                    self.assertFalse(any(path.exists() for path in files))
+                else:
+                    self.assertEqual([path.read_bytes() for path in files], before)
 
     def test_a_library_in_use_or_not_settled_keeps_them(self):
         self.upgrade()
@@ -228,6 +319,7 @@ sys.stdin.read()
             text = settled.read_bytes()
             settled.unlink()
             self.assertFalse(self.status(player)["removable"])
+            self.assertNotIn("go_back", self.status(player))
             self.refuses(player, "still needs the older databases")
             settled.write_bytes(b"{}")
             self.refuses(player, "still needs the older databases")
@@ -270,7 +362,7 @@ sys.stdin.read()
 
 
 class Settings(Upgraded, start.Desktop):
-    def recovery(self):
+    def recovery(self, before=lambda: None):
         """Settings, the Recovery page and its button, in a window of the size below."""
         until(lambda: self.ask("instance").get("runtime_state") == "ready" and not self.card(), "the window")
         self.shown().set_input_focus(start.X.RevertToParent, start.X.CurrentTime)
@@ -281,6 +373,7 @@ class Settings(Upgraded, start.Desktop):
         until(self.card, "the settings")
         self.click(360, 590)
         time.sleep(0.6)
+        self.copied = before()
         self.click(1106, 552)
         time.sleep(0.4)
 
@@ -300,6 +393,60 @@ class Settings(Upgraded, start.Desktop):
             self.assertFalse(self.status(desktop)["present"])
             self.close(desktop)
         self.assertEqual(self.left(), [])
+
+    def test_a_held_key_decides_nothing(self):
+        self.upgrade()
+        with self.desktop("--size", "1440x900") as desktop:
+            desktop.ready()
+            # The display repeats the key that was pressed last until it is released.
+            for held, then in (("Return", ("Tab",)), ("Tab", ())):
+                with self.subTest(held):
+                    self.recovery(lambda: self.press(held))
+                    for name in then:
+                        self.key(name)
+                        self.press(held)
+                    time.sleep(1.2)
+                    self.assertTrue(self.card())
+                    self.release(held)
+                    if held == "Tab":
+                        # Cancel is still what a fresh Enter chooses.
+                        self.key("Return")
+                    else:
+                        self.key("Escape")
+                    until(lambda: not self.card(), "the end of the question")
+                    time.sleep(0.5)
+                    self.assertEqual(originals(self.root), self.before)
+            self.close(desktop)
+
+    def test_a_failed_removal_shows_what_is_left(self):
+        self.upgrade()
+        clipboard = self.display.intern_atom("CLIPBOARD")
+        with self.desktop("--size", "1440x900", UPGRADE_FAULT_UNLINK="/" + MAIN[1], UPGRADE_FAULT_KIND="error") as desktop:
+            desktop.ready()
+
+            def copies(x=1040):
+                """Whether a button that copies the command is on the card, left of the other buttons."""
+                owner = self.display.screen().root.create_window(0, 0, 1, 1, 0, start.X.CopyFromParent)
+                owner.set_selection_owner(clipboard, start.X.CurrentTime)
+                self.display.sync()
+                for y in range(540, 716, 12):
+                    self.click(x, y)
+                time.sleep(0.4)
+                return self.display.get_selection_owner(clipboard) != owner
+
+            self.recovery(copies)
+            self.assertTrue(self.copied)
+            self.key("Tab")
+            self.key("Return")
+            until(lambda: self.left() == sorted(MAIN[1:]), "the failed removal")
+            self.assertNotIn("go_back", self.status(desktop))
+            time.sleep(0.6)
+            self.assertTrue(self.card())
+            for _ in range(12):
+                self.click(720, 450, button=5)
+            time.sleep(0.4)
+            self.assertFalse(copies(970))
+            self.close(desktop)
 
 
 if __name__ == "__main__":
