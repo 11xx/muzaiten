@@ -11499,10 +11499,14 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         const char *old_p = p6_text_input_text(&d->inputs[0]);
         const char *new_p = p6_text_input_text(&d->inputs[1]);
         if (old_p[0] != '\0' && new_p[0] != '\0' && ipc != NULL) {
-            (void)mzt_ipc_library_link_roots_apply(ipc, old_p, new_p);
-            d->link_add_open = false;
-            cat_copy(d->notice, sizeof(d->notice), "Link root prefix submitted.");
-            d->notice_is_error = false;
+            if (mzt_ipc_library_link_roots_apply(ipc, old_p, new_p)) {
+                d->link_add_open = false;
+                cat_copy(d->notice, sizeof(d->notice), "Link root prefix submitted.");
+                d->notice_is_error = false;
+            } else {
+                cat_copy(d->notice, sizeof(d->notice), "The player is not connected. Nothing was changed.");
+                d->notice_is_error = true;
+            }
         } else {
             cat_copy(d->notice, sizeof(d->notice), "Enter both source and target prefixes.");
             d->notice_is_error = true;
