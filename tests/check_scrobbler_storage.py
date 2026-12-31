@@ -140,6 +140,17 @@ class Player:
         self.log_file.close()
 
 
+def run_inside(script: str, binary: str, wrapper=lambda root: []) -> int:
+    """Rerun a check with --inside on its own bus and in its own directory."""
+    with tempfile.TemporaryDirectory(prefix="muzaiten-scrobbler-") as directory:
+        env = isolated_env(Path(directory))[0]
+        # A fresh bus and environment keep the desktop session's keyring out of reach.
+        env = {key: env[key] for key in ("HOME", "XDG_RUNTIME_DIR", "XDG_DATA_HOME", "XDG_STATE_HOME",
+                                         "XDG_CACHE_HOME", "XDG_CONFIG_HOME")} | {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
+        return subprocess.run([*wrapper(Path(directory)), "dbus-run-session", "--", sys.executable, "-B", script,
+                               "--inside", os.path.abspath(binary), directory], env=env, timeout=150).returncode
+
+
 def check(binary: str, root: Path) -> None:
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -241,14 +252,7 @@ def main() -> int:
     if not shutil.which("gnome-keyring-daemon"):
         print("gnome-keyring-daemon is required for the disposable keyring")
         return 77
-    with tempfile.TemporaryDirectory(prefix="muzaiten-scrobbler-storage-") as directory:
-        root = Path(directory)
-        env, _state, _socket = isolated_env(root)
-        # A fresh bus and environment keep the desktop session's keyring out of reach.
-        env = {key: env[key] for key in ("HOME", "XDG_RUNTIME_DIR", "XDG_DATA_HOME", "XDG_STATE_HOME",
-                                         "XDG_CACHE_HOME", "XDG_CONFIG_HOME")} | {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
-        return subprocess.run(["dbus-run-session", "--", sys.executable, "-B", __file__, "--inside",
-                               os.path.abspath(sys.argv[1]), directory], env=env, timeout=150).returncode
+    return run_inside(__file__, sys.argv[1])
 
 
 if __name__ == "__main__":

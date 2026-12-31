@@ -1401,6 +1401,7 @@ struct mzt_ui {
     bool status_notice_is_error;
     bool status_notice_is_warning;
     uint64_t seen_ipc_notice_seq;
+    uint64_t seen_scrobbler_address;
 
     /* Pending cross-bridge requests from menu bar */
     bool request_toggle_studio;

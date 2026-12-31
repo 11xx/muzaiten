@@ -124,6 +124,11 @@
   sign-in to the passphrase vault, checks the copy and removes the old one.
   The sign-in keeps working where it was if the vault is locked or the move
   fails.
+- Muzaiten asks once before it uses a scrobbler address that is not encrypted,
+  such as `http://192.168.1.10:4110`. Choose **Use anyway** for a server you
+  trust on your own network. The Scrobblers tab marks these addresses **Not
+  encrypted**, including the ones you already use, which keep working. Servers
+  on this computer and `https` addresses need no confirmation.
 - The storage chosen in **Scrobbler Credentials** applies to that scrobbler
   only. The dialog stays open after saving and names the storage in use, or
   says why nothing was saved. Last.fm sign-in uses the chosen storage too.

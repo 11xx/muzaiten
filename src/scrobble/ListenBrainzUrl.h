@@ -27,6 +27,12 @@ struct Normalized {
 
 Normalized normalizeBase(std::string_view input);
 
+// True when a canonical API root sends its token over a network in clear text:
+// plain http to anything but this computer. Only `localhost`, an address in
+// 127.0.0.0/8 written as four decimal parts, and ::1 name this computer. Every
+// other spelling counts as a network address.
+bool isUnencrypted(std::string_view apiRoot);
+
 std::string submitListensUrl(std::string_view apiRoot);
 std::string validateTokenUrl(std::string_view apiRoot);
 

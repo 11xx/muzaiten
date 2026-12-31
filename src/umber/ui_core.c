@@ -8942,6 +8942,12 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
     ui->files_ipc = ipc;
     mzt_ui_sync_history(ui, ipc, now_ms);
     const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    if (st != NULL && ui->seen_scrobbler_address != st->scrobbler_address_serial && ui->dlg.active == MZT_DLG_NONE) {
+        ui->seen_scrobbler_address = st->scrobbler_address_serial;
+        mzt_dialogs_confirm(ui, MZT_CONFIRM_UNENCRYPTED_SCROBBLER, NULL, ipc, NULL);
+        cat_copy(ui->dlg.confirm_scrobbler.id, sizeof(ui->dlg.confirm_scrobbler.id), st->scrobbler_address_id);
+        cat_copy(ui->dlg.confirm_scrobbler.endpoint, sizeof(ui->dlg.confirm_scrobbler.endpoint), st->scrobbler_address);
+    }
     mzt_queue_page_sync(ui, ipc);
     if (!mzt_has_any_overlay(ui)) {
         mzt_queue_step_action(ui, ipc, now_ms);

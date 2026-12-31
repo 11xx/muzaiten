@@ -407,6 +407,8 @@ typedef struct mzt_history_row {
     char dest_summary[64];
 } mzt_history_row;
 
+#define MZT_SCROBBLER_NEEDS_CONSENT "unencrypted-confirmation-required"
+
 typedef struct mzt_scrobbler_dest {
     char id[96];
     char kind[32];
@@ -420,6 +422,7 @@ typedef struct mzt_scrobbler_dest {
     char health[16];
     char storage_backend[16];  /* keyring, passphrase, memory, legacy, environment or none */
     char storage_leftover[16]; /* storage that still holds an old copy, or empty */
+    bool unencrypted; /* plain http to another computer */
     bool can_adopt;
     bool can_resume;
     bool enabled;
@@ -1496,6 +1499,10 @@ typedef struct mzt_ipc_state {
     bool scrobblers_loaded;
     uint64_t scrobblers_revision;
     bool scrobbler_removal_pending;
+    /* The last inline address that the runtime refused as unencrypted. */
+    uint64_t scrobbler_address_serial;
+    char scrobbler_address_id[sizeof(((mzt_scrobbler_dest *)0)->id)];
+    char scrobbler_address[sizeof(((mzt_scrobbler_dest *)0)->endpoint)];
     size_t backlog_pending;
     char backlog_notice[256];
     double backlog_notice_until_ms;
@@ -2106,6 +2113,7 @@ typedef struct mzt_scrobbler_save {
     const char *api_key;
     const char *api_secret;
     const char *backend;
+    bool allow_unencrypted; /* The user accepted a plain http address. */
 } mzt_scrobbler_save;
 /* The outcome arrives in the MZT_WORKFLOW_ACTION reply. */
 bool mzt_ipc_scrobbler_save(mzt_ipc *c, const mzt_scrobbler_save *save);

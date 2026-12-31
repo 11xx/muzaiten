@@ -80,6 +80,12 @@ If the storage is locked, nothing changes and the dialog says so. Other
 scrobblers and extensions keep their own storage. The Last.fm API key and secret
 stay in player settings.
 
+A server on your home network may only offer an `http` address, which is not
+encrypted. Muzaiten asks before it uses one, because other people on the network
+could read your token and listens. Choose **Use anyway** to accept it. The
+**Scrobblers** tab marks the address **Not encrypted**. Prefer `https` for a
+server you reach over the internet.
+
 By default a listen counts after half the song or four minutes, whichever
 comes first. Changes to this threshold apply from the next song.
 Select past listens and choose **Scrobble selected** to send them too.

@@ -142,7 +142,13 @@ typedef enum mzt_confirm_action {
     MZT_CONFIRM_REMOVE_MISSING,
     MZT_CONFIRM_DELETE_SELECTION,
     MZT_CONFIRM_REMOVE_SCROBBLER,
+    MZT_CONFIRM_UNENCRYPTED_SCROBBLER,
 } mzt_confirm_action;
+
+/* Enter cancels these until Tab selects the other button. */
+static inline bool mzt_confirm_defaults_to_cancel(mzt_confirm_action action) {
+    return action == MZT_CONFIRM_REMOVE_SCROBBLER || action == MZT_CONFIRM_UNENCRYPTED_SCROBBLER;
+}
 
 typedef struct mzt_confirm_playlist {
     int64_t id;
@@ -179,6 +185,7 @@ typedef struct mzt_dialog_state {
     bool scrob_edit_mode;
     char scrob_edit_id[96];
     char scrob_original_endpoint[256];
+    char scrob_unencrypted[256]; /* the address that waits for the user's consent, as typed */
     char scrob_original_user[128];
     mzt_scrob_request scrob_request; /* what workflow_serial waits for */
     /* The form as it was sent. Later edits outlive the reply. */

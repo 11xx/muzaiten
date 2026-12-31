@@ -570,6 +570,8 @@ static void history(mzt_access *a, const char *p) {
                 flags |= CHECKED(a->st->scrobblers[j].enabled);
             } else if (h->control == MZT_HHIT_SCROB_NAME || h->control == MZT_HHIT_SCROB_URL) {
                 bool active = pane->inline_row == j && pane->inline_field == (h->control == MZT_HHIT_SCROB_URL);
+                if (h->control == MZT_HHIT_SCROB_URL && a->st->scrobblers[j].unencrypted)
+                    name = format(a, "%s, not encrypted", name);
                 entry(a, parent, b, id, name, "", active && pane->inline_input.focused, true);
                 continue;
             }

@@ -221,6 +221,7 @@ public:
         NT_CASE(enablingMidTrackAnnouncesWhatIsPlaying)
         NT_CASE(adoptingTheSameTrackTwiceAnnouncesItOnce)
         NT_CASE(inFlightListenBrainzDeduplicatesAcrossDisconnectAndOfflineToggle)
+        NT_CASE(submissionsStayWithTheConfiguredServer)
         NT_CASE(inFlightLastFmDeduplicatesAcrossDisconnectAndOfflineToggle)
         NT_CASE(pendingMarkOwedAcknowledgesOnceAcrossBothScrobblers)
         NT_CASE(retainedHttpAcknowledgementSurvivesTemporaryLocalWriteFailure)
@@ -252,6 +253,7 @@ public:
     void enablingMidTrackAnnouncesWhatIsPlaying();
     void adoptingTheSameTrackTwiceAnnouncesItOnce();
     void inFlightListenBrainzDeduplicatesAcrossDisconnectAndOfflineToggle();
+    void submissionsStayWithTheConfiguredServer();
     void inFlightLastFmDeduplicatesAcrossDisconnectAndOfflineToggle();
     void pendingMarkOwedAcknowledgesOnceAcrossBothScrobblers();
     void retainedHttpAcknowledgementSurvivesTemporaryLocalWriteFailure();
@@ -602,6 +604,34 @@ void ListenBrainzMultiDestinationTest::inFlightListenBrainzDeduplicatesAcrossDis
         NT_COMPARE(disabled.count(), 0u);
         NT_VERIFY(server.paths.back().starts_with("/lb-moved/1/"));
     }
+}
+
+void ListenBrainzMultiDestinationTest::submissionsStayWithTheConfiguredServer()
+{
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    const std::string historyPath = dir.filePathString("history.sqlite");
+    const std::string destId = "c144daa3-617d-497d-82c4-f22d915aa354";
+    ListenHistoryStore store(historyPath);
+    NT_VERIFY(store.recordListen(makeTrack("Redirected"), 1000, {destId}) > 0);
+
+    // 307 repeats the POST with its body and headers when it is followed.
+    HoldingHttpServer configured;
+    nt::TestTcpServer other;
+    NT_VERIFY(configured.listen(0));
+    NT_VERIFY(other.listen());
+    int reached = 0;
+    other.onNewConnection([&reached] { ++reached; });
+    const std::string location = "http://127.0.0.1:" + std::to_string(other.serverPort()) + "/1/submit-listens";
+
+    ListenBrainzScrobbler scrobbler;
+    scrobbler.configure(destId, "LB", "http://127.0.0.1:" + std::to_string(configured.serverPort()) + "/1",
+                        true, true, "synthetic-token", StoreFixtureFile::at(historyPath));
+    NT_TRY_COMPARE_WITH_TIMEOUT(configured.held.size(), 1u, 10000);
+    configured.releaseOne(307, "text/plain\r\nLocation: " + location, "");
+    NT_WAIT(300);
+    NT_COMPARE(reached, 0);
+    NT_COMPARE(store.pendingCount(destId), 1);
 }
 
 void ListenBrainzMultiDestinationTest::inFlightLastFmDeduplicatesAcrossDisconnectAndOfflineToggle()

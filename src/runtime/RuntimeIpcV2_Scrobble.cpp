@@ -85,6 +85,17 @@ Json scrobbleCredentialReply(const std::string &id, const ScrobbleSessions::Stat
     return reply;
 }
 
+// The refusal of a new address that needs the user's consent, or null.
+Json unencryptedAddressRefusal(const std::string &apiRoot, const Json &args)
+{
+    if (!ListenBrainzUrl::isUnencrypted(apiRoot) || nj::getBool(args, "allow_unencrypted", false)) return nullptr;
+    Json refusal = makeError(std::format("{} is not encrypted. Other people on the network could read your token and "
+                                         "listens. To use it anyway, set allow_unencrypted to true.", apiRoot),
+                             "unencrypted-confirmation-required");
+    refusal["endpoint"] = apiRoot;
+    return refusal;
+}
+
 } // namespace
 
 Json RuntimeIpcV2::handleHistoryList(const Json &args)
@@ -673,6 +684,7 @@ Json RuntimeIpcV2::serializeScrobbleDestination(const ScrobbleDestination &d, in
         {"username", username},
         {"endpoint", endpoint},
         {"api_root", d.apiRoot},
+        {"unencrypted", ListenBrainzUrl::isUnencrypted(d.apiRoot)},
         {"reserved", d.isReserved()},
         {"status_text", statusText},
         {"queued_count", queuedCount},
@@ -886,6 +898,7 @@ Json RuntimeIpcV2::handleScrobblerAdd(const Json &args)
                                                   : normalized.error,
                          "invalid-request");
     }
+    if (Json refusal = unencryptedAddressRefusal(normalized.apiRoot, args); !refusal.is_null()) return refusal;
 
     std::optional<ExtensionSecretBackend> explicitBackend;
     if (nj::hasField(args, "backend") && !muzaiten::native::trimUnicode(nj::getString(args, "backend")).empty()) {
@@ -1168,6 +1181,10 @@ Json RuntimeIpcV2::handleScrobblerCredentialsSet(const Json &args)
                              "invalid-request");
         }
         if (updated.apiRoot != normalized.apiRoot) {
+            if (Json refusal = unencryptedAddressRefusal(normalized.apiRoot, args); !refusal.is_null()) {
+                refusal["id"] = id;
+                return refusal;
+            }
             updated.apiRoot = normalized.apiRoot;
             destModified = true;
         }

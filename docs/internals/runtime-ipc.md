@@ -193,6 +193,15 @@ and the `storage_backend` in use. When `scrobbler-add` creates the destination
 but cannot save its token, the error carries the new `id`.
 `scrobbler-lastfm-auth-begin` accepts the same `backend`.
 
+Both commands refuse a new or changed `http` address with
+`unencrypted-confirmation-required` before anything is stored. The error names
+the reason and `endpoint` holds the normalized address. Repeat the request with
+`allow_unencrypted: true` once the user has agreed. `https`, `localhost`,
+`127.0.0.0/8` in four decimal parts and `::1` need no confirmation. A stored
+address keeps working. `scrobblers-status` sets `unencrypted` on every
+destination whose address would need one. Scrobbler requests follow a redirect
+only to the same scheme, host and port.
+
 `scrobbler-credential-action` with `action: "move"` and a `backend` of
 `keyring` or `passphrase` moves the saved sign-in. The player writes the new
 copy, reads it back, switches to it and then deletes the old one. A failure

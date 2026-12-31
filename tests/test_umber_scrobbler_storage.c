@@ -118,6 +118,20 @@ static void status(fixture *fx, const char *storage, const char *leftover) {
     reply(fx, "scrobblers-status", body);
 }
 
+static void unencrypted_status(fixture *fx, const char *endpoint, bool unencrypted) {
+    CHECK(mzt_ipc_fetch_scrobblers(fx->ipc));
+    char body[1024];
+    snprintf(body, sizeof(body),
+             "\"ok\":true,\"destinations\":["
+             "{\"id\":\"" KOITO "\",\"kind\":\"custom\",\"name\":\"Koito\",\"username\":\"listener\",\"enabled\":true,"
+             "\"token_set\":true,\"status_text\":\"Ready\",\"endpoint\":\"%s\",\"unencrypted\":%s,"
+             "\"storage_backend\":\"keyring\"},"
+             "{\"id\":\"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\",\"kind\":\"custom\",\"name\":\"Maloja\",\"enabled\":true,"
+             "\"token_set\":true,\"status_text\":\"Ready\",\"endpoint\":\"https://maloja.test/1\",\"unencrypted\":false,"
+             "\"storage_backend\":\"keyring\"}]", endpoint, unencrypted ? "true" : "false");
+    reply(fx, "scrobblers-status", body);
+}
+
 static const mzt_dlg_hit *control(const fixture *fx, mzt_dlg_hit_kind kind, const char *label) {
     const mzt_dialog_state *d = &fx->ui->dlg;
     for (int i = 0; i < d->hit_count; ++i) {
@@ -351,6 +365,132 @@ static void test_lastfm(fixture *fx) {
     mzt_json_free(sent);
 }
 
+#define HOME_SERVER "http://192.168.1.10:4110"
+#define NEEDS_CONSENT "\"ok\":false,\"code\":\"unencrypted-confirmation-required\",\"endpoint\":\"" HOME_SERVER "/1\"," \
+                      "\"error\":\"" HOME_SERVER "/1 is not encrypted. To use it anyway, set allow_unencrypted to true.\""
+
+static bool consents(fixture *fx, const char *command) {
+    mzt_json *sent = request(fx, command);
+    CHECK(sent != NULL);
+    const bool consent = mzt_json_bool(mzt_json_get(mzt_json_get(sent, "args"), "allow_unencrypted"), false);
+    mzt_json_free(sent);
+    return consent;
+}
+
+/* A plain http address in the dialog takes one more, separate press. */
+static void test_add_asks_before_a_plain_http_address(fixture *fx) {
+    status(fx, "none", "");
+    open_dialog(fx, NULL);
+    p6_text_input *address = &fx->ui->dlg.inputs[1];
+    CHECK(p6_text_input_set_text(address, HOME_SERVER));
+    type_token(fx);
+    press(fx, "Save credentials");
+    CHECK(!consents(fx, "scrobbler-add"));
+    reply(fx, "scrobbler-add", NEEDS_CONSENT);
+    CHECK(shows(fx, "This address is not encrypted.") && !shows(fx, "allow_unencrypted"));
+    CHECK(fx->ui->dlg.scrob_token_pw.byte_len == strlen(TOKEN));
+    CHECK(control(fx, MZT_DHIT_BTN, "Save credentials") == NULL);
+    shot(fx, "add-not-encrypted");
+
+    /* Enter saves as before, so it only gets the same refusal. It never consents. */
+    mzt_dialog_state *d = &fx->ui->dlg;
+    for (int field = 0; field < 6; ++field) {
+        for (int i = 0; i < 3; ++i) p6_text_input_set_focused(&d->inputs[i], field == i, 0U);
+        d->scrob_token_pw.focused = field == 3;
+        d->scrob_vault_pass_pw.focused = field == 4; /* the last round has no focus */
+        forget(fx);
+        (void)mzt_dialogs_handle_key(fx->ui, SDLK_RETURN, SDL_KMOD_NONE, fx->ipc, NULL);
+        mzt_json *entered = request(fx, "scrobbler-add");
+        CHECK((entered != NULL) == (field < 4));
+        mzt_json_free(entered);
+        if (field < 4) {
+            CHECK(!consents(fx, "scrobbler-add"));
+            reply(fx, "scrobbler-add", NEEDS_CONSENT);
+        }
+        CHECK(shows(fx, "This address is not encrypted."));
+    }
+
+    /* Consent is for the address that was refused, not for one typed since. */
+    CHECK(p6_text_input_set_text(address, "http://10.0.0.2"));
+    draw(fx);
+    forget(fx);
+    press(fx, "Save credentials");
+    CHECK(p6_text_input_set_text(address, "http://10.0.0.3"));
+    reply(fx, "scrobbler-add", NEEDS_CONSENT);
+    CHECK(control(fx, MZT_DHIT_BTN, "Use anyway") == NULL);
+    CHECK(p6_text_input_set_text(address, "http://10.0.0.2"));
+    draw(fx);
+    CHECK(control(fx, MZT_DHIT_BTN, "Use anyway") != NULL);
+
+    /* Another address starts over. */
+    CHECK(p6_text_input_set_text(address, "https://koito.test"));
+    CHECK(!shows(fx, "not encrypted") && control(fx, MZT_DHIT_BTN, "Save credentials") != NULL);
+    CHECK(p6_text_input_set_text(address, HOME_SERVER));
+    draw(fx);
+    forget(fx);
+    press(fx, "Save credentials");
+    reply(fx, "scrobbler-add", NEEDS_CONSENT);
+    forget(fx);
+    press(fx, "Use anyway");
+    CHECK(consents(fx, "scrobbler-add"));
+    reply(fx, "scrobbler-add", "\"ok\":true,\"id\":\"" KOITO "\",\"token_set\":true,\"storage_backend\":\"keyring\"");
+    CHECK(shows(fx, "Saved in System keyring.") && !shows(fx, "not encrypted"));
+}
+
+static void edit_address(fixture *fx) {
+    mzt_history_pane *pane = mzt_ui_active_history_pane(fx->ui);
+    const mzt_ipc_state *st = mzt_ipc_get_state(fx->ipc);
+    pane->inline_row = 0;
+    pane->inline_field = 1;
+    pane->inline_connection = st->connection_generation;
+    pane->inline_revision = st->scrobblers_revision;
+    snprintf(pane->inline_id, sizeof(pane->inline_id), "%s", st->scrobblers[0].id);
+    snprintf(pane->inline_kind, sizeof(pane->inline_kind), "%s", st->scrobblers[0].kind);
+    snprintf(pane->inline_original, sizeof(pane->inline_original), "%s", st->scrobblers[0].endpoint);
+    CHECK(p6_text_input_set_text(&pane->inline_input, HOME_SERVER));
+    p6_text_input_set_focused(&pane->inline_input, true, 0U);
+    forget(fx);
+    mzt_ui_commit_scrob_inline(fx->ui, fx->ipc, NULL);
+    CHECK(!consents(fx, "scrobbler-credentials-set"));
+    reply(fx, "scrobbler-credentials-set", NEEDS_CONSENT);
+    mzt_ui_sync_live_ipc(fx->ui, fx->ipc, 0.0);
+    CHECK(fx->ui->dlg.active == MZT_DLG_CONFIRM_ACTION);
+    CHECK(shows(fx, "Send listens to " HOME_SERVER "/1?") && shows(fx, "This address is not encrypted."));
+}
+
+/* An address edited in the list asks in a dialog that Enter cancels. */
+static void test_list_asks_and_marks_the_address(fixture *fx) {
+    mzt_dialogs_close(fx->ui, NULL);
+    fx->ui->view = MZT_VIEW_HISTORY;
+    fx->ui->history_subtab = 1;
+    unencrypted_status(fx, "https://koito.test/1", false);
+    CHECK(!shows(fx, "Not encrypted"));
+
+    edit_address(fx);
+    shot(fx, "edit-not-encrypted");
+    forget(fx);
+    CHECK(mzt_dialogs_handle_key(fx->ui, SDLK_RETURN, SDL_KMOD_NONE, fx->ipc, NULL));
+    CHECK(fx->ui->dlg.active == MZT_DLG_NONE);
+    mzt_json *sent = request(fx, "scrobbler-credentials-set");
+    CHECK(sent == NULL);
+
+    unencrypted_status(fx, "https://koito.test/1", false);
+    edit_address(fx);
+    forget(fx);
+    press(fx, "Use anyway");
+    sent = request(fx, "scrobbler-credentials-set");
+    CHECK(sent != NULL && strcmp(argument(sent, "id"), KOITO) == 0);
+    CHECK(strcmp(argument(sent, "endpoint"), HOME_SERVER "/1") == 0);
+    mzt_json_free(sent);
+    CHECK(consents(fx, "scrobbler-credentials-set"));
+    reply(fx, "scrobbler-credentials-set", "\"ok\":true,\"id\":\"" KOITO "\"");
+    CHECK(fx->ui->dlg.active == MZT_DLG_NONE);
+
+    unencrypted_status(fx, HOME_SERVER "/1", true);
+    CHECK(shows(fx, "Not encrypted"));
+    shot(fx, "list-not-encrypted");
+}
+
 int main(void) {
     static fixture fx;
     mzt_paths paths = {0};
@@ -378,6 +518,8 @@ int main(void) {
     test_add_retries_the_same_destination(&fx);
     test_edits_while_waiting(&fx);
     test_lastfm(&fx);
+    test_add_asks_before_a_plain_http_address(&fx);
+    test_list_asks_and_marks_the_address(&fx);
 
     mzt_ui_post_draw_scrub(fx.ui);
     mzt_ipc_destroy(fx.ipc);

@@ -245,6 +245,7 @@ enum {
     DACT_SCROB_REVEAL,
     DACT_SCROB_LASTFM_AUTH,
     DACT_SCROB_MOVE,
+    DACT_SCROB_UNENCRYPTED,
     DACT_SCROB_VAULT_CREATE,
     DACT_SCROB_VAULT_UNLOCK,
     DACT_SCROB_VAULT_LOCK,
@@ -1628,6 +1629,7 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
         d->scrob_edit_id[0] = '\0';
         d->scrob_storage_idx = -1;
         d->scrob_request = MZT_SCROB_REQUEST_NONE;
+        d->scrob_unencrypted[0] = '\0';
         d->scrob_kind_idx = 0;
         (void)p6_text_input_set_text(&d->inputs[1], SCROB_KIND_DEFAULTS[0]);
         dlg_focus_input(ui, 99, win);
@@ -2430,7 +2432,7 @@ void mzt_dialogs_confirm(mzt_ui *ui, mzt_confirm_action action, const mzt_playli
              playlist != NULL ? playlist->name : "");
     d->confirm_track_count = playlist != NULL ? playlist->track_count : -1;
     d->confirm_is_core = playlist != NULL ? playlist->is_core : false;
-    if (action == MZT_CONFIRM_REMOVE_SCROBBLER) {
+    if (mzt_confirm_defaults_to_cancel(action)) {
         d->confirm_scrobbler = (mzt_scrobbler_dest){0};
         d->confirm_scrobble_rev = st != NULL ? st->scrobble_push_rev : 0U;
         d->confirm_remove_selected = false;
@@ -2477,6 +2479,14 @@ void mzt_dialogs_open_scrobble_creds(mzt_ui *ui, const mzt_scrobbler_dest *edit_
         cat_copy(d->scrob_original_user, sizeof(d->scrob_original_user), edit_dest->username);
         dlg_focus_input(ui, dlg_scrobble_is_lastfm(d) ? 1 : SCROB_TOKEN, win);
     }
+}
+
+#define SCROB_UNENCRYPTED_RISK "This address is not encrypted. Other people on the network could read your token and listens."
+
+/* The refused address waits for consent until it is edited. */
+static bool scrob_needs_consent(const mzt_dialog_state *d) {
+    return d->scrob_unencrypted[0] != '\0' &&
+        strcmp(d->scrob_unencrypted, p6_text_input_text(&d->inputs[1])) == 0;
 }
 
 static int scrob_storage_index(const char *backend) {
@@ -2542,6 +2552,13 @@ static void scrob_finish_request(mzt_dialog_state *d, const mzt_json *reply, boo
         cat_copy(d->scrob_original_user, sizeof(d->scrob_original_user), d->scrob_sent_user);
     }
     const char *error = workflow_text(reply, "error");
+    d->scrob_unencrypted[0] = '\0';
+    if (save && strcmp(workflow_text(reply, "code"), MZT_SCROBBLER_NEEDS_CONSENT) == 0) {
+        cat_copy(d->scrob_unencrypted, sizeof(d->scrob_unencrypted), d->scrob_sent_endpoint);
+        d->notice[0] = '\0';
+        d->notice_is_error = false;
+        return;
+    }
     if (!ok) {
         cat_copy(d->notice, sizeof(d->notice), error[0] ? error : "Request failed.");
     } else if (storage[0] != '\0') {
@@ -4269,6 +4286,8 @@ static void dlg_desired_size(const mzt_ui *ui, const mzt_ipc_state *ipc, float *
     case MZT_DLG_CONFIRM_ACTION:
         if (d->confirm_action == MZT_CONFIRM_REMOVE_SCROBBLER) {
             w = 480.0f; h = 268.0f;
+        } else if (d->confirm_action == MZT_CONFIRM_UNENCRYPTED_SCROBBLER) {
+            w = 480.0f; h = 236.0f;
         } else if (d->confirm_action == MZT_CONFIRM_DELETE_PLAYLIST ||
                    d->confirm_action == MZT_CONFIRM_DELETE_SELECTION) {
             w = 416.0f; h = 198.0f;
@@ -7460,6 +7479,8 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
             : mzt_dialog_title(d->active);
     if (d->active == MZT_DLG_CONFIRM_ACTION && d->confirm_action == MZT_CONFIRM_REMOVE_SCROBBLER) {
         dialog_title = "Remove scrobbler";
+    } else if (d->active == MZT_DLG_CONFIRM_ACTION && d->confirm_action == MZT_CONFIRM_UNENCRYPTED_SCROBBLER) {
+        dialog_title = "Address not encrypted";
     } else if (d->active == MZT_DLG_CONFIRM_ACTION &&
                (d->confirm_action == MZT_CONFIRM_DELETE_PLAYLIST || d->confirm_action == MZT_CONFIRM_DELETE_SELECTION)) {
         dialog_title = dlg_delete_confirm_title(d);
@@ -7591,6 +7612,19 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
             };
             for (size_t i = 0; i < sizeof(lines) / sizeof(lines[0]); ++i) {
                 dlg_emit_wrapped_2lines(ui, elem++, bx, y, bw, lines[i], i == 0 ? STYLE_HEADING : STYLE_SMALL,
+                                        th->text_primary, 20.0f, bclip, &height);
+                y += height + 6.0f;
+            }
+            break;
+        }
+        if (d->confirm_action == MZT_CONFIRM_UNENCRYPTED_SCROBBLER) {
+            const char *lines[] = {
+                mzt_arena_printf(ui, "Send listens to %s?", d->confirm_scrobbler.endpoint),
+                SCROB_UNENCRYPTED_RISK,
+                "The current address stays until you choose Use anyway."
+            };
+            for (size_t i = 0; i < sizeof(lines) / sizeof(lines[0]); ++i) {
+                dlg_emit_wrapped_2lines(ui, elem++, bx, y, bw, lines[i], i == 0 ? STYLE_SMALL_BOLD : STYLE_SMALL,
                                         th->text_primary, 20.0f, bclip, &height);
                 y += height + 6.0f;
             }
@@ -8482,6 +8516,7 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         const mzt_scrobbler_dest *saved = scrob_saved(d, ipc);
         const int storage = scrob_storage(d, ipc);
         const bool waiting = d->workflow_serial != 0U;
+        const bool consent = scrob_needs_consent(d);
         const char *subject = saved != NULL ? saved->name : d->scrob_edit_id;
         const char *st_line = !d->scrob_edit_mode ? "New destination"
             : saved == NULL ? mzt_arena_printf(ui, "Credentials for %s", subject)
@@ -8553,6 +8588,8 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         }
         y += 36.0f;
 
+        if (consent) y = rdlg_emit_callout(ui, &elem, bx, y, bw, SCROB_UNENCRYPTED_RISK, true, false, bclip) + 8.0f;
+
         /* Token action row */
         float b3w = floorf((bw - 12.0f) / 3.0f);
         const bool movable = saved == NULL || (saved->token_set &&
@@ -8564,7 +8601,8 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         } actions[] = {
             {"Last.fm sign in", DACT_SCROB_LASTFM_AUTH, lastfm, true},
             {"Move to vault", DACT_SCROB_MOVE, d->scrob_edit_mode, movable && !waiting},
-            {"Save credentials", DACT_SCROB_SUBMIT, true, !waiting},
+            {"Save credentials", DACT_SCROB_SUBMIT, !consent, !waiting},
+            {"Use anyway", DACT_SCROB_UNENCRYPTED, consent, !waiting},
             {"Disconnect", DACT_SCROB_DISCONNECT, d->scrob_edit_mode, !waiting},
         };
         const float action_w = lastfm ? floorf((bw - 18.0f) / 4.0f) : b3w;
@@ -8572,8 +8610,10 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         for (size_t i = 0U; i < sizeof(actions) / sizeof(actions[0]); ++i) {
             if (!actions[i].shown) continue;
             gishur_box ab = {action_x, y, action_w, 26.0f, gishur_attach_idx_invalid(), 0U};
-            dlg_emit_btn_ex(ui, elem++, &ab, actions[i].label, actions[i].action == DACT_SCROB_SUBMIT, false,
-                            actions[i].enabled, bclip, actions[i].action, 0, 0, true);
+            const dlg_btn_tone tone = actions[i].action == DACT_SCROB_SUBMIT ? DLG_BTN_PRIMARY
+                : actions[i].action == DACT_SCROB_UNENCRYPTED ? DLG_BTN_DESTRUCTIVE_QUIET : DLG_BTN_SECONDARY;
+            dlg_emit_btn_tone(ui, elem++, &ab, actions[i].label, tone, false, actions[i].enabled, bclip,
+                              actions[i].action, 0, 0, true);
             action_x += action_w + 6.0f;
         }
         y += 34.0f;
@@ -8663,10 +8703,11 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         break;
     }
     case MZT_DLG_CONFIRM_ACTION: {
-        if (d->confirm_action == MZT_CONFIRM_REMOVE_SCROBBLER) {
+        if (mzt_confirm_defaults_to_cancel(d->confirm_action)) {
             dlg_footer_emit_pair_right(ui, &fb, &elem,
                                        "Cancel", d->confirm_remove_selected ? DLG_BTN_SECONDARY : DLG_BTN_PRIMARY,
-                                       "Remove", d->confirm_remove_selected ? DLG_BTN_DESTRUCTIVE : DLG_BTN_DESTRUCTIVE_QUIET,
+                                       d->confirm_action == MZT_CONFIRM_REMOVE_SCROBBLER ? "Remove" : "Use anyway",
+                                       d->confirm_remove_selected ? DLG_BTN_DESTRUCTIVE : DLG_BTN_DESTRUCTIVE_QUIET,
                                        true, DACT_CONFIRM_ACTION, 0, 0);
         } else {
             dlg_footer_emit_pair_right(ui, &fb, &elem,
@@ -9412,7 +9453,7 @@ static bool dlg_open_scrobble_vault(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win, b
     return true;
 }
 
-static void dlg_submit_scrobble_creds(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win) {
+static void dlg_submit_scrobble_creds(mzt_ui *ui, bool allow_unencrypted, mzt_ipc *ipc, SDL_Window *win) {
     mzt_dialog_state *d = &ui->dlg;
     if (d->workflow_serial != 0U) return;
     const char *name = p6_text_input_text(&d->inputs[0]);
@@ -9450,6 +9491,7 @@ static void dlg_submit_scrobble_creds(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win)
             .endpoint = field[0] && strcmp(field, d->scrob_original_endpoint) ? field : NULL,
             .token = secret[0] ? secret : NULL,
             .backend = SCROB_BACKENDS[storage],
+            .allow_unencrypted = allow_unencrypted,
         });
     } else {
         int kind = d->scrob_kind_idx;
@@ -9460,6 +9502,7 @@ static void dlg_submit_scrobble_creds(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win)
             .username = user,
             .token = secret,
             .backend = SCROB_BACKENDS[storage],
+            .allow_unencrypted = allow_unencrypted,
         });
     }
     p6_secure_zero(secret, sizeof(secret));
@@ -10522,6 +10565,11 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
                     else (void)mzt_ipc_playlist_delete(ipc, entry->id, entry->key);
                 }
                 mzt_pl_sb_sel_clear(ui);
+            } else if (d->confirm_action == MZT_CONFIRM_UNENCRYPTED_SCROBBLER) {
+                if (!mzt_ipc_scrobbler_save(ipc, &(mzt_scrobbler_save){.id = d->confirm_scrobbler.id,
+                        .endpoint = d->confirm_scrobbler.endpoint, .allow_unencrypted = true})) {
+                    mzt_ui_set_notice_ex(ui, "Could not send the scrobbler edit.", true, false, 5000);
+                }
             } else {
                 (void)mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_ACTION, "library-remove-missing", "{}");
             }
@@ -12064,8 +12112,11 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
     case DACT_SCROB_REFRESH:
         if (ipc != NULL) (void)mzt_ipc_fetch_scrobblers(ipc);
         return true;
+    case DACT_SCROB_UNENCRYPTED:
+        dlg_submit_scrobble_creds(ui, scrob_needs_consent(d), ipc, win);
+        return true;
     case DACT_SCROB_SUBMIT:
-        dlg_submit_scrobble_creds(ui, ipc, win);
+        dlg_submit_scrobble_creds(ui, false, ipc, win);
         return true;
 
     case DACT_PL_SUBTITLE:
@@ -12919,7 +12970,7 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
             return true;
         }
     }
-    if (d->active == MZT_DLG_CONFIRM_ACTION && d->confirm_action == MZT_CONFIRM_REMOVE_SCROBBLER) {
+    if (d->active == MZT_DLG_CONFIRM_ACTION && mzt_confirm_defaults_to_cancel(d->confirm_action)) {
         if (key == SDLK_TAB) {
             d->confirm_remove_selected = !d->confirm_remove_selected;
             return true;
@@ -12938,7 +12989,7 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
                 const mzt_dlg_hit hit = {.action_id = DACT_MPD_APPLY};
                 return dlg_execute_action(ui, &hit, 0.0f, ipc, win);
             }
-            if (secret_slot != SCROB_VAULT_PASS) dlg_submit_scrobble_creds(ui, ipc, win);
+            if (secret_slot != SCROB_VAULT_PASS) dlg_submit_scrobble_creds(ui, false, ipc, win);
             return true;
         }
         if (key == SDLK_TAB) {
@@ -13045,7 +13096,7 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
                     st_cur->playlist_import.ok && st_cur->playlist_import.dry_run;
                 return dlg_playlist_import(ui, ipc, !run_import);
             } else if (d->active == MZT_DLG_SCROBBLE_CREDS) {
-                dlg_submit_scrobble_creds(ui, ipc, win);
+                dlg_submit_scrobble_creds(ui, false, ipc, win);
             } else if (d->active == MZT_DLG_CHECKPOINT_RESTORE && d->inputs[0].focused) {
                 const char *p = p6_text_input_text(&d->inputs[0]);
                 if (p[0] != '\0' && ipc != NULL) (void)mzt_ipc_recovery_folder_set(ipc, p);

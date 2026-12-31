@@ -7248,6 +7248,7 @@ static bool apply_scrobblers_status_reply(mzt_ipc *c, const mzt_json *msg) {
                  mzt_json_str(mzt_json_get(d, "storage_backend"), ""));
         copy_str(dst->storage_leftover, sizeof(dst->storage_leftover),
                  mzt_json_str(mzt_json_get(d, "storage_leftover"), ""));
+        dst->unencrypted = mzt_json_bool(mzt_json_get(d, "unencrypted"), false);
         dst->can_adopt = mzt_json_bool(mzt_json_get(d, "can_adopt"), false);
         dst->can_resume = mzt_json_bool(mzt_json_get(d, "can_resume"), false);
         dst->enabled = mzt_json_bool(mzt_json_get(d, "enabled"), false);
@@ -10623,7 +10624,9 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
                 reply->pending = false;
                 if (!ok) {
                     const char *error = mzt_json_str(mzt_json_get(msg, "error"), "IPC request rejected");
-                    mzt_ipc_push_notice(c, pr.cmd_name, error, NULL, true, false, 7000);
+                    /* The dialog that asked for the change asks for consent. */
+                    if (strcmp(mzt_json_str(mzt_json_get(msg, "code"), ""), MZT_SCROBBLER_NEEDS_CONSENT) != 0)
+                        mzt_ipc_push_notice(c, pr.cmd_name, error, NULL, true, false, 7000);
                 }
                 if (ok && pr.req_offset == MZT_WORKFLOW_REMOTE) c->catalogue.dirty = true;
                 if (ok && (pr.req_offset == MZT_WORKFLOW_DRAFT || pr.req_offset == MZT_WORKFLOW_REMOTE) &&
@@ -10687,6 +10690,13 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
             ipc_vlog(c, "reply err req=%llu cmd=%s code=%s (%.2f ms): %s",
                      (unsigned long long)req_id, cmd_label, code[0] != '\0' ? code : "-",
                      reply_dur_ms, err);
+        }
+        if (pr.kind == REQ_SCROBBLER_MUTATE && strcmp(code, MZT_SCROBBLER_NEEDS_CONSENT) == 0) {
+            copy_str(s->scrobbler_address_id, sizeof(s->scrobbler_address_id), pr.aux_key);
+            copy_str(s->scrobbler_address, sizeof(s->scrobbler_address), mzt_json_str(mzt_json_get(msg, "endpoint"), ""));
+            ++s->scrobbler_address_serial;
+            ++s->state_version;
+            return true;
         }
         /* Disconnects discard pending writes. A rejected command needs fresh user intent. */
         const char *notice = strcmp(code, "expired") == 0
@@ -18274,6 +18284,7 @@ bool mzt_ipc_scrobbler_save(mzt_ipc *c, const mzt_scrobbler_save *save) {
     edit_string(&args, "api_key", save->api_key);
     edit_string(&args, "api_secret", save->api_secret);
     edit_string(&args, "backend", save->backend);
+    if (save->allow_unencrypted) jbuf_append_raw(&args, ",\"allow_unencrypted\":true");
     jbuf_append_raw(&args, "}");
     if (save->token != NULL || save->api_key != NULL || save->api_secret != NULL) c->tx_has_secret = true;
     const bool ok = !args.failed && mzt_ipc_workflow_request(c, MZT_WORKFLOW_ACTION,
