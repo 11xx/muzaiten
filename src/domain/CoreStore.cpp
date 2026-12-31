@@ -34,6 +34,7 @@
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
 #include "mpd/MpdCatalogueSql.h"
+#include "native/Crypto.h"
 #include "native/Fs.h"
 #include "scanner/DirectoryExclusion.h"
 
@@ -6645,16 +6646,20 @@ CoreResult<std::string> CoreStore::sameAsAliasStamp(const std::function<bool()> 
 {
     return storeResult([&] {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
-        if (db->version < assertionSchemaVersion) return std::string("0:0:0:0:0");
+        if (db->version < assertionSchemaVersion) return std::string("0");
         DirectoryReadCancellation cancel(db->sql, cancelled);
         cancel.check();
-        Query row(db->sql, R"(SELECT COUNT(*), COALESCE(SUM(member_rid),0), COALESCE(SUM(canon_rid),0),
-            COALESCE(MAX(member_rid),0), COALESCE(MAX(canon_rid),0)
-            FROM alias WHERE relation='same-as' AND member_rid<>canon_rid)");
-        if (!row.next()) return std::string("0:0:0:0:0");
-        return std::to_string(row.integer(0)) + ':' + std::to_string(row.integer(1)) + ':'
-            + std::to_string(row.integer(2)) + ':' + std::to_string(row.integer(3)) + ':'
-            + std::to_string(row.integer(4));
+        // Sums and maxima cannot tell two groups that exchanged a member apart.
+        musicdata::Sha256 pairs;
+        RowId count = 0;
+        Query rows(db->sql, R"(SELECT member_rid,canon_rid FROM alias
+            WHERE relation='same-as' AND member_rid<>canon_rid ORDER BY member_rid)");
+        for (; rows.next(); ++count) {
+            cancel.check();
+            pairs.addIndex(static_cast<std::uint64_t>(rows.integer(0)));
+            pairs.addIndex(static_cast<std::uint64_t>(rows.integer(1)));
+        }
+        return std::to_string(count) + ':' + native::toHex(pairs.finish());
     });
 }
 

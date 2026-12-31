@@ -1081,6 +1081,24 @@ void aliasesAndTrust(muzaiten::test::ProcessCoordinator &owner, const d::History
     require(contains(*owner->sourceIndex(), e.recording, e.privateListing), "Trust grant failed to restore sources");
     verifyReopen(owner, path, {e.recording, e.alias});
 
+    // Two pairs that exchange partners keep the same number of aliases.
+    std::array<std::string, 4> pairs;
+    std::ranges::generate(pairs, [] { return id("recording"); });
+    std::ranges::sort(pairs);
+    const auto aliasStamp = [&] { return take(take(d::CoreStore::open(path.corePath())).sameAsAliasStamp()); };
+    const auto joined = [&](std::size_t left, std::size_t right, const std::string &act, std::string_view state = "accepted",
+                            std::string_view supersedes = {}) {
+        return link(act, origin, pairs[left], "same-as", pairs[right], state, supersedes);
+    };
+    const auto firstPair = id("link"), secondPair = id("link");
+    write(*owner, "alias-pairs", {record(Recording, pairs[0]), record(Recording, pairs[1]), record(Recording, pairs[2]),
+        record(Recording, pairs[3]), joined(0, 2, firstPair), joined(1, 3, secondPair)});
+    const auto paired = aliasStamp();
+    require(paired == aliasStamp(), "Unchanged aliases changed their stamp");
+    write(*owner, "alias-pairs-exchanged", {joined(0, 2, id("link"), "retracted", firstPair),
+        joined(1, 3, id("link"), "retracted", secondPair), joined(0, 3, id("link")), joined(1, 2, id("link"))});
+    require(aliasStamp() != paired, "Recordings that exchanged partners kept the previous alias stamp");
+
     const auto wideRoot = id("recording"), wideFile = id("file");
     std::vector<d::CatalogueItem> rows{record(Recording, wideRoot), file(wideFile),
         link(id("link"), origin, wideFile, "file-of", wideRoot)};
