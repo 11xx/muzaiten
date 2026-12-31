@@ -4073,6 +4073,11 @@ void PlayerCore::removeRows(const std::vector<int> &rows, const std::string &act
         newQueueIndex = std::min(m_queueIndex - removedBeforeCurrent, static_cast<int>(remaining.size()) - 1);
     }
 
+    const bool removedQueueEnd = removedCurrent && !remaining.empty()
+        && m_queueIndex - removedBeforeCurrent >= std::ssize(remaining);
+    int lastRemainingRow = static_cast<int>(m_queue.size()) - 1;
+    while (removedSet.contains(lastRemainingRow)) --lastRemainingRow;
+    const bool lastRemainingHeard = m_shuffleVisited.contains(lastRemainingRow);
     if (removedCurrent) {
         m_pendingDsdTakeover.active = false;
         cancelMediaResolution();
@@ -4112,7 +4117,9 @@ void PlayerCore::removeRows(const std::vector<int> &rows, const std::string &act
             // Match the prior transport state: keep playing, or stay paused on the
             // new track so the backend's source doesn't lag behind the queue.
             currentIndexChanged(m_queueIndex, /*userInitiated=*/false);
-            if (wasPlaying) {
+            if (wasPlaying && removedQueueEnd) {
+                continueAfterRemovedEnd(lastRemainingHeard);
+            } else if (wasPlaying) {
                 playCurrent({true, false, false});
             } else if (hadSource) {
                 playCurrent({false, true, false});
@@ -4135,6 +4142,31 @@ void PlayerCore::removeRows(const std::vector<int> &rows, const std::string &act
         m_backend->stop();
         playbackCleared();
     }
+}
+
+void PlayerCore::continueAfterRemovedEnd(bool currentHeard)
+{
+    // The queue ended with the removed song, so what follows is what follows
+    // the end of a queue: the first row under repeat all, an unheard one under
+    // shuffle, a new pick in a Radio session, and otherwise silence. The row
+    // that became current was not heard and stays out of the shuffle history.
+    if (!currentHeard) m_shuffleVisited.erase(m_queueIndex);
+    AutoNext next = boundaryAutoNext();
+    if (next.index < 0 && next.injected.path.empty() && m_shuffleMode != ShuffleMode::Off && !currentHeard) {
+        next = {m_queueIndex, {}};
+    }
+    if (!next.injected.path.empty()) {
+        if (applyInjectedAutoNext(next, /*userInitiated=*/false, /*recordHistory=*/false,
+                                  /*endSessionAsSkipped=*/true, /*enterSkipCascade=*/true, 0)
+            != InjectedAdmission::Declined) return;
+    } else if (next.index >= 0) {
+        recordForwardStep(-1, next.index);
+        m_playNextInsertIndex = -1;
+        playAt(next.index, true, false, false, /*userInitiated=*/false);
+        return;
+    }
+    stop();
+    presentTrack(m_queue.at(m_queueIndex));
 }
 
 void PlayerCore::clearKeepingCurrent(const std::string &actorId)
@@ -4713,6 +4745,10 @@ PlayerCore::UndoOutcome PlayerCore::applyUndoOp(const std::string &actorId, Queu
                 }
             }
         }
+        // A removal that stopped the music gives its song back as the current one.
+        const auto restored = std::ranges::find_if(op.removedItems, &QueueUndoOp::AnchoredTrack::wasCurrent);
+        const bool restoredCurrent = !activePlayback && restored != op.removedItems.end();
+        if (restoredCurrent) m_queueIndex = indexOfOccurrence(restored->track.queueOccurrenceId);
         restorePlayNextBoundaryByOccurrence(op.playNextBoundaryBefore);
 
         inverseOut = {};
@@ -4740,6 +4776,7 @@ PlayerCore::UndoOutcome PlayerCore::applyUndoOp(const std::string &actorId, Queu
         prepareNext();
         queueChanged();
         playNextRangeChanged();
+        if (restoredCurrent) presentTrack(m_queue.at(m_queueIndex));
         if (m_queueIndex >= 0 && m_queueIndex < std::ssize(m_queue)) {
             if (m_queueIndex != curIdxBefore) {
                 currentIndexChanged(m_queueIndex, /*userInitiated=*/false);

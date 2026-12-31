@@ -552,6 +552,8 @@ private:
     void scheduleStopAfterDeadlineWakeup();
     void handleStopAfterDeadlineWakeup();
     bool consumeNaturalCompletion();
+    // currentHeard tells whether shuffle played the row that is current now.
+    void continueAfterRemovedEnd(bool currentHeard);
     void disarmStopAfter(bool restoreGaplessPreparation);
     void stageExistingAutoNext(const AutoNext &next);
     struct PreResolvedAutoNext {

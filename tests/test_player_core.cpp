@@ -278,6 +278,7 @@ public:
         NT_CASE(removingLastTrackClearsPlayback)
         NT_CASE(removalFiltersInvalidRowsAndMarksSuccessorAutomatic)
         NT_CASE(removingOtherRowDoesNotRepresentCurrentTrack)
+        NT_CASE(removingTheLastSongEndsLikeTheQueue)
         NT_CASE(clearKeepingCurrentDoesNotRepresentCurrentTrack)
         NT_CASE(unresolvableTrackSkipsWithoutLeavingOldAudio)
         NT_CASE(allUnresolvableRepeatQueueStops)
@@ -412,6 +413,7 @@ public:
     void removingLastTrackClearsPlayback();
     void removalFiltersInvalidRowsAndMarksSuccessorAutomatic();
     void removingOtherRowDoesNotRepresentCurrentTrack();
+    void removingTheLastSongEndsLikeTheQueue();
     void clearKeepingCurrentDoesNotRepresentCurrentTrack();
     void unresolvableTrackSkipsWithoutLeavingOldAudio();
     void allUnresolvableRepeatQueueStops();
@@ -691,6 +693,84 @@ void PlayerCoreTest::removalFiltersInvalidRowsAndMarksSuccessorAutomatic()
     NT_COMPARE(indexChanged.count(), 1);
     NT_COMPARE(std::get<0>(indexChanged.first()), 1);
     NT_COMPARE(std::get<1>(indexChanged.first()), false);
+}
+
+void PlayerCoreTest::removingTheLastSongEndsLikeTheQueue()
+{
+    using State = PlaybackBackend::State;
+    const auto paths = [this] {
+        std::vector<std::string> result;
+        for (const Track &track : m_core->queue()) result.push_back(track.path);
+        return result;
+    };
+    const auto start = [this](int row) {
+        m_core->resetQueue(makeTracks({"/a", "/b", "/c", "/d"}));
+        m_core->playAt(row);
+        m_backend->playedUrls.clear();
+    };
+
+    // Nothing follows, so the music stops. The rest of the queue stays.
+    start(3);
+    m_core->removeRows({3});
+    NT_VERIFY(m_backend->playedUrls.empty());
+    NT_COMPARE(m_backend->state(), State::Stopped);
+    NT_COMPARE(paths(), (std::vector<std::string>{"/a", "/b", "/c"}));
+    NT_COMPARE(m_core->currentTrack().path, std::string("/c"));
+
+    // Undo brings the song back as the current one, and Play starts it.
+    NT_VERIFY(m_core->undoQueueEdit());
+    NT_COMPARE(paths(), (std::vector<std::string>{"/a", "/b", "/c", "/d"}));
+    NT_COMPARE(m_core->queueIndex(), 3);
+    NT_COMPARE(m_core->currentTrack().path, std::string("/d"));
+    NT_COMPARE(m_backend->state(), State::Stopped);
+    m_core->play();
+    NT_COMPARE(m_backend->playedUrls, std::vector<std::string>{fileUrl("/d")});
+
+    // Paused, the song before it is loaded and stays silent.
+    start(3);
+    m_core->pause();
+    m_core->removeRows({3});
+    NT_COMPARE(m_backend->state(), State::Paused);
+    NT_COMPARE(m_core->currentTrack().path, std::string("/c"));
+
+    // Repeat all goes on with the first song.
+    m_core->setRepeatMode(RepeatMode::All);
+    start(3);
+    m_core->removeRows({2, 3});
+    NT_COMPARE(m_backend->playedUrls, std::vector<std::string>{fileUrl("/a")});
+    m_core->setRepeatMode(RepeatMode::Off);
+
+    // Shuffle plays every song it has not played yet, wherever it stands.
+    m_core->setShuffleMode(ShuffleMode::Queue);
+    for (const unsigned seed : {1u, 2u, 3u, 4u, 5u, 6u}) {
+        m_core->seedRandom(seed);
+        start(3);
+        m_core->removeRows({3});
+        std::vector<std::string> heard;
+        for (int i = 0; i < 6 && m_backend->state() == State::Playing; ++i) {
+            heard.push_back(m_core->currentTrack().path);
+            m_backend->finished();
+        }
+        std::ranges::sort(heard);
+        NT_COMPARE(heard, (std::vector<std::string>{"/a", "/b", "/c"}));
+    }
+    // A song shuffle has played already is not repeated.
+    m_core->resetQueue(makeTracks({"/a", "/b"}));
+    m_core->playAt(0);
+    m_core->next();
+    m_backend->playedUrls.clear();
+    m_core->removeRows({1});
+    NT_VERIFY(m_backend->playedUrls.empty());
+    NT_COMPARE(m_backend->state(), State::Stopped);
+    m_core->setShuffleMode(ShuffleMode::Off);
+
+    // A Radio session goes on with a new pick.
+    m_core->setRadioProvider([](int, const std::unordered_set<std::string> &) { return makeTracks({"/pick"}); });
+    m_core->setRadioActive(true);
+    start(3);
+    m_core->removeRows({3});
+    NT_COMPARE(m_backend->playedUrls, std::vector<std::string>{fileUrl("/pick")});
+    NT_COMPARE(paths(), (std::vector<std::string>{"/a", "/b", "/c", "/pick"}));
 }
 
 void PlayerCoreTest::removingOtherRowDoesNotRepresentCurrentTrack()
