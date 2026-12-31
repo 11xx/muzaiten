@@ -789,6 +789,15 @@ std::string BrowseAlbum::recordingId(const BrowseFile &source) const
     return std::string(readUtf8View(in));
 }
 
+std::string BrowseAlbum::releaseId(const BrowseFile &source) const
+{
+    muzaiten::native::BinaryReader in(source.evidence.data(), source.evidence.size());
+    std::uint8_t shared = 0;
+    (void)in.readU8(shared);
+    skipId(in);
+    return shared & AlbumRelease ? display.browseId : readId(in);
+}
+
 BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
     std::optional<std::vector<std::string>> roots, bool showPlaceholders, const std::function<bool()> &cancelled,
     std::ptrdiff_t browseBudgetBytes, BrowseGroupMode groupMode)

@@ -1225,6 +1225,15 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_album_rating
+    SOURCES test_album_rating.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 120
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+
+muzaiten_add_native_test(
     TARGET test_core_chromaprint_evidence
     SOURCES test_core_chromaprint_evidence.cpp
     LIBS testlib::runtime testlib::domain testlib::audio_fingerprint PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET}

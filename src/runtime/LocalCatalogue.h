@@ -43,6 +43,7 @@ struct BrowseAlbum {
 
     LocalCatalogueIdentity identity(const BrowseFile &source) const;
     std::string recordingId(const BrowseFile &source) const;
+    std::string releaseId(const BrowseFile &source) const;
 };
 
 struct BrowseArtist {
