@@ -1234,6 +1234,7 @@ void mzt_blur_all_text_inputs(mzt_ui *ui) {
     p6_text_input_set_focused(&ui->filter_albums_input, false, 0ULL);
     p6_text_input_set_focused(&ui->filter_tracks_input, false, 0ULL);
     p6_text_input_set_focused(&ui->psb_input, false, 0ULL);
+    p6_text_input_set_focused(&ui->history_view.find_input, false, 0ULL);
     if (ui->active_modal == MZT_MODAL_SCROBBLING) {
         p6_text_input_set_focused(&ui->history_modal.inline_input, false, 0ULL);
         p6_text_input_set_focused(&ui->history_modal.thresh_input, false, 0ULL);
@@ -1323,6 +1324,11 @@ p6_text_input *mzt_active_text_input(mzt_ui *ui, uint32_t *out_style_id, gishur_
         if (out_style_id != NULL) *out_style_id = STYLE_SMALL;
         if (out_text_box != NULL) *out_text_box = ui->last_ext_search_text_box;
         return &ui->ext_search_input;
+    }
+    if (ui->history_view.find_input.focused && ui->view == MZT_VIEW_HISTORY && ui->history_subtab == 0) {
+        if (out_style_id != NULL) *out_style_id = STYLE_SMALL;
+        if (out_text_box != NULL) *out_text_box = ui->history_view.find_text_box;
+        return &ui->history_view.find_input;
     }
     if (ui->search_input.focused && ui->view == MZT_VIEW_SEARCH) {
         if (out_style_id != NULL) *out_style_id = STYLE_SMALL;
@@ -3113,6 +3119,8 @@ mzt_ui *mzt_ui_create(umber *measure_core) {
     p6_text_input_init(&ui->history_view.inline_input);
     p6_text_input_init(&ui->history_modal.inline_input);
     p6_text_input_init(&ui->history_view.thresh_input);
+    p6_text_input_init(&ui->history_view.find_input);
+    p6_text_input_init(&ui->history_modal.find_input);
     p6_text_input_init(&ui->history_modal.thresh_input);
     p6_text_input_init(&ui->modal_text_input);
     p6_text_input_init(&ui->add_pl_search_input);
@@ -3252,6 +3260,10 @@ void mzt_ui_destroy(mzt_ui *ui) {
     p6_text_input_destroy(&ui->history_view.inline_input);
     p6_text_input_destroy(&ui->history_modal.inline_input);
     p6_text_input_destroy(&ui->history_view.thresh_input);
+    p6_text_input_destroy(&ui->history_view.find_input);
+    p6_text_input_destroy(&ui->history_modal.find_input);
+    free(ui->history_view.find_sent);
+    free(ui->history_modal.find_sent);
     p6_text_input_destroy(&ui->history_modal.thresh_input);
     p6_text_input_destroy(&ui->modal_text_input);
     p6_text_input_destroy(&ui->add_pl_search_input);
@@ -8860,6 +8872,9 @@ static void reset_history_pane(mzt_history_pane *pane) {
     (void)mzt_overlay_sb_mouse_up(&pane->tabs[0].sb);
 }
 
+/* A request per pause in typing, not per letter. */
+#define HISTORY_FIND_DELAY_MS 120.0
+
 void mzt_ui_sync_history(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
     const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
     int surface = history_surface(ui);
@@ -8877,6 +8892,18 @@ void mzt_ui_sync_history(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
     bool reload = ui->live_history_surface != surface || ui->live_history_dirty ||
         ui->live_history_subtab != mzt_ui_active_history_subtab(ui) ||
         ui->live_history_connection != st->connection_generation;
+    const char *find = p6_text_input_text(&pane->find_input);
+    if (strcmp(find, mzt_str_or_empty(pane->find_sent)) == 0) {
+        pane->find_due_ms = 0.0;
+    } else if (pane->find_due_ms <= 0.0) {
+        pane->find_due_ms = now_ms + HISTORY_FIND_DELAY_MS;
+    }
+    if (reload || (pane->find_due_ms > 0.0 && now_ms >= pane->find_due_ms)) {
+        reload = true;
+        (void)mzt_str_assign(&pane->find_sent, find);
+        pane->find_due_ms = 0.0;
+    }
+    const char *filter = mzt_str_or_empty(pane->find_sent);
     if (reload || ui->live_seen_scrobble_rev != st->scrobble_push_rev) {
         ui->live_history_surface = surface;
         ui->live_history_subtab = mzt_ui_active_history_subtab(ui);
@@ -8892,7 +8919,7 @@ void mzt_ui_sync_history(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
                 reset_history_pane(pane);
             }
             /* Trap #2: adopt a fresh or in-flight History prefetch without duplicate fetch. */
-            if (surface == 1) {
+            if (surface == 1 && filter[0] == '\0') {
                 mzt_prefetch_adopt adopted = mzt_ipc_adopt_history_prefetch(ipc, destinations, dest_count, now_ms);
                 if (adopted != MZT_PREFETCH_ADOPT_MISS) {
                     skip_history_fetch = true;
@@ -8905,7 +8932,7 @@ void mzt_ui_sync_history(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
             ush_selection_clear(pane->selection);
         }
         if (!skip_history_fetch) {
-            (void)mzt_ipc_fetch_history(ipc, 0, 200, "", destinations, dest_count);
+            (void)mzt_ipc_fetch_history(ipc, 0, 200, filter, destinations, dest_count);
             if (!reload && pane->pending_sel_active) {
                 pane->pending_sel_serial = st->history_query_serial;
             }
@@ -8930,7 +8957,7 @@ void mzt_ui_sync_history(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
         int row_height = ui->layout.history_row_height >= 18 ? ui->layout.history_row_height : 20;
         double end = (scroll->y + (double)scroll->viewport.height) / (double)row_height;
         if (scroll->viewport.height > 0.0f && st->history_count > 0U && end + 24.0 >= (double)st->history_count) {
-            (void)mzt_ipc_fetch_history(ipc, (int)st->history_count, 200, "", destinations, dest_count);
+            (void)mzt_ipc_fetch_history(ipc, (int)st->history_count, 200, filter, destinations, dest_count);
         }
     }
 }
@@ -13566,6 +13593,48 @@ void mzt_ui_finish_history_forget(mzt_ui *ui, mzt_ipc *ipc, bool confirm) {
     mzt_ui_cancel_modal_sb_drags(ui);
 }
 
+bool mzt_history_find_focus(mzt_ui *ui, SDL_Window *win) {
+    if (ui->view != MZT_VIEW_HISTORY || ui->history_subtab != 0) return false;
+    p6_text_input *input = &ui->history_view.find_input;
+    if (!input->focused) {
+        mzt_blur_all_text_inputs(ui);
+        ui->player_focus = 0;
+        p6_text_input_set_focused(input, true, (uint64_t)mzt_now_ms());
+    }
+    mzt_sync_text_input_mode(ui, win);
+    return true;
+}
+
+bool mzt_history_find_key(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win, SDL_Keycode key, SDL_Keymod mod) {
+    p6_text_input *input = &ui->history_view.find_input;
+    if (key == SDLK_ESCAPE && input->preedit_len > 0U) {
+        p6_text_input_clear_preedit(input);
+        return true;
+    }
+    if (key == SDLK_ESCAPE && input->len > 0U) {
+        (void)p6_text_input_clear(input);
+        return true;
+    }
+    if (key == SDLK_F && mzt_kb_norm_mod(key, mod) == SDL_KMOD_CTRL) {
+        p6_text_input_select_all(input);
+        return true;
+    }
+    bool down = key == SDLK_DOWN && mzt_kb_norm_mod(key, mod) == SDL_KMOD_NONE;
+    if (key == SDLK_ESCAPE || key == SDLK_RETURN || key == SDLK_KP_ENTER || key == SDLK_TAB || down) {
+        p6_text_input_set_focused(input, false, 0ULL);
+        mzt_sync_text_input_mode(ui, win);
+        if (down) (void)mzt_ui_handle_history_selection_key(ui, ipc, key, mod);
+        return true;
+    }
+    mzt_text_geom_ctx gctx;
+    p6_text_geom geom = mzt_make_text_geom(&gctx, ui, STYLE_SMALL);
+    float width = ui->history_view.find_text_box.width > 1.0f ? ui->history_view.find_text_box.width : 160.0f;
+    bool changed = false;
+    (void)p6_text_input_handle_key(input, key, mod, (uint64_t)mzt_now_ms(), width, &geom, &changed);
+    mzt_sync_text_input_mode(ui, win);
+    return true;
+}
+
 bool mzt_ui_handle_history_hit(mzt_ui *ui, const mzt_hist_hit *hit, const mzt_ipc_state *st,
                                mzt_ipc *ipc, SDL_Window *win) {
     if (ui == NULL || hit == NULL) return false;
@@ -13591,7 +13660,24 @@ bool mzt_ui_handle_history_hit(mzt_ui *ui, const mzt_hist_hit *hit, const mzt_ip
             mzt_ui_commit_scrob_threshold(ui, ipc, win);
         }
     }
+    if (pane != NULL && hit->kind != MZT_HHIT_FIND) {
+        p6_text_input_set_focused(&pane->find_input, false, 0ULL);
+        mzt_sync_text_input_mode(ui, win);
+    }
     switch (hit->kind) {
+    case MZT_HHIT_FIND: {
+        if (pane == NULL) return true;
+        mzt_history_find_focus(ui, win);
+        mzt_text_geom_ctx gctx;
+        p6_text_geom geom = mzt_make_text_geom(&gctx, ui, STYLE_SMALL);
+        (void)p6_text_input_mouse_down(&pane->find_input, ui->mouse_x - pane->find_text_box.x,
+                                       pane->find_text_box.width, (SDL_GetModState() & SDL_KMOD_SHIFT) != 0,
+                                       (uint64_t)mzt_now_ms(), &geom);
+        return true;
+    }
+    case MZT_HHIT_FIND_CLEAR:
+        if (pane != NULL) (void)p6_text_input_clear(&pane->find_input);
+        return true;
     case MZT_HHIT_TAB_LOG:
     case MZT_HHIT_TAB_SCROB:
         mzt_ui_commit_scrob_inline(ui, ipc, win);

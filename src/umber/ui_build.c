@@ -2470,12 +2470,16 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
                             ui->hist_dest_popover_open ? MZT_IMG_CHEVRON_UP : MZT_IMG_CHEVRON_DOWN,
                             db.x + db.width - 16.0f, db.y + 7.5f, 11.0f, 11.0f, 0.0f, th->text_secondary, outer_clip);
 
+        const char *find_sent = mzt_str_or_empty(pane->find_sent);
         int total_rows = live_history ? (int)ipc->history_count : (demo ? ui->catalog.track_count : 0);
         const char *hsum = unavailable ? "Listening history unavailable." : "Connecting to listening history...";
         if (history_error) {
             hsum = "Could not load listening history or scrobbler status. Use Refresh to retry.";
         } else if (live_history) {
-            hsum = mzt_arena_printf(ui, "%d total listens · %d shown", ipc->history_total_listens, total_rows);
+            hsum = find_sent[0]
+                ? mzt_arena_printf(ui, "%d matching listen%s, %d shown", ipc->history_total_listens,
+                                   ipc->history_total_listens == 1 ? "" : "s", total_rows)
+                : mzt_arena_printf(ui, "%d total listens · %d shown", ipc->history_total_listens, total_rows);
             if (ipc->history_read == MZT_READ_LOADING) hsum = "Loading more listens...";
         } else if (live_v2) {
             hsum = "Loading listening history...";
@@ -2483,11 +2487,32 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
             hsum = mzt_arena_printf(ui, "%d demo plays · %s", total_rows, dest_lbl);
         }
         float sum_x = db.x + db.width + 12.0f;
-        gishur_box sb = hist_box(sum_x, y + 7.0f, fmaxf(40.0f, px + pw - pad_x - sum_x), 24.0f);
+        float sum_r = px + pw - pad_x;
         bool result = ipc && ipc->backlog_notice_until_ms > mzt_now_ms() &&
                       (!history_error || ipc->backlog_notice_is_error);
         if (ipc && ipc->backlog_pending) hsum = "Waiting for backlog confirmation...";
         else if (result) hsum = ipc->backlog_notice;
+        /* A narrow toolbar has room for the box or the summary. A backlog result has no other place. */
+        const bool finding = pane->find_input.focused || pane->find_input.len > 0U;
+        const bool find_yields = !finding && ipc != NULL && (ipc->backlog_pending || result);
+        if (!is_modal && live_v2 && (sum_r - sum_x >= 260.0f || !find_yields)) {
+            float find_w = fminf(220.0f, fmaxf(110.0f, (sum_r - sum_x) * 0.5f));
+            gishur_box fb = hist_box(sum_r - find_w, y + 6.0f, find_w, 26.0f);
+            bool clear = pane->find_input.len > 0U;
+            mzt_emit_text_input(ui, ID_HIST_FIND_BOX, &fb, &pane->find_input, "Find in history...", STYLE_SMALL,
+                                26.0f, clear ? 24.0f : 10.0f, 13.0f, outer_clip, &pane->find_text_box);
+            mzt_emit_image_xywh(ui, ID_HIST_FIND_BOX, MZT_IMG_NAV_SEARCH, fb.x + 8.0f, floorf(fb.y + 6.5f), 13.0f, 13.0f,
+                                0.0f, pane->find_input.focused ? th->accent : th->text_muted, outer_clip);
+            mzt_hist_hits_push(ui, MZT_HHIT_FIND, &fb, 0, 0);
+            if (clear) {
+                gishur_box cb = hist_box(fb.x + fb.width - 22.0f, fb.y + 4.0f, 18.0f, 18.0f);
+                mzt_emit_image_xywh(ui, ID_HIST_FIND_BOX, MZT_IMG_CLEAR_X, cb.x + 4.0f, cb.y + 4.0f, 10.0f, 10.0f, 0.0f,
+                                    th->text_secondary, outer_clip);
+                mzt_hist_hits_push(ui, MZT_HHIT_FIND_CLEAR, &cb, 0, 0);
+            }
+            sum_r = fb.x - 12.0f;
+        }
+        gishur_box sb = hist_box(sum_x, y + 7.0f, fmaxf(0.0f, sum_r - sum_x), 24.0f);
         mzt_emit_text(ui, ID_TOOLBAR_SUMMARY, &sb, hsum, STYLE_SMALL,
                       result && ipc->backlog_notice_is_error ? th->err_red : th->text_secondary, false, false, outer_clip);
         y += 38.0f;
@@ -2565,7 +2590,8 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
         float ry = vp.y - (float)(shown_y - (double)first * (double)rh);
 
         if (total_rows == 0 && live_history) {
-            const char *empty = (pane->destination_count > 0)
+            const char *empty = find_sent[0] ? mzt_arena_printf(ui, "No listens match \"%s\".", find_sent)
+                : (pane->destination_count > 0)
                 ? "No listens match the selected destinations."
                 : "No listening history recorded yet.";
             mzt_emit_text(ui, ID_LIST_VIEWPORT, &vp, empty, STYLE_BODY, th->text_muted, true, false, rclip);
