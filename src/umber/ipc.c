@@ -12278,6 +12278,8 @@ bool mzt_ipc_attach_socket(mzt_ipc *c, int fd) {
     c->st.subscribed = false;
     c->st.startup_reply_invalid = false;
     c->st.initial_status_done = false;
+    /* Every runtime numbers its notices from one. */
+    c->st.last_runtime_notice_id = 0ULL;
     if (c->spawned_runtime_pid > 0) {
         /* A concurrent profile owner may have won the socket. */
         struct ucred peer;
