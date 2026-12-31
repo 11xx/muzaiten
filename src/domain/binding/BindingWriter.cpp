@@ -1813,19 +1813,24 @@ bool bindingMovesHold(const Database &db, RowId file, std::string_view evidence)
                  : "w.whole IS NOT NULL))"), file, evidence, localMoveRule).next();
 }
 
+// Settling a published rating looks for the move under the capture that the
+// rating was authorized for, and advances it itself.
+static bool settlesRating(const Database &db, RowId file)
+{
+    return Query(db, R"(SELECT 1 FROM ops_rating_intent i JOIN ops_rating_publication p ON p.intent=i.intent
+            WHERE i.file_rid=?1 AND p.settled=0 LIMIT 1)", file).next();
+}
+
 void dropBindingMoves(const Database &db, RowId file, std::string_view evidence)
 {
+    if (settlesRating(db, file)) return;
     write(db, "UPDATE ops_binding_source SET digest='' WHERE file_rid=?1 AND capture_evidence=?2 AND rule=?3",
         file, evidence, localMoveRule);
 }
 
 void advanceBindingMoves(const Database &db, RowId file, std::string_view priorEvidence, std::string_view evidence)
 {
-    // Settling a published rating looks for the move under the capture that the
-    // rating was authorized for, and advances it itself.
-    if (Query(db, R"(SELECT 1 FROM ops_rating_intent i JOIN ops_rating_publication p ON p.intent=i.intent
-            WHERE i.file_rid=?1 AND p.settled=0 LIMIT 1)", file).next())
-        return;
+    if (settlesRating(db, file)) return;
     write(db, hasTable(db, "ops_binding_audio_proof")
         ? R"(UPDATE ops_binding_source SET capture_evidence=?3,
             digest=COALESCE((SELECT w.whole FROM ops_binding_content w WHERE w.file_rid=?1),
