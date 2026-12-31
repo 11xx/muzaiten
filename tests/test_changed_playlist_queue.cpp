@@ -71,6 +71,7 @@ public:
         NT_CASE(writtenChangesAreNotSaved)
         NT_CASE(unknownChangesAreSavedAfterARestart)
         NT_CASE(aRestoredQueueIsSavedAgain)
+        NT_CASE(aPlaylistCutToOneSongIsSaved)
     NT_END_SUITE()
 
     static void openPlaylist(Fixture &fx)
@@ -147,6 +148,19 @@ public:
         NT_VERIFY(backlog(fx.session).empty());
         fx.session.snapshotCurrentQueueAsPrevious();
         NT_COMPARE(backlog(fx.session).size(), std::size_t{1});
+    }
+
+    void aPlaylistCutToOneSongIsSaved()
+    {
+        Fixture fx;
+        openPlaylist(fx);
+        fx.player.removeRows({1, 2});
+        NT_COMPARE(fx.player.queue().size(), std::size_t{1});
+        NT_VERIFY(!fx.session.captureCurrentQueueSnapshot("radio").empty());
+        fx.session.snapshotCurrentQueueAsPrevious();
+        const nj::Json saved = backlog(fx.session);
+        NT_COMPARE(saved.size(), std::size_t{1});
+        NT_COMPARE(nj::getArrayOrEmpty(saved.front(), "tracks").size(), std::size_t{1});
     }
 };
 

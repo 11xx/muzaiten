@@ -173,7 +173,8 @@ void CatalogueDelta::setFlagBySubject(std::string_view subjectUtf8, std::optiona
     m_state.store(std::move(next), std::memory_order_release);
 }
 
-bool CatalogueDelta::applyStoredRatings(const CatalogueSnapshot &snapshot, const Search::StoredRatings &ratings)
+bool CatalogueDelta::applyStoredRatings(const CatalogueSnapshot &snapshot, const Search::StoredRatings &ratings,
+                                        std::uint64_t readAt)
 {
     std::scoped_lock lock(m_writeMutex);
     const auto prev = m_state.load(std::memory_order_relaxed);
@@ -185,7 +186,7 @@ bool CatalogueDelta::applyStoredRatings(const CatalogueSnapshot &snapshot, const
         const std::string_view path = snapshot.string(track.path);
         const auto edit = shown.ratingFor(path, snapshot.string(track.recording),
             snapshot.string(track.canonicalRecording), snapshot.string(track.observedRecording));
-        if ((edit ? edit->effectiveRating : track.effectiveRating) == rating) return;
+        if ((edit ? edit->effectiveRating : track.effectiveRating) == rating || (edit && edit->version > readAt)) return;
         if (!next) {
             next = std::make_shared<State>(*prev);
             ++next->version;

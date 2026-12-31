@@ -3688,6 +3688,8 @@ Json RuntimeIpcV2::handleLibraryLinkRootsApply(const Json &args)
     }
     // A new link starts as LinkRoot declares it. An existing link keeps what the request leaves out.
     target.readable = nj::getBool(args, "readable", target.readable);
+    // The permission to write into files belongs to the folder it was given for.
+    if (found && cleanDirPath(match.targetPrefix) != newPrefix) target.writable = LinkRoot{}.writable;
     target.writable = nj::getBool(args, "writable", target.writable);
     target.enabled = nj::getBool(args, "enabled", target.enabled);
 
@@ -5511,7 +5513,8 @@ Json RuntimeIpcV2::handleLegacyAdoptionStatus()
             AdoptionCounts c;
             const std::vector<Track> tracks = stores.library.allTracks();
             c.trackCount = static_cast<int>(tracks.size());
-            c.ratingCount = static_cast<int>(std::ranges::count_if(tracks, &Track::hasUserRating));
+            // The adoption keeps the ratings of songs that the library does not list, too.
+            c.ratingCount = stores.library.userRatingCount();
             c.playlistCount = static_cast<int>(stores.playlists.playlists().size());
             return c;
         },

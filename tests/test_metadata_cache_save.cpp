@@ -29,6 +29,7 @@ public:
     NT_SUITE(MetadataCacheSaveTest)
         NT_CASE(saveReturnsBeforeTheFileIsWritten)
         NT_CASE(changeDuringASaveIsKept)
+        NT_CASE(forcedSaveWaitsForARunningOne)
     NT_END_SUITE()
 
     void init()
@@ -74,6 +75,15 @@ public:
         core.saveExtensionMetadataCache();
         NT_VERIFY(m_runtime->shutdown());
         NT_COMPARE(savedEntries(), std::size_t{kEntries + 1});
+    }
+
+    void forcedSaveWaitsForARunningOne()
+    {
+        AppCore &core = m_runtime->core();
+        core.saveExtensionMetadataCache();
+        NT_VERIFY(!core.m_extensionMetaCacheDirty);
+        core.saveExtensionMetadataCache(true);
+        NT_COMPARE(savedEntries(), std::size_t{kEntries});
     }
 
 private:

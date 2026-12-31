@@ -674,7 +674,7 @@ private:
     // finish(RadioPrepared<Result>) on the runtime thread.
     template <typename Result, typename Prepare, typename Finish>
     void prepareRadioOnWorker(Prepare prepare, Finish finish);
-    void startRadioWork(std::function<void()> work, std::function<void()> finished);
+    void startRadioWork(std::function<void()> work, std::function<void()> finished, bool duringShutdown = false);
     // Seeded starts are fenced by m_radioRequestId alone, as their queue is
     // already replaced; artist and pool starts also by m_radioStartPreparationId,
     // since they leave the current radio alone until they succeed.
@@ -737,7 +737,12 @@ private:
     std::uint64_t m_nextFlagReaderId = 0;
     void pumpFlagBatches();
     void readFlagBatch(QueuedFlagBatch batch);
-    void submitFlagBatch(QueuedFlagBatch batch, const std::vector<std::vector<std::string>> &copies);
+    // The files and recordings of one song, as one read of the library saw them.
+    struct FlagCopies {
+        std::vector<std::string> paths;
+        std::vector<std::string> recordings; // empty unless every file has one
+    };
+    void submitFlagBatch(QueuedFlagBatch batch, const std::vector<FlagCopies> &copies);
     void submitFlagBatchChunk(std::shared_ptr<FlagBatchRun> run);
     void finishFlagBatchRun(const std::shared_ptr<FlagBatchRun> &run, bool ok);
 
@@ -750,6 +755,7 @@ private:
         std::function<void(muzaiten::domain::CoreResult<void>)> reply;
     };
     std::deque<ContentPinEdit> m_contentPinEdits;
+    bool m_contentPinReading = false;
     void startNextContentPinEdit();
 
     std::deque<muzaiten::domain::CatalogueItem> m_pendingRatingContextRecords;

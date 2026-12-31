@@ -412,7 +412,10 @@ try {
         if (allowCompile) {
             // The stamp does not follow ratings, so a saved index can miss the
             // ones made since it was written. A compiled one has read them.
-            if (opened) handle.delta->applyStoredRatings(*handle.snapshot, Search::readStoredRatings(core));
+            if (opened) {
+                const auto readAt = handle.delta->version();
+                handle.delta->applyStoredRatings(*handle.snapshot, Search::readStoredRatings(core), readAt);
+            }
             bool foundBridged = false;
             const auto check = core.visitBridgedLocalFiles([&](std::string_view, std::string_view,
                 std::string_view, const Value &) {

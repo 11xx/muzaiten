@@ -827,21 +827,22 @@ bool AppCore::startRadio(const std::vector<std::string> &requestedSeedPaths, boo
     return true;
 }
 
-void AppCore::startRadioWork(std::function<void()> work, std::function<void()> finished)
+void AppCore::startRadioWork(std::function<void()> work, std::function<void()> finished, bool duringShutdown)
 {
-    if (m_shutdownStarted) return;
+    if (m_shutdownStarted && !duringShutdown) return;
     const std::uint64_t workerId = ++m_nextRadioWorkerId;
     auto *loop = m_loop;
     const auto alive = m_alive.token();
-    m_radioWorkers.emplace(workerId, std::jthread([this, loop, alive, workerId, work = std::move(work), finished = std::move(finished)]() mutable {
+    m_radioWorkers.emplace(workerId, std::jthread([this, loop, alive, workerId, duringShutdown, work = std::move(work),
+                                                      finished = std::move(finished)]() mutable {
         try { work(); }
         catch (...) { /* The preparation result remains unavailable. */ }
-        muzaiten::native::postGuarded(*loop, alive, [this, workerId, finished = std::move(finished)]() mutable {
+        muzaiten::native::postGuarded(*loop, alive, [this, workerId, duringShutdown, finished = std::move(finished)]() mutable {
             if (auto it = m_radioWorkers.find(workerId); it != m_radioWorkers.end()) {
                 if (it->second.joinable()) it->second.join();
                 m_radioWorkers.erase(it);
             }
-            if (!m_shutdownStarted && finished) finished();
+            if ((!m_shutdownStarted || duringShutdown) && finished) finished();
             if (m_radioWorkers.empty()) radioWorkersIdle();
         });
     }));
@@ -1433,13 +1434,15 @@ void AppCore::editContentGroupPin(std::int64_t groupId, const std::string &path,
         return;
     }
     m_contentPinEdits.push_back({groupId, path, std::move(requester), std::move(reply)});
-    if (m_contentPinEdits.size() == 1) startNextContentPinEdit();
+    startNextContentPinEdit();
 }
 
 void AppCore::startNextContentPinEdit()
 {
     using namespace muzaiten::domain;
-    if (m_contentPinEdits.empty() || m_shutdownStarted) return;
+    // Accepted choices are still saved during a shutdown, which waits for this reader.
+    if (m_contentPinEdits.empty() || m_contentPinReading) return;
+    m_contentPinReading = true;
     const auto &next = m_contentPinEdits.front();
     auto prepared = std::make_shared<std::optional<CoreResult<EditRadioAnnotations>>>();
     startRadioWork([paths = radioStorePaths(), prepared, groupId = next.groupId, path = next.path, at = nowEpochMs()] {
@@ -1449,7 +1452,10 @@ void AppCore::startNextContentPinEdit()
         m_contentPinEdits.pop_front();
         // The owner commits in submission order, so the next edit can be read
         // as soon as this one is on its way.
-        const auto advance = muzaiten::native::makeScopeGuard([this] { startNextContentPinEdit(); });
+        const auto advance = muzaiten::native::makeScopeGuard([this] {
+            m_contentPinReading = false;
+            startNextContentPinEdit();
+        });
         const auto answer = [&finished](CoreResult<void> result) {
             if (finished.requester.alive() && finished.reply) finished.reply(std::move(result));
         };
@@ -1467,7 +1473,7 @@ void AppCore::startNextContentPinEdit()
                 else reply({});
             });
         if (!submitted) answer(std::unexpected(submitted.error()));
-    });
+    }, /*duringShutdown=*/true);
 }
 
 std::optional<muzaiten::domain::CorePath> AppCore::selectedCorePath() const
@@ -1841,7 +1847,7 @@ void AppCore::readFlagBatch(QueuedFlagBatch batch)
     const bool local = std::ranges::any_of(batch.edits, [](const TrackFlagEdit &edit) {
         return !isExtensionMedia(edit.path);
     });
-    auto copies = std::make_shared<std::vector<std::vector<std::string>>>(batch.edits.size());
+    auto copies = std::make_shared<std::vector<FlagCopies>>(batch.edits.size());
     if (!local) {
         submitFlagBatch(std::move(batch), *copies);
         return;
@@ -1855,7 +1861,8 @@ void AppCore::readFlagBatch(QueuedFlagBatch batch)
         try {
             const RadioWorkerStores stores(paths);
             if (stores.isOpen()) {
-                const auto keys = stores.sources().resolvedSongKeys();
+                const auto sources = stores.sources();
+                const auto keys = sources.resolvedSongKeys();
                 std::unordered_map<std::string, std::vector<std::string>> pathsByKey;
                 for (const auto &path : wanted) {
                     if (const auto key = keys.find(path); key != keys.end()) pathsByKey.try_emplace(key->second);
@@ -1865,7 +1872,20 @@ void AppCore::readFlagBatch(QueuedFlagBatch batch)
                 }
                 for (auto &[_, songPaths] : pathsByKey) std::ranges::sort(songPaths);
                 for (std::size_t i = 0; i < wanted.size(); ++i) {
-                    if (const auto key = keys.find(wanted[i]); key != keys.end()) (*copies)[i] = pathsByKey.at(key->second);
+                    const auto key = keys.find(wanted[i]);
+                    if (key == keys.end()) continue;
+                    // A file can be replaced before the edit is saved, so its
+                    // recording comes from the same read as the list of copies.
+                    FlagCopies song{pathsByKey.at(key->second), {}};
+                    for (const auto &path : song.paths) {
+                        const auto track = sources.trackForPath(path);
+                        if (!track.localCatalogue || track.localCatalogue->observedRecording.empty()) {
+                            song.recordings.clear();
+                            break;
+                        }
+                        song.recordings.push_back(track.localCatalogue->observedRecording);
+                    }
+                    (*copies)[i] = std::move(song);
                 }
             }
         } catch (...) { /* The edits without copies are reported as failed. */ }
@@ -1876,7 +1896,7 @@ void AppCore::readFlagBatch(QueuedFlagBatch batch)
     }));
 }
 
-void AppCore::submitFlagBatch(QueuedFlagBatch batch, const std::vector<std::vector<std::string>> &copies)
+void AppCore::submitFlagBatch(QueuedFlagBatch batch, const std::vector<FlagCopies> &copies)
 {
     using namespace muzaiten::domain;
     auto run = std::make_shared<FlagBatchRun>();
@@ -1887,7 +1907,6 @@ void AppCore::submitFlagBatch(QueuedFlagBatch batch, const std::vector<std::vect
     run->results.reserve(batch.edits.size());
     for (const auto &edit : batch.edits) run->results.push_back({edit.path, false, {}});
 
-    const auto sources = radioSources();
     auto &values = run->values;
     std::unordered_map<std::string, std::size_t> subjectIndex;
     run->validIndices.reserve(batch.edits.size());
@@ -1895,7 +1914,7 @@ void AppCore::submitFlagBatch(QueuedFlagBatch batch, const std::vector<std::vect
 
     for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(batch.edits.size()); ++i) {
         const auto &edit = batch.edits.at(i);
-        const std::vector<std::string> &paths = copies.at(i);
+        const auto &[paths, recordings] = copies.at(i);
         if (paths.empty()) {
             const bool isServiceEdit = isExtensionMedia(edit.path)
                 || edit.ownerKey.has_value()
@@ -1921,18 +1940,7 @@ void AppCore::submitFlagBatch(QueuedFlagBatch batch, const std::vector<std::vect
             }
             continue;
         }
-        std::vector<std::string> recordings;
-        recordings.reserve(static_cast<std::size_t>(paths.size()));
-        bool resolvedAll = true;
-        for (const auto &path : paths) {
-            const auto track = sources.trackForPath(path);
-            if (!track.localCatalogue || track.localCatalogue->observedRecording.empty()) {
-                resolvedAll = false;
-                break;
-            }
-            recordings.push_back(track.localCatalogue->observedRecording);
-        }
-        if (!resolvedAll) continue;
+        if (recordings.empty()) continue;
         for (const auto &recording : recordings) {
             const std::string recQ = recording;
             const auto existing = subjectIndex.find(recQ);

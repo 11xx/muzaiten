@@ -776,6 +776,13 @@ bool PlaylistDatabase::updateItem(const PlaylistItem &item)
 bool PlaylistDatabase::removeItem(std::int64_t itemId)
 {
     MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::removeItem");
+    // The caller answers a listener's command, so a long write elsewhere fails
+    // the removal soon instead of holding up every other command.
+    struct ShortWait {
+        muzaiten::native::SqliteDb *db;
+        ~ShortWait() { if (db) (void)db->exec("PRAGMA busy_timeout=5000;"); }
+    } wait{m_batchActive ? nullptr : &m_db};
+    if (wait.db) (void)m_db.exec("PRAGMA busy_timeout=500;");
     // The lookup below reads first, so outside a batch the write lock is taken
     // up front: a read that turns into a write never waits for another writer.
     SqlUtil::Savepoint transaction(m_db, &m_lastError,

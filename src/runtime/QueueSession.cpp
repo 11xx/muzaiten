@@ -2857,8 +2857,8 @@ void QueueSession::ensureCurrentQueueIdentity()
 
 bool QueueSession::currentQueueBacklogEligible() const
 {
-    if (m_player.queue().size() < 2) return false;
-    if (m_queueSourceKind == "queue") return true;
+    if (m_player.queue().empty()) return false;
+    if (m_queueSourceKind == "queue") return m_player.queue().size() > 1;
     if (m_queueSourceKind != "playlist" || m_playlistSyncMode != PlaylistSyncMode::Staged) return false;
     // A plain copy of a playlist can be opened again from the playlist. Changes
     // that were not written to it exist only here. After a restart or a restore
@@ -2880,9 +2880,10 @@ Json QueueSession::captureCurrentQueueSnapshot(const std::string &source)
 
 void QueueSession::pushQueueSnapshotToBacklog(const Json &snapshot)
 {
-    if (!snapshot.is_object() || snapshot.empty() || nj::getArrayOrEmpty(snapshot, "tracks").size() < 2) {
-        return;
-    }
+    if (!snapshot.is_object() || snapshot.empty()) return;
+    // One song is worth an entry only as what is left of a changed playlist.
+    const std::size_t fewest = nj::getString(snapshot, "sourceKind") == "playlist" ? 1 : 2;
+    if (nj::getArrayOrEmpty(snapshot, "tracks").size() < fewest) return;
 
     if (m_core) {
         const bool radio = queueSnapshotIsRadio(snapshot);
@@ -3037,6 +3038,8 @@ bool QueueSession::restoreSnapshot(const Json &snapshot, const std::string &snap
         const int boundary = index == metadata.currentIndex ? static_cast<int>(metadata.playNextIndex) : index + 1;
         m_player.resetQueue(std::vector<Track>(restored.begin(), restored.end()), index, boundary);
         if (m_extensionQueueRestored) m_extensionQueueRestored();
+        // The rows have new ids, so links of the queue that was replaced fit none of them.
+        setPlaylistLinks({});
         setBasePlaylistTracks({});
         m_player.playAt(index, true, false, false);
         return true;
@@ -3077,6 +3080,7 @@ bool QueueSession::restoreSnapshot(const Json &snapshot, const std::string &snap
         ? nj::getInt(snapshot, "playNextInsertIndex", index + 1) : index + 1;
     m_player.resetQueue(std::vector<Track>(tracks.begin(), tracks.end()), index, boundary);
     if (m_extensionQueueRestored) m_extensionQueueRestored();
+    setPlaylistLinks({});
     setBasePlaylistTracks({});
     m_player.playAt(index);
     return true;
