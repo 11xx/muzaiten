@@ -241,12 +241,14 @@ CatalogueCompileResult compileCatalogueProjection(
     const std::function<bool()> &cancelled,
     bool writeProjectionFile,
     const LocalCatalogue::BrowseIndex *preparedBrowse,
-    std::optional<std::string_view> preparedExcludedKey)
+    std::optional<std::string_view> preparedExcludedKey,
+    std::optional<std::uint64_t> ratingsReadAt)
 {
     const std::function<bool()> isCancelled = [&cancelled] { return cancelled && cancelled(); };
     CatalogueCompileResult out;
     const std::string destPath = catalogueProjectionPath(path);
-    const std::uint64_t deltaVersionBefore = CatalogueRegistry::deltaFor(destPath)->version();
+    const std::uint64_t deltaVersionBefore = ratingsReadAt
+        ? *ratingsReadAt : CatalogueRegistry::deltaFor(destPath)->version();
 
     const auto excluded = profile.effectiveExcludedDirectories();
     const std::string excludedKey = muzaiten::scanner::DirectoryExclusionMatcher::canonicalKey(excluded);

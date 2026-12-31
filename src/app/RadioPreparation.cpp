@@ -18,6 +18,7 @@
 #include "musicdata/RecordShape.h"
 #include "native/Crypto.h"
 #include "native/Fs.h"
+#include "projections/CatalogueCompiler.h"
 #include "projections/CatalogueSnapshot.h"
 #include "projections/HistoryAffinityProjection.h"
 #include "reco/RadioSession.h"
@@ -229,10 +230,13 @@ struct RadioSources::Selected {
     explicit Selected(std::shared_ptr<const muzaiten::domain::HistoryPath> selected,
                       std::shared_ptr<const GroupPeersMap> peers = {})
         : path(std::move(selected))
+        , ratingsReadAt(muzaiten::projections::CatalogueRegistry::deltaFor(
+              muzaiten::projections::catalogueProjectionPath(path->corePath()))->version())
         , core(muzaiten::domain::CoreStore::open(path->corePath()))
         , groupPeers(std::move(peers)) {}
 
     std::shared_ptr<const muzaiten::domain::HistoryPath> path;
+    std::uint64_t ratingsReadAt; // before core opens its read transaction
     muzaiten::domain::CoreResult<muzaiten::domain::CoreStore> core;
     std::shared_ptr<const GroupPeersMap> groupPeers;
     bool snapshotAttempted = false;
@@ -307,7 +311,7 @@ bool RadioSources::ensureCatalogueSnapshot(bool allowCompile) const
     m_selected->snapshotAttempted = true;
     if (allowCompile) m_selected->snapshotCompiled = true;
     auto handle = SelectedRadioLibrary::openSnapshot(
-        *m_selected->core, *m_library, m_selected->path->corePath(), allowCompile);
+        *m_selected->core, *m_library, m_selected->path->corePath(), allowCompile, m_selected->ratingsReadAt);
     if (!handle) {
         m_selected->readError = handle.error().detail;
         return false;

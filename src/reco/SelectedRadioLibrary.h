@@ -44,8 +44,12 @@ struct SnapshotHandle {
 // CatalogueSnapshot for corePath. When allowCompile is false, performs only a
 // lock-free cache check with zero SQLite catalogue scans (safe for runtime
 // point lookups).
+// ratingsReadAt is the version of the shared rating overlay before `core` was
+// opened. Without it, or once the overlay has changed since, the ratings of
+// `core` can be older than the shared ones and stay with the returned handle.
 muzaiten::domain::CoreResult<SnapshotHandle> openSnapshot(
-    CoreStore &core, const Database &config, const CorePath &corePath, bool allowCompile = true);
+    CoreStore &core, const Database &config, const CorePath &corePath, bool allowCompile = true,
+    std::optional<std::uint64_t> ratingsReadAt = std::nullopt);
 
 muzaiten::domain::CoreResult<Files> read(const CoreStore &core, const Database &config,
     const CorePath *corePath = nullptr);

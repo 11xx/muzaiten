@@ -76,7 +76,9 @@ CatalogueCompileResult compileCatalogueProjection(
     const std::function<bool()> &cancelled = {},
     bool writeProjectionFile = true,
     const LocalCatalogue::BrowseIndex *preparedBrowse = nullptr,
-    std::optional<std::string_view> preparedExcludedKey = std::nullopt);
+    std::optional<std::string_view> preparedExcludedKey = std::nullopt,
+    // The overlay version before `core` was opened. Edits made since stay.
+    std::optional<std::uint64_t> ratingsReadAt = std::nullopt);
 
 // Materializes a single BrowseAlbum (with its BrowseFile entries) directly from
 // a mapped CatalogueSnapshot without building a full BrowseIndex map.
