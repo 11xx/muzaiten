@@ -239,6 +239,9 @@
 
 ### Reliability
 
+- New songs get their tags while another music folder is missing, such as a
+  drive that is not connected, on the new storage too. The songs of the missing
+  folder keep their ratings and wait until it is back.
 - **Library > Source directories...** shows when each folder was last scanned,
   and the error of a failed scan, on the new storage too. It said "Not scanned
   yet" for every folder.
