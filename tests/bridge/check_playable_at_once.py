@@ -71,6 +71,9 @@ class Session:
     def queue(self):
         return self.ask("queue")["tracks"]
 
+    def found(self, query):
+        return {row["title"] for row in self.ask("search", query=query)["results"]}
+
     def playlist(self, name="Evening"):
         found, = (row for row in self.ask("playlists-list")["playlists"] if row["name"] == name)
         key = {"core_id": found["core_id"]} if found.get("core_id") else {"id": found["id"]}
@@ -324,12 +327,17 @@ class PlayableAtOnce(unittest.TestCase):
             listener.ask("play-file", path=str(self.second))
             occurrence = listener.playing(SECOND)["track"]["occurrence_id"]
             before = {row["title"]: row["track_count"] for row in listener.ask("library-albums")["albums"]}
+            self.assertEqual((listener.found("water"), listener.found("lantern")), ({THIRD}, {OTHER}))
             events = listener.client.events
             events.clear()
             listener.scan(root=str(self.media))
             albums = [(row["title"], row["track_count"]) for row in listener.ask("library-albums")["albums"]]
             self.assertEqual(sorted(albums), sorted(before.items()))
             self.assertEqual(set(listener.tracks()), {FIRST, SECOND, "Low Water (live)", OTHER})
+            # The same session finds the new title and every other song.
+            until(lambda: listener.found("water") == {"Low Water (live)"}, "the new title in search")
+            self.assertEqual((listener.found("quay"), listener.found("lantern")),
+                             ({FIRST, SECOND, "Low Water (live)"}, {OTHER}))
             status = listener.playing(SECOND)
             self.assertEqual(status["track"]["occurrence_id"], occurrence)
             self.assertFalse([event for event in events if event.get("event") == "track_skipped"])
@@ -385,9 +393,12 @@ class PlayableAtOnce(unittest.TestCase):
                 db.execute(f"DELETE FROM {table}")
         self.assertEqual(self.files(), {})
         with self.runtime() as listener:
+            # A search that comes first may see an empty index.
+            listener.found("lantern")
             until(lambda: len(self.files()) == 4, "the older library's files")
             self.assertEqual(self.assert_unread(), carried)
             until(lambda: len(listener.tracks()) == 4, "the library")
+            until(lambda: listener.found("lantern") == {OTHER}, "the older library's songs in search")
             until(lambda: [row["path"] for row in listener.queue()]
                   == [str(p) for p in (self.second, self.third, self.other)], "the restored queue")
             listener.ask("play-file", path=str(self.first))
