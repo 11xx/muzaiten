@@ -1277,7 +1277,7 @@ bool GStreamerPlaybackBackend::preparedServiceOpeningUsable(const std::string &u
     const auto state = m_preparedSession->continuationState();
     return m_preparedSession->stats().storedBytes > 0
         && state != StreamContinuationState::Failed && state != StreamContinuationState::Rejected
-        && (m_preparedSession->readerOpen()
+        && (m_preparedSession->readerOpen() || m_preparedSession->restReceived()
             || (m_preparedSessionInfo.representation.mode == StreamRepresentation::Mode::Ranged
                 && state == StreamContinuationState::Completed));
 }
