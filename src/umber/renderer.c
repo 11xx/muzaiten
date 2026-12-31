@@ -596,6 +596,7 @@ struct mzt_renderer {
     bool image_backpressured;
     bool studio_retry;
     double recovered_ms;
+    int failures_in_a_row;
 
     SDL_Window *window;
     bool window_is_vulkan_wsi;
@@ -1949,6 +1950,14 @@ bool mzt_renderer_lost(const mzt_renderer *r) {
 
 bool mzt_renderer_recover(mzt_renderer *r, int width, int height) {
     if (r == NULL || r->host == NULL) return false;
+    /* A window that keeps failing soon after a new start gets the CPU once, then gives up. */
+    const double now = mzt_now_ms();
+    r->failures_in_a_row = r->recovered_ms > 0.0 && now - r->recovered_ms < 60000.0 ? r->failures_in_a_row + 1 : 1;
+    if (r->failures_in_a_row > 2) {
+        fprintf(stderr, "muzaiten-umber: the window failed again after it was reopened\n");
+        return false;
+    }
+    r->recovered_ms = now;
     /* The video system outlives the old window, so events and clipboard stay. */
     const bool video = SDL_InitSubSystem(SDL_INIT_VIDEO);
     const bool offscreen = r->owns_sdl_video;
@@ -1961,11 +1970,7 @@ bool mzt_renderer_recover(mzt_renderer *r, int width, int height) {
     r->last_seen_busy_skips = r->last_seen_presented = 0U;
     r->last_seen_stale_drops = r->last_seen_present_wait_timeouts = 0U;
 
-    /* A device that fails again soon after a new start is left alone. */
-    const double now = mzt_now_ms();
-    mzt_backend_pref pref = r->pref;
-    if (r->recovered_ms > 0.0 && now - r->recovered_ms < 60000.0) pref = MZT_BACKEND_CPU;
-    r->recovered_ms = now;
+    mzt_backend_pref pref = r->failures_in_a_row > 1 ? MZT_BACKEND_CPU : r->pref;
     char why[256] = "the window did not open";
     bool ok = open_host(r, pref, offscreen) == USH_OK;
     if (!ok && pref != MZT_BACKEND_CPU) ok = open_host(r, MZT_BACKEND_CPU, offscreen) == USH_OK;

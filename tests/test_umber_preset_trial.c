@@ -51,6 +51,20 @@ int main(void) {
     expect("trying a preset", session(NULL, -1, 0.0f), 271.0f);
     expect("returning to the preset", session(NULL, MZT_PRESET_COMPACT, 0.0f), 233.0f);
 
+    /* Adjustments saved against the former hash of a preset are parked under the present one. */
+    {
+        char base[PATH_MAX];
+        mzt_paths_layout_file(&paths, base, sizeof(base));
+        mzt_layout_config saved;
+        mzt_layout_apply_preset(&saved, MZT_PRESET_COMPACT);
+        saved.artist_sidebar_width = 241.0f;
+        (void)session(NULL, MZT_PRESET_COMPACT, 0.0f);
+        CHECK(mzt_workspace_save_runtime(&paths, base, "83b28b3602f17b0cb41132d88f16eeb2273561e92ed924baadbcbccac8f23e02",
+                                         &saved, err, sizeof(err)));
+        expect("an update between two bases", session(NULL, -1, 0.0f), 271.0f);
+        expect("returning after an update", session(NULL, MZT_PRESET_COMPACT, 233.0f), 241.0f);
+    }
+
     mzt_layout_config own;
     mzt_layout_apply_preset(&own, MZT_PRESET_QUEUE_FOCUS);
     mzt_paths_state_dir_umber(&paths, sub, sizeof(sub));

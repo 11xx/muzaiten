@@ -101,11 +101,14 @@ static void read_base_header(const char *text, char path[PATH_MAX], char sha256[
     }
 }
 
-static bool is_preset_hash(const char *sha256) {
+/* Replaces the hash of a preset with the one it has now. */
+static bool current_preset_hash(char sha256[65]) {
     for (int preset = MZT_PRESET_CLASSIC; preset <= MZT_PRESET_COMPACT; ++preset) {
         char hash[65];
         mzt_workspace_compute_base_hash(NULL, (mzt_preset)preset, hash, NULL);
-        if (strcmp(hash, sha256) == 0) return true;
+        if (strcmp(hash, sha256) != 0 && !is_former_preset_hash((mzt_preset)preset, sha256)) continue;
+        memcpy(sha256, hash, sizeof(hash));
+        return true;
     }
     return false;
 }
@@ -121,8 +124,10 @@ static bool parked_state_file(const char *ws_path, const char *base_path, const 
     return hash[0] != '\0' && n > 0 && n < PATH_MAX;
 }
 
-/* Parks the adjustments of another layout or preset and takes back those of this one. */
-static void switch_base(const char *ws_path, const char *base_path, bool from_disk, const char *base_sha256) {
+/* Parks the adjustments of another layout or preset and takes back those of this one. A base with
+ * a file keeps its place also while that file is refused. False leaves the adjustments of the
+ * other layout in the active file. */
+static bool switch_base(const char *ws_path, const char *base_path, bool has_file, const char *base_sha256) {
     char *text = NULL;
     size_t len = 0U;
     char old_path[PATH_MAX] = "", old_sha[65] = "", parked[PATH_MAX];
@@ -130,13 +135,14 @@ static void switch_base(const char *ws_path, const char *base_path, bool from_di
     free(text);
     if (old_sha[0] != '\0') {
         bool same_path = old_path[0] == '\0' || strcmp(old_path, base_path) == 0;
-        bool old_preset = is_preset_hash(old_sha);
-        bool other_preset = old_preset && !from_disk && strcmp(old_sha, base_sha256) != 0;
-        if (same_path && !other_preset) return;
+        bool old_preset = current_preset_hash(old_sha);
+        bool other_preset = old_preset && !has_file && strcmp(old_sha, base_sha256) != 0;
+        if (same_path && !other_preset) return true;
         if (!parked_state_file(ws_path, old_path[0] != '\0' ? old_path : base_path, old_preset ? old_sha : "", parked) ||
-            rename(ws_path, parked) != 0) return;
+            rename(ws_path, parked) != 0) return false;
     }
-    if (parked_state_file(ws_path, base_path, from_disk ? "" : base_sha256, parked)) (void)rename(parked, ws_path);
+    if (!parked_state_file(ws_path, base_path, has_file ? "" : base_sha256, parked)) return false;
+    return rename(parked, ws_path) == 0 || errno == ENOENT;
 }
 
 bool mzt_workspace_load(const mzt_paths *paths, const char *base_layout_path,
@@ -179,10 +185,14 @@ bool mzt_workspace_load(const mzt_paths *paths, const char *base_layout_path,
     if (paths != NULL) {
         mzt_paths_workspace_state_file(paths, ws_path, sizeof(ws_path));
     }
-    if (ws_path[0] != '\0') switch_base(ws_path, eff_base, from_disk, res.base_layout_sha256);
+    if (ws_path[0] != '\0' && !switch_base(ws_path, eff_base, from_disk || base_refused, res.base_layout_sha256)) {
+        res.workspace_locked = true;
+        if (err != NULL && err_cap > 0U && err[0] == '\0')
+            snprintf(err, err_cap, "Adjustments of the other layout could not be set aside, so changes are not saved");
+    }
     char *ws_buf = NULL;
     size_t ws_len = 0U;
-    if (ws_path[0] != '\0' && read_whole_file(ws_path, &ws_buf, &ws_len)) {
+    if (ws_path[0] != '\0' && !res.workspace_locked && read_whole_file(ws_path, &ws_buf, &ws_len)) {
         char stored_path[PATH_MAX] = "";
         char stored_sha[65] = "";
         size_t pos = 0U;

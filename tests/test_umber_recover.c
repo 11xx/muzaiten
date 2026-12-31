@@ -67,6 +67,8 @@ int main(void) {
         CHECK(mzt_renderer_set_cover_image(r, COVER, 4, 4, blue, 7));
         CHECK(draw(r, COVER) == 0x0000FFU);
     }
+    /* A third loss in a row means that no renderer works here. */
+    CHECK(!mzt_renderer_recover(r, 64, 64));
     mzt_renderer_destroy(r);
     return 0;
 }
