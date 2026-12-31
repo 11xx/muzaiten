@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cctype>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -366,18 +367,41 @@ bool isProtectedContentField(std::string_view normalized)
         || normalized == "buffer";
 }
 
-// Fields that carry library text: titles, names, labels, search text and paths.
-bool isLibraryTextField(std::string_view normalized)
+bool endsWithAny(std::string_view normalized, std::span<const std::string_view> suffixes)
 {
-    static constexpr std::array<std::string_view, 24> suffixes{
-        "title", "name", "artist", "artists", "album", "albums", "genre", "genres",
-        "composer", "comment", "label", "query", "source_text", "selection_key",
-        "path", "paths", "dir", "directory", "directories", "folder", "file", "files",
-        "root", "uri",
+    return std::ranges::any_of(suffixes, [&](std::string_view suffix) { return normalized.ends_with(suffix); });
+}
+
+// Fields that name music wherever they appear.
+bool isMusicField(std::string_view normalized)
+{
+    static constexpr std::array<std::string_view, 9> suffixes{
+        "artist", "artists", "album", "albums", "genre", "genres", "composer", "source_text", "selection_key",
     };
-    return std::ranges::any_of(suffixes, [&](std::string_view suffix) {
-        return normalized.ends_with(suffix);
-    });
+    return endsWithAny(normalized, suffixes);
+}
+
+// Fields that carry library text: titles, music names and local paths. Names,
+// labels, comments and search text count only inside a row of the library,
+// because other objects use the same keys.
+bool isLibraryTextField(std::string_view normalized, bool libraryRow)
+{
+    static constexpr std::array<std::string_view, 11> anywhere{
+        "title", "path", "paths", "dir", "directory", "directories", "folder", "folders", "file", "files", "root",
+    };
+    static constexpr std::array<std::string_view, 5> rowOnly{"name", "label", "comment", "query", "uri"};
+    return isMusicField(normalized) || endsWithAny(normalized, anywhere)
+        || (libraryRow && endsWithAny(normalized, rowOnly));
+}
+
+// Keys whose value is one library row or a list of them.
+bool holdsLibraryRows(std::string_view normalized)
+{
+    static constexpr std::array<std::string_view, 14> suffixes{
+        "track", "tracks", "playlist", "playlists", "queue", "folders", "albums", "artists", "genres",
+        "album", "artist", "genre", "items", "rows",
+    };
+    return endsWithAny(normalized, suffixes);
 }
 
 bool isPemLabelChar(char ch) noexcept
@@ -1457,7 +1481,7 @@ void SecretRedactor::redactValueInPlace(native::Json &value, int depth) const
     redactFieldInPlace(value, depth, false);
 }
 
-void SecretRedactor::redactFieldInPlace(native::Json &value, int depth, bool libraryText) const
+void SecretRedactor::redactFieldInPlace(native::Json &value, int depth, bool libraryText, bool libraryRows) const
 {
     if (depth >= kMaxJsonDepth) {
         value = std::string("[redacted]");
@@ -1467,24 +1491,30 @@ void SecretRedactor::redactFieldInPlace(native::Json &value, int depth, bool lib
         std::string &text = value.get_ref<std::string &>();
         if (libraryText && text.find("://") == std::string::npos) {
             redactLiveSecretsInPlace(text);
+            redactAuthHeadersInPlace(text);
         } else {
             redactStringInPlace(text);
         }
         return;
     }
     if (value.is_object()) {
-        redactJsonInPlace(value, depth);
+        redactObjectInPlace(value, depth, libraryRows);
         return;
     }
     if (value.is_array()) {
         for (auto &item : value) {
-            redactFieldInPlace(item, depth + 1, libraryText);
+            redactFieldInPlace(item, depth + 1, libraryText, libraryRows);
         }
         return;
     }
 }
 
 void SecretRedactor::redactJsonInPlace(native::Json &object, int depth) const
+{
+    redactObjectInPlace(object, depth, false);
+}
+
+void SecretRedactor::redactObjectInPlace(native::Json &object, int depth, bool libraryRow) const
 {
     if (!object.is_object()) {
         object = native::Json::object();
@@ -1509,6 +1539,9 @@ void SecretRedactor::redactJsonInPlace(native::Json &object, int depth) const
 
     char stackBuf[128];
     std::string heapBuf;
+    for (auto it = object.begin(); !libraryRow && it != object.end(); ++it) {
+        libraryRow = isMusicField(normalizeKeyInto(it.key(), stackBuf, heapBuf));
+    }
     if (!hasKeyToRename) {
         for (auto it = object.begin(); it != object.end(); ++it) {
             const std::string_view normalized = normalizeKeyInto(it.key(), stackBuf, heapBuf);
@@ -1519,7 +1552,8 @@ void SecretRedactor::redactJsonInPlace(native::Json &object, int depth) const
                 it.value() = "[redacted]";
                 continue;
             }
-            redactFieldInPlace(it.value(), depth + 1, isLibraryTextField(normalized));
+            redactFieldInPlace(it.value(), depth + 1, isLibraryTextField(normalized, libraryRow),
+                               holdsLibraryRows(normalized));
         }
         return;
     }
@@ -1535,7 +1569,8 @@ void SecretRedactor::redactJsonInPlace(native::Json &object, int depth) const
             sanitized[std::move(safeKey)] = "[redacted]";
             continue;
         }
-        redactFieldInPlace(it.value(), depth + 1, isLibraryTextField(normalized));
+        redactFieldInPlace(it.value(), depth + 1, isLibraryTextField(normalized, libraryRow),
+                           holdsLibraryRows(normalized));
         sanitized[std::move(safeKey)] = std::move(it.value());
     }
     object = std::move(sanitized);
