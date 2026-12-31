@@ -52,6 +52,7 @@ public:
         NT_CASE(legacyWeightsSeedDefaultOnce)
         NT_CASE(corruptStorageFallsBack)
         NT_DATA_CASE(storedDecayOutsideImportLimitsUsesDefaults)
+        NT_CASE(savingKeepsUnusableStorage)
         NT_CASE(writeReadRoundTrip)
         NT_CASE(historyCapsAtFiftySnapshots)
         NT_CASE(undoRedoDiscardsRedoTail)
@@ -181,6 +182,39 @@ public:
         NT_COMPARE(loaded.noveltyDecayFloor, key == "noveltyDecayFloor" ? defaults.noveltyDecayFloor : 0.35);
         NT_COMPARE(loaded.ratingDecayFloor, key == "ratingDecayFloor" ? defaults.ratingDecayFloor : 0.6);
         NT_COMPARE(restored.activeProfile().weights.audioWeight, 4.25);
+    }
+
+    void savingKeepsUnusableStorage()
+    {
+        // One weight this version does not know makes the whole file unusable.
+        RadioProfileStore written;
+        NT_VERIFY(written.createProfile("Evening", true));
+        NT_VERIFY(written.save());
+        const std::string path = RadioProfileStore::storagePath();
+        const std::string unusable = replaceAll(contents(path), "\"genreWeight\"", "\"laterWeight\"");
+        NT_VERIFY(unusable != contents(path));
+
+        const std::string kept = path + ".damaged";
+        const std::string second = kept + ".1";
+        std::error_code ec;
+        for (const std::string &copy : {kept, second}) {
+            NT_VERIFY(writeFile(path, unusable));
+            RadioProfileStore store;
+            NT_VERIFY(!store.load());
+            NT_COMPARE(contents(path), unusable);
+            NT_VERIFY(!std::filesystem::exists(copy, ec));
+            NT_VERIFY(store.createProfile("New", true));
+            NT_VERIFY(store.save());
+            NT_COMPARE(contents(copy), unusable);
+            NT_VERIFY(store.save());
+
+            RadioProfileStore restored;
+            NT_VERIFY(restored.load());
+            NT_COMPARE(restored.activeProfileName(), std::string("New"));
+        }
+        NT_VERIFY(!std::filesystem::exists(kept + ".2", ec));
+        NT_VERIFY(std::filesystem::remove(kept, ec));
+        NT_VERIFY(std::filesystem::remove(second, ec));
     }
 
     void writeReadRoundTrip()
