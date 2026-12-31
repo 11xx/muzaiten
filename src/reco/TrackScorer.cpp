@@ -64,7 +64,7 @@ constexpr std::array<WeightEntry, 18> kWeightEntries{{
     {"skipPenalty", &TrackScorer::Weights::skipPenalty, -100.0, 0.0,
      "Skip penalty", "Penalty for tracks with a high skip rate.", false},
     {"sameArtistPenalty", &TrackScorer::Weights::sameArtistPenalty, -100.0, 0.0,
-     "Same artist penalty", "Soft penalty for repeating recently heard artists.", false},
+     "Same artist penalty", "Takes points from songs by the last 12 artists Radio chose or played. The artist you started from keeps them.", false},
 }};
 
 auto findWeightEntry(std::string_view key)
@@ -360,6 +360,11 @@ Weights weightsFromJson(std::string_view json, std::string *error)
     return weights;
 }
 
+void addSameArtistPenalty(Scored &scored, const Weights &weights)
+{
+    pushIfNonZero(scored, "same-artist", weights.sameArtistPenalty);
+}
+
 Scored score(const Candidate &candidate, const Affinity &affinity, const SeedContext &seed)
 {
     return score(candidate, affinity, seed, defaultWeights());
@@ -494,7 +499,7 @@ Scored score(const Candidate &candidate, const Affinity &affinity, const SeedCon
     // Tokenized so multi-artist credits ("A; B", "A feat. B") match component artists.
     // The hard "no same artist within k picks" throttle lives in RadioSession.
     if (FoldKey::artistsOverlap(candidate.artistFolded, seed.recentArtistsFolded)) {
-        pushIfNonZero(scored, "same-artist", effectiveWeights.sameArtistPenalty);
+        addSameArtistPenalty(scored, effectiveWeights);
     }
 
     if (seed.tasteProfile != nullptr) {

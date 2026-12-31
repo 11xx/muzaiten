@@ -122,7 +122,7 @@ struct Weights {
     double recencyPenalty = -2.0;
     double recencyHalfLifeDays = 14.0;
     double skipPenalty = -2.5;
-    double sameArtistPenalty = -0.6;
+    double sameArtistPenalty = -0.3;
 };
 
 struct WeightSpec {
@@ -156,6 +156,8 @@ Weights weightsFromJson(std::string_view json, std::string *error = nullptr);
 std::string weightsToJson(const Weights &weights);
 
 Scored score(const Candidate &candidate, const Affinity &affinity, const SeedContext &seed);
+// Takes the "same-artist" points from an already scored song.
+void addSameArtistPenalty(Scored &scored, const Weights &weights);
 Scored score(const Candidate &candidate, const Affinity &affinity, const SeedContext &seed,
              const Weights &weights);
 
