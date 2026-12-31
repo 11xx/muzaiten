@@ -1436,8 +1436,15 @@ void RuntimeIpcV2::wireSignals()
     }
     if (m_core.m_recoveryFolder != nullptr) {
         m_nativeConns.push_back(m_core.m_recoveryFolder->changed.connectScoped(alive, [this] {
-            publishDomainEvent("library", {"recovery_folder"});
+            publishDomainEvent("library", {"recovery_folder"}, Json{{"recovery_status", m_core.m_recoveryFolder->status()}});
+            giveRecoveryWarning();
         }));
+        if (m_core.m_ipc != nullptr) {
+            // After the reply to the subscription.
+            m_nativeConns.push_back(m_core.m_ipc->clientSubscribed.connectScoped(alive, [this, alive, mainLoop = m_loop] {
+                muzaiten::native::postGuarded(*mainLoop, alive, [this] { giveRecoveryWarning(); });
+            }));
+        }
     }
 
     onCoreCatalogueBound();
@@ -1949,6 +1956,16 @@ std::string RuntimeIpcV2::currentArtworkPath() const
         return m_currentArtworkPath;
     }
     return {};
+}
+
+void RuntimeIpcV2::giveRecoveryWarning()
+{
+    auto *folder = m_core.m_recoveryFolder.get();
+    if (m_shuttingDown || folder == nullptr || m_core.m_ipc == nullptr || !m_core.m_ipc->hasReceiver("notices")) return;
+    const auto warning = folder->pendingWarning();
+    if (warning.empty()) return;
+    m_core.notice(warning, 60000);
+    folder->warningGiven();
 }
 
 void RuntimeIpcV2::publishDomainEvent(const std::string &domain, const std::vector<std::string> &changedKeys, const Json &extra)
@@ -5237,7 +5254,7 @@ void RuntimeIpcV2::replyWithCheckpointsList(const std::string &folderOverride, I
     auto *ownerLoop = m_loop;
     const auto alive = m_alive.token();
     muzaiten::native::ThreadPool::global().submitDetached(
-        [ownerLoop, alive, folder, recoveryStatus, sharedReply]() mutable {
+        [this, ownerLoop, alive, folder, recoveryStatus, sharedReply]() mutable {
         Json checkpointsArr = Json::array();
         std::string discoveryError;
         const std::filesystem::path fsFolder = toFsPath(folder);
@@ -5292,8 +5309,10 @@ void RuntimeIpcV2::replyWithCheckpointsList(const std::string &folderOverride, I
 
         muzaiten::native::postGuarded(
             *ownerLoop, alive,
-            [folder, recoveryStatus, checkpointsArr = std::move(checkpointsArr), discoveryError, sharedReply]() mutable {
+            [this, folder, recoveryStatus, checkpointsArr = std::move(checkpointsArr), discoveryError, sharedReply]() mutable {
                 if (!*sharedReply) return;
+                // The search of the folder takes long. The status may have changed since.
+                if (m_core.m_recoveryFolder != nullptr) recoveryStatus = m_core.m_recoveryFolder->status();
                 Json out{
                     {"recovery_folder", folder},
                     {"checkpoints", std::move(checkpointsArr)},

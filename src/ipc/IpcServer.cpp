@@ -809,7 +809,17 @@ void IpcServer::setCurrentClientSubscribed(bool subscribed, const std::vector<st
         it->second.unackedDeltas = 0;
         it->second.rebaseRequired = false;
         it->second.rebaseNoticePending = false;
+        clientSubscribed();
     }
+}
+
+bool IpcServer::hasReceiver(std::string_view domain) const
+{
+    const auto name = muzaiten::native::toLowerAscii(muzaiten::native::trim(domain));
+    return std::ranges::any_of(m_clients, [&](const auto &entry) {
+        const auto &[socket, client] = entry;
+        return client.subscribed && !client.rebaseRequired && client.subscribedDomains.contains(name) && socket->isConnected();
+    });
 }
 
 bool IpcServer::acknowledgeCurrentClientRevision(std::uint64_t revision, bool *rebaseRequiredOut,

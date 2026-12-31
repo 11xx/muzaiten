@@ -488,6 +488,7 @@ private:
     muzaiten::native::Json closedCatalogueRouteError(const std::string &routeId);
     muzaiten::native::Json extensionVaultStatusJson() const;
 
+    void giveRecoveryWarning();
     void publishDomainEvent(const std::string &domain, const std::vector<std::string> &changedKeys,
                             const muzaiten::native::Json &extra = muzaiten::native::Json::object());
 

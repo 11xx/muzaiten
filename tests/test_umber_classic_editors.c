@@ -528,6 +528,19 @@ static void test_checkpoint_restore_editor(void) {
     CHECK(frame_has_text(&frame, "Verified"));
     build_and_check(640, 520, &frame, true);
 
+    /* A copy ends while the page is open. The list of points stays, without another search. */
+    push_json("{\"type\":\"delta\",\"domain\":\"library\",\"changed_keys\":[\"recovery_folder\"],"
+              "\"recovery_status\":{\"error\":\"The last copy did not finish.\"}}");
+    build_and_check(1280, 800, &frame, true);
+    CHECK(frame_has_text(&frame, "The last copy did not finish."));
+    CHECK(!frame_has_text(&frame, "Newer work is unprotected"));
+    CHECK(frame_has_text(&frame, "fixture-lineage"));
+    push_json("{\"type\":\"delta\",\"domain\":\"library\",\"changed_keys\":[\"recovery_folder\"],"
+              "\"recovery_status\":{\"current\":true}}");
+    build_and_check(1280, 800, &frame, true);
+    CHECK(!frame_has_text(&frame, "The last copy did not finish."));
+    CHECK(drain_command("checkpoints-list", NULL, 0U) == 0U);
+
     /* Prefix checkpoint requires explicit confirmation before restore. */
     ui->dlg.ckpt_selected_idx = 1;
     CHECK(p6_text_input_set_text(&ui->dlg.inputs[1], "/tests/out"));

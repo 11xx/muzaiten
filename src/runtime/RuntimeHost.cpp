@@ -1465,8 +1465,6 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                         runtime.m_coreScanStore->refreshPendingCount();
                         runtime.m_recoveryFolder = std::make_unique<RecoveryFolder>(*runtime.m_catalogueOwner, runtime.stores().profile());
                         runtime.updateRecoveryBulkActivity();
-                        state->nativeConns.push_back(runtime.m_recoveryFolder->warning.connectScoped(
-                            runtimeAlive, [core = &runtime](const std::string &message) { core->notice(message, 60000); }));
                         state->nativeConns.push_back(runtime.m_recoveryFolder->changed.connectScoped(
                             runtimeAlive, [receiver, postHost] {
                                 postHost([receiver] { receiver->recoveryFolderChanged(); });

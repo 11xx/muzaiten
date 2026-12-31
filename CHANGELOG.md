@@ -248,7 +248,8 @@
 - When recovery copies keep failing, the window says so, and **Settings >
   Recovery & checkpoints...** names the reason in plain words with the date of the
   last good copy. The attempts get rarer, down to one a day, also across
-  restarts of the player.
+  restarts of the player. The first window that opens says it when none was
+  open, and an open **Recovery & checkpoints...** follows a copy by itself.
 - Recovery copies go on after a recovery folder did not answer for a moment, and
   no sleep or change of the clock makes the wait for the next copy longer.
 - A stop after the album or at the end of the queue, asked for by a script or an

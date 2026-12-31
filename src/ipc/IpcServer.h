@@ -173,6 +173,8 @@ public:
     // clients to rebase-required without blocking playback or healthy clients.
     void publishEvent(std::string_view domain, std::uint64_t revision, muzaiten::native::Json eventPayload,
                       std::uint64_t onlyClientId = 0);
+    // Whether a client that asked for this domain by name receives its next event.
+    bool hasReceiver(std::string_view domain) const;
 
     // Non-blocking targeted single-client event push by connectionId
     // (`currentIpcClientId()`). Never broadcasts globally, does not require
@@ -200,6 +202,7 @@ public:
     std::string lastError() const;
 
     muzaiten::native::Signal<std::uint64_t> clientDisconnected;
+    muzaiten::native::Signal<> clientSubscribed;
     muzaiten::native::Signal<std::uint64_t> clientOutboundDrained;
 
 private:

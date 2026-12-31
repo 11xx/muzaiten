@@ -37,8 +37,10 @@ public:
                                         std::string *error = nullptr);
 
     muzaiten::native::Signal<> changed;
-    // Copies keep failing. The text is for the listener.
-    muzaiten::native::Signal<std::string> warning;
+    // What the listener has to hear about failing copies, or nothing. It stays
+    // until warningGiven() reports that a window received it.
+    std::string pendingWarning() const;
+    void warningGiven();
 
 private:
     void prepareForSleep(bool sleeping);

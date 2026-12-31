@@ -222,8 +222,9 @@ once. A folder that cannot be reached, such as one on a drive that is not
 connected, is looked for again every 5 minutes. No wait gets longer when the
 computer sleeps or its clock changes.
 
-When copies keep failing, the window says so, and **Recovery & checkpoints...**
-shows the reason, the number of attempts and the date of the last good copy.
+When copies keep failing, the window says so. If no window is open, the next one
+that opens says it. **Recovery & checkpoints...** shows the reason, the number of
+attempts and the date of the last good copy, and follows a copy while it is open.
 
 After you set the library back to an earlier backup, choose another folder for
 new copies. The copies in the old folder stay as they are and can be restored.

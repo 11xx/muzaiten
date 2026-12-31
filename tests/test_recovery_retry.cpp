@@ -77,6 +77,7 @@ public:
         NT_CASE(keepsALongChoiceReadable)
         NT_CASE(waitsNoLongerThanPlannedAfterASleep)
         NT_CASE(waitsNoLongerThanPlannedAfterAClockChange)
+        NT_CASE(keepsTheWarningUntilItIsGiven)
     NT_END_SUITE()
 
     void initTestCase()
@@ -364,8 +365,13 @@ public:
         std::string told;
         for (int start = 0; start < 4; ++start) {
             RecoveryFolder recovery(*owner, profile);
-            auto connection = recovery.warning.connectScoped([&](const std::string &text) { ++warnings; told = text; });
             attempts += copiesWithin(recovery, 6 * 60);
+            if (const auto text = recovery.pendingWarning(); !text.empty()) {
+                ++warnings;
+                told = text;
+                recovery.warningGiven();
+                NT_COMPARE(recovery.pendingWarning(), std::string());
+            }
             const auto status = recovery.status();
             NT_VERIFY(!nj::getBool(status, "current"));
             NT_VERIFY(nj::getString(status, "error").contains("The last good copy is from "));
@@ -478,6 +484,34 @@ public:
         // Half of the minute is over. The next start does not begin it again.
         RecoveryFolder recovery(*owner, profile);
         NT_COMPARE(copiesWithin(recovery, 40), 1);
+        readable(drive, true);
+    }
+
+    // Copies failed while no window was open. The warning waits for one, also in the next run.
+    void keepsTheWarningUntilItIsGiven()
+    {
+        const auto drive = root / "unheard";
+        NT_COMPARE(::mkdir(drive.c_str(), 0700), 0);
+        {
+            RecoveryFolder recovery(*owner, profile);
+            NT_COMPARE(recovery.choose(drive.string()), std::string());
+            NT_VERIFY(nt::waitFor([&] { return nj::getBool(recovery.status(), "current"); }, 15000));
+            NT_COMPARE(recovery.pendingWarning(), std::string());
+        }
+        readable(drive, false);
+        {
+            RecoveryFolder recovery(*owner, profile);
+            NT_COMPARE(copiesWithin(recovery, 420), 3);
+        }
+        for (int start = 0; start < 2; ++start) {
+            RecoveryFolder recovery(*owner, profile);
+            NT_VERIFY(recovery.pendingWarning().contains("The last good copy is from "));
+            if (start == 1) recovery.warningGiven();
+        }
+        RecoveryFolder recovery(*owner, profile);
+        NT_COMPARE(recovery.pendingWarning(), std::string());
+        wallSeconds -= 30 * 86400;
+        NT_VERIFY(!recovery.pendingWarning().empty());
         readable(drive, true);
     }
 

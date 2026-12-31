@@ -1414,9 +1414,7 @@ void RecoveryFolder::recordFailure(const CoreError &error, bool temporary)
     failures["count"] = m_consecutiveFailures;
     failures["version"] = std::string(muzaiten::buildVersion);
     failures["reason"] = plainReason(error.code, error.detail);
-    const bool tell = (!temporary || m_consecutiveFailures >= recurringFailures)
-        && now - nj::getInt64(failures, "told", 0) >= warningIntervalMs;
-    if (tell) failures["told"] = now;
+    failures["lasting"] = !temporary;
     m_choice["failures"] = std::move(failures);
     m_choice["nextCopy"] = now + backoffMs[step];
     m_choice["wait"] = backoffMs[step];
@@ -1424,7 +1422,25 @@ void RecoveryFolder::recordFailure(const CoreError &error, bool temporary)
     (void)save(m_choice);
     m_error = failureText();
     muzaiten::native::logWarnf("RecoveryFolder: copy failed (attempt %d): %s", m_consecutiveFailures, error.detail.c_str());
-    if (tell) warning("The automatic copy of your library failed. " + m_error + " See Settings > Recovery & checkpoints...");
+}
+
+std::string RecoveryFolder::pendingWarning() const
+{
+    const auto failures = nj::getObjectOrEmpty(m_choice, "failures");
+    if (m_consecutiveFailures == 0 || (!nj::getBool(failures, "lasting") && m_consecutiveFailures < recurringFailures))
+        return {};
+    // A clock that was set back must not silence the warning.
+    const auto since = wallMs() - nj::getInt64(failures, "told", 0);
+    if (since >= 0 && since < warningIntervalMs) return {};
+    return "The automatic copy of your library failed. " + failureText() + " See Settings > Recovery & checkpoints...";
+}
+
+void RecoveryFolder::warningGiven()
+{
+    auto failures = nj::getObjectOrEmpty(m_choice, "failures");
+    failures["told"] = wallMs();
+    m_choice["failures"] = std::move(failures);
+    (void)save(m_choice);
 }
 
 void RecoveryFolder::markDirty(bool immediate)

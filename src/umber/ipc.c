@@ -7927,21 +7927,23 @@ static void apply_semantic_query_reply(mzt_ipc *c, const mzt_json *msg) {
     }
 }
 
+/* The state of the automatic copies. What a search of the folder found stays. */
+static void apply_recovery_status(mzt_recovery_status *recovery, const mzt_json *status) {
+    recovery->known = status != NULL && status->type == MZT_JSON_OBJECT;
+    recovery->no_copies = mzt_json_bool(mzt_json_get(status, "no_copies"), false);
+    recovery->current = mzt_json_bool(mzt_json_get(status, "current"), false);
+    recovery->unavailable = mzt_json_bool(mzt_json_get(status, "unavailable"), false);
+    recovery->canceled = mzt_json_bool(mzt_json_get(status, "cancelled"), false);
+    recovery->busy = mzt_json_bool(mzt_json_get(status, "busy"), false);
+    recovery->newer = mzt_json_bool(mzt_json_get(status, "newer"), false);
+    copy_str(recovery->error, sizeof(recovery->error), mzt_json_str(mzt_json_get(status, "error"), ""));
+}
+
 static void apply_checkpoints_reply(mzt_ipc *c, const mzt_json *msg) {
     mzt_ipc_state *s = &c->st;
     s->checkpoints_loaded = true;
-    const mzt_json *status = mzt_json_get(msg, "recovery_status");
     mzt_recovery_status *recovery = &s->recovery_status;
-    *recovery = (mzt_recovery_status){
-        .known = status != NULL && status->type == MZT_JSON_OBJECT,
-        .no_copies = mzt_json_bool(mzt_json_get(status, "no_copies"), false),
-        .current = mzt_json_bool(mzt_json_get(status, "current"), false),
-        .unavailable = mzt_json_bool(mzt_json_get(status, "unavailable"), false),
-        .canceled = mzt_json_bool(mzt_json_get(status, "cancelled"), false),
-        .busy = mzt_json_bool(mzt_json_get(status, "busy"), false),
-        .newer = mzt_json_bool(mzt_json_get(status, "newer"), false),
-    };
-    copy_str(recovery->error, sizeof(recovery->error), mzt_json_str(mzt_json_get(status, "error"), ""));
+    apply_recovery_status(recovery, mzt_json_get(msg, "recovery_status"));
     copy_str(recovery->discovery_error, sizeof(recovery->discovery_error),
              mzt_json_str(mzt_json_get(msg, "message"), ""));
     const char *rf = mzt_json_str(mzt_json_get(msg, "recovery_folder"), NULL);
@@ -10190,6 +10192,8 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
                 if (json_array_has_str(ck, "semantic_model")) s->semantic_model_rev++;
                 if (json_array_has_str(ck, "mpd_import")) s->mpd_import_rev++;
                 if (json_array_has_str(ck, "scan_config")) apply_scan_config(s, mzt_json_get(msg, "scan_config"));
+                const mzt_json *copies = mzt_json_get(msg, "recovery_status");
+                if (copies != NULL) apply_recovery_status(&s->recovery_status, copies);
 
                 if (ck_has_library) {
                     if (s->scan_running) {

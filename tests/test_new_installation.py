@@ -120,6 +120,22 @@ class Profile(unittest.TestCase):
 
 
 class NewLibrary(Profile):
+    def told_once_about_failed_copies(self):
+        """Copies failed while no window was open. The first window hears of it, the next one does not."""
+        choice, = (path for path in self.trial.rglob("recovery-*.json") if "copies" not in path.parts)
+        with self.runtime() as listener:
+            version = listener.ask("runtime-info")["version"]
+        saved = json.loads(choice.read_text())
+        later = int(time.time() * 1000) + 1_800_000
+        saved.update(wait=1_800_000, nextCopy=later,
+                     failures=dict(count=3, version=version, reason="The folder is full.", lasting=False))
+        choice.write_text(json.dumps(saved))
+        failed = lambda event: "The automatic copy of your library failed." in json.dumps(event)
+        with self.runtime() as listener:
+            self.assertIsNotNone(listener.client.read_event(failed, timeout=10), listener.client.events)
+        with self.runtime() as listener:
+            self.assertIsNone(listener.client.read_event(failed, timeout=3))
+
     def test_listen_quit_and_start_again(self):
         self.assertIn("no Core library yet", self.cli("genre-alias", "list", expected=1))
         self.assertFalse(self.data.exists())
@@ -180,6 +196,7 @@ class NewLibrary(Profile):
                     listener.playing(TWO)
             self.assertEqual(self.created(), generation)
             self.assertEqual(listens.count(ONE), 1)
+            self.told_once_about_failed_copies()
 
         for command in ("inspect", "go-back", "facts", "relink-preview", "reconcile-identities"):
             for request in ("core", "legacy"):
