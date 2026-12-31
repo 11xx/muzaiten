@@ -93,7 +93,9 @@ void mzt_workspace_compute_base_hash(const char *base_path, mzt_preset fallback_
 /* Hash-aware workspace load:
  * 1. Loads base_path (.layout DSL or legacy JSON) if present, else fallback_preset.
  * 2. Computes current base SHA-256.
- * 3. Reads <state>/umber/workspace.state:
+ * 3. If <state>/umber/workspace.state belongs to another layout file or preset, parks it as
+ *    workspace.state.<hash> and takes back the one parked for this base, if any.
+ * 4. Reads <state>/umber/workspace.state:
  *    - If stored base_layout_sha256 MATCHES current base SHA-256 -> applies live workspace deltas.
  *    - If stored base_layout_sha256 CHANGED -> edited base .layout wins immediately, stale
  *      workspace.state is cleared, and out_res->notice is set to "Reloaded layout from config".
