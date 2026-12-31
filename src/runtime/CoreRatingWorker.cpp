@@ -1,4 +1,5 @@
 #include "runtime/CoreRatingWorker.h"
+#include "domain/CoreStore.h"
 
 #include "core/ScanReadWitness.h"
 #include "domain/binding/FileContentProof.h"

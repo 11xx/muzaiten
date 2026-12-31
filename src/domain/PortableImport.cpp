@@ -1,4 +1,5 @@
 #include "domain/PortableImport.h"
+#include "domain/CoreStore.h"
 
 #include "domain/CheckpointRestoreRecords.h"
 #include "domain/CheckpointGenreSettings.h"

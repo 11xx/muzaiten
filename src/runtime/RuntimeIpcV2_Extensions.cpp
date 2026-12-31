@@ -1,4 +1,5 @@
 #include "runtime/RuntimeIpcV2Internal.h"
+#include "domain/CoreStore.h"
 #include <cassert>
 #include <charconv>
 #include <cstdlib>

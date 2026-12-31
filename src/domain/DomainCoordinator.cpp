@@ -1,4 +1,5 @@
 #include "domain/DomainCoordinator.h"
+#include "domain/CoreStore.h"
 #include "core/StartupTiming.h"
 #include "domain/CheckpointGenreSettings.h"
 #include "domain/CorePlaylists.h"

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "domain/CoreStore.h"
+#include "domain/CoreTypes.h"
 #include "domain/binding/FileContentProof.h"
 #include "app/StorePathChecks.h"
 #include "musicdata/CodecError.h"

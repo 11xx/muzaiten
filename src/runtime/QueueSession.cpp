@@ -1,4 +1,5 @@
 #include "native/Log.h"
+#include "domain/CoreStore.h"
 #include <cassert>
 #include <charconv>
 #include <cstdlib>

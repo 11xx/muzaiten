@@ -1,6 +1,7 @@
 #pragma once
 
 #include "domain/CoreSql.h"
+#include "domain/CoreStore.h"
 #include "domain/GenerationLease.h"
 #include "domain/HistoryStore.h"
 #include "domain/HistorySchema.h"

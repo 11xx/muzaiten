@@ -1,4 +1,5 @@
 #include "extensions/ExtensionHostInternal.h"
+#include "domain/CoreStore.h"
 
 #include <cassert>
 

@@ -1,4 +1,5 @@
 #include "features/AudioAnalysisData.h"
+#include "domain/CoreStore.h"
 
 #include "core/MetadataBlob.h"
 #include "core/Track.h"

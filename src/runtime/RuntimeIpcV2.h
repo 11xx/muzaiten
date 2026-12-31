@@ -4,7 +4,7 @@
 #include "core/Playlist.h"
 #include "core/RuntimeIdentity.h"
 #include "core/Track.h"
-#include "domain/CoreStore.h"
+#include "domain/CoreTypes.h"
 #include "domain/DomainCommands.h"
 #include "extensions/CatalogueObservation.h"
 #include "extensions/ExtensionArtwork.h"
@@ -885,7 +885,7 @@ private:
     muzaiten::native::NativeTimer m_artworkSyncDwellTimer;
     muzaiten::native::NativeTimer m_artworkReadyCoalesceTimer;
     bool m_flushingArtworkReadyQueues = false;
-    std::optional<muzaiten::domain::CoreStore> m_artworkSyncCoreReader;
+    std::unique_ptr<muzaiten::domain::CoreStore> m_artworkSyncCoreReader;
     std::string m_artworkSyncCoreFilePath;
     std::string m_artworkSyncCoreGeneration;
 

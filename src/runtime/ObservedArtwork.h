@@ -2,6 +2,7 @@
 
 #include "domain/CoreSchema.h"
 #include "domain/CoreSql.h"
+#include "domain/CoreStore.h"
 #include "domain/HistoryStore.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/SharingProjection.h"

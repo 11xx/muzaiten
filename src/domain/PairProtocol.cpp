@@ -1,4 +1,5 @@
 #include "domain/PairProtocol.h"
+#include "domain/CoreStore.h"
 #include "core/StartupTiming.h"
 #include "domain/CoreSchema.h"
 #include "domain/PortableReadBarrier.h"

@@ -1,4 +1,5 @@
 #include "ProcessCoordinator.h"
+#include "domain/CoreStore.h"
 
 #include "domain/Checkpoint.h"
 #include "domain/CheckpointRestore.h"

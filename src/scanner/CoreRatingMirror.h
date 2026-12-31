@@ -1,6 +1,6 @@
 #pragma once
 
-#include "domain/CoreStore.h"
+#include "domain/CoreTypes.h"
 #include "scanner/FileRatingMirror.h"
 
 #include <filesystem>

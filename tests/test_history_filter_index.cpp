@@ -1,4 +1,5 @@
 #include "app/AppPaths.h"
+#include "domain/CoreStore.h"
 #include "db/AsyncStoreWorker.h"
 #include "db/Database.h"
 #include "domain/DomainCommands.h"

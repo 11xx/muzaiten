@@ -2,6 +2,7 @@
 #include "native_test/NativeTestSupport.h"
 
 #include "app/AppPaths.h"
+#include "domain/CoreStore.h"
 #include "domain/DomainCoordinator.h"
 #include "harness/FaultInjectingTransport.h"
 #include "harness/ProcessResourceProbe.h"

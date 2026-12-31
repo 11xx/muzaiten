@@ -1,4 +1,5 @@
 #include "app/AppCoreInternal.h"
+#include "domain/CoreStore.h"
 #include <cassert>
 #include <charconv>
 #include <cstdlib>

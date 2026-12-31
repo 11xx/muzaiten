@@ -2,7 +2,7 @@
 
 #include "app/LegacySource.h"
 #include "app/StoreFile.h"
-#include "domain/CoreStore.h"
+#include "domain/CoreTypes.h"
 #include "domain/DomainCommands.h"
 #include "domain/LegacyPreparation.h"
 

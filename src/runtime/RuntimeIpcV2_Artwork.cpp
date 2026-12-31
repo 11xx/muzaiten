@@ -1,4 +1,5 @@
 #include "runtime/RuntimeIpcV2Internal.h"
+#include "domain/CoreStore.h"
 #include <cassert>
 #include <charconv>
 #include <cstdlib>
@@ -3044,7 +3045,7 @@ muzaiten::domain::CoreStore *RuntimeIpcV2::ensureArtworkSyncCoreReader()
         || m_artworkSyncCoreGeneration != targetGen) {
         resetArtworkSyncCoreReader();
         if (auto opened = muzaiten::domain::CoreStore::openReusableReader(corePath)) {
-            m_artworkSyncCoreReader.emplace(std::move(*opened));
+            m_artworkSyncCoreReader = std::make_unique<muzaiten::domain::CoreStore>(std::move(*opened));
             m_artworkSyncCoreFilePath = targetFile;
             m_artworkSyncCoreGeneration = targetGen;
         }

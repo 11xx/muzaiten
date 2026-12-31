@@ -1,4 +1,5 @@
 #include "app/ProfileArguments.h"
+#include "domain/CoreStore.h"
 #include <cassert>
 #include <charconv>
 #include <format>

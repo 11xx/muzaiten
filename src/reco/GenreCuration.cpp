@@ -1,4 +1,5 @@
 #include "reco/GenreCuration.h"
+#include "domain/CoreStore.h"
 
 #include "core/GenreTags.h"
 #include "db/Database.h"

@@ -1,4 +1,5 @@
 #include "preview_caller.h"
+#include "domain/CoreStore.h"
 
 #include "ProcessCoordinator.h"
 #include "app/RadioPreparation.h"

@@ -1,4 +1,5 @@
 #include "app/AppCore.h"
+#include "domain/CoreStore.h"
 
 #include "core/MediaRef.h"
 #include "domain/DomainCoordinator.h"

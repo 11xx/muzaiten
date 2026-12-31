@@ -29,7 +29,7 @@
 #include "db/SettingsStore.h"
 #include "domain/Checkpoint.h"
 #include "domain/CheckpointRestore.h"
-#include "domain/CoreStore.h"
+#include "domain/CoreTypes.h"
 #include "domain/DomainCommands.h"
 #include "domain/DomainCoordinator.h"
 #include "extensions/ExtensionArtwork.h"

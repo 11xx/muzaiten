@@ -1,4 +1,5 @@
 #include "app/LegacyConversion.h"
+#include "domain/CoreStore.h"
 #include <cassert>
 #include <charconv>
 #include <format>

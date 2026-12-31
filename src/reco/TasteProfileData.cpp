@@ -1,4 +1,5 @@
 #include "reco/TasteProfile.h"
+#include "domain/CoreStore.h"
 
 #include "core/FoldKey.h"
 #include "core/GenreTags.h"

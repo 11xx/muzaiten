@@ -1,4 +1,5 @@
 #include "test_runtime_ipc_v2_common.h"
+#include "domain/CoreStore.h"
 
 using namespace ipc_v2_test;
 

@@ -7,7 +7,7 @@
 #include "native/Fs.h"
 #include "native/Json.h"
 
-#include "domain/CoreStore.h"
+#include "domain/CoreTypes.h"
 #include "domain/DomainCoordinator.h"
 #include "extensions/ExtensionArtworkWorker.h"
 #include "extensions/ExtensionAuth.h"

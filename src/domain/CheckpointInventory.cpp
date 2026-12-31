@@ -2,6 +2,7 @@
 #include "domain/CheckpointGenreSettings.h"
 
 #include "domain/CorePlaylists.h"
+#include "domain/CoreStore.h"
 #include "domain/PairProtocol.h"
 
 #include "musicdata/ReaderRules.h"

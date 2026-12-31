@@ -1,4 +1,5 @@
 #include "core/MetadataBlob.h"
+#include "domain/CoreStore.h"
 #include "db/Database.h"
 #include "domain/ProcessCoordinator.h"
 #include "musicdata/TransformRecords.h"

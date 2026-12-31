@@ -1,4 +1,5 @@
 #include "domain/HistoryStore.h"
+#include "domain/CoreStore.h"
 #include "core/StartupTiming.h"
 
 #include "domain/CoreGraph.h"
