@@ -8,6 +8,7 @@
 #include "reco/ArtistRadio.h"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
@@ -55,6 +56,22 @@ constexpr int kAlbumCap = 2;          // at most 2 tracks per album per session
 constexpr std::string_view kUntaggedArtist = "[unknown artist]";
 // The scanner's title for a file without an album tag, as it appears in an album key.
 constexpr std::string_view kUntaggedAlbumSuffix = "\n[unknown album]";
+// The throttles as they give way, strictest first. A later step counts only for
+// a pick that every earlier step leaves without a candidate, so a library with
+// enough artists and albums never gets past the first.
+struct Throttle {
+    int artists = 0;
+    bool albumCap = false;
+};
+constexpr std::array<Throttle, 5> kThrottleSteps{{
+    {kThrottleArtists, true}, {kThrottleArtists, false}, {2, false}, {1, false}, {0, false}}};
+
+std::unordered_set<std::string> throttledTokens(const std::vector<std::string> &recentArtists, int limit)
+{
+    const std::size_t keep = std::min(recentArtists.size(), static_cast<std::size_t>(limit));
+    return recentArtistTokens({recentArtists.end() - static_cast<std::ptrdiff_t>(keep), recentArtists.end()});
+}
+
 // Caps failed resolver lookups per nextTracks() call so an unresolvable pool
 // cannot stall the runtime thread with unbounded work.
 constexpr int kMaxFailedResolutionsPerCall = 64;
@@ -1166,9 +1183,6 @@ std::vector<Track> RadioSession::nextTracks(int count, const std::unordered_set<
                 && (m_usedSongKeys.contains(candidate.songKey) || excludedSongKeys.contains(candidate.songKey))) {
                 continue;
             }
-            if (albumCapReached(m_albumCounts, candidate.albumKey)) {
-                continue;
-            }
             batchScored.emplace_back(
                 TrackScorer::score(candidate, lookupAffinity(m_library->affinities, candidate.path), baseContext, m_weights),
                 &candidate);
@@ -1251,11 +1265,12 @@ std::vector<Track> RadioSession::nextTracks(int count, const std::unordered_set<
                 updateDecayedComponents(currentRatingWeight, currentNoveltyWeight);
             }
 
-            const std::unordered_set<std::string> throttled = recentArtistTokens(batchArtists);
+            std::size_t step = 0;
+            std::unordered_set<std::string> throttled = throttledTokens(batchArtists, kThrottleSteps[step].artists);
             std::vector<ScoredEntry> topWindow;
             topWindow.reserve(static_cast<std::size_t>(effectiveTopK));
             std::size_t scanPos = 0;
-            const auto refillWindow = [&]() {
+            const auto fillFromPool = [&]() {
                 while (static_cast<int>(topWindow.size()) < effectiveTopK && scanPos < order.size()) {
                     const ScoredEntry &entry = batchScored[order[scanPos++]];
                     const TrackScorer::Candidate &candidate = *entry.second;
@@ -1269,10 +1284,19 @@ std::vector<Track> RadioSession::nextTracks(int count, const std::unordered_set<
                         && FoldKey::artistsOverlap(candidate.artistFolded, throttled)) {
                         continue;
                     }
-                    if (albumCapReached(m_albumCounts, candidate.albumKey)) {
+                    if (kThrottleSteps[step].albumCap
+                        && albumCapReached(m_albumCounts, candidate.albumKey)) {
                         continue;
                     }
                     topWindow.push_back(entry);
+                }
+            };
+            const auto refillWindow = [&]() {
+                fillFromPool();
+                while (topWindow.empty() && m_throttlesGiveWay && step + 1 < kThrottleSteps.size()) {
+                    throttled = throttledTokens(batchArtists, kThrottleSteps[++step].artists);
+                    scanPos = 0;
+                    fillFromPool();
                 }
             };
             refillWindow();
@@ -1314,7 +1338,8 @@ std::vector<Track> RadioSession::nextTracks(int count, const std::unordered_set<
     std::unordered_set<std::string> failedSongKeys;
     for (int picked = 0; picked < count && failedResolutions < kMaxFailedResolutionsPerCall; ++picked) {
         const TrackScorer::Candidate *assignedAnchor = nextAnchor();
-        const std::unordered_set<std::string> throttled = recentArtistTokens(batchArtists);
+        std::size_t step = 0;
+        std::unordered_set<std::string> throttled = recentArtistTokens(batchArtists);
         TrackScorer::SeedContext context = m_contextMode == ContextMode::MovingContext
             ? movingContext(assignedAnchor)
             : permanentMultiContext(assignedAnchor, batchArtists);
@@ -1338,7 +1363,7 @@ std::vector<Track> RadioSession::nextTracks(int count, const std::unordered_set<
                     || failedSongKeys.contains(candidate.songKey))) {
                 continue;
             }
-            if (albumCapReached(m_albumCounts, candidate.albumKey)) {
+            if (!m_throttlesGiveWay && albumCapReached(m_albumCounts, candidate.albumKey)) {
                 continue;
             }
             scored.emplace_back(
@@ -1352,7 +1377,8 @@ std::vector<Track> RadioSession::nextTracks(int count, const std::unordered_set<
         std::make_heap(scored.begin(), scored.end(), worseCandidate);
         std::vector<ScoredEntry> topWindow;
         topWindow.reserve(static_cast<std::size_t>(effectiveTopK));
-        const auto refillWindow = [&]() {
+        std::vector<ScoredEntry> heldBack;
+        const auto fillFromHeap = [&]() {
             while (static_cast<int>(topWindow.size()) < effectiveTopK && !scored.empty()) {
                 std::pop_heap(scored.begin(), scored.end(), worseCandidate);
                 ScoredEntry next = std::move(scored.back());
@@ -1360,11 +1386,22 @@ std::vector<Track> RadioSession::nextTracks(int count, const std::unordered_set<
                 if (!next.second->songKey.empty() && failedSongKeys.contains(next.second->songKey)) {
                     continue;
                 }
-                if (!next.second->artistFolded.empty()
-                    && FoldKey::artistsOverlap(next.second->artistFolded, throttled)) {
+                if ((!next.second->artistFolded.empty()
+                        && FoldKey::artistsOverlap(next.second->artistFolded, throttled))
+                    || (kThrottleSteps[step].albumCap && albumCapReached(m_albumCounts, next.second->albumKey))) {
+                    if (m_throttlesGiveWay) heldBack.push_back(std::move(next));
                     continue;
                 }
                 topWindow.push_back(std::move(next));
+            }
+        };
+        const auto refillWindow = [&]() {
+            fillFromHeap();
+            while (topWindow.empty() && !heldBack.empty() && step + 1 < kThrottleSteps.size()) {
+                throttled = throttledTokens(batchArtists, kThrottleSteps[++step].artists);
+                scored = std::exchange(heldBack, {});
+                std::make_heap(scored.begin(), scored.end(), worseCandidate);
+                fillFromHeap();
             }
         };
         refillWindow();

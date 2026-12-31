@@ -239,6 +239,10 @@
 
 ### Reliability
 
+- Radio goes on in a library with few artists or albums. It stopped after a
+  handful of songs although others had not been played. When no song is left
+  under its rules, it first takes more than two songs from an album and then
+  plays an artist again sooner.
 - The button for columns and the filter of the song list in the Library stands
   in the header of the list. It covered the rating stars of the first songs, and
   a click there opened a menu instead of rating.

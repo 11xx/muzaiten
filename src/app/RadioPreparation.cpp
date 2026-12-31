@@ -1730,6 +1730,7 @@ PoolRadioStart preparePoolRadio(const RadioSources &sources, const PoolRadioRequ
               std::move(pool), std::move(affinities), std::move(genreIdf),
               request.exploration, request.nowSecs, nullptr, request.weights,
               std::move(embeddings), request.sessionDecay);
+    session->setThrottlesGiveWay(true);
     if (request.taste) {
         TasteProfile canonical = TasteProfiles::withAliases(*request.taste, genreAliases);
         std::string bytes;
