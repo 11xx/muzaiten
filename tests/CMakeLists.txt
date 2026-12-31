@@ -1357,6 +1357,9 @@ set_tests_properties(test_umber_activation test_umber_desktop PROPERTIES SKIP_RE
 add_test(NAME test_umber_text_optics COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/check_umber_text_optics.py" "$<TARGET_FILE:muzaiten-umber>")
 set_tests_properties(test_umber_text_optics PROPERTIES TIMEOUT 120)
+add_test(NAME test_force_quit COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_force_quit.py" "$<TARGET_FILE:muzaiten>")
+set_tests_properties(test_force_quit PROPERTIES TIMEOUT 60)
 add_test(NAME test_umber_boot COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/check_umber_boot.py" "$<TARGET_FILE:muzaiten>")
 # A desktop built without the at-spi headers has nothing to check.
