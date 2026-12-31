@@ -158,6 +158,7 @@ void testRefusalsAndSanity(ArtworkSignerClient &client)
         const std::vector<std::uint8_t> webp{'R', 'I', 'F', 'F', 20, 0, 0, 0, 'W', 'E', 'B', 'P', 'V', 'P', '8', ' '};
         const auto res = client.sign(webp);
         check(!res.ok && res.error == "unsupported-format", "WebP refused as unsupported-format");
+        check(res.refused, "an examined image is marked as refused");
     }
 
     // GIF magic refused.
