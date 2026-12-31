@@ -13,6 +13,8 @@ class ExtensionReleaseStore {
 public:
     explicit ExtensionReleaseStore(std::string root);
     ~ExtensionReleaseStore();
+    // The managed folder with links in its own path resolved.
+    const std::string &root() const { return m_root; }
     const muzaiten::native::Json &records() const;
     std::vector<std::string> directories() const;
     std::string manifest(const std::string &id, const muzaiten::native::Json &record) const;
