@@ -1055,6 +1055,12 @@ private:
     std::size_t       m_ipcDedupTotalBytes = 0;
     std::uint64_t     m_ipcEffectWatermark = 0;
     bool              m_inIpcCommand = false;
+    // Set while unplayable songs are skipped in one go, until the event loop
+    // turns again. Each delta carries the full status, and only the last of
+    // such a run is worth building. Domain and changed keys of the ones held.
+    bool              m_ipcSkipRun = false;
+    std::vector<std::pair<std::string, std::vector<std::string>>> m_ipcHeldDeltas;
+    void              holdIpcDeltasForSkipRun();
     bool              m_inCurrentTrackChanged = false;
     std::uint64_t     m_ipcActiveCommandId = 0;
     std::string       m_ipcActiveActorId;

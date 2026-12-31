@@ -670,6 +670,14 @@ void AppCore::publishIpcCoveringDelta(const std::string &domain, const std::vect
                                       const std::string &actorId, std::uint64_t commandId)
 {
     if (!m_ipc) return;
+    if (m_ipcSkipRun && commandId == 0) {
+        auto held = std::ranges::find(m_ipcHeldDeltas, domain, &decltype(m_ipcHeldDeltas)::value_type::first);
+        if (held == m_ipcHeldDeltas.end()) held = m_ipcHeldDeltas.insert(held, {domain, {}});
+        for (const std::string &key : changedKeys) {
+            if (!std::ranges::contains(held->second, key)) held->second.push_back(key);
+        }
+        return;
+    }
     Json delta{
         {"type", "delta"},
         {"domain", domain},
@@ -685,6 +693,19 @@ void AppCore::publishIpcCoveringDelta(const std::string &domain, const std::vect
     if (!actorId.empty()) delta["actor_id"] = actorId;
     if (commandId != 0) delta["command_id"] = static_cast<int64_t>(commandId);
     m_ipc->publishEvent(domain, m_ipcEffectWatermark, delta);
+}
+
+void AppCore::holdIpcDeltasForSkipRun()
+{
+    if (m_ipcSkipRun || m_inIpcCommand) return;
+    m_ipcSkipRun = true;
+    m_loop->post([this, alive = m_alive.token()] {
+        if (!alive) return;
+        m_ipcSkipRun = false;
+        for (const auto &[domain, changedKeys] : std::exchange(m_ipcHeldDeltas, {})) {
+            publishIpcCoveringDelta(domain, changedKeys);
+        }
+    });
 }
 
 void AppCore::publishIpcMilestone(const std::string &stage, std::uint64_t commandId, const std::string &actorId,
@@ -873,6 +894,10 @@ bool AppCore::setupIpcHandler()
                 publishIpcMilestone("failed", cmdId, actor, m_ipcEffectWatermark,
                                     qId, {}, 0, {}, errorCode, errorMessage);
             }));
+        m_nativeConns.push_back(m_player->trackUnresolvable.connectScoped(
+            alive, [this](const Track &) { holdIpcDeltasForSkipRun(); }));
+        m_nativeConns.push_back(m_player->trackStartSkipped.connectScoped(
+            alive, [this](const Track &, const std::string &, const std::string &) { holdIpcDeltasForSkipRun(); }));
         const auto notifyQueueDelta = [this](const std::string &key) {
             if (m_inIpcCommand) return;
             ++m_ipcEffectWatermark;
