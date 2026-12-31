@@ -556,6 +556,8 @@ private:
     // Whether a row has a file or a source that is not switched off for now.
     bool rowCanStart(int index) const;
     void skipCurrentTrack(const std::string &excludePath = {});
+    // Passes over a local song that cannot be opened or decoded.
+    void skipBrokenSong(const std::string &code, const std::string &reason);
     void collapsePlayNextIfStale();
     // Rows the listener asked to play next wait right after the current row.
     bool playNextAhead() const;
@@ -691,6 +693,12 @@ private:
     bool m_inOutputSwitch = false;
     bool m_startUserInitiated = true;
     std::ptrdiff_t m_resolutionFailures = 0;
+    // Local songs that failed since one last played to its end.
+    static constexpr int kMaxBrokenSongsInARow = 5;
+    int m_brokenSongsInARow = 0;
+    // Whether the current source was asked to sound, as opposed to a silent load
+    // or a pause.
+    bool m_playRequested = false;
     PlaybackSourceBreaker m_sourceBreaker;
     std::string m_failureStreakAnchorOccurrenceId;
     std::optional<PlaybackSourceKey> m_pendingTrippedSourceKey;
