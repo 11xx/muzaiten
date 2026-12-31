@@ -1215,6 +1215,14 @@
 
 ### Fixed
 
+- One or two stars count against a song in Radio. They used to make it more
+  likely than a song without a rating, with the reason "you rate it highly".
+  Radio now names **a low rating** instead. Three stars and more count as before.
+- After a restart, a song from your library starts at its saved place. Its
+  first moments were heard before the jump.
+- A scan that finds many new or changed files looks at the folders once more
+  and then finishes its work on moved songs and identical copies. That used to
+  wait for the next scan.
 - `--help` or `-h` after any `muzaiten` command shows help and does nothing
   else. `muzaiten queue-clear --help` cleared the queue. A command that takes no
   values refuses extra words with an error instead of ignoring them.

@@ -65,7 +65,8 @@ another application needs it.
 
 In **Playback > Playback resume...**, choose whether to save the current
 position and whether to restore playback on startup. Local files can
-resume automatically. Service tracks wait for you to press Play.
+resume automatically, right at the saved position. Service tracks wait for
+you to press Play.
 
 Right-click the timeline to stop after a song or a length of time. Choose
 **Custom…** for other counts, the current album or the end of the queue.
