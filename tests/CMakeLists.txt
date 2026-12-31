@@ -1240,6 +1240,12 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_import_journal_mode
+    SOURCES test_import_journal_mode.cpp
+    LIBS testlib::core testlib::domain testlib::musicdata PkgConfig::GLIB ${MUZAITEN_SQLITE_TARGET}
+)
+
+muzaiten_add_native_test(
     TARGET test_playlist_import
     SOURCES test_playlist_import.cpp
     LIBS testlib::playlist

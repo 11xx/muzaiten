@@ -128,6 +128,11 @@ paired read or startup to return an error if the drain still fails.
 Another relevant change, a paired request or an owner reopen can retry.
 Missing, mismatched or rewound companions require explicit recovery.
 
+A portable import with History facts commits both stores through one SQLite
+super-journal, which requires rollback journal mode. A reader that opens
+before the switch back to WAL blocks it. The committed import still succeeds,
+and the next recovery repeats the switch and settles the pair.
+
 ## Selected catalogue observations
 
 A native extension host hands an explicit observation act to the Core
