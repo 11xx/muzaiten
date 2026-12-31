@@ -837,6 +837,12 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_core_scan_busy_writer
+    SOURCES test_core_scan_busy_writer.cpp
+    LIBS testlib::runtime testlib::domain testlib::db ${MUZAITEN_SQLITE_TARGET}
+)
+
+muzaiten_add_native_test(
     TARGET test_tag_rating
     SOURCES test_tag_rating.cpp
     LIBS testlib::scanner
