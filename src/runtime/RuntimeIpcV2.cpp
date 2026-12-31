@@ -8,6 +8,7 @@
 #include <format>
 #include <map>
 #include <set>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -3285,6 +3286,20 @@ Json RuntimeIpcV2::handleLibraryTrackDetails(const Json &args)
     return Json::object();
 }
 
+namespace {
+
+// The library stores this time as SQLite's UTC text. Every other time in the
+// protocol is a number of seconds, and 0 means never.
+std::int64_t epochOfStoredTime(const std::string &text)
+{
+    std::istringstream in(text);
+    std::chrono::sys_seconds time;
+    in >> std::chrono::parse("%F %T", time);
+    return in.fail() ? 0 : static_cast<std::int64_t>(time.time_since_epoch().count());
+}
+
+} // namespace
+
 void RuntimeIpcV2::replyWithLibraryRoots(IpcServer::Reply reply)
 {
     auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
@@ -3307,7 +3322,7 @@ void RuntimeIpcV2::replyWithLibraryRoots(IpcServer::Reply reply)
                     {"track_count", trackCount},
                     {"scan_enabled", r.scanEnabled},
                     {"library_enabled", r.libraryEnabled},
-                    {"last_scanned_at", r.lastScannedAt},
+                    {"last_scanned_at", epochOfStoredTime(r.lastScannedAt)},
                     {"last_error", r.lastError},
                 });
             }
