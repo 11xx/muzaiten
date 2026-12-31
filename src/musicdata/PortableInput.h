@@ -8,8 +8,8 @@ namespace muzaiten::musicdata {
 struct PortableInputLimits {
     std::uint64_t mztBytes = mztRouteSerializedLimit;
     std::uint64_t chainBytes = 2ULL << 30;
-    std::uint64_t decodedBytes = 256ULL << 20;
-    std::size_t graphBytes = 128ULL << 20;
+    std::uint64_t decodedBytes = 512ULL << 20;
+    std::size_t graphBytes = 512ULL << 20;
     std::size_t ancestors = 64;
 };
 

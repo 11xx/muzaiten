@@ -32,6 +32,12 @@ add_test(NAME test_musicdata_reader
             "$<TARGET_FILE:mdm-conform>" "$<TARGET_FILE:test_musicdata_codec>"
             "${MUZAITEN_MUSICDATA_CONTRACT}")
 
+add_executable(test_musicdata_large_history test_large_history.cpp)
+set_target_properties(test_musicdata_large_history PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+target_link_libraries(test_musicdata_large_history PRIVATE testlib::musicdata PkgConfig::GLIB)
+target_compile_options(test_musicdata_large_history PRIVATE ${MUZAITEN_TEST_CXX_OPT_FLAGS})
+add_test(NAME test_musicdata_large_history COMMAND test_musicdata_large_history)
+
 add_executable(test_musicdata_transform_control test_transform_control.cpp)
 set_target_properties(test_musicdata_transform_control PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 target_link_libraries(test_musicdata_transform_control PRIVATE testlib::musicdata PkgConfig::GLIB)
