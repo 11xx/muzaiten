@@ -56,6 +56,11 @@ legacy-migration witnesses (`test_legacy_source` and
 The `test_local_catalogue_browse_scale` specialist check reads artists and
 albums from synthetic Core placements without audio-file scan setup.
 
+`tests/check_storage_parity.py` sends the same requests to a runtime on the
+older storage and to one on Core, and compares the replies. Its list of known
+differences is what stands between the two. A new difference fails the check,
+and so does a listed one that is gone. `--list` prints every difference.
+
 Checks that run in one `tools/test-session` share its private bus, runtime
 directory and default profile, and CTest may run them concurrently. A check
 that launches a desktop gives it a private profile root, and one that reads
