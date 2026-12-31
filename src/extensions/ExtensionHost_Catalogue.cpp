@@ -2851,7 +2851,12 @@ ExtensionHost::resolveDirectCatalogueItems(const ExtensionCatalogue::DirectActio
 
     const auto approval = readApproval(d->settings.setting(approvalKey(selection.session.extension)));
     const auto liveGrants = grantFor(entry->manifest, approval);
-    if (!containsStr(entry->manifest.status.granted, "media.resolve") || !containsStr(liveGrants, "media.resolve"))
+    // Only an action that queues music needs the media grant.
+    const bool message = std::ranges::any_of(entry->manifest.status.actions, [&](const ExtensionAction &action) {
+        return action.id == selection.action && action.catalogue && action.catalogue->outcome == "message";
+    });
+    if (!message
+        && (!containsStr(entry->manifest.status.granted, "media.resolve") || !containsStr(liveGrants, "media.resolve")))
         return {};
 
     const auto matchesSelected = [](const Item &it, const DirectActionItem &selectedItem) {
