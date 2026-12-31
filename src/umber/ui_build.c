@@ -7753,11 +7753,10 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
     for (unsigned i = 1U; failed_reads != 0U && i < MZT_READ_SCOPE_COUNT; ++i) {
         if ((failed_reads & READ_SCOPE_BIT(i)) != 0U) strips_h += 30.0f;
     }
-    float pb_h = (float)(cfg->player_bar_height >= 48 && cfg->player_bar_height <= 96 ? cfg->player_bar_height : 66);
     float body_h = vh
-                 - (cfg->show_menu_bar ? 22.0f : 0.0f)
-                 - pb_h
-                 - (cfg->show_nav_bar ? 34.0f : 0.0f)
+                 - (cfg->show_menu_bar ? mzt_ui_menu_height(ui) : 0.0f)
+                 - mzt_ui_player_height(ui)
+                 - (cfg->show_nav_bar ? mzt_ui_nav_height(ui) : 0.0f)
                  - (show_status_bar ? 24.0f : 0.0f) - strips_h;
     if (body_h < 120.0f) body_h = 120.0f;
 
