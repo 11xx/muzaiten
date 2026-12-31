@@ -2087,6 +2087,13 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_catalogue_refresh
+    SOURCES test_catalogue_refresh.cpp
+    LIBS testlib::catalogue_search testlib::runtime testlib::domain testlib::musicdata
+    TIMEOUT 120
+)
+
+muzaiten_add_native_test(
     TARGET test_history_affinity_projection
     SOURCES test_history_affinity_projection.cpp
     LIBS testlib::reco testlib::search testlib::domain testlib::musicdata

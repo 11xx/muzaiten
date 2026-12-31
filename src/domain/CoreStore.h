@@ -255,6 +255,9 @@ struct CatalogueCommit {
     std::vector<std::string> changedListingInstances;
     std::vector<std::string> changedLocalFiles = {};
     std::optional<std::int64_t> changedFileRoot = {};
+    // Held releases whose body or evidence changed. Empty when the commit can
+    // change catalogue rows of files that none of these fields lead to.
+    std::optional<std::vector<std::string>> changedReleases = {};
 };
 
 enum class UserTrust { Grant, Revoke };
@@ -376,6 +379,8 @@ struct LocalCatalogueFile {
 struct LocalCatalogueReadOptions {
     bool includeRecordingFields = false;
     bool includeWorkFields = false;
+    // Visits only these files, in the order of a complete visit.
+    const std::vector<std::string> *files = nullptr;
 };
 
 enum class LocalCatalogueFileLookup { Matched, ManagedUnavailable, NotManaged };
@@ -533,11 +538,17 @@ public:
     CoreResult<void> visitLocalFileSummaries(const std::optional<std::vector<std::string>> &enabledRoots,
         const std::function<void(const LocalFileSummaryRow &)> &visit,
         const std::function<bool()> &cancelled = {},
-        const std::vector<std::string> *excludedDirectories = nullptr) const;
+        const std::vector<std::string> *excludedDirectories = nullptr,
+        const std::vector<std::string> *files = nullptr) const;
     CoreResult<void> visitCapturedLocalFile(std::string_view path, const std::optional<ScanReadWitness> &expected,
         const std::function<void(const LocalDirectoryFile &)> &visit,
         const std::optional<ScanReadWitness> &observedLive = {}) const;
 
+    // Where each file is or was, in no particular order. Unknown IDs are left out.
+    CoreResult<std::vector<std::string>> localFilePaths(const std::vector<std::string> &files) const;
+    // Local files whose catalogue rows can differ between two revisions, or
+    // nothing when this process did not list every commit between them.
+    CoreResult<std::optional<std::vector<std::string>>> changedCatalogueFiles(std::int64_t from, std::int64_t to) const;
     // Carried files come last.
     CoreResult<void> visitLocalCatalogue(const std::optional<std::vector<std::string>> &enabledRoots,
         const std::function<void(LocalCatalogueFile)> &visit, const std::function<bool()> &cancelled,

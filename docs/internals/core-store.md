@@ -675,6 +675,20 @@ the default album-artist view without placeholders, the read worker drops its
 superseded heap browse projection and shrinks its SQLite reader caches so
 default browsing stays zero-copy without retaining duplicate heap memory.
 
+A projection of an earlier revision is brought up to date without reading the
+library again. The Core writer lists the local files that each commit can
+change in `CatalogueChangeLog`: files with a changed placement or capture, and
+the files that a changed link, alias, annotation or release leads to. A reader
+that finds an older projection reads those files, together with every file of
+the albums they were or are in, and replaces the rows of those albums, tracks
+and artists in memory. Search and radio use the same patched projection. The
+read worker writes it to the file once changes pause. The log lives in memory.
+A commit that can change any file, such as a trust decision or a root that goes
+offline, and a revision that this process did not write both lead to a full
+build. So does an album with a file from an older library that no scan has
+read yet, because such a file joins an album by the complete list. Local rows are ordered by path, and the first file by path names an
+artist, so a patched projection and a full build hold the same rows.
+
 Core schema 13 stores a single catalogue revision row. Catalogue and file
 changes advance it in the transaction that owns the change. Scan bookkeeping,
 unchanged scans, command replays and rating publication receipts leave the

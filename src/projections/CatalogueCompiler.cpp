@@ -5,6 +5,7 @@
 #include "core/MetadataBlob.h"
 #include "db/AsyncStoreWorker.h"
 #include "db/Database.h"
+#include "domain/CatalogueChanges.h"
 #include "domain/CoreStore.h"
 #include "native/BinaryStream.h"
 #include "native/Crypto.h"
@@ -17,11 +18,16 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <limits>
+#include <map>
 #include <mutex>
+#include <ranges>
 #include <set>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace muzaiten::projections {
@@ -62,9 +68,411 @@ std::vector<std::string> splitUnitSeparated(std::string_view raw)
     return out;
 }
 
+// Folds rows in batches on their way into a list of build tracks.
+class TrackRows {
+public:
+    struct BatchExtra {
+        std::string originalDate;
+        std::string fileTitle;
+        std::string fileAlbumArtist;
+        std::string fileAlbumTitle;
+        std::string fileDate;
+        std::string fileOriginalDate;
+        int fileTrackNumber = 0;
+        int fileDiscNumber = 0;
+        std::string mbRecordingId;
+        std::string mbReleaseGroupId;
+        std::vector<std::string> foldedGenres;
+        std::vector<std::string> mediaTags;
+        int fileRating = Rating::unset;
+        bool hasUserRating = false;
+        bool hasRadioSummary = false;
+        bool neverRadio = false;
+        bool noLearn = false;
+        bool contentPin = false;
+        bool supportedAudio = false;
+        bool hasScanError = false;
+        bool multiMembership = false;
+        bool observedNeverRadio = false;
+        bool observedNoLearn = false;
+    };
+
+    TrackRows(std::vector<CatalogueBuildTrack> &rows, std::ptrdiff_t limit)
+        : out(rows)
+        , maxRecords(limit)
+    {
+        batchRecords.reserve(batchSize);
+        batchExtras.reserve(batchSize);
+    }
+
+    void checkLimit() const
+    {
+        const std::ptrdiff_t observed = static_cast<std::ptrdiff_t>(out.size() + batchRecords.size() + 1);
+        if (observed > maxRecords) throw AsyncStoreRejection(searchRecordBudgetError(maxRecords, observed));
+    }
+
+    void add(Search::SearchRecord record, BatchExtra extra)
+    {
+        batchRecords.push_back(std::move(record));
+        batchExtras.push_back(std::move(extra));
+        if (batchRecords.size() == batchSize) flush();
+    }
+
+    void flush()
+    {
+        if (batchRecords.empty()) return;
+        Search::foldRecordBatch(batchRecords, &pool);
+        for (std::size_t i = 0; i < batchRecords.size(); ++i) {
+            auto &ex = batchExtras[i];
+            out.push_back({
+                std::move(batchRecords[i]),
+                std::move(ex.originalDate),
+                std::move(ex.fileTitle),
+                std::move(ex.fileAlbumArtist),
+                std::move(ex.fileAlbumTitle),
+                std::move(ex.fileDate),
+                std::move(ex.fileOriginalDate),
+                ex.fileTrackNumber,
+                ex.fileDiscNumber,
+                std::move(ex.mbRecordingId),
+                std::move(ex.mbReleaseGroupId),
+                std::move(ex.foldedGenres),
+                std::move(ex.mediaTags),
+                ex.fileRating,
+                ex.hasUserRating,
+                ex.hasRadioSummary,
+                ex.neverRadio,
+                ex.noLearn,
+                ex.contentPin,
+                ex.supportedAudio,
+                /*bridged=*/false,
+                /*pending=*/false,
+                ex.hasScanError,
+                ex.multiMembership,
+                ex.observedNeverRadio,
+                ex.observedNoLearn,
+            });
+        }
+        batchRecords.clear();
+        batchExtras.clear();
+    }
+
+private:
+    static constexpr std::size_t batchSize = 3000;
+    std::vector<CatalogueBuildTrack> &out;
+    std::ptrdiff_t maxRecords = 0;
+    std::vector<Search::SearchRecord> batchRecords;
+    std::vector<BatchExtra> batchExtras;
+    std::unordered_map<std::string, std::string> pool;
+};
+
+// Personal state that the rows repeat.
+struct PersonalRows {
+    std::map<std::string, ActiveRating, std::less<>> ratings;
+    CoreStore::ActiveRadioFlags flags;
+    std::map<std::string, std::string, std::less<>> aliases;
+    std::set<std::string, std::less<>> neverRadio, noLearn;
+
+    // Reads the ratings of `subjects`, or every rating when there is no list.
+    static PersonalRows read(const CoreStore &core, const std::vector<std::string> *subjects,
+                              const std::function<bool()> &cancelled)
+    {
+        PersonalRows state;
+        const auto install = require(core.installation());
+        if (subjects) {
+            for (std::size_t at = 0; at < subjects->size(); at += maxCoreViewPage) {
+                const auto page = std::span(*subjects).subspan(at, std::min<std::size_t>(maxCoreViewPage, subjects->size() - at));
+                auto active = require(core.activeRatings(install.listener, page, {}, {{}, cancelled}));
+                for (std::size_t i = 0; i < page.size(); ++i) state.ratings.emplace(page[i], std::move(active[i]));
+            }
+        } else {
+            state.ratings = require(core.allActiveRatings(install.listener, {}, {{}, cancelled}));
+        }
+        if (cancelled && cancelled()) return state;
+        state.flags = require(core.allActiveRadioFlags(install.listener, {{}, cancelled}));
+        if (cancelled && cancelled()) return state;
+        state.aliases = require(core.allRecordingAliases(cancelled));
+        state.neverRadio = state.expand(state.flags.neverRadio);
+        state.noLearn = state.expand(state.flags.noLearn);
+        return state;
+    }
+
+private:
+    template<class T>
+    static T require(CoreResult<T> result)
+    {
+        if (!result) throw AsyncStoreRejection(Async::errorFromCore(result.error(), "search_index"));
+        return std::move(*result);
+    }
+
+    std::set<std::string, std::less<>> expand(const std::set<std::string, std::less<>> &raw) const
+    {
+        auto expanded = raw;
+        if (aliases.empty()) return expanded;
+        for (const std::string &subject : raw)
+            if (const auto it = aliases.find(subject); it != aliases.end()) expanded.insert(it->second);
+        return expanded;
+    }
+};
+
+// Appends one row for each place that a browse index gives a file, in the
+// order of localRowBefore.
+void collectLocalRows(const CoreStore &core, const std::optional<std::vector<std::string>> &roots,
+                      const std::vector<std::string> &excluded, const BrowseIndex &browse,
+                      const PersonalRows &personal, std::vector<CatalogueBuildTrack> &tracks,
+                      std::ptrdiff_t maxRecords, const std::function<bool()> &cancelled,
+                      const std::vector<std::string> *files = nullptr)
+{
+    struct BrowseRef {
+        const BrowseAlbum *album = nullptr;
+        std::size_t sourceIndex = 0;
+    };
+    std::unordered_map<std::string, std::vector<BrowseRef>> sourcesByFile;
+    std::size_t estimatedFiles = 0;
+    for (const auto &[albumKey, album] : browse.albums) estimatedFiles += album.sources.size();
+    sourcesByFile.reserve(estimatedFiles);
+    for (const auto &[albumKey, album] : browse.albums) {
+        for (std::size_t idx = 0; idx < album.sources.size(); ++idx) {
+            sourcesByFile[album.sources[idx].file].push_back({&album, idx});
+        }
+    }
+    const auto first = static_cast<std::ptrdiff_t>(tracks.size());
+    TrackRows rows(tracks, maxRecords);
+    const auto visited = core.visitLocalFileSummaries(roots, [&](const CoreStore::LocalFileSummaryRow &row) {
+        if (cancelled && cancelled()) return;
+        const std::string fileIdStr(row.fileId);
+        const auto matchIt = sourcesByFile.find(fileIdStr);
+        if (matchIt == sourcesByFile.end()) return;
+
+        const std::string displayPath = representablePath(row.path);
+        if (displayPath.empty()) return;
+        const std::size_t lastSlash = displayPath.rfind('/');
+        const std::string filename = lastSlash != std::string::npos ? displayPath.substr(lastSlash + 1) : displayPath;
+        const std::size_t lastDot = filename.rfind('.');
+        const std::string suffix = lastDot != std::string::npos && lastDot > 0
+            ? muzaiten::native::toLowerAscii(std::string_view(filename).substr(lastDot + 1))
+            : std::string{};
+        const bool supportedAudio = LibraryScanner::isSupportedAudioFile(displayPath);
+
+        MetadataBlob::CapturedSummary fallbackSummary;
+        bool decodedFallback = false;
+        const auto ensureFallback = [&] {
+            if (decodedFallback) return;
+            constexpr std::int64_t maxCaptureBytes = 256 * 1024;
+            auto decoded = MetadataBlob::decodeChecked(
+                std::span<const std::uint8_t>(row.archive.data(), row.archive.size()),
+                row.archiveSize, maxCaptureBytes);
+            if (!decoded) {
+                Async::Error err;
+                err.kind = Async::ErrorKind::MalformedData;
+                err.code = Async::errorKindCode(err.kind);
+                err.operation = "project_local_file";
+                err.resourceKind = "metadata_capture";
+                err.message = "Invalid local file capture";
+                throw AsyncStoreRejection(std::move(err));
+            }
+            fallbackSummary = MetadataBlob::summarizeCaptured(*decoded, filename);
+            decodedFallback = true;
+        };
+
+        const bool contentPin = personal.flags.contentPin.contains(row.fileId);
+        const bool multiMembership = matchIt->second.size() > 1;
+        for (const auto &ref : matchIt->second) {
+            const auto &album = *ref.album;
+            const auto &source = album.sources[ref.sourceIndex];
+            if (row.placementVersion < source.version || displayPath != source.path) continue;
+            if (!row.hasSummary && row.archive.empty()) continue;
+
+            rows.checkLimit();
+
+            Search::SearchRecord record;
+            TrackRows::BatchExtra extra;
+            extra.supportedAudio = supportedAudio;
+            extra.contentPin = contentPin;
+            extra.multiMembership = multiMembership;
+
+            record.path = source.path;
+            record.filename = filename;
+            record.fileSize = row.signature.size;
+            record.fileMtime = row.signature.mtimeSeconds;
+            record.durationMs = row.durationMs;
+            record.localFile = LocalFileIdentity{fileIdStr, row.placementVersion, row.observed, false};
+
+            int fileRating = Rating::unset;
+            if (row.hasSummary) {
+                record.title = row.title;
+                record.artistName = row.artistName;
+                record.date = row.date;
+                extra.originalDate = row.originalDate;
+                extra.fileTitle = record.title;
+                extra.fileAlbumArtist = row.albumArtistName;
+                extra.fileAlbumTitle = row.albumTitle;
+                extra.fileDate = record.date;
+                extra.fileOriginalDate = extra.originalDate;
+                extra.fileTrackNumber = row.trackNumber;
+                extra.fileDiscNumber = row.discNumber;
+                record.titleSort = row.titleSort;
+                record.artistSort = row.artistSort;
+                record.albumArtistSort = row.albumArtistSort;
+                record.albumSort = row.albumSort;
+                record.trackNumber = row.trackNumber;
+                record.discNumber = row.discNumber;
+                record.sampleRateHz = row.sampleRateHz;
+                record.bitrateKbps = row.bitrateKbps;
+                record.channels = row.channels;
+                record.bitDepth = row.bitDepth;
+                record.codec = row.codec.empty() ? suffix : row.codec;
+                fileRating = row.fileRating;
+                if (row.hasRadioSummary) {
+                    extra.hasRadioSummary = true;
+                    extra.foldedGenres = splitUnitSeparated(row.genres);
+                    extra.mediaTags = splitUnitSeparated(row.mediaTags);
+                    extra.mbRecordingId = row.mbRecordingId;
+                    extra.mbReleaseGroupId = row.mbReleaseGroupId;
+                } else if (!row.archive.empty()) {
+                    ensureFallback();
+                    extra.hasRadioSummary = true;
+                    extra.foldedGenres = fallbackSummary.foldedGenres;
+                    extra.mediaTags = fallbackSummary.mediaTags;
+                    extra.mbRecordingId = fallbackSummary.mbRecordingId;
+                    extra.mbReleaseGroupId = fallbackSummary.mbReleaseGroupId;
+                }
+            } else {
+                ensureFallback();
+                record.title = fallbackSummary.title;
+                record.artistName = fallbackSummary.artistName;
+                record.date = fallbackSummary.date;
+                extra.originalDate = fallbackSummary.originalDate;
+                extra.fileTitle = record.title;
+                extra.fileAlbumArtist = fallbackSummary.albumArtistName;
+                extra.fileAlbumTitle = fallbackSummary.albumTitle;
+                extra.fileDate = record.date;
+                extra.fileOriginalDate = extra.originalDate;
+                extra.fileTrackNumber = fallbackSummary.trackNumber;
+                extra.fileDiscNumber = fallbackSummary.discNumber;
+                record.titleSort = fallbackSummary.titleSort;
+                record.artistSort = fallbackSummary.artistSort;
+                record.albumArtistSort = fallbackSummary.albumArtistSort;
+                record.albumSort = fallbackSummary.albumSort;
+                record.trackNumber = fallbackSummary.trackNumber;
+                record.discNumber = fallbackSummary.discNumber;
+                record.sampleRateHz = fallbackSummary.sampleRateHz;
+                record.bitrateKbps = fallbackSummary.bitrateKbps;
+                record.channels = fallbackSummary.channels;
+                record.bitDepth = fallbackSummary.bitDepth;
+                record.codec = fallbackSummary.codec.empty() ? suffix : fallbackSummary.codec;
+                fileRating = fallbackSummary.rating0To100;
+                extra.hasRadioSummary = true;
+                extra.foldedGenres = fallbackSummary.foldedGenres;
+                extra.mediaTags = fallbackSummary.mediaTags;
+                extra.mbRecordingId = fallbackSummary.mbRecordingId;
+                extra.mbReleaseGroupId = fallbackSummary.mbReleaseGroupId;
+            }
+
+            auto identity = album.identity(source);
+            record.albumArtistName = album.display.albumArtistName;
+            record.albumTitle = album.display.title;
+            if (!album.display.date.empty()) record.date = album.display.date;
+            if (!album.display.originalDate.empty()) extra.originalDate = album.display.originalDate;
+            if (source.position > 0) record.trackNumber = source.position;
+            if (source.medium > 0) record.discNumber = source.medium;
+            if (!source.title.empty()) record.title = source.title;
+            if (record.title.empty()) record.title = record.filename;
+
+            extra.fileRating = fileRating;
+            record.rating0To100 = fileRating;
+            if (!identity.recording.empty()) {
+                const auto ratingIt = personal.ratings.find(identity.recording);
+                if (ratingIt != personal.ratings.end() && ratingIt->second.state != PersonalState::Unobserved) {
+                    extra.hasUserRating = ratingIt->second.state == PersonalState::Set
+                        || ratingIt->second.state == PersonalState::Cleared;
+                    record.rating0To100 = ratingIt->second.score
+                        ? static_cast<int>(*ratingIt->second.score) : Rating::unset;
+                }
+            }
+            if (!extra.hasUserRating && !identity.observedRecording.empty()
+                && identity.observedRecording != identity.recording) {
+                const auto ratingIt = personal.ratings.find(identity.observedRecording);
+                if (ratingIt != personal.ratings.end() && ratingIt->second.state != PersonalState::Unobserved) {
+                    extra.hasUserRating = ratingIt->second.state == PersonalState::Set
+                        || ratingIt->second.state == PersonalState::Cleared;
+                    record.rating0To100 = ratingIt->second.score
+                        ? static_cast<int>(*ratingIt->second.score) : Rating::unset;
+                }
+            }
+
+            const std::string &obsRecUtf8 = identity.observedRecording;
+            const std::string &recUtf8 = identity.recording;
+            const std::string &canonUtf8 = identity.canonicalRecording;
+            const auto hasCanonicalFlag = [&](const std::set<std::string, std::less<>> &expanded) {
+                if (expanded.empty()) return false;
+                for (const std::string *id : {&obsRecUtf8, &recUtf8, &canonUtf8}) {
+                    if (id->empty()) continue;
+                    if (expanded.contains(*id)) return true;
+                    if (!personal.aliases.empty()) {
+                        if (const auto it = personal.aliases.find(*id);
+                            it != personal.aliases.end() && expanded.contains(it->second)) {
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            };
+            extra.neverRadio = hasCanonicalFlag(personal.neverRadio);
+            extra.noLearn = hasCanonicalFlag(personal.noLearn);
+            extra.observedNeverRadio = !obsRecUtf8.empty() && personal.flags.neverRadio.contains(obsRecUtf8);
+            extra.observedNoLearn = !obsRecUtf8.empty() && personal.flags.noLearn.contains(obsRecUtf8);
+
+            record.localCatalogue = std::move(identity);
+            rows.add(std::move(record), std::move(extra));
+        }
+    }, cancelled, &excluded, files);
+    if (!visited) throw AsyncStoreRejection(Async::errorFromCore(visited.error(), "search_index"));
+    if (cancelled && cancelled()) return;
+    rows.flush();
+    const auto added = std::ranges::subrange(tracks.begin() + first, tracks.end());
+    if (!std::ranges::is_sorted(added, localRowBefore)) std::ranges::sort(added, localRowBefore);
+}
+
+CatalogueBuildBrowseAlbum buildAlbum(const std::string &albumKey, BrowseAlbum &alb)
+{
+    CatalogueBuildBrowseAlbum dst;
+    dst.key = albumKey;
+    dst.display = std::move(alb.display);
+    dst.artistKey = std::move(alb.artistKey);
+    dst.commonAlbumArtists = std::move(alb.commonAlbumArtists);
+    dst.sources.reserve(alb.sources.size());
+    for (auto &src : alb.sources) {
+        dst.sources.push_back({
+            std::move(src.path),
+            std::move(src.file),
+            std::move(src.slot),
+            std::move(src.title),
+            std::move(src.evidence),
+            src.version,
+            src.medium,
+            src.position,
+        });
+    }
+    return dst;
+}
+
+CatalogueBuildBrowseArtist buildArtist(const std::string &artistKey, BrowseArtist &art)
+{
+    CatalogueBuildBrowseArtist dst;
+    dst.key = artistKey;
+    dst.display = std::move(art.display);
+    dst.albumKeys.reserve(art.albums.size());
+    for (const auto &[k, indices] : art.albums) {
+        dst.albumKeys.push_back(k);
+    }
+    return dst;
+}
+
 struct RegistryEntry {
     std::shared_ptr<const CatalogueSnapshot> snapshot;
     std::shared_ptr<CatalogueDelta> delta;
+    std::shared_ptr<std::mutex> refresh = std::make_shared<std::mutex>();
 };
 
 struct RegistryState {
@@ -201,6 +609,31 @@ void CatalogueRegistry::publishCached(const std::string &cachePath,
     }
 }
 
+std::shared_ptr<const CatalogueSnapshot> CatalogueRegistry::latest(const std::string &cachePath)
+{
+    auto &st = registryState();
+    std::scoped_lock lock(st.mutex);
+    const auto it = st.entries.find(cachePath);
+    return it != st.entries.end() ? it->second.snapshot : nullptr;
+}
+
+void CatalogueRegistry::replaceCached(const std::string &cachePath,
+                                      const std::shared_ptr<const CatalogueSnapshot> &expected,
+                                      std::shared_ptr<const CatalogueSnapshot> snapshot)
+{
+    auto &st = registryState();
+    std::scoped_lock lock(st.mutex);
+    if (const auto it = st.entries.find(cachePath); it != st.entries.end() && it->second.snapshot == expected)
+        it->second.snapshot = std::move(snapshot);
+}
+
+std::shared_ptr<std::mutex> CatalogueRegistry::refreshLock(const std::string &cachePath)
+{
+    auto &st = registryState();
+    std::scoped_lock lock(st.mutex);
+    return st.entries[cachePath].refresh;
+}
+
 void CatalogueRegistry::invalidate(const std::string &cachePath)
 {
     if (cachePath.empty()) return;
@@ -219,6 +652,277 @@ std::shared_ptr<CatalogueDelta> CatalogueRegistry::deltaFor(const std::string &c
     auto &entry = st.entries[cachePath];
     if (!entry.delta) entry.delta = std::make_shared<CatalogueDelta>();
     return entry.delta;
+}
+
+namespace {
+
+// Text left behind by patches before a full build is worth its cost.
+constexpr std::size_t kPatchedPoolFloor = 16 * 1024 * 1024;
+
+bool sameScope(const CatalogueSnapshot &snapshot, const Search::CacheSignature &signature)
+{
+    const auto &meta = snapshot.meta();
+    return snapshot.hasBrowseSection()
+        && meta.searchCacheFormatVersion == signature.formatVersion
+        && meta.foldVersion == signature.foldVersion
+        && meta.schemaVersion == signature.schemaVersion
+        && snapshot.coreGeneration() == signature.coreGeneration
+        && snapshot.coreWriterOrigin() == signature.coreWriterOrigin
+        && snapshot.coreScopeDigest() == signature.coreScopeDigest;
+}
+
+// Reads the changed files again, together with the files they share an album
+// with, and describes how the rows of the base change.
+class CatalogueRefresh {
+public:
+    CatalogueRefresh(CoreStore &store, const CatalogueSnapshot &snapshot,
+                     const std::optional<std::vector<std::string>> &selectedRoots,
+                     const std::vector<std::string> &excludedDirectories, const std::function<bool()> &stop)
+        : core(store), base(snapshot), roots(selectedRoots), excluded(excludedDirectories), cancelled(stop) {}
+
+    std::optional<CataloguePatch> read(const std::vector<std::string> &changed, const Search::CacheSignature &signature)
+    {
+        CoreStore::ExcludedDirectoriesScope excludedScope(core, &excluded);
+        const LocalCatalogueRevision revision{signature.coreGeneration, signature.coreWriterOrigin, signature.catalogueRevision};
+        files.insert(changed.begin(), changed.end());
+        // Each album is replaced as a whole. A file read for one album can
+        // reach another, so repeat until the albums hold no other file.
+        BrowseIndex browse;
+        for (bool complete = false; !complete;) {
+            includeAlbumsOfFiles();
+            if (tooMany()) return std::nullopt;
+            browse = browseFiles(revision, files);
+            if (cancelled()) return std::nullopt;
+            complete = true;
+            for (const auto &[key, album] : browse.albums)
+                if (const auto index = base.findBrowseAlbum(key); index && !albums.contains(*index)) complete = !includeAlbum(*index) && complete;
+        }
+
+        CataloguePatch patch;
+        patch.catalogueRevision = signature.catalogueRevision;
+        patch.files.assign(files.begin(), files.end());
+        for (const auto index : albums) patch.removedAlbums.push_back(base.str(base.browseAlbums()[index].key));
+        if (!readArtists(browse, revision, patch)) return std::nullopt;
+
+        std::set<std::string> subjects;
+        for (const auto &[key, album] : browse.albums)
+            for (const auto &source : album.sources) {
+                const auto identity = album.identity(source);
+                for (const auto *id : {&identity.recording, &identity.observedRecording})
+                    if (!id->empty()) subjects.insert(*id);
+            }
+        const std::vector<std::string> rated(subjects.begin(), subjects.end());
+        const auto personal = PersonalRows::read(core, &rated, cancelled);
+        if (cancelled()) return std::nullopt;
+        collectLocalRows(core, roots, excluded, browse, personal, patch.tracks,
+            std::numeric_limits<std::ptrdiff_t>::max(), cancelled, &patch.files);
+        if (cancelled()) return std::nullopt;
+        for (auto &[key, album] : browse.albums) patch.albums.push_back(buildAlbum(key, album));
+        return patch;
+    }
+
+private:
+    bool tooMany() const
+    {
+        return files.size() > CatalogueChangeLog::maxFiles && files.size() > base.trackCount() / 4;
+    }
+
+    BrowseIndex browseFiles(const LocalCatalogueRevision &revision, const std::set<std::string, std::less<>> &selected)
+    {
+        const std::vector<std::string> list(selected.begin(), selected.end());
+        return makeBrowseIndex(core, revision, roots, /*showPlaceholders=*/false, cancelled,
+            Search::SelectedSearchSource::Budgets{}.browseMemoryBytes, BrowseGroupMode::AlbumArtist, &list);
+    }
+
+    std::span<const PackedBrowseSource> sources(std::uint32_t album) const
+    {
+        const auto &row = base.browseAlbums()[album];
+        const auto all = base.browseSources();
+        if (row.sourcesOff > all.size() || row.sourcesLen > all.size() - row.sourcesOff) return {};
+        return all.subspan(row.sourcesOff, row.sourcesLen);
+    }
+
+    std::span<const std::uint32_t> albumsOf(const PackedBrowseArtist &artist) const
+    {
+        const auto all = base.browseArtistAlbums();
+        if (artist.albumsOff > all.size() || artist.albumsLen > all.size() - artist.albumsOff) return {};
+        return all.subspan(artist.albumsOff, artist.albumsLen);
+    }
+
+    // True when the album adds files.
+    bool includeAlbum(std::uint32_t index)
+    {
+        albums.insert(index);
+        bool added = false;
+        for (const auto &source : sources(index)) added |= files.insert(base.str(source.fileId)).second;
+        return added;
+    }
+
+    void includeAlbumsOfFiles()
+    {
+        // Rows lead to the album of a file, unless some file has an album but
+        // no row of its own.
+        const auto rows = base.tracks();
+        const auto local = std::ranges::partition_point(rows, [](const auto &row) { return !(row.flags & TrackFlagMpd); }) - rows.begin();
+        if (static_cast<std::size_t>(local) == base.browseSources().size()) {
+            for (std::vector<std::string> pending; ; ) {
+                std::ranges::set_difference(files, seen, std::back_inserter(pending));
+                if (pending.empty()) return;
+                seen.insert(pending.begin(), pending.end());
+                const auto paths = core.localFilePaths(pending);
+                if (!paths) throw AsyncStoreRejection(Async::errorFromCore(paths.error(), "search_index"));
+                pending.clear();
+                for (const auto &path : *paths)
+                    base.forEachTrackByPath(representablePath(path), [&](std::uint32_t row) {
+                        if (!files.contains(base.string(rows[row].fileId))) return;
+                        if (const auto album = base.findBrowseAlbum(base.string(rows[row].albumKey)); album && !albums.contains(*album))
+                            includeAlbum(*album);
+                    });
+            }
+        }
+        const auto count = static_cast<std::uint32_t>(base.browseAlbums().size());
+        for (bool added = true; added;) {
+            added = false;
+            const std::unordered_set<std::string_view> wanted(files.begin(), files.end());
+            std::vector<std::uint32_t> found;
+            for (std::uint32_t index = 0; index < count; ++index)
+                if (std::ranges::any_of(sources(index), [&](const auto &source) { return wanted.contains(base.string(source.fileId)); })
+                    && !albums.contains(index)) found.push_back(index);
+            for (const auto index : found) added |= includeAlbum(index);
+        }
+    }
+
+    using FileKey = std::pair<std::string, std::string>;
+    FileKey firstFile(std::uint32_t album) const
+    {
+        std::pair<std::string_view, std::string_view> first;
+        for (const auto &source : sources(album)) {
+            const std::pair key(base.string(source.path), base.string(source.fileId));
+            if (first.second.empty() || key < first) first = key;
+        }
+        return {std::string(first.first), std::string(first.second)};
+    }
+
+    // The first file by path names an artist. When it can lie outside the
+    // changed albums, those albums are read too but keep their rows.
+    bool readArtists(BrowseIndex &browse, const LocalCatalogueRevision &revision, CataloguePatch &patch)
+    {
+        struct Pending {
+            BrowseArtist artist;
+            std::vector<std::pair<FileKey, std::uint32_t>> others; // descending
+        };
+        std::map<std::string, Pending> touched;
+        for (auto &[key, artist] : browse.artists) touched[key].artist = artist;
+        for (const auto &row : base.browseArtists())
+            if (std::ranges::any_of(albumsOf(row), [&](auto album) { return albums.contains(album); })) touched[base.str(row.key)];
+        for (auto &[key, pending] : touched) {
+            const auto held = base.findBrowseArtist(key);
+            if (!held) continue;
+            for (const auto album : albumsOf(base.browseArtists()[*held]))
+                if (!albums.contains(album) && album < base.browseAlbums().size())
+                    pending.others.emplace_back(firstFile(album), album);
+            std::ranges::sort(pending.others, std::greater<>());
+        }
+        for (;;) {
+            std::set<std::string, std::less<>> selected;
+            bool done = true;
+            for (auto &[key, pending] : touched) {
+                if (pending.others.empty()) continue;
+                const auto &artist = pending.artist;
+                const auto &[first, album] = pending.others.back();
+                if (!artist.firstFile.empty() && FileKey(artist.firstPath, artist.firstFile) < first) {
+                    pending.others.clear();
+                    continue;
+                }
+                for (const auto &source : sources(album)) selected.insert(base.str(source.fileId));
+                pending.others.pop_back();
+                done = false;
+            }
+            if (done) break;
+            const auto witnesses = browseFiles(revision, selected);
+            if (cancelled()) return false;
+            for (auto &[key, pending] : touched) {
+                const auto found = witnesses.artists.find(key);
+                if (found == witnesses.artists.end()) continue;
+                const auto &seen = found->second;
+                auto &artist = pending.artist;
+                if (artist.firstFile.empty()
+                    || std::tie(seen.firstPath, seen.firstFile) < std::tie(artist.firstPath, artist.firstFile)) {
+                    artist.display = seen.display;
+                    artist.firstPath = seen.firstPath;
+                    artist.firstFile = seen.firstFile;
+                }
+            }
+        }
+        for (auto &[key, pending] : touched) {
+            pending.artist.albums.clear();
+            if (const auto found = browse.artists.find(key); found != browse.artists.end())
+                pending.artist.albums = std::move(found->second.albums);
+            patch.artists.push_back(buildArtist(key, pending.artist));
+        }
+        return true;
+    }
+
+    CoreStore &core;
+    const CatalogueSnapshot &base;
+    const std::optional<std::vector<std::string>> &roots;
+    const std::vector<std::string> &excluded;
+    const std::function<bool()> &cancelled;
+    std::set<std::string, std::less<>> files, seen;
+    std::set<std::uint32_t> albums;
+};
+
+} // namespace
+
+std::shared_ptr<const CatalogueSnapshot> currentCatalogue(const Database &profile, const CorePath &path, CoreStore &core,
+                                                          const std::function<bool()> &cancelled, OpenFailure *failureOut,
+                                                          std::optional<std::uint64_t> overlayBefore)
+{
+    const std::function<bool()> stop = [&cancelled] { return cancelled && cancelled(); };
+    const auto cachePath = catalogueProjectionPath(path);
+    Search::CacheSignature signature;
+    std::optional<std::vector<std::string>> roots;
+    const auto stamp = buildCatalogueStamp(profile, path, core, &signature, &roots);
+    if (stamp.empty()) return nullptr;
+    OpenFailure failure = OpenFailure::None;
+    auto current = CatalogueRegistry::openCached(cachePath, stamp, {}, &failure);
+    if (failureOut) *failureOut = failure;
+    if (current || failure == OpenFailure::DisabledByEnv || failure == OpenFailure::NotRegularFile) return current;
+
+    const auto refreshing = CatalogueRegistry::refreshLock(cachePath);
+    const std::scoped_lock lock(*refreshing);
+    if ((current = CatalogueRegistry::openCached(cachePath, stamp))) return current;
+    auto base = CatalogueRegistry::latest(cachePath);
+    if (!base || !sameScope(*base, signature)) base = CatalogueSnapshot::open(cachePath);
+    if (!base || !sameScope(*base, signature)) return nullptr;
+    const auto changed = core.changedCatalogueFiles(base->meta().catalogueRevision, signature.catalogueRevision);
+    if (!changed || !*changed) return nullptr;
+    try {
+        const auto excluded = profile.effectiveExcludedDirectories();
+        auto patch = CatalogueRefresh(core, *base, roots, excluded, stop).read(**changed, signature);
+        if (!patch) return nullptr;
+        patch->stamp = stamp;
+        current = CatalogueSnapshot::patched(base, *patch);
+    } catch (const AsyncStoreRejection &) {
+        // A full build reports what it cannot read.
+        return nullptr;
+    }
+    // The changed files include those rated or flagged since the base, so the
+    // rows hold what the overlay held before the snapshot began.
+    if (current) CatalogueRegistry::publishCached(cachePath, current, overlayBefore, /*clearDelta=*/overlayBefore.has_value());
+    return current;
+}
+
+PersistedCatalogue persistCatalogue(const std::string &cachePath)
+{
+    const auto snapshot = CatalogueRegistry::latest(cachePath);
+    if (!snapshot || !snapshot->isPatched()) return PersistedCatalogue::Current;
+    if (snapshot->patchedPoolBytes() > std::max(kPatchedPoolFloor, snapshot->totalBytes() / 4)) return PersistedCatalogue::NeedsBuild;
+    if (!isPathMmapSafe(cachePath) || !snapshot->write(cachePath)) return PersistedCatalogue::Failed;
+    auto mapped = CatalogueSnapshot::open(cachePath, snapshot->stamp());
+    if (!mapped) return PersistedCatalogue::Failed;
+    CatalogueRegistry::replaceCached(cachePath, snapshot, std::move(mapped));
+    return PersistedCatalogue::Written;
 }
 
 CatalogueCompileResult compileCatalogueProjection(
@@ -275,47 +979,10 @@ CatalogueCompileResult compileCatalogueProjection(
     }
     if (isCancelled()) return out;
 
-    const auto install = core.installation();
-    if (!install) throw AsyncStoreRejection(Async::errorFromCore(install.error(), "search_index"));
-    auto activeRatings = core.allActiveRatings(install->listener, {}, {{}, isCancelled});
-    if (!activeRatings) throw AsyncStoreRejection(Async::errorFromCore(activeRatings.error(), "search_index"));
+    auto personal = PersonalRows::read(core, nullptr, isCancelled);
     if (isCancelled()) return out;
-
-    auto activeFlags = core.allActiveRadioFlags(install->listener, {{}, isCancelled});
-    if (!activeFlags) throw AsyncStoreRejection(Async::errorFromCore(activeFlags.error(), "search_index"));
-    if (isCancelled()) return out;
-
-    auto recordingAliases = core.allRecordingAliases(isCancelled);
-    if (!recordingAliases) throw AsyncStoreRejection(Async::errorFromCore(recordingAliases.error(), "search_index"));
-    if (isCancelled()) return out;
-
-    const auto expandFlagSet = [&](const std::set<std::string, std::less<>> &raw) {
-        std::set<std::string, std::less<>> expanded = raw;
-        if (!recordingAliases->empty()) {
-            for (const std::string &subject : raw) {
-                if (const auto it = recordingAliases->find(subject); it != recordingAliases->end()) {
-                    expanded.insert(it->second);
-                }
-            }
-        }
-        return expanded;
-    };
-    const auto expandedNeverRadio = expandFlagSet(activeFlags->neverRadio);
-    const auto expandedNoLearn = expandFlagSet(activeFlags->noLearn);
-
-    struct BrowseRef {
-        const BrowseAlbum *album = nullptr;
-        std::size_t sourceIndex = 0;
-    };
-    std::unordered_map<std::string, std::vector<BrowseRef>> sourcesByFile;
     std::size_t estimatedFiles = 0;
     for (const auto &[albumKey, album] : browse.albums) estimatedFiles += album.sources.size();
-    sourcesByFile.reserve(estimatedFiles);
-    for (const auto &[albumKey, album] : browse.albums) {
-        for (std::size_t idx = 0; idx < album.sources.size(); ++idx) {
-            sourcesByFile[album.sources[idx].file].push_back({&album, idx});
-        }
-    }
 
     CatalogueBuildInput buildInput;
     buildInput.searchCacheFormatVersion = out.signature.formatVersion;
@@ -332,318 +999,27 @@ CatalogueCompileResult compileCatalogueProjection(
         estimatedFiles, static_cast<std::size_t>(std::max<std::ptrdiff_t>(0, budgets.maxRecords)));
     buildInput.tracks.reserve(reserveCount);
 
-    std::vector<Search::SearchRecord> batchRecords;
-    struct BatchExtra {
-        std::string originalDate;
-        std::string fileTitle;
-        std::string fileAlbumArtist;
-        std::string fileAlbumTitle;
-        std::string fileDate;
-        std::string fileOriginalDate;
-        int fileTrackNumber = 0;
-        int fileDiscNumber = 0;
-        std::string mbRecordingId;
-        std::string mbReleaseGroupId;
-        std::vector<std::string> foldedGenres;
-        std::vector<std::string> mediaTags;
-        int fileRating = Rating::unset;
-        bool hasUserRating = false;
-        bool hasRadioSummary = false;
-        bool neverRadio = false;
-        bool noLearn = false;
-        bool contentPin = false;
-        bool supportedAudio = false;
-        bool hasScanError = false;
-        bool multiMembership = false;
-        bool observedNeverRadio = false;
-        bool observedNoLearn = false;
-    };
-    std::vector<BatchExtra> batchExtras;
-    batchRecords.reserve(3000);
-    batchExtras.reserve(3000);
-
-    std::unordered_map<std::string, std::string> pool;
-    const auto flushBatch = [&] {
-        if (batchRecords.empty()) return;
-        Search::foldRecordBatch(batchRecords, &pool);
-        for (std::size_t i = 0; i < batchRecords.size(); ++i) {
-            auto &ex = batchExtras[i];
-            buildInput.tracks.push_back({
-                std::move(batchRecords[i]),
-                std::move(ex.originalDate),
-                std::move(ex.fileTitle),
-                std::move(ex.fileAlbumArtist),
-                std::move(ex.fileAlbumTitle),
-                std::move(ex.fileDate),
-                std::move(ex.fileOriginalDate),
-                ex.fileTrackNumber,
-                ex.fileDiscNumber,
-                std::move(ex.mbRecordingId),
-                std::move(ex.mbReleaseGroupId),
-                std::move(ex.foldedGenres),
-                std::move(ex.mediaTags),
-                ex.fileRating,
-                ex.hasUserRating,
-                ex.hasRadioSummary,
-                ex.neverRadio,
-                ex.noLearn,
-                ex.contentPin,
-                ex.supportedAudio,
-                /*bridged=*/false,
-                /*pending=*/false,
-                ex.hasScanError,
-                ex.multiMembership,
-                ex.observedNeverRadio,
-                ex.observedNoLearn,
-            });
-        }
-        batchRecords.clear();
-        batchExtras.clear();
-    };
-
-    const auto visited = core.visitLocalFileSummaries(roots, [&](const CoreStore::LocalFileSummaryRow &row) {
-        if (isCancelled()) return;
-        const std::string fileIdStr(row.fileId);
-        const auto matchIt = sourcesByFile.find(fileIdStr);
-        if (matchIt == sourcesByFile.end()) return;
-
-        const std::string displayPath = representablePath(row.path);
-        if (displayPath.empty()) return;
-        const std::size_t lastSlash = displayPath.rfind('/');
-        const std::string filename = lastSlash != std::string::npos ? displayPath.substr(lastSlash + 1) : displayPath;
-        const std::size_t lastDot = filename.rfind('.');
-        const std::string suffix = lastDot != std::string::npos && lastDot > 0
-            ? muzaiten::native::toLowerAscii(std::string_view(filename).substr(lastDot + 1))
-            : std::string{};
-        const bool supportedAudio = LibraryScanner::isSupportedAudioFile(displayPath);
-
-        MetadataBlob::CapturedSummary fallbackSummary;
-        bool decodedFallback = false;
-        const auto ensureFallback = [&] {
-            if (decodedFallback) return;
-            constexpr std::int64_t maxCaptureBytes = 256 * 1024;
-            auto decoded = MetadataBlob::decodeChecked(
-                std::span<const std::uint8_t>(row.archive.data(), row.archive.size()),
-                row.archiveSize, maxCaptureBytes);
-            if (!decoded) {
-                Async::Error err;
-                err.kind = Async::ErrorKind::MalformedData;
-                err.code = Async::errorKindCode(err.kind);
-                err.operation = "project_local_file";
-                err.resourceKind = "metadata_capture";
-                err.message = "Invalid local file capture";
-                throw AsyncStoreRejection(std::move(err));
-            }
-            fallbackSummary = MetadataBlob::summarizeCaptured(*decoded, filename);
-            decodedFallback = true;
-        };
-
-        const bool contentPin = activeFlags->contentPin.contains(row.fileId);
-        const bool multiMembership = matchIt->second.size() > 1;
-        for (const auto &ref : matchIt->second) {
-            const auto &album = *ref.album;
-            const auto &source = album.sources[ref.sourceIndex];
-            if (row.placementVersion < source.version || displayPath != source.path) continue;
-            if (!row.hasSummary && row.archive.empty()) continue;
-
-            const std::ptrdiff_t observed = static_cast<std::ptrdiff_t>(buildInput.tracks.size() + batchRecords.size() + 1);
-            if (observed > budgets.maxRecords)
-                throw AsyncStoreRejection(searchRecordBudgetError(budgets.maxRecords, observed));
-
-            Search::SearchRecord record;
-            BatchExtra extra;
-            extra.supportedAudio = supportedAudio;
-            extra.contentPin = contentPin;
-            extra.multiMembership = multiMembership;
-
-            record.path = source.path;
-            record.filename = filename;
-            record.fileSize = row.signature.size;
-            record.fileMtime = row.signature.mtimeSeconds;
-            record.durationMs = row.durationMs;
-            record.localFile = LocalFileIdentity{fileIdStr, row.placementVersion, row.observed, false};
-
-            int fileRating = Rating::unset;
-            if (row.hasSummary) {
-                record.title = row.title;
-                record.artistName = row.artistName;
-                record.date = row.date;
-                extra.originalDate = row.originalDate;
-                extra.fileTitle = record.title;
-                extra.fileAlbumArtist = row.albumArtistName;
-                extra.fileAlbumTitle = row.albumTitle;
-                extra.fileDate = record.date;
-                extra.fileOriginalDate = extra.originalDate;
-                extra.fileTrackNumber = row.trackNumber;
-                extra.fileDiscNumber = row.discNumber;
-                record.titleSort = row.titleSort;
-                record.artistSort = row.artistSort;
-                record.albumArtistSort = row.albumArtistSort;
-                record.albumSort = row.albumSort;
-                record.trackNumber = row.trackNumber;
-                record.discNumber = row.discNumber;
-                record.sampleRateHz = row.sampleRateHz;
-                record.bitrateKbps = row.bitrateKbps;
-                record.channels = row.channels;
-                record.bitDepth = row.bitDepth;
-                record.codec = row.codec.empty() ? suffix : row.codec;
-                fileRating = row.fileRating;
-                if (row.hasRadioSummary) {
-                    extra.hasRadioSummary = true;
-                    extra.foldedGenres = splitUnitSeparated(row.genres);
-                    extra.mediaTags = splitUnitSeparated(row.mediaTags);
-                    extra.mbRecordingId = row.mbRecordingId;
-                    extra.mbReleaseGroupId = row.mbReleaseGroupId;
-                } else if (!row.archive.empty()) {
-                    ensureFallback();
-                    extra.hasRadioSummary = true;
-                    extra.foldedGenres = fallbackSummary.foldedGenres;
-                    extra.mediaTags = fallbackSummary.mediaTags;
-                    extra.mbRecordingId = fallbackSummary.mbRecordingId;
-                    extra.mbReleaseGroupId = fallbackSummary.mbReleaseGroupId;
-                }
-            } else {
-                ensureFallback();
-                record.title = fallbackSummary.title;
-                record.artistName = fallbackSummary.artistName;
-                record.date = fallbackSummary.date;
-                extra.originalDate = fallbackSummary.originalDate;
-                extra.fileTitle = record.title;
-                extra.fileAlbumArtist = fallbackSummary.albumArtistName;
-                extra.fileAlbumTitle = fallbackSummary.albumTitle;
-                extra.fileDate = record.date;
-                extra.fileOriginalDate = extra.originalDate;
-                extra.fileTrackNumber = fallbackSummary.trackNumber;
-                extra.fileDiscNumber = fallbackSummary.discNumber;
-                record.titleSort = fallbackSummary.titleSort;
-                record.artistSort = fallbackSummary.artistSort;
-                record.albumArtistSort = fallbackSummary.albumArtistSort;
-                record.albumSort = fallbackSummary.albumSort;
-                record.trackNumber = fallbackSummary.trackNumber;
-                record.discNumber = fallbackSummary.discNumber;
-                record.sampleRateHz = fallbackSummary.sampleRateHz;
-                record.bitrateKbps = fallbackSummary.bitrateKbps;
-                record.channels = fallbackSummary.channels;
-                record.bitDepth = fallbackSummary.bitDepth;
-                record.codec = fallbackSummary.codec.empty() ? suffix : fallbackSummary.codec;
-                fileRating = fallbackSummary.rating0To100;
-                extra.hasRadioSummary = true;
-                extra.foldedGenres = fallbackSummary.foldedGenres;
-                extra.mediaTags = fallbackSummary.mediaTags;
-                extra.mbRecordingId = fallbackSummary.mbRecordingId;
-                extra.mbReleaseGroupId = fallbackSummary.mbReleaseGroupId;
-            }
-
-            auto identity = album.identity(source);
-            record.albumArtistName = album.display.albumArtistName;
-            record.albumTitle = album.display.title;
-            if (!album.display.date.empty()) record.date = album.display.date;
-            if (!album.display.originalDate.empty()) extra.originalDate = album.display.originalDate;
-            if (source.position > 0) record.trackNumber = source.position;
-            if (source.medium > 0) record.discNumber = source.medium;
-            if (!source.title.empty()) record.title = source.title;
-            if (record.title.empty()) record.title = record.filename;
-
-            extra.fileRating = fileRating;
-            record.rating0To100 = fileRating;
-            if (!identity.recording.empty()) {
-                const auto ratingIt = activeRatings->find(identity.recording);
-                if (ratingIt != activeRatings->end() && ratingIt->second.state != PersonalState::Unobserved) {
-                    extra.hasUserRating = ratingIt->second.state == PersonalState::Set
-                        || ratingIt->second.state == PersonalState::Cleared;
-                    record.rating0To100 = ratingIt->second.score
-                        ? static_cast<int>(*ratingIt->second.score) : Rating::unset;
-                }
-            }
-            if (!extra.hasUserRating && !identity.observedRecording.empty()
-                && identity.observedRecording != identity.recording) {
-                const auto ratingIt = activeRatings->find(identity.observedRecording);
-                if (ratingIt != activeRatings->end() && ratingIt->second.state != PersonalState::Unobserved) {
-                    extra.hasUserRating = ratingIt->second.state == PersonalState::Set
-                        || ratingIt->second.state == PersonalState::Cleared;
-                    record.rating0To100 = ratingIt->second.score
-                        ? static_cast<int>(*ratingIt->second.score) : Rating::unset;
-                }
-            }
-
-            const std::string &obsRecUtf8 = identity.observedRecording;
-            const std::string &recUtf8 = identity.recording;
-            const std::string &canonUtf8 = identity.canonicalRecording;
-            const auto hasCanonicalFlag = [&](const std::set<std::string, std::less<>> &expanded) {
-                if (expanded.empty()) return false;
-                for (const std::string *id : {&obsRecUtf8, &recUtf8, &canonUtf8}) {
-                    if (id->empty()) continue;
-                    if (expanded.contains(*id)) return true;
-                    if (!recordingAliases->empty()) {
-                        if (const auto it = recordingAliases->find(*id);
-                            it != recordingAliases->end() && expanded.contains(it->second)) {
-                            return true;
-                        }
-                    }
-                }
-                return false;
-            };
-            extra.neverRadio = hasCanonicalFlag(expandedNeverRadio);
-            extra.noLearn = hasCanonicalFlag(expandedNoLearn);
-            extra.observedNeverRadio = !obsRecUtf8.empty() && activeFlags->neverRadio.contains(obsRecUtf8);
-            extra.observedNoLearn = !obsRecUtf8.empty() && activeFlags->noLearn.contains(obsRecUtf8);
-
-            record.localCatalogue = std::move(identity);
-            batchRecords.push_back(std::move(record));
-            batchExtras.push_back(std::move(extra));
-            if (batchRecords.size() == 3000) flushBatch();
-        }
-    }, cancelled, &excluded);
-    if (!visited) throw AsyncStoreRejection(Async::errorFromCore(visited.error(), "search_index"));
+    collectLocalRows(core, roots, excluded, browse, personal, buildInput.tracks, budgets.maxRecords, isCancelled);
     if (isCancelled()) return out;
-    flushBatch();
-
-    sourcesByFile.clear();
-    activeRatings->clear();
+    personal = {};
 
     // Transfer BrowseIndex into CatalogueBuildInput before freeing it.
     buildInput.browseAlbums.reserve(browse.albums.size());
     for (auto &[albumKey, alb] : browse.albums) {
         if (isCancelled()) return out;
-        CatalogueBuildBrowseAlbum dst;
-        dst.key = albumKey;
-        dst.display = std::move(alb.display);
-        dst.artistKey = std::move(alb.artistKey);
-        dst.commonAlbumArtists = std::move(alb.commonAlbumArtists);
-        dst.sources.reserve(alb.sources.size());
-        for (auto &src : alb.sources) {
-            dst.sources.push_back({
-                std::move(src.path),
-                std::move(src.file),
-                std::move(src.slot),
-                std::move(src.title),
-                std::move(src.evidence),
-                src.version,
-                src.medium,
-                src.position,
-            });
-        }
-        buildInput.browseAlbums.push_back(std::move(dst));
+        buildInput.browseAlbums.push_back(buildAlbum(albumKey, alb));
     }
     buildInput.browseArtists.reserve(browse.artists.size());
     for (auto &[artistKey, art] : browse.artists) {
         if (isCancelled()) return out;
-        CatalogueBuildBrowseArtist dst;
-        dst.key = artistKey;
-        dst.display = std::move(art.display);
-        dst.albumKeys.reserve(art.albums.size());
-        for (const auto &[k, indices] : art.albums) {
-            dst.albumKeys.push_back(k);
-        }
-        buildInput.browseArtists.push_back(std::move(dst));
+        buildInput.browseArtists.push_back(buildArtist(artistKey, art));
     }
     browse = {};
 
+    TrackRows rows(buildInput.tracks, budgets.maxRecords);
     const auto mpd = core.visitMpdTracks([&](const CoreMpdTrack &row) {
         if (isCancelled()) return false;
-        const std::ptrdiff_t observed = static_cast<std::ptrdiff_t>(buildInput.tracks.size() + batchRecords.size() + 1);
-        if (observed > budgets.maxRecords)
-            throw AsyncStoreRejection(searchRecordBudgetError(budgets.maxRecords, observed));
+        rows.checkLimit();
         Track track;
         track.path = row.path;
         track.parentDir = row.parentDir;
@@ -663,20 +1039,18 @@ CatalogueCompileResult compileCatalogueProjection(
         track.musicBrainz.trackId = row.mbTrackId;
         auto record = Search::recordFromTrack(track);
         record.source = Search::TrackSource::Mpd;
-        BatchExtra extra;
+        TrackRows::BatchExtra extra;
         extra.originalDate = track.originalDate;
         extra.mbRecordingId = track.musicBrainz.recordingId;
         extra.mbReleaseGroupId = track.musicBrainz.releaseGroupId;
         extra.fileRating = track.rating0To100;
         extra.hasUserRating = track.hasUserRating;
-        batchRecords.push_back(std::move(record));
-        batchExtras.push_back(std::move(extra));
-        if (batchRecords.size() == 3000) flushBatch();
+        rows.add(std::move(record), std::move(extra));
         return true;
     });
     if (!mpd) throw AsyncStoreRejection(Async::errorFromCore(mpd.error(), "search_index"));
     if (isCancelled()) return out;
-    flushBatch();
+    rows.flush();
 
     if (writeProjectionFile && !out.stamp.empty() && isPathMmapSafe(destPath)) {
         if (writeCatalogueProjection(destPath, out.stamp, buildInput, cancelled)) {

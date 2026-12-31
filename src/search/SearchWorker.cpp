@@ -476,6 +476,7 @@ void SearchWorker::buildSelected(bool forceRefresh)
 
     CacheSignature current;
     StoredRatings storedRatings;
+    std::shared_ptr<const muzaiten::projections::CatalogueSnapshot> mapped;
     try {
         using namespace muzaiten::domain;
         if (!m_db->beginTransaction()) {
@@ -490,6 +491,8 @@ void SearchWorker::buildSelected(bool forceRefresh)
             if (!opened) throw AsyncStoreRejection(Async::errorFromCore(opened.error(), "search_index"));
             m_coreReader = std::make_unique<CoreStore>(std::move(*opened));
         }
+        const auto overlayBefore = muzaiten::projections::CatalogueRegistry::deltaFor(
+            muzaiten::projections::catalogueProjectionPath(*m_core))->version();
         auto snap = m_coreReader->beginSnapshot(*m_core);
         if (!snap) {
             m_coreReader.reset();
@@ -506,6 +509,10 @@ void SearchWorker::buildSelected(bool forceRefresh)
         }
         // A forced build reads the ratings itself.
         if (!forceRefresh) storedRatings = readStoredRatings(*m_coreReader, cancelled);
+        // Read while the snapshot of that revision is open.
+        if (!forceRefresh && current != m_installedSignature)
+            mapped = muzaiten::projections::currentCatalogue(*m_db, *m_core, *m_coreReader, cancelled,
+                                                              nullptr, overlayBefore);
     } catch (const AsyncStoreRejection &error) {
         if (!cancelled() && error.error().kind != Async::ErrorKind::Cancelled) {
             m_lastBuildFailed = true;
@@ -553,12 +560,14 @@ void SearchWorker::buildSelected(bool forceRefresh)
     if (!forceRefresh && pathExists(path)) {
         CacheSignature legacySig;
         const bool headerOk = IndexCache::readHeaderSignature(path, &legacySig);
-        legacyDisagrees = !headerOk || legacySig != current;
+        // An older revision of the same scope is no disagreement: the
+        // catalogue moves on without rewriting this file.
+        legacyDisagrees = !headerOk || !sameCoreScope(legacySig, current)
+            || legacySig.catalogueRevision > current.catalogueRevision;
     }
 
     if (!forceRefresh && !legacyDisagrees && !expectedStamp.empty()) {
-        auto mapped = muzaiten::projections::CatalogueRegistry::openCached(catPath, expectedStamp);
-        if (mapped) {
+        if (mapped && mapped->stamp() == expectedStamp) {
             cancelSelectedBuild();
             // The mapped file holds everything the older format did.
             if (!m_hasCustomCacheWriter) removeFileQuietly(path);

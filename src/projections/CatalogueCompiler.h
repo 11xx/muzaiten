@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -50,7 +51,34 @@ public:
                               bool clearDelta = true);
     static void invalidate(const std::string &cachePath);
     static std::shared_ptr<CatalogueDelta> deltaFor(const std::string &cachePath);
+
+    // The published snapshot of any revision.
+    static std::shared_ptr<const CatalogueSnapshot> latest(const std::string &cachePath);
+    // Swaps the snapshot unless another one was published meanwhile.
+    static void replaceCached(const std::string &cachePath, const std::shared_ptr<const CatalogueSnapshot> &expected,
+                              std::shared_ptr<const CatalogueSnapshot> snapshot);
+    // Held while one reader brings the snapshot up to date.
+    static std::shared_ptr<std::mutex> refreshLock(const std::string &cachePath);
 };
+
+// The snapshot of the revision that `core` reads, for the default browse
+// scope. When the published one is older, only the files changed since are read
+// and the result stays in memory until persistCatalogue. Returns nothing when a
+// full build is needed. `overlayBefore` is the version of the overlay from
+// before `core` began its snapshot; the refreshed rows then replace it. Without
+// it the overlay stays.
+std::shared_ptr<const CatalogueSnapshot> currentCatalogue(const Database &profile,
+                                                          const domain::CorePath &path,
+                                                          domain::CoreStore &core,
+                                                          const std::function<bool()> &cancelled = {},
+                                                          OpenFailure *failureOut = nullptr,
+                                                          std::optional<std::uint64_t> overlayBefore = {});
+
+enum class PersistedCatalogue { Current, Written, NeedsBuild, Failed };
+
+// Writes a patched snapshot to its file and publishes the mapped file in its
+// place, which frees the rows held in memory.
+PersistedCatalogue persistCatalogue(const std::string &cachePath);
 
 struct CatalogueCompileResult {
     bool ok = false;

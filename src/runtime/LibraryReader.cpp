@@ -328,6 +328,48 @@ public:
     std::shared_ptr<HistoryFilterCache> historyFilter;
     muzaiten::native::AliveGuard projectionContext;
     Async::Revision buildRevision = 0;
+    muzaiten::native::AliveGuard persistContext;
+    Async::Revision persistRevision = 0;
+    muzaiten::native::NativeTimer persistTimer;
+    std::optional<std::chrono::steady_clock::time_point> persistDeadline;
+
+    // A change postpones the write, so a run of changes costs one file.
+    static constexpr std::chrono::seconds persistQuiet{5};
+    static constexpr std::chrono::minutes persistLimit{2};
+
+    void schedulePersist(const std::shared_ptr<const muzaiten::domain::CorePath> &path)
+    {
+        using std::chrono::milliseconds;
+        const auto now = std::chrono::steady_clock::now();
+        if (!persistDeadline) persistDeadline = now + persistLimit;
+        const auto wait = std::min(std::chrono::duration_cast<milliseconds>(persistQuiet),
+            std::chrono::duration_cast<milliseconds>(*persistDeadline - now));
+        persistTimer.setSingleShot(true);
+        persistTimer.onTimeout([this, path] {
+            persistDeadline.reset();
+            if (scanActivity->running.load(std::memory_order_acquire)) schedulePersist(path);
+            else persist(path);
+        });
+        persistTimer.start(static_cast<int>(std::max<std::int64_t>(0, wait.count())));
+    }
+
+    void persist(const std::shared_ptr<const muzaiten::domain::CorePath> &path)
+    {
+        workers.submitCancellable(persistContext.token(), ++persistRevision,
+            [path](ReadStores &owned, const auto &cancelled) {
+                using namespace muzaiten::projections;
+                const auto cleanupWorker = muzaiten::native::makeScopeGuard([&] {
+                    owned.core.shrinkMemory();
+                    owned.library.shrinkCacheMemory();
+                    muzaiten::AllocatorTuning::reclaimUnusedMemory();
+                });
+                auto [core, snapshot] = owned.core.acquire(*path);
+                // Without a projection to continue, the next page builds one.
+                if (!currentCatalogue(owned.library, *path, core, cancelled) || cancelled()) return;
+                if (persistCatalogue(catalogueProjectionPath(*path)) == PersistedCatalogue::NeedsBuild)
+                    (void)compileCatalogueProjection(owned.library, *path, core, {}, cancelled);
+            }, [](Async::RequestId, Async::Revision, Async::Status, Async::Error) {});
+    }
 
     void publishBrowse(const std::shared_ptr<const muzaiten::domain::CorePath> &path, PublishBrowsePayload payload)
     {
@@ -428,6 +470,11 @@ std::shared_ptr<const ServiceRoutingTable> LibraryReader::serviceRouting() const
 void LibraryReader::setScanRunning(bool running)
 {
     m_impl->scanActivity->setRunning(running);
+}
+
+void LibraryReader::noteCatalogueChange()
+{
+    if (m_catalogue) m_impl->schedulePersist(m_catalogue);
 }
 
 static std::optional<std::int64_t> listenSeconds(const muzaiten::musicdata::Value &body)
@@ -1424,8 +1471,10 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
     if (roots) std::ranges::sort(*roots);
     const auto excluded = owned.library.effectiveExcludedDirectories();
     const std::string excludedKey = muzaiten::scanner::DirectoryExclusionMatcher::canonicalKey(excluded);
-    auto [core, snapshot] = owned.core.acquire(path, "local_catalogue");
-    auto revision = requireRead(core.localCatalogueRevision(), "local_catalogue");
+    const std::string candidatePath = muzaiten::projections::catalogueProjectionPath(path);
+    auto overlayBefore = muzaiten::projections::CatalogueRegistry::deltaFor(candidatePath)->version();
+    std::optional<LibraryReader::CoreCache::Handle> held(owned.core.acquire(path, "local_catalogue"));
+    auto revision = requireRead(held->core.localCatalogueRevision(), "local_catalogue");
     const bool reindexRequested = budgetState.consumeReindex();
     const bool needsBrowse = query.selectedFiles.empty();
 
@@ -1437,10 +1486,9 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
     std::string mappedProjectionPath;
     if (needsBrowse && !reindexRequested && !query.showPlaceholders
         && query.groupMode == BrowseGroupMode::AlbumArtist) {
-        const std::string expectedStamp = muzaiten::projections::buildCatalogueStamp(owned.library, path, core);
-        if (!expectedStamp.empty()) {
-            const std::string candidatePath = muzaiten::projections::catalogueProjectionPath(path);
-            auto candidate = muzaiten::projections::CatalogueRegistry::openCached(candidatePath, expectedStamp);
+        for (int attempt = 0; attempt < 3 && !mappedBrowse; ++attempt) {
+            auto candidate = muzaiten::projections::currentCatalogue(owned.library, path, held->core, cancelled, nullptr, overlayBefore);
+            if (cancelled()) return {};
             if (candidate && candidate->hasBrowseSection()) {
                 mappedBrowse = std::move(candidate);
                 mappedProjectionPath = candidatePath;
@@ -1454,9 +1502,19 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                     owned.core.shrinkMemory();
                     muzaiten::AllocatorTuning::reclaimUnusedMemory();
                 }
+                break;
             }
+            // Another reader can publish a revision newer than this read.
+            const auto latest = muzaiten::projections::CatalogueRegistry::latest(candidatePath);
+            if (!latest || latest->coreGeneration() != revision.localGeneration
+                || latest->meta().catalogueRevision <= revision.revision) break;
+            held.reset();
+            overlayBefore = muzaiten::projections::CatalogueRegistry::deltaFor(candidatePath)->version();
+            held.emplace(owned.core.acquire(path, "local_catalogue"));
+            revision = requireRead(held->core.localCatalogueRevision(), "local_catalogue");
         }
     }
+    auto &core = held->core;
 
     const bool isScanActive = scanActivity.running.load(std::memory_order_acquire);
     const std::uint64_t currentScanEpoch = scanActivity.finishedEpoch.load(std::memory_order_acquire);

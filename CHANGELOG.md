@@ -504,6 +504,9 @@
 
 ### Performance
 
+- A changed, added or removed song updates the library list, search and Radio
+  without reading the whole library again. Only its album and artists are read,
+  and the saved list is written once the changes pause.
 - The automatic copy to the recovery folder reads and writes far less. It
   writes nothing when nothing changed, a third of the temporary data after a
   small change, and it leaves the processor and the disk to the player and all

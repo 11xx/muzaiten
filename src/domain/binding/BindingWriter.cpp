@@ -132,6 +132,7 @@ std::vector<std::string> emitActions(const Database &db, std::string_view comman
 {
     const auto installation = readInstallation(db);
     commit = {installation.frontier, false, {}, {}};
+    commit.changedReleases.emplace();
     if (actions.empty()) return {};
     std::vector<Bytes> bodies;
     std::vector<std::string> revisions;

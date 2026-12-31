@@ -711,9 +711,9 @@ bool writeMappedProjection(std::string_view path,
             spec.id,
             align,
             cursor,
-            static_cast<std::uint64_t>(spec.data.size()),
+            static_cast<std::uint64_t>(spec.data.size() + spec.more.size()),
         });
-        cursor += static_cast<std::uint64_t>(spec.data.size());
+        cursor += static_cast<std::uint64_t>(spec.data.size() + spec.more.size());
     }
     const std::uint64_t totalBytes = alignUp(cursor, 8);
 
@@ -732,9 +732,10 @@ bool writeMappedProjection(std::string_view path,
             }
             hashPos += pad;
         }
-        if (!sections[i].data.empty()) {
-            payloadHash.update(sections[i].data);
-            hashPos += sections[i].data.size();
+        for (const auto part : {sections[i].data, sections[i].more}) {
+            if (part.empty()) continue;
+            payloadHash.update(part);
+            hashPos += part.size();
         }
     }
     if (totalBytes > hashPos) {
@@ -780,9 +781,10 @@ bool writeMappedProjection(std::string_view path,
             ok = writeZeros(fd, static_cast<std::size_t>(wireSections[i].offset - filePos));
             filePos = wireSections[i].offset;
         }
-        if (ok && !sections[i].data.empty()) {
-            ok = writeAll(fd, sections[i].data.data(), sections[i].data.size());
-            filePos += sections[i].data.size();
+        for (const auto part : {sections[i].data, sections[i].more}) {
+            if (!ok || part.empty()) continue;
+            ok = writeAll(fd, part.data(), part.size());
+            filePos += part.size();
         }
     }
     if (ok && totalBytes > filePos) {

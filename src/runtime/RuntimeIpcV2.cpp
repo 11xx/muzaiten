@@ -1790,6 +1790,7 @@ void RuntimeIpcV2::flushLibraryChanged()
     m_idleMemoryTrimTimer.stop();
     m_libraryChangedPending = false;
     if (m_shuttingDown) return;
+    if (m_libraryReader != nullptr) m_libraryReader->noteCatalogueChange();
     ++m_libraryRevision;
     invalidateCorePlaylistTracksCache();
     m_localArtworkMisses.clear();

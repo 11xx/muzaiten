@@ -1,4 +1,6 @@
 #include "domain/CoreStore.h"
+
+#include "domain/CatalogueChanges.h"
 #include "domain/HistoryStore.h"
 #include "domain/CorePlaylists.h"
 #include "domain/LegacyConstants.h"
@@ -2049,10 +2051,29 @@ CoreResult<void> CoreStore::visitLocalFileRatings(std::span<const FilePlacementH
     });
 }
 
+namespace {
+// The files' row ids as a JSON array, for json_each.
+std::string fileRowList(const Database &db, const std::vector<std::string> &files)
+{
+    std::string list = "[";
+    Query row(db, "SELECT rid FROM identity WHERE public_id=?1");
+    for (const auto &file : files) {
+        row.bindText(1, file);
+        if (row.next()) {
+            if (list.size() > 1) list += ',';
+            list += std::to_string(row.integer(0));
+        }
+        row.reset();
+    }
+    return list + ']';
+}
+}
+
 CoreResult<void> CoreStore::visitLocalFileSummaries(const std::optional<std::vector<std::string>> &enabledRoots,
     const std::function<void(const LocalFileSummaryRow &)> &visit,
     const std::function<bool()> &cancelled,
-    const std::vector<std::string> *excludedDirectories) const
+    const std::vector<std::string> *excludedDirectories,
+    const std::vector<std::string> *files) const
 {
     return storeResult([&] {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
@@ -2109,12 +2130,15 @@ CoreResult<void> CoreStore::visitLocalFileSummaries(const std::optional<std::vec
             "SELECT i.public_id,p.version,p.byte_size,p.mtime_seconds,p.mtime_nanoseconds,"
             "r.absolute_path,p.relative_path,c.file_rid,c.recording,"
             + witnessCols + "," + summaryCols + ",c.observed_at=0"
-            + " FROM ops_file_placement p JOIN identity i ON i.rid=p.file_rid "
+            + (files ? " FROM json_each(?1) f CROSS JOIN ops_file_placement p ON p.file_rid=f.value "
+                     : " FROM ops_file_placement p ")
+            + "JOIN identity i ON i.rid=p.file_rid "
               "JOIN ops_file_root r ON r.root=p.root JOIN ops_file_capture c ON " + captureJoin
             + witnessJoin + summaryJoin
             + " WHERE " + std::string(eligiblePlacement) + " AND " + std::string(availableRoot);
 
         Query rows(db->sql, sql);
+        if (files) rows.bindText(1, fileRowList(db->sql, *files));
         std::optional<Query> fallbackCapture;
         while (rows.next()) {
             cancel.check();
@@ -3468,6 +3492,28 @@ private:
 };
 } // namespace
 
+CoreResult<std::vector<std::string>> CoreStore::localFilePaths(const std::vector<std::string> &files) const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        std::vector<std::string> paths;
+        if (db->version < placementSchemaVersion) return paths;
+        Query rows(db->sql, R"(SELECT r.absolute_path,p.relative_path FROM json_each(?1) w
+            CROSS JOIN ops_file_placement p ON p.file_rid=w.value CROSS JOIN ops_file_root r ON r.root=p.root)");
+        rows.bindText(1, fileRowList(db->sql, files));
+        while (rows.next()) paths.push_back(nativeFilePath(rows.text(0), rows.text(1)));
+        return paths;
+    });
+}
+
+CoreResult<std::optional<std::vector<std::string>>> CoreStore::changedCatalogueFiles(std::int64_t from, std::int64_t to) const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        return CatalogueChangeLog::between(detail::catalogueChangeStore(db->sql), from, to);
+    });
+}
+
 namespace {
 
 // What a scan would observe in a file, from the tags an older library recorded.
@@ -3533,6 +3579,7 @@ CoreResult<void> CoreStore::visitLocalCatalogue(const std::optional<std::vector<
                 return path.starts_with(prefix);
             });
         };
+        const auto selected = options.files ? std::optional(fileRowList(sql, *options.files)) : std::nullopt;
         LocalCatalogueMemberships memberships;
         Query play(sql, R"(SELECT k.to_term FROM identity i JOIN link l ON l.rid=i.rid
             JOIN link_key k ON k.k=l.k WHERE i.public_id=?1)");
@@ -3562,15 +3609,17 @@ CoreResult<void> CoreStore::visitLocalCatalogue(const std::optional<std::vector<
                     }
                 }
             }
-        }, cancelled);
+        }, cancelled, selected ? &*selected : nullptr);
         cancel.check();
         memberships.sort();
         const std::string captureJoin = currentCaptureJoin(db->version);
-        const std::string select = R"(SELECT r.absolute_path,p.relative_path,i.public_id,p.version,p.mtime_seconds,
+        const std::string select = std::string(R"(SELECT r.absolute_path,p.relative_path,i.public_id,p.version,p.mtime_seconds,
             c.recording,c.evidence,c.subject_evidence,i.rid,c.track,c.observed_at=0,
-            CASE c.observed_at WHEN 0 THEN c.archive END,c.archive_size FROM ops_file_root r
-            CROSS JOIN ops_file_placement p ON p.root=r.root
-            JOIN identity i ON i.rid=p.file_rid LEFT JOIN ops_file_capture c ON )" + captureJoin
+            CASE c.observed_at WHEN 0 THEN c.archive END,c.archive_size FROM )")
+            + (selected ? "json_each(?1) w CROSS JOIN ops_file_placement p ON p.file_rid=w.value "
+                          "CROSS JOIN ops_file_root r ON r.root=p.root"
+                        : "ops_file_root r CROSS JOIN ops_file_placement p ON p.root=r.root")
+            + " JOIN identity i ON i.rid=p.file_rid LEFT JOIN ops_file_capture c ON " + captureJoin
             + " WHERE " + std::string(availableRoot) + " AND " + std::string(eligiblePlacement);
         Query record(sql, R"(SELECT r.body FROM identity i JOIN record r ON r.rid=i.rid WHERE i.public_id=?1)");
         const auto fields = [&](std::string_view evidence) {
@@ -3590,10 +3639,11 @@ CoreResult<void> CoreStore::visitLocalCatalogue(const std::optional<std::vector<
         };
         std::unordered_map<RowId, ProvisionalSlot> provisionalSlots;
         {
-            Query slotRows(sql, R"(SELECT scanned.file_rid,t.public_id,e.public_id,
+            Query slotRows(sql, std::string(R"(SELECT scanned.file_rid,t.public_id,e.public_id,
                 CASE WHEN EXISTS(SELECT 1 FROM evidence ev WHERE ev.subject_rid=owner.release_rid AND ev.kind='catalogue-metadata/1')
                      THEN NULL ELSE r.body END
-                FROM ops_file_slot_assertion scanned
+                FROM )") + (selected ? "json_each(?1) w CROSS JOIN ops_file_slot_assertion scanned ON scanned.file_rid=w.value"
+                                     : "ops_file_slot_assertion scanned") + R"(
                 JOIN ops_file_capture c ON c.file_rid=scanned.file_rid
                 JOIN identity t ON t.rid=scanned.track_rid AND c.track=t.public_id
                 JOIN track owner ON owner.track_rid=scanned.track_rid
@@ -3609,6 +3659,7 @@ CoreResult<void> CoreStore::visitLocalCatalogue(const std::optional<std::vector<
                     WHERE binding.to_rid=scanned.track_rid AND binding.relation='file-of' AND binding.state=3
                         AND head.rid<>scanned.revision_rid
                 ))");
+            if (selected) slotRows.bindText(1, *selected);
             while (slotRows.next()) {
                 cancel.check();
                 ProvisionalSlot slot{std::string(slotRows.text(1)), std::string(slotRows.text(2)), {}};
@@ -3704,7 +3755,8 @@ CoreResult<void> CoreStore::visitLocalCatalogue(const std::optional<std::vector<
             visit(std::move(file));
         };
         {
-            Query rows(sql, select);
+            Query rows(sql, select + " ORDER BY r.absolute_path,p.relative_path");
+            if (selected) rows.bindText(1, *selected);
             while (rows.next()) {
                 cancel.check();
                 if (rows.integer(10)) carried.push_back(rows.integer(8));
@@ -3713,7 +3765,9 @@ CoreResult<void> CoreStore::visitLocalCatalogue(const std::optional<std::vector<
         }
         for (const auto file : carried) {
             cancel.check();
-            Query row(sql, select + " AND p.file_rid=?1", file);
+            Query row(sql, select + " AND p.file_rid=?2");
+            if (selected) row.bindText(1, *selected);
+            row.bindInteger(2, file);
             if (row.next()) visitRow(row);
         }
     });

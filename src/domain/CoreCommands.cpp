@@ -4529,6 +4529,10 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
             commit.frontier = annotation.frontier;
             commit.changed |= annotation.changed;
             commit.invalidation.annotations = std::move(annotation.invalidation.annotations);
+            if (commit.changedReleases && annotation.changedReleases)
+                std::ranges::move(*annotation.changedReleases, std::back_inserter(*commit.changedReleases));
+            else
+                commit.changedReleases.reset();
             std::ranges::move(annotation.invalidation.holdings, std::back_inserter(commit.invalidation.holdings));
             outcome.acceptedFrontier = edited.acceptedFrontier;
             outcome.changed = commit.changed;
@@ -4542,6 +4546,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         outcome = {readInstallation(db).frontier, written.changed, false, {}};
         outcome.filePlacements = std::move(written.handles);
         commit.changedLocalFiles = std::move(written.changedLocalFiles);
+        commit.changedReleases.emplace();
     } else if (capture) {
         auto admitted = admitFileCapture(db, *capture, cancelled, commit);
         outcome = {commit.frontier, true, false, {}};
@@ -4549,12 +4554,14 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
     } else if (defer) {
         deferFileCapture(db, *defer);
         commit.changedLocalFiles.push_back(defer->target.handle.file);
+        commit.changedReleases.emplace();
         outcome = {readInstallation(db).frontier, true, false, {}};
     } else if (clearPending) {
         const bool changed = clearPendingFileCaptures(db, commit.changedLocalFiles, cancelled);
         outcome = {readInstallation(db).frontier, changed, false, {}};
     } else if (finish) {
         commit.changedFileRoot = finishFileScan(db, *finish);
+        commit.changedReleases.emplace();
         outcome = {readInstallation(db).frontier, true, false, {}};
     } else if (bindings) {
         outcome = applyFileBindings(db, command.id, *bindings, cancelled, commit);
@@ -4593,6 +4600,9 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         commit = changeUserTrust(db, trust->origin, trust->decision, cancelled);
         outcome = {commit.frontier, commit.changed, false, {}};
     }
+    // These commands write catalogue rows outside the admitted batch, or change
+    // how every row is read.
+    if (reconcile || adHoc || convertObs || trust || clearPending) commit.changedReleases.reset();
     const bool ratingContextOnly = batch && !batch->records.empty()
         && std::ranges::all_of(batch->records, [](const CatalogueItem &item) {
             if (item.kind != RecordKind::Evidence) return false;

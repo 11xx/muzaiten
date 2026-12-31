@@ -397,10 +397,7 @@ CoreResult<SnapshotHandle> openSnapshot(CoreStore &core, const Database &config,
 try {
     SnapshotHandle handle;
     const std::string cachePath = catalogueProjectionPath(corePath);
-    const std::string stamp = buildCatalogueStamp(config, corePath, core);
-    if (!stamp.empty()) {
-        handle.snapshot = CatalogueRegistry::openCached(cachePath, stamp);
-    }
+    handle.snapshot = currentCatalogue(config, corePath, core);
     const bool opened = handle.snapshot != nullptr;
     if (!handle.snapshot && allowCompile) {
         auto compiled = compileCatalogueProjection(config, corePath, core, {}, {}, /*writeProjectionFile=*/true,

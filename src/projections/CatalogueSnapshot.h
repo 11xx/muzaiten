@@ -353,7 +353,10 @@ private:
     std::atomic<std::shared_ptr<const State>> m_state;
 };
 
-// Zero-copy reader over a mapped catalogue.idx snapshot.
+struct CataloguePatch;
+
+// Zero-copy reader over a mapped catalogue.idx snapshot. A patched snapshot
+// reads its text from the same file and holds the changed rows in memory.
 // All returned std::string_view / std::span views remain valid as long as this
 // CatalogueSnapshot (or its underlying MappedSnapshot) stays alive.
 class CatalogueSnapshot final {
@@ -363,8 +366,17 @@ public:
                                                          OpenOptions options = {},
                                                          OpenFailure *failureOut = nullptr);
 
-    std::string_view stamp() const noexcept { return m_snapshot->stamp(); }
+    // Returns the base with the patch applied, or nothing when the result
+    // cannot be addressed. The base stays as it is.
+    static std::shared_ptr<const CatalogueSnapshot> patched(const std::shared_ptr<const CatalogueSnapshot> &base,
+                                                            const CataloguePatch &patch);
+
+    std::string_view stamp() const noexcept { return m_stamp; }
     std::size_t totalBytes() const noexcept { return m_snapshot->totalBytes(); }
+    // True while some of the snapshot has no file.
+    bool isPatched() const noexcept { return m_patch != nullptr; }
+    // Text and evidence added by patches. Replaced rows leave theirs behind.
+    std::size_t patchedPoolBytes() const noexcept { return m_moreStrings.size() + m_moreBlobs.size(); }
     const PackedCatalogueMeta &meta() const noexcept { return m_meta; }
 
     std::string_view coreGeneration() const noexcept { return string(m_meta.coreGeneration); }
@@ -430,19 +442,30 @@ public:
     Artist materializeBrowseArtist(std::uint32_t artistIndex) const;
     Album materializeBrowseAlbum(std::uint32_t albumIndex) const;
 
+    // Writes the snapshot as one file with the same stamp.
+    bool write(const std::string &destPath, std::string *errorOut = nullptr) const;
+
     // Rewrites catalogue.idx atomically applying updated ratings to SecTracks
-    // while reusing all other mapped sections verbatim (no SQLite or folding).
+    // while reusing all other sections verbatim (no SQLite or folding).
     bool writeUpdatedRatings(const std::string &destPath,
                              const std::unordered_map<int, int> &ratingOverrides,
                              const std::function<bool()> &cancelled = {},
                              std::string *errorOut = nullptr) const;
 
 private:
+    friend class CataloguePacker;
+    struct Patch;
+
     CatalogueSnapshot() = default;
+    bool writeWithTracks(const std::string &destPath, std::span<const PackedTrack> tracks, std::string *errorOut) const;
 
     std::shared_ptr<const MappedSnapshot> m_snapshot;
+    std::shared_ptr<const Patch> m_patch;
+    std::string_view m_stamp;
     PackedCatalogueMeta m_meta{};
+    // Offsets past the mapped pool continue in the patch's pool.
     std::span<const char> m_strings;
+    std::span<const char> m_moreStrings;
     std::span<const StringRef> m_stringRefs;
     std::span<const PackedTrack> m_tracks;
     std::span<const PackedNormMasks> m_normMasks;
@@ -460,6 +483,7 @@ private:
     std::span<const PackedBrowseAlbum> m_browseAlbums;
     std::span<const PackedBrowseSource> m_browseSources;
     std::span<const std::uint8_t> m_blobs;
+    std::span<const std::uint8_t> m_moreBlobs;
 };
 
 struct CatalogueBuildTrack {
@@ -530,6 +554,25 @@ struct CatalogueBuildInput {
     std::vector<CatalogueBuildBrowseArtist> browseArtists;
     std::vector<CatalogueBuildBrowseAlbum> browseAlbums;
 };
+
+// The rows that differ between two revisions of one catalogue scope.
+struct CataloguePatch {
+    std::string stamp;
+    std::int64_t catalogueRevision = -1;
+    // Every row of these files is replaced. The rows of `tracks` belong to
+    // them and follow the order of localRowBefore.
+    std::vector<std::string> files;
+    std::vector<CatalogueBuildTrack> tracks;
+    // These albums are replaced as a whole.
+    std::vector<std::string> removedAlbums;
+    std::vector<CatalogueBuildBrowseAlbum> albums;
+    // Artists of any replaced album. albumKeys names albums of this patch.
+    // Other albums of the artist stay. An artist without albums is dropped.
+    std::vector<CatalogueBuildBrowseArtist> artists;
+};
+
+// Local rows precede MPD rows and are ordered by path, file ID and album key.
+bool localRowBefore(const CatalogueBuildTrack &a, const CatalogueBuildTrack &b);
 
 // Serializes a prepared CatalogueBuildInput into an atomic mapped projection file.
 bool writeCatalogueProjection(const std::string &destPath,
