@@ -2527,13 +2527,18 @@ bool mzt_prompt_matches_existing_playlist(const mzt_ui *ui, const mzt_ipc_state 
     return false;
 }
 
-void mzt_sel_clear(mzt_ui *ui) {
-    if (ui == NULL) return;
+static void clear_rows(mzt_ui *ui) {
     ush_selection_clear(ui->row_selection);
     ui->selected_row_count = 0;
     ui->selected_row = -1;
     ui->focused_row = -1;
     ui->selection_anchor_row = -1;
+}
+
+void mzt_sel_clear(mzt_ui *ui) {
+    if (ui == NULL) return;
+    clear_rows(ui);
+    ui->library_marks.valid = ui->library_marks.missing = false;
 }
 
 bool mzt_sel_contains(const mzt_ui *ui, int row) {
@@ -3294,6 +3299,9 @@ void mzt_ui_destroy(mzt_ui *ui) {
     mzt_catalog_free(&ui->catalog);
     free(ui->files_entries);
     free(ui->selected_rows);
+    free(ui->library_marks.items);
+    free(ui->library_marks.paths);
+    free(ui->library_marks.rows);
     free(ui->queue_drag);
     free(ui->queue_moved);
     free(ui->queue_frame_keys);
@@ -3784,6 +3792,181 @@ failed:
     ui->playlist_key_count = 0;
     ui->playlist_key_serial = 0;
     ui->playlist_anchor_lost = true;
+    mzt_sel_clear(ui);
+}
+
+static const char *library_row_path(const mzt_ui *ui, int row) {
+    if (row < 0 || row >= ui->catalog.filtered_count) return "";
+    const int track = ui->catalog.filtered_indices[row];
+    return track >= 0 && track < ui->catalog.track_count ? ui->catalog.tracks[track].path : "";
+}
+
+static bool library_marks_reserve(mzt_library_marks *marks, int rows) {
+    const size_t need = (size_t)rows + MZT_MARK_ROLES;
+    if (need > marks->cap) {
+        mzt_library_mark *items = realloc(marks->items, need * sizeof(*items));
+        if (!items) return false;
+        marks->items = items;
+        marks->cap = need;
+    }
+    if (rows > marks->row_cap) {
+        int *copy = realloc(marks->rows, (size_t)rows * sizeof(*copy));
+        if (!copy) return false;
+        marks->rows = copy;
+        marks->row_cap = rows;
+    }
+    return true;
+}
+
+/* Remember which selection the marks describe, to notice when a listener makes another. */
+static bool library_marks_describe(mzt_ui *ui) {
+    mzt_library_marks *marks = &ui->library_marks;
+    if (!library_marks_reserve(marks, ui->selected_row_count)) return false;
+    marks->row_count = ui->selected_row_count;
+    if (marks->row_count) memcpy(marks->rows, ui->selected_rows, (size_t)marks->row_count * sizeof(*marks->rows));
+    marks->roles[MZT_MARK_SELECTED] = ui->selected_row;
+    marks->roles[MZT_MARK_FOCUSED] = ui->focused_row;
+    marks->roles[MZT_MARK_ANCHOR] = ui->selection_anchor_row;
+    return true;
+}
+
+static bool library_marks_current(const mzt_ui *ui) {
+    const mzt_library_marks *marks = &ui->library_marks;
+    return marks->valid && marks->row_count == ui->selected_row_count &&
+           marks->roles[MZT_MARK_SELECTED] == ui->selected_row &&
+           marks->roles[MZT_MARK_FOCUSED] == ui->focused_row &&
+           marks->roles[MZT_MARK_ANCHOR] == ui->selection_anchor_row &&
+           (!marks->row_count ||
+            memcmp(marks->rows, ui->selected_rows, (size_t)marks->row_count * sizeof(*marks->rows)) == 0);
+}
+
+static bool library_marks_capture(mzt_ui *ui) {
+    mzt_library_marks *marks = &ui->library_marks;
+    marks->valid = marks->missing = false;
+    if (!library_marks_describe(ui)) return false;
+    marks->count = 0;
+    marks->paths_used = 1;
+    for (int i = 0; i < marks->row_count + MZT_MARK_ROLES; ++i) {
+        const int row = i < marks->row_count ? marks->rows[i] : marks->roles[i - marks->row_count];
+        const char *path = library_row_path(ui, row);
+        const size_t size = strlen(path) + 1U;
+        if (marks->paths_used + size > marks->paths_cap) {
+            const size_t cap = (marks->paths_used + size) * 2U;
+            char *paths = realloc(marks->paths, cap);
+            if (!paths) return false;
+            marks->paths = paths;
+            marks->paths_cap = cap;
+        }
+        marks->paths[0] = '\0';
+        mzt_library_mark *mark = &marks->items[marks->count++];
+        mark->row = row;
+        mark->path = *path ? marks->paths_used : 0U;
+        if (*path) {
+            memcpy(marks->paths + marks->paths_used, path, size);
+            marks->paths_used += size;
+        }
+    }
+    marks->placed = marks->hidden = false;
+    marks->valid = true;
+    return true;
+}
+
+struct library_mark_key {
+    const char *path;
+    mzt_library_mark *mark;
+};
+
+static int library_mark_cmp(const void *a, const void *b) {
+    const struct library_mark_key *x = a, *y = b;
+    return strcmp(x->path, y->path);
+}
+
+static bool library_marks_find(mzt_library_marks *marks, const mzt_ipc_state *st) {
+    struct library_mark_key *keys = malloc(marks->count * sizeof(*keys));
+    if (!keys) return false;
+    size_t n = 0U;
+    for (size_t i = 0; i < marks->count; ++i) {
+        marks->items[i].row = -1;
+        if (marks->items[i].path)
+            keys[n++] = (struct library_mark_key){marks->paths + marks->items[i].path, &marks->items[i]};
+    }
+    if (n) qsort(keys, n, sizeof(*keys), library_mark_cmp);
+    for (size_t row = 0; row < st->lib_track_count && row <= INT_MAX; ++row) {
+        size_t low = 0U, high = n;
+        while (low < high) {
+            const size_t mid = low + (high - low) / 2U;
+            if (strcmp(keys[mid].path, st->lib_tracks[row].path) < 0) low = mid + 1U;
+            else high = mid;
+        }
+        for (; low < n && keys[low].mark->row < 0 && !strcmp(keys[low].path, st->lib_tracks[row].path); ++low)
+            keys[low].mark->row = (int)row;
+    }
+    free(keys);
+    return true;
+}
+
+/* Library rows are positions in a table that a scan, a sort, a filter or a new
+ * connection replaces. Keep the selection on its songs. Songs that later pages
+ * may still bring stay remembered, and songs that left the table are dropped. */
+static void library_sync_marks(mzt_ui *ui, const mzt_ipc_state *st) {
+    mzt_library_marks *marks = &ui->library_marks;
+    if (ui->view != MZT_VIEW_LIBRARY || ui->library_music_explorer || !st || st->conn == MZT_CONN_DEMO) {
+        marks->valid = marks->missing = false;
+        return;
+    }
+    if (!library_marks_current(ui) && !library_marks_capture(ui)) goto failed;
+    bool any = false;
+    for (size_t i = 0; i < marks->count && !any; ++i) any = marks->items[i].path != 0U;
+    if (!any) return;
+    if (st->conn != MZT_CONN_CONNECTED || !st->hello_done || st->protocol_version < 2) {
+        if (!marks->placed) return;
+        marks->placed = false;
+        marks->hidden = true;
+        clear_rows(ui);
+        if (!library_marks_describe(ui)) goto failed;
+        return;
+    }
+    if (marks->placed && marks->state_version == st->state_version) return;
+    bool moved = false;
+    for (size_t i = 0; i < marks->count && !moved; ++i) {
+        const mzt_library_mark *mark = &marks->items[i];
+        moved = mark->path && (mark->row < 0 || (size_t)mark->row >= st->lib_track_count ||
+                               strcmp(st->lib_tracks[mark->row].path, marks->paths + mark->path) != 0);
+    }
+    marks->placed = true;
+    marks->state_version = st->state_version;
+    if (!moved && !marks->hidden) return;
+    marks->hidden = false;
+    if (!library_marks_find(marks, st)) goto failed;
+
+    const bool complete = st->lib_tracks_loaded && !st->lib_tracks_loading &&
+                          st->lib_track_count >= (size_t)(st->lib_track_total > 0 ? st->lib_track_total : 0);
+    clear_rows(ui);
+    marks->missing = false;
+    const size_t selected = marks->count - MZT_MARK_ROLES;
+    size_t kept = 0U;
+    for (size_t i = 0; i < marks->count; ++i) {
+        mzt_library_mark mark = marks->items[i];
+        if (mark.path && mark.row < 0) {
+            if (complete) mark.path = 0U;
+            else marks->missing = true;
+        }
+        if (i < selected) {
+            if (!mark.path) continue;
+            if (mark.row >= 0 && !mzt_sel_add(ui, mark.row)) goto failed;
+        }
+        marks->items[kept++] = mark;
+    }
+    marks->count = kept;
+    const mzt_library_mark *roles = &marks->items[kept - MZT_MARK_ROLES];
+    ui->selected_row = roles[MZT_MARK_SELECTED].row;
+    if (ui->selected_row < 0 && ui->selected_row_count > 0)
+        ui->selected_row = ui->selected_rows[ui->selected_row_count - 1];
+    ui->focused_row = roles[MZT_MARK_FOCUSED].row >= 0 ? roles[MZT_MARK_FOCUSED].row : ui->selected_row;
+    ui->selection_anchor_row = roles[MZT_MARK_ANCHOR].row >= 0 ? roles[MZT_MARK_ANCHOR].row : ui->selected_row;
+    if (!library_marks_describe(ui)) goto failed;
+    return;
+failed:
     mzt_sel_clear(ui);
 }
 
@@ -8983,6 +9166,7 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
     ui->files_ipc = ipc;
     mzt_ui_sync_history(ui, ipc, now_ms);
     const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    library_sync_marks(ui, st);
     mzt_queue_page_sync(ui, ipc);
     if (!mzt_has_any_overlay(ui)) {
         mzt_queue_step_action(ui, ipc, now_ms);
@@ -9343,8 +9527,10 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
         if (!st->lib_tracks_loading && st->lib_track_count > 0U &&
             (int)st->lib_track_count < st->lib_track_total &&
             ui->vis_row_count > 0) {
-            int last_t = -1;
-            for (int i = ui->vis_row_count - 1; i >= 0; --i) {
+            /* A selected song that moved past the loaded rows is looked for in the next pages. */
+            const bool seek = ui->library_marks.missing;
+            int last_t = seek ? INT_MAX : -1;
+            for (int i = ui->vis_row_count - 1; i >= 0 && !seek; --i) {
                 if (!ui->vis_rows[i].is_skeleton && !ui->vis_rows[i].is_separator && ui->vis_rows[i].global_index >= 0) {
                     last_t = ui->vis_rows[i].global_index;
                     break;

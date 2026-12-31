@@ -244,6 +244,30 @@ typedef struct mzt_ctx_submenu {
     bool is_account_picker;
 } mzt_ctx_submenu;
 
+/* The songs behind the selected Library rows, in selection order, then those
+ * behind selected_row, focused_row and selection_anchor_row. */
+typedef struct mzt_library_mark {
+    size_t path; /* into mzt_library_marks.paths; 0 is the empty path of an unset row */
+    int row;     /* -1 while the song is not among the loaded rows */
+} mzt_library_mark;
+
+enum { MZT_MARK_SELECTED, MZT_MARK_FOCUSED, MZT_MARK_ANCHOR, MZT_MARK_ROLES };
+
+typedef struct mzt_library_marks {
+    mzt_library_mark *items;
+    size_t count, cap;
+    char *paths;
+    size_t paths_used, paths_cap;
+    int *rows; /* the selection these marks describe */
+    int row_count, row_cap;
+    int roles[MZT_MARK_ROLES];
+    uint64_t state_version;
+    bool valid;
+    bool placed;  /* rows refer to the table of the connected runtime */
+    bool hidden;  /* that table is gone, and the selection waits for the next one */
+    bool missing; /* some songs are not among the loaded rows yet */
+} mzt_library_marks;
+
 typedef struct mzt_files_visit {
     char directory[PATH_MAX];
     char selection[PATH_MAX];
@@ -1458,6 +1482,7 @@ struct mzt_ui {
     int selected_row_cap;
     int selection_anchor_row;
     int focused_row;
+    mzt_library_marks library_marks;
     int last_table_total_rows;
 
     /* The workspace retains its pane and row while a player control owns the keyboard. */
