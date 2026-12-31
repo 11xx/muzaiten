@@ -16,8 +16,8 @@ static_assert(kSegmentSeparator == FOLD_SEGMENT_SEPARATOR);
 
 namespace {
 
-// Raise this when foldSegments() or foldAll() changes what it adds to libfold.
-constexpr std::uint64_t kRevision = 1;
+// Raise this when foldSegments(), foldName() or foldAll() changes what it adds to libfold.
+constexpr std::uint64_t kRevision = 2;
 
 struct Result : fold_result {
     Result() : fold_result{} {}
@@ -88,7 +88,66 @@ std::optional<std::string> withRepeatsWritten(std::string_view src)
     return changed ? std::optional(std::move(out)) : std::nullopt;
 }
 
+// Whether a name can hold a sign that foldWithoutSigns() changes. Folding
+// turns the typographic forms into these.
+bool mayHoldSigns(std::string_view folded)
+{
+    return folded.find_first_of("'./-&") != std::string_view::npos;
+}
+
+FoldResult withoutSigns(FoldResult folded)
+{
+    if (!mayHoldSigns(folded.text)) return {};
+    std::vector<char32_t> points;
+    for (std::size_t offset = 0; offset < folded.text.size();) {
+        char32_t cp = 0;
+        offset += muzaiten::native::decodeUtf8(folded.text, offset, cp);
+        points.push_back(cp);
+    }
+    const auto isLetter = [&](std::size_t i) {
+        return i < points.size() && muzaiten::native::isUnicodeLetterOrNumber(points[i]);
+    };
+    const auto isGap = [&](std::size_t i) { return i >= points.size() || points[i] == U' '; };
+    FoldResult out;
+    bool changed = false;
+    const auto put = [&](char32_t cp, std::size_t i) {
+        muzaiten::native::appendUtf8(out.text, cp);
+        out.srcIndex.push_back(folded.srcIndex[i]);
+    };
+    for (std::size_t i = 0; i < points.size(); ++i) {
+        const char32_t cp = points[i];
+        const bool before = i > 0 && isLetter(i - 1);
+        const bool leftOut = (cp == U'\'' && (before || isLetter(i + 1))) || (cp == U'.' && before)
+            || ((cp == U'/' || cp == U'-') && before && isLetter(i + 1));
+        if (leftOut) {
+            changed = true;
+        } else if (cp == U'&' && i > 0 && isGap(i - 1) && isGap(i + 1)) {
+            for (const char32_t letter : U"and") if (letter) put(letter, i);
+            changed = true;
+        } else {
+            put(cp, i);
+        }
+    }
+    return changed ? out : FoldResult{};
+}
+
 } // namespace
+
+FoldResult foldWithoutSigns(std::string_view src)
+{
+    return withoutSigns(fold(src));
+}
+
+std::string foldName(std::string_view src)
+{
+    std::string segments = foldSegments(src);
+    if (!mayHoldSigns(segments)) return segments;
+    if (const FoldResult plain = foldWithoutSigns(src); !plain.text.empty()) {
+        segments.push_back(kSegmentSeparator);
+        segments += plain.text;
+    }
+    return segments;
+}
 
 FoldResult fold(std::string_view src)
 {

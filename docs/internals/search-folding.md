@@ -13,7 +13,10 @@ tags adds its own segments after those of the name it belongs to.
 
 Every libfold convention that is on by default is used. The layer adds one
 spelling: a text with the repeat mark 々 is also stored with the mark written
-out, so `佐佐木` finds 佐々木. A long, ambiguous text has more combinations of
+out, so `佐佐木` finds 佐々木. The names of songs, artists and albums go through
+`foldName()`, which adds the name without the signs that people leave out when
+typing: `dont` finds Don't, `acdc` finds AC/DC, and `and` finds the sign "&"
+between two words. File names and paths keep their signs alone. A long, ambiguous text has more combinations of
 readings than are kept, at most 128. Its primary fold is always there, so a
 query in the text's own script still finds it.
 

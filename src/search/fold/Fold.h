@@ -45,6 +45,15 @@ std::string foldText(std::string_view src);
 // there.
 std::string foldSegments(std::string_view src);
 
+// foldSegments() for the name of a song, artist or album. A name with signs
+// that people leave out when typing adds itself without them: "Don't" also as
+// dont, AC/DC as acdc, and "Simon & Garfunkel" with the word and.
+std::string foldName(std::string_view src);
+
+// That form without signs with its index map, or an empty one when the name
+// has no such sign.
+FoldResult foldWithoutSigns(std::string_view src);
+
 // Every distinct fold with its index map, primary first, in the order
 // foldSegments() joins them.
 std::vector<FoldResult> foldAll(std::string_view src);

@@ -832,11 +832,13 @@ std::vector<int> highlightPositions(std::string_view text, const SearchQuery &qu
     // dozens for Han text, so they are derived only when a term needs them.
     std::vector<Fold::FoldResult> folds;
     folds.push_back(Fold::fold(text));
-    bool allReadings = isPureAscii(text);
+    bool allReadings = false;
     const auto foldAlternates = [&] {
         if (allReadings) return;
-        folds = Fold::foldAll(text);
         allReadings = true;
+        if (!isPureAscii(text)) folds = Fold::foldAll(text);
+        if (field == HighlightField::Path) return;
+        if (auto plain = Fold::foldWithoutSigns(text); !plain.text.empty()) folds.push_back(std::move(plain));
     };
 
     const std::vector<char32_t> source = codePoints(text);

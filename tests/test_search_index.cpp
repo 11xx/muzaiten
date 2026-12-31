@@ -115,6 +115,7 @@ public:
         NT_DATA_CASE(fuzzyIndexAgreesWithPerRecordMatcher)
         NT_DATA_CASE(boundaryAndOrAgreeWithPerRecordMatcher)
         NT_CASE(boundaryAndOrHighlight)
+        NT_CASE(highlightsNamesTypedWithoutTheirSigns)
         NT_CASE(fuzzyPathHighlightUsesOneComponent)
         NT_CASE(emptyQuery_returnsNothing)
         NT_CASE(singleTermMatchesTitle)
@@ -343,6 +344,15 @@ public:
                 NT_COMPARE(result.score, matchSearchRecord(records[static_cast<std::size_t>(result.index)], parsed, fuzzy));
             }
         }
+    }
+
+    void highlightsNamesTypedWithoutTheirSigns()
+    {
+        // The sign between two lit letters is lit with them.
+        NT_COMPARE(highlightPositions("Don't Stop", SearchQuery::parse("dont"), HighlightField::Title, false),
+                   (std::vector<int>{0, 1, 2, 3, 4}));
+        NT_COMPARE(highlightPositions("Velmor & Kadra", SearchQuery::parse("and"), HighlightField::Artist, false),
+                   (std::vector<int>{7}));
     }
 
     // Highlighting marks only the whole-word occurrences of `'word'`, and the
