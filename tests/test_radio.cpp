@@ -303,6 +303,7 @@ public:
         NT_CASE(setExplorationTakesEffectOnSubsequentPicks)
         NT_CASE(batchOfFifteenRespectsThrottlesAndIsDistinct)
         NT_CASE(movingBatchMatchesRepeatedSingles)
+        NT_CASE(copiedSessionContinuesOnItsOwn)
         NT_CASE(movingPendingArtistThrottlePersistsAcrossCalls)
         NT_CASE(retainPendingPathsReportsNoOpRemovalAndReorder)
         NT_CASE(movingConfirmationReplacesPendingContext)
@@ -456,6 +457,7 @@ public:
     void setExplorationTakesEffectOnSubsequentPicks();
     void batchOfFifteenRespectsThrottlesAndIsDistinct();
     void movingBatchMatchesRepeatedSingles();
+    void copiedSessionContinuesOnItsOwn();
     void movingPendingArtistThrottlePersistsAcrossCalls();
     void retainPendingPathsReportsNoOpRemovalAndReorder();
     void movingConfirmationReplacesPendingContext();
@@ -2568,6 +2570,33 @@ void RadioTest::movingBatchMatchesRepeatedSingles()
     NT_COMPARE(trackPaths(batchPicks), trackPaths(singlePicks));
     NT_COMPARE(muzaiten::native::dumpJson(batch.constraintState()),
                muzaiten::native::dumpJson(singles.constraintState()));
+}
+
+void RadioTest::copiedSessionContinuesOnItsOwn()
+{
+    std::vector<TrackScorer::Candidate> pool;
+    for (int i = 0; i < 40; ++i) {
+        const std::string number = std::to_string(i);
+        pool.push_back(makeCandidate("/copied" + number, "artist" + number,
+                                     {i % 2 == 0 ? std::string("rock") : std::string("jazz")}, 2000));
+    }
+    std::mt19937_64 rng(2027u);
+    auto original = std::make_unique<RadioSession>(pool, std::unordered_map<std::string, TrackScorer::Affinity>{},
+        std::unordered_map<std::string, double>{{"rock", 2.0}, {"jazz", 2.0}},
+        std::vector<TrackScorer::Candidate>{makeCandidate("/copied-anchor", "anchor", {"rock"}, 2000)},
+        RadioSession::ContextMode::MovingContext, 30, 1'000'000'000, &rng);
+    original->nextTracks(3, {}, resolvePathToTrack);
+    const std::string before = muzaiten::native::dumpJson(original->constraintState());
+
+    RadioSession copy(*original);
+    const auto copyPicks = trackPaths(copy.nextTracks(5, {}, resolvePathToTrack));
+    copy.aliasResolvedPath(copyPicks.front(), "/copied-elsewhere");
+    NT_COMPARE(copyPicks.size(), std::size_t{5});
+    NT_COMPARE(muzaiten::native::dumpJson(original->constraintState()), before);
+    NT_COMPARE(trackPaths(original->nextTracks(5, {}, resolvePathToTrack)), copyPicks);
+
+    original.reset();
+    NT_COMPARE(copy.nextTracks(5, {}, resolvePathToTrack).size(), std::size_t{5});
 }
 
 void RadioTest::movingPendingArtistThrottlePersistsAcrossCalls()

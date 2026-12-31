@@ -6,8 +6,10 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <random>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -157,6 +159,27 @@ private:
         double weight = 0.0;
     };
 
+    // What a session is given once and never changes. Copies of a session share
+    // it, so scoring a batch on a copy costs only the session's own state.
+    struct Library {
+        std::vector<TrackScorer::Candidate> candidates;
+        std::unordered_map<std::string, TrackScorer::Affinity> affinities;
+        std::unordered_map<std::string, double> genreIdf;
+        std::unordered_map<std::int64_t, std::vector<float>> embeddingsByGroup;
+        std::unordered_map<std::string_view, const TrackScorer::Candidate *> byPath;
+    };
+
+    static std::shared_ptr<const Library> makeLibrary(
+        std::vector<TrackScorer::Candidate> candidates,
+        std::unordered_map<std::string, TrackScorer::Affinity> affinities,
+        std::unordered_map<std::string, double> genreIdf,
+        std::unordered_map<std::int64_t, std::vector<float>> embeddingsByGroup);
+    // The session's own entry for a path, or else the candidate. Null when the
+    // path is unknown.
+    const TrackScorer::Candidate *knownTrack(const std::string &path) const;
+    // The library's weights of these genres, all that scoring looks up.
+    std::unordered_map<std::string, double> genreWeights(const std::vector<std::string> &genres) const;
+
     TrackScorer::SeedContext movingContext(const TrackScorer::Candidate *anchor) const;
     TrackScorer::SeedContext permanentMultiContext(const TrackScorer::Candidate *anchor,
                                                    const std::vector<std::string> &recentArtists) const;
@@ -193,11 +216,8 @@ private:
     std::uint64_t m_ownedRngState = 0;
     bool m_usesOwnedRng = false;
 
-    std::vector<TrackScorer::Candidate> m_pool;
-    std::unordered_map<std::string, TrackScorer::Affinity> m_affinities;
-    std::unordered_map<std::string, TrackScorer::Candidate> m_byPath; // pool + anchors, for notePlayed lookups
-    std::unordered_map<std::string, double> m_genreIdf;
-    std::unordered_map<std::int64_t, std::vector<float>> m_embeddingsByGroup;
+    std::shared_ptr<const Library> m_library;
+    std::unordered_map<std::string, TrackScorer::Candidate> m_ownTracks; // anchors, resolved copies and songs from outside
     TrackScorer::Candidate m_seed;
     TrackScorer::Weights m_weights;
     TrackScorer::RadioSessionDecay m_sessionDecay = TrackScorer::defaultSessionDecay();
