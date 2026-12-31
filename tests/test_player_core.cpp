@@ -305,6 +305,7 @@ public:
         NT_CASE(linearPreviousDoesNotBadgeDepartedRowAsPlayNext)
         NT_CASE(previousAndDirectJumpEmitNavigationSignal)
         NT_CASE(libraryShuffleInjectsLibraryTrack)
+        NT_CASE(removingOnlySongEndsItsSession)
         NT_CASE(radioShuffleAtPercent100InjectsRadioProviderTrack)
         NT_CASE(radioShuffleAtPercent0UsesQueueShuffle)
         NT_CASE(explicitRadioActiveTakesPrecedenceOverRadioShuffleRoll)
@@ -439,6 +440,7 @@ public:
     void linearPreviousDoesNotBadgeDepartedRowAsPlayNext();
     void previousAndDirectJumpEmitNavigationSignal();
     void libraryShuffleInjectsLibraryTrack();
+    void removingOnlySongEndsItsSession();
     void radioShuffleAtPercent100InjectsRadioProviderTrack();
     void radioShuffleAtPercent0UsesQueueShuffle();
     void explicitRadioActiveTakesPrecedenceOverRadioShuffleRoll();
@@ -1164,6 +1166,43 @@ void PlayerCoreTest::previousAndDirectJumpEmitNavigationSignal()
     NT_COMPARE(navigation.count(), 1);
     m_core->playAt(1, true, false, /*explicitJump=*/true);
     NT_COMPARE(navigation.count(), 2);
+}
+
+void PlayerCoreTest::removingOnlySongEndsItsSession()
+{
+    std::vector<PlaybackSessionEvent> events;
+    const auto connection = m_core->playbackSessionEvent.connect([&events](const PlaybackSessionEvent &event) {
+        events.push_back(event);
+    });
+    std::int64_t now = 1000;
+    m_core->setSessionClock([&now] { return now; });
+    m_core->resetQueue(makeTracks({"/a", "/b"}));
+    m_core->playAt(0);
+    m_backend->stateChanged(PlaybackBackend::State::Playing);
+    for (const std::int64_t position : {0, 500, 1000, 1500}) {
+        m_backend->positionChanged(position);
+        now += 500;
+    }
+    NT_VERIFY(!m_core->currentPlaybackSessionId().empty());
+
+    m_core->removeRows({0, 1});
+    NT_VERIFY(m_core->currentPlaybackSessionId().empty());
+    NT_COMPARE(static_cast<int>(events.back().kind), static_cast<int>(PlaybackSessionEvent::Kind::Ended));
+    NT_COMPARE(static_cast<int>(events.back().endReason),
+               static_cast<int>(PlaybackSessionEvent::EndReason::Stopped));
+    NT_VERIFY(events.back().audibleMs > 0);
+
+    // The next song opens a session of its own and ends nothing twice.
+    const auto ended = [&events] {
+        return std::ranges::count_if(events, [](const PlaybackSessionEvent &event) {
+            return event.kind == PlaybackSessionEvent::Kind::Ended;
+        });
+    };
+    m_core->resetQueue(makeTracks({"/c"}));
+    m_core->playAt(0);
+    m_backend->stateChanged(PlaybackBackend::State::Playing);
+    m_backend->positionChanged(0);
+    NT_COMPARE(ended(), std::ptrdiff_t{1});
 }
 
 void PlayerCoreTest::libraryShuffleInjectsLibraryTrack()
