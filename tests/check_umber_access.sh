@@ -56,7 +56,7 @@ for fixture in test_umber_access test_umber_access_actions test_umber_artwork te
                test_umber_taste_exclusion test_umber_album_highlight test_umber_damaged_cover \
                test_umber_explorer_drawer test_umber_extension_bio test_umber_queue_fork test_umber_wide_counts \
                test_umber_cover_cache test_umber_long_times test_umber_cover_previews test_umber_queue_footer \
-               test_umber_album_pane test_umber_skinned_bars; do
+               test_umber_album_pane test_umber_skinned_bars test_umber_player_subtitle; do
     cc -std=c11 -D_XOPEN_SOURCE=700 "${features[@]}" -Wall -Wextra -Werror \
         -o "$scratch/$fixture" "../tests/$fixture.c" "${desktop[@]}" "${libs[@]}"
     env -i HOME="$scratch/home" PATH="$PATH" LANG=C.UTF-8 TMPDIR="$scratch" \
