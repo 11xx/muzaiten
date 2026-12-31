@@ -348,6 +348,8 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
     {
         PlaybackProfile profile = playbackProfileFromJson(
             m_database->setting("playback.profile"));
+        applyReplayGainSettings(profile, m_database->setting("playback.replayGainMode"),
+                                m_database->setting("playback.replayGainPreampDb"));
         if (m_directDevices != nullptr && profile.mode == "bit-perfect" && !profile.deviceId.empty()) {
             const AudioDeviceControl::DirectTarget target = m_directDevices->resolve(profile.deviceId, profile.device);
             if (target.status == AudioDeviceControl::DirectTarget::Status::Resolved) {

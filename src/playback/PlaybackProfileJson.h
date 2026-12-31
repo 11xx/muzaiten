@@ -10,3 +10,6 @@
 // the active mode's values.
 PlaybackProfile playbackProfileFromJson(std::string_view json);
 std::string playbackProfileToJson(const PlaybackProfile &profile);
+// The ReplayGain mode and pre-amp are kept as settings of their own. A value
+// that is missing or not valid leaves the profile as it is.
+void applyReplayGainSettings(PlaybackProfile &profile, std::string_view mode, std::string_view preampDb);
