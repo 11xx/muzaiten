@@ -138,6 +138,8 @@ typedef enum mzt_hist_hit_kind {
     MZT_HHIT_BF_RESET,
     MZT_HHIT_SCROB_THRESH_PCT,
     MZT_HHIT_SCROB_THRESH_SECS,
+    MZT_HHIT_FIND,
+    MZT_HHIT_FIND_CLEAR,
 } mzt_hist_hit_kind;
 
 typedef enum mzt_scrob_thresh_field {
@@ -635,6 +637,7 @@ enum {
     ID_HIST_TAB_LOG,
     ID_HIST_TAB_SCROB,
     ID_HIST_DEST_BTN,
+    ID_HIST_FIND_BOX,
     ID_HIST_FOOTER,
     ID_HIST_BTN_BASE = 325, /* 325..329 (5 footer buttons) */
     ID_SCROB_BACKFILL_BAR = 760,
@@ -1243,6 +1246,11 @@ typedef struct mzt_history_pane {
     int thresh_drag_preview;
     double thresh_wheel_accum;
     mzt_scrob_thresh_field thresh_wheel_field;
+    /* Only the History view draws the find box, so the pane in Settings always lists everything. */
+    p6_text_input find_input;
+    gishur_box find_text_box;
+    char *find_sent; /* text the loaded listens answer; paging keeps to it while the box changes */
+    double find_due_ms;
 } mzt_history_pane;
 
 /* Only visibly overflowing, engaged labels retain a run. The bound covers all
@@ -2627,6 +2635,8 @@ void mzt_ui_save_keybinds(mzt_ui *ui);
 void mzt_ui_apply_legacy_view_prefs(mzt_ui *ui, const mzt_legacy_view_prefs *prefs);
 bool mzt_scrobbler_is_builtin(const mzt_scrobbler_dest *dest);
 bool mzt_scrobbler_inline_editable(const mzt_scrobbler_dest *dest);
+bool mzt_history_find_focus(mzt_ui *ui, SDL_Window *win);
+bool mzt_history_find_key(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win, SDL_Keycode key, SDL_Keymod mod);
 bool mzt_ui_handle_history_hit(mzt_ui *ui, const mzt_hist_hit *hit, const mzt_ipc_state *st,
                                mzt_ipc *ipc, SDL_Window *win);
 void mzt_ui_commit_scrob_inline(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win);

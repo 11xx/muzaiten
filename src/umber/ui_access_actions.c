@@ -124,6 +124,8 @@ static p6_text_input *editor(mzt_ui *ui, const char *id, int *filter) {
     *filter = -1;
     if (!strcmp(id, "search/query") && ui->view == MZT_VIEW_SEARCH) return &ui->search_input;
     if (!strcmp(id, "extensions/query") && ui->view == MZT_VIEW_EXTENSIONS) return &ui->ext_search_input;
+    if (!strcmp(id, "history/find") && ui->view == MZT_VIEW_HISTORY && ui->history_subtab == 0)
+        return &ui->history_view.find_input;
     if (!strcmp(id, "frame/find") && ui->psb_open) return &ui->psb_input;
     if (!strcmp(id, "modal/prompt") && ui->active_modal == MZT_MODAL_TEXT_PROMPT) return &ui->modal_text_input;
     if (!strcmp(id, "modal/playlist-search") && ui->active_modal == MZT_MODAL_ADD_TO_PLAYLIST) return &ui->add_pl_search_input;

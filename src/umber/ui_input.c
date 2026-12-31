@@ -7513,7 +7513,8 @@ static bool hint_editor(const mzt_ui *ui) {
            ui->lib_active_filter_panel >= 0 ||
            ui->ext_search_input.focused || (ui->view == MZT_VIEW_SEARCH && ui->search_input.focused) ||
            (ui->view == MZT_VIEW_HISTORY &&
-            (ui->history_view.inline_input.focused || ui->history_view.thresh_input.focused)) ||
+            (ui->history_view.inline_input.focused || ui->history_view.thresh_input.focused ||
+             ui->history_view.find_input.focused)) ||
            ui->active_sheet != MZT_SHEET_NONE || ui->active_modal != MZT_MODAL_NONE;
 }
 
@@ -12303,6 +12304,7 @@ static bool release_text_drags(mzt_ui *ui) {
     if (p6_text_input_mouse_up(&ui->history_view.inline_input)) handled = true;
     if (p6_text_input_mouse_up(&ui->history_modal.inline_input)) handled = true;
     if (p6_text_input_mouse_up(&ui->history_view.thresh_input)) handled = true;
+    if (p6_text_input_mouse_up(&ui->history_view.find_input)) handled = true;
     if (p6_text_input_mouse_up(&ui->history_modal.thresh_input)) handled = true;
     if (p6_text_input_mouse_up(&ui->modal_text_input)) handled = true;
     if (mzt_dialogs_handle_mouse_up(ui)) handled = true;
@@ -12946,6 +12948,9 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                 if (history != NULL && history->thresh_field != MZT_THRESH_NONE && history->thresh_input.focused &&
                     mzt_point_in_box(mx, my, &history->thresh_input_box)) {
                     want_cursor = 3;
+                } else if (ui->view == MZT_VIEW_HISTORY && mzt_hist_hit_at(ui, mx, my) != NULL &&
+                           mzt_hist_hit_at(ui, mx, my)->kind == MZT_HHIT_FIND) {
+                    want_cursor = 3;
                 } else if (ui->view == MZT_VIEW_EXTENSIONS &&
                            ui->ext_search_clear_box.width > 0.0f &&
                            mzt_point_in_box(mx, my, &ui->ext_search_clear_box)) {
@@ -13320,6 +13325,8 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                 (void)mzt_ui_handle_history_hit(ui, hh, st, ipc, win);
                 return true;
             }
+            p6_text_input_set_focused(&ui->history_view.find_input, false, 0ULL);
+            mzt_sync_text_input_mode(ui, win);
             if (ui->history_view.inline_row >= 0 && !mzt_point_in_box(mx, my, &ui->history_view.inline_box)) {
                 mzt_ui_commit_scrob_inline(ui, ipc, win);
             }
@@ -14996,6 +15003,9 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             }
         }
 
+        if (!contained && mzt_active_text_input(ui, NULL, NULL) == &ui->history_view.find_input)
+            return mzt_history_find_key(ui, ipc, win, key, mod);
+
         if (ui->active_modal == MZT_MODAL_CONFIRM_FORGET) {
             if (key == SDLK_ESCAPE) mzt_ui_finish_history_forget(ui, ipc, false);
             if (key == SDLK_RETURN || key == SDLK_KP_ENTER) mzt_ui_finish_history_forget(ui, ipc, true);
@@ -15351,6 +15361,10 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
         }
 
         if (key == SDLK_F && mzt_kb_norm_mod(key, mod) == SDL_KMOD_CTRL) {
+            if (mzt_history_find_focus(ui, win)) {
+                p6_text_input_select_all(&ui->history_view.find_input);
+                return true;
+            }
             if (ui->view == MZT_VIEW_EXTENSIONS) {
                 set_ext_search_focus(ui, true, win);
                 p6_text_input_select_all(&ui->ext_search_input);
@@ -15367,6 +15381,7 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             return true;
         }
         if (key == SDLK_SLASH && !ctrl && !shift && !(mod & (SDL_KMOD_ALT | SDL_KMOD_GUI))) {
+            if (mzt_history_find_focus(ui, win)) return true;
             if (ui->view == MZT_VIEW_EXTENSIONS) {
                 set_ext_search_focus(ui, true, win);
                 return true;

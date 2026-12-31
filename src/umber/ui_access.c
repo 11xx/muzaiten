@@ -528,9 +528,10 @@ static void history(mzt_access *a, const char *p) {
         "Forget track's listening behavior", "Retry pending", "Clear backlog", "Refresh", "Enabled",
         "Destination name", "Destination URL", "Test", "Credentials", "Manage credentials", "Remove",
         "Add destination", "Offline", "Last.fm API", "Backfill service", "Start", "Cancel", "Reset",
-        "Scrobble threshold percentage", "Scrobble threshold seconds"
+        "Scrobble threshold percentage", "Scrobble threshold seconds",
+        "Find in listening history", "Clear find"
     };
-    static_assert(COUNT(names) == MZT_HHIT_SCROB_THRESH_SECS + 1, "history access names");
+    static_assert(COUNT(names) == MZT_HHIT_FIND_CLEAR + 1, "history access names");
     if (!pane || tab < 0 || tab > 1) return;
     gishur_box vp = pane->tabs[tab].viewport;
     const char *list = node(a, p, vp, "history/list", "list", names[1 + tab], "", ENABLED, SCROLL);
@@ -541,6 +542,10 @@ static void history(mzt_access *a, const char *p) {
         const char *id = format(a, "history/control[%d,%d]", h->control, j);
         uint32_t flags = h->kind == MZT_HHIT_NONE ? 0 : ENABLED, actions = ACT;
         gishur_box b = h->rect;
+        if (h->control == MZT_HHIT_FIND) {
+            editor(a, p, b, "history/find", name, &pane->find_input, false);
+            continue;
+        }
         if (h->control == MZT_HHIT_ROW) {
             if (h->kind == MZT_HHIT_NONE) {
                 if (j >= 0 && j < u->catalog.track_count) {
