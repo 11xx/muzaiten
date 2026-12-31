@@ -3218,6 +3218,7 @@ void PlayerCore::next()
     const auto attempt = PlaybackTiming::request(!m_queue.empty());
     m_routeWait.reset();
     if (m_queue.empty()) {
+    ++m_previousSearch;
         return;
     }
     // Shuffle, repeat-all and radio change what "next" means; a manual skip
@@ -3386,6 +3387,7 @@ void PlayerCore::pause()
     if (m_pendingServiceResume) m_pendingServiceResume->playing = false;
     if (m_pendingServiceStart) m_pendingServiceStart->startPaused = true;
     if (m_pendingInjectedServiceStart) m_pendingInjectedServiceStart->startPaused = true;
+    ++m_previousSearch;
     if (m_routeWait) m_routeWait->start.startPaused = true;
     m_playRequested = false;
     m_backend->pause();
@@ -3410,6 +3412,7 @@ void PlayerCore::play()
         m_resumeAfterAdmission = true;
         return;
     }
+    ++m_previousSearch;
     if (m_routeWait) {
         // The song that waits is the one to play, not the one before it.
         m_routeWait->start.startPaused = false;
@@ -3489,6 +3492,7 @@ void PlayerCore::stop()
     m_bootPrefetchEligible = false;
     clearPlaybackStall();
     m_continuationRecoveryOccurrenceId.clear();
+    ++m_previousSearch;
     m_continuationRecoveryCount = 0;
     m_continuationRecoveryPositionMs = -1;
     ++m_playbackCommandGeneration;
@@ -3655,6 +3659,7 @@ void PlayerCore::seekTo(std::int64_t positionMs)
     positionMs = std::max<std::int64_t>(0, positionMs);
     const std::int64_t serviceDuration = m_currentTrack.hasServiceSource()
         ? std::max(m_currentTrack.durationMs, m_activeSource.metadata.durationMs)
+    ++m_previousSearch;
         : 0;
     const std::int64_t duration = m_currentTrack.hasServiceSource()
         ? (serviceDuration > 0 ? std::max<std::int64_t>(m_backend->duration(), serviceDuration) : 0)
