@@ -54,6 +54,10 @@ std::vector<std::string> aggregateSeedGenres(
     const std::unordered_set<std::string> &ignored,
     int cap = kArtistSeedGenreCap);
 
+// The year of the original date, or of the release date when the original one
+// holds no readable year. 0 when neither does.
+int trackYear(const Track &track);
+
 int medianTrackYear(const std::vector<Track> &tracks);
 
 Track representativeTrack(const std::vector<Track> &tracks,
