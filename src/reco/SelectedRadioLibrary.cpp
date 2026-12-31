@@ -763,7 +763,9 @@ RadioCandidateRow candidateRow(const File &file)
     const auto &date = track.originalDate.empty() ? track.date : track.originalDate;
     int year = 0;
     if (date.size() >= 4) {
-        (void)std::from_chars(date.data(), date.data() + 4, year);
+        // A date such as 12/05/1999 starts with a shorter number, which is no year.
+        const auto [end, ec] = std::from_chars(date.data(), date.data() + 4, year);
+        if (ec != std::errc{} || end != date.data() + 4 || year < 0) year = 0;
     }
     return {track.path, track.artistName, track.title, track.albumArtistName, track.albumTitle,
         track.musicBrainz.recordingId, track.musicBrainz.releaseGroupId, file.foldedGenres,
