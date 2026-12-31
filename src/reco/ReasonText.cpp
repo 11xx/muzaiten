@@ -53,6 +53,18 @@ std::string phraseFor(std::string_view name)
     return std::string(name);
 }
 
+// Tempo and energy count from the middle of the pool, so either can hold a song back.
+std::string negativePhraseFor(std::string_view name)
+{
+    if (name == "tempo") {
+        return "a different pace";
+    }
+    if (name == "energy") {
+        return "different energy";
+    }
+    return phraseFor(name);
+}
+
 std::vector<TrackScorer::Component> sortedByMagnitude(std::vector<TrackScorer::Component> components)
 {
     std::sort(components.begin(), components.end(), [](const auto &left, const auto &right) {
@@ -96,7 +108,7 @@ std::string sentence(const std::vector<TrackScorer::Component> &components)
                 positiveParts.push_back(phraseFor(component.name));
             }
         } else if (negativeParts.size() < kMaxNegativePhrases) {
-            negativeParts.push_back(phraseFor(component.name));
+            negativeParts.push_back(negativePhraseFor(component.name));
         }
     }
 

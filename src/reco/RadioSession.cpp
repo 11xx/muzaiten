@@ -13,6 +13,7 @@
 #include <cstring>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <string>
 #include <string_view>
@@ -45,6 +46,19 @@ std::unordered_set<std::string> recentArtistTokens(const std::vector<std::string
         }
     }
     return tokens;
+}
+
+// Below this many songs a place in the pool says nothing about closeness.
+constexpr std::size_t kMinimumScaledPool = 20;
+
+std::optional<TrackScorer::ClosenessScale> scaleFor(const std::vector<TrackScorer::Candidate> &pool,
+                                                    const TrackScorer::SeedContext &context,
+                                                    const TrackScorer::Weights &weights)
+{
+    if (pool.size() < kMinimumScaledPool) {
+        return std::nullopt;
+    }
+    return TrackScorer::closenessScale(pool, context, weights);
 }
 
 // Hard sequencing throttles (enforced before scoring, not as score terms).
@@ -1132,6 +1146,9 @@ std::vector<Track> RadioSession::nextTracks(int count, const std::unordered_set<
         baseContext.tasteProfile = m_tasteProfileName.empty() ? nullptr : &m_tasteProfile;
         baseContext.tasteProfileName = m_tasteProfileName;
 
+        const auto scale = scaleFor(m_pool, baseContext, m_weights);
+        baseContext.closenessScale = scale ? &*scale : nullptr;
+
         std::vector<ScoredEntry> batchScored;
         batchScored.reserve(m_pool.size());
         for (const TrackScorer::Candidate &candidate : std::as_const(m_pool)) {
@@ -1298,6 +1315,9 @@ std::vector<Track> RadioSession::nextTracks(int count, const std::unordered_set<
         context.recentArtistsFolded = throttled;
         context.tasteProfile = m_tasteProfileName.empty() ? nullptr : &m_tasteProfile;
         context.tasteProfileName = m_tasteProfileName;
+
+        const auto scale = scaleFor(m_pool, context, m_weights);
+        context.closenessScale = scale ? &*scale : nullptr;
 
         std::vector<ScoredEntry> scored;
         scored.reserve(m_pool.size());
