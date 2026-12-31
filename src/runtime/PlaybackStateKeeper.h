@@ -35,7 +35,8 @@ public:
     void schedule(bool immediate = false, int delayMs = 250);
     void save(bool force = false);
     void restore();
-    // Reads whether the saved play was already recorded, and under which rule.
+    // Reads whether the saved play was already recorded, under which rule, and
+    // how long it was heard.
     static std::optional<ListenTracker::ResumeState> savedListenState(const muzaiten::native::Json &root);
     void resumeAt(int queueIndex, std::int64_t positionMs, bool playing, int settleDelayMs = 250,
                   std::optional<ListenTracker::ResumeState> listenState = std::nullopt);
@@ -75,7 +76,7 @@ private:
         std::optional<ListenTracker::ResumeState> listenState;
         // The start itself carried the position, so settling must not seek again.
         bool positioned = false;
-        std::optional<std::uint64_t> transportRequests;
+        std::optional<std::uint64_t> transportRequests = std::nullopt;
     };
     void resumeAtWithListenState(int queueIndex, std::int64_t positionMs, bool playing, int settleDelayMs,
                                  std::optional<ListenTracker::ResumeState> listenState);
@@ -96,6 +97,7 @@ private:
     std::string m_lastState;
     bool m_lastListenReached = false;
     std::optional<ListenTracker::Policy> m_lastListenPolicy;
+    std::int64_t m_lastListenHeard = -1;
     muzaiten::native::AliveGuard m_alive;
     std::vector<muzaiten::native::ScopedConnection> m_nativeConns;
 };

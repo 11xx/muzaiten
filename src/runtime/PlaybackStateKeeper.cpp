@@ -174,13 +174,15 @@ void PlaybackStateKeeper::save(bool force)
             listenState = ListenTracker::ResumeState{
                 m_listenTracker->isListenReached(),
                 m_listenTracker->activePolicy(),
+                m_listenTracker->heardMs(),
             };
         }
     }
     const bool listenReached = listenState ? listenState->alreadyReached : false;
     const std::optional<ListenTracker::Policy> listenPolicy = listenState ? listenState->policy : std::nullopt;
-    if (!force && std::llabs(position - m_lastPosition) < 5000 && name == m_lastState && track == m_lastTrack
-        && listenReached == m_lastListenReached && listenPolicy == m_lastListenPolicy) {
+    const std::int64_t listenHeard = listenState ? listenState->heardMs.value_or(-1) : -1;
+    if (!force && std::llabs(position - m_lastPosition) < 5000 && std::llabs(listenHeard - m_lastListenHeard) < 5000
+        && name == m_lastState && track == m_lastTrack && listenReached == m_lastListenReached && listenPolicy == m_lastListenPolicy) {
         return;
     }
     muzaiten::native::Json root = {
@@ -195,6 +197,7 @@ void PlaybackStateKeeper::save(bool force)
             root["listenPolicyPercent"] = listenState->policy->percent;
             root["listenPolicyMinSecs"] = listenState->policy->minSecs;
         }
+        if (listenState->heardMs) root["listenHeardMs"] = *listenState->heardMs;
     }
     m_queue.scheduleQueueStateSave(true);
     auto parsedSaved = muzaiten::native::parseJson(m_state.setting("playback.state"));
@@ -213,6 +216,7 @@ void PlaybackStateKeeper::save(bool force)
     m_lastTrack = track;
     m_lastListenReached = listenReached;
     m_lastListenPolicy = listenPolicy;
+    m_lastListenHeard = listenHeard;
 }
 
 std::optional<ListenTracker::ResumeState> PlaybackStateKeeper::savedListenState(const muzaiten::native::Json &root)
@@ -232,6 +236,9 @@ std::optional<ListenTracker::ResumeState> PlaybackStateKeeper::savedListenState(
         parsed.alreadyReached = reachedVal && reachedVal->is_boolean() && reachedVal->get<bool>();
         if (hasPolicy) {
             parsed.policy = ListenTracker::Policy{savedPct, savedSecs};
+        }
+        if (const auto *heard = muzaiten::native::findField(root, "listenHeardMs"); heard && heard->is_number()) {
+            if (const auto ms = muzaiten::native::getInt64(*heard); ms && *ms >= 0) parsed.heardMs = *ms;
         }
         listenState = parsed;
     }

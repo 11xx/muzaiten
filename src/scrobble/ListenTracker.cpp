@@ -165,15 +165,16 @@ void ListenTracker::resumePlay(const Track &track, std::int64_t elapsedMs, bool 
         m_activePolicy = m_policy;
     }
 
-    const std::int64_t heardMs = sameActivePlay ? playedMs() : std::max<std::int64_t>(0, elapsedMs);
+    const std::int64_t before = sameActivePlay ? heardMs()
+                                               : std::max<std::int64_t>(0, state.heardMs.value_or(elapsedMs));
     m_currentTrack = track;
     m_hasCurrentTrack = true;
     m_playing = playing;
     m_requiredMs = requiredListenMs(track, m_activePolicy);
-    m_accumulatedMs = heardMs;
+    m_accumulatedMs = before;
     m_listenReached = wasReached;
     if (!sameActivePlay) {
-        if (!wasReached && m_accumulatedMs >= m_requiredMs) {
+        if (!wasReached && !state.heardMs && m_accumulatedMs >= m_requiredMs) {
             if (stateKnown) {
                 // The listener jumped here: the position is not time heard, so
                 // the play has to earn its listen from now on.
@@ -201,7 +202,7 @@ void ListenTracker::playbackStateChanged(bool playing)
         m_segmentTimer.restart();
     } else {
         checkListenProgress();
-        m_accumulatedMs = playedMs();
+        m_accumulatedMs = heardMs();
     }
 
     m_playing = playing;
@@ -236,7 +237,7 @@ void ListenTracker::checkListenProgress()
         return;
     }
 
-    if (playedMs() >= m_requiredMs) {
+    if (heardMs() >= m_requiredMs) {
         m_listenReached = true;
         m_progressTimer.stop();
         listenReached(m_currentTrack, m_startedAtSecs);
@@ -251,7 +252,7 @@ void ListenTracker::scheduleCheck()
         m_progressTimer.stop();
         return;
     }
-    const std::int64_t remainingMs = std::max<std::int64_t>(0, m_requiredMs - playedMs());
+    const std::int64_t remainingMs = std::max<std::int64_t>(0, m_requiredMs - heardMs());
     m_progressTimer.start(static_cast<int>(std::min<std::int64_t>(remainingMs, std::numeric_limits<int>::max())));
 }
 
@@ -261,7 +262,7 @@ std::int64_t ListenTracker::requiredListenMs(const Track &track, Policy policy) 
     return requiredListenMs(durationMs, policy);
 }
 
-std::int64_t ListenTracker::playedMs() const
+std::int64_t ListenTracker::heardMs() const
 {
     return m_accumulatedMs + (m_playing && m_segmentTimer.isValid() ? m_segmentTimer.elapsedMs() : 0);
 }

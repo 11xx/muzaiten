@@ -94,6 +94,8 @@ public:
     NT_SUITE(RestoredPlayTest)
         NT_CASE(aSeekDuringTheRestoreKeepsTheListen)
         NT_CASE(aSongThatWaitsForTheOutputIsNotHeard)
+        NT_CASE(aJumpBeforeTheRestartIsNotTimeHeard)
+        NT_CASE(aJumpBackBeforeTheRestartKeepsTheTimeHeard)
     NT_END_SUITE()
 
     void init()
@@ -149,6 +151,20 @@ public:
         NT_TRY_COMPARE(reached.count(), std::size_t{1});
         NT_COMPARE(reached.arg<0>(0).path, songPath("two"));
         NT_VERIFY(reached.arg<1>(0) >= back);
+    }
+
+    void aJumpBeforeTheRestartIsNotTimeHeard()
+    {
+        const std::int64_t heard = hearPauseAndSeek(500, 2'900);
+        const std::int64_t further = hearUntilReached();
+        NT_VERIFY2(heard + further >= 2'900, std::to_string(heard + further));
+    }
+
+    void aJumpBackBeforeTheRestartKeepsTheTimeHeard()
+    {
+        (void)hearPauseAndSeek(2'000, 0);
+        const std::int64_t further = hearUntilReached();
+        NT_VERIFY2(further < 2'000, std::to_string(further));
     }
 
 private:

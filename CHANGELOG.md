@@ -264,6 +264,9 @@
   last song leaves the song able to count as a listen.
 - A song that waits for a missing output is not counted as a listen until it
   sounds. Its listen then carries the time at which it began to sound.
+- A song that goes on after a restart needs as much more listening as it still
+  lacked. Its place in the song was taken for the time heard, so a jump ahead
+  before the restart counted too early, and a jump back lost what was heard.
 - Radio goes on in a library with few artists or albums. It stopped after a
   handful of songs although others had not been played. When no song is left
   under its rules, it first takes more than two songs from an album and then

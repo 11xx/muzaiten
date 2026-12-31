@@ -3385,14 +3385,16 @@ void AppCore::resumeScrobblers(const Track &track, std::int64_t elapsedMs, bool 
 {
     m_playingListenId.clear();
     m_acceptedPlayingListenId.clear();
+    std::int64_t heardMs = elapsedMs;
     if (const auto restored = m_playbackStateKeeper
             ? m_playbackStateKeeper->takeRestoredListenState(track)
             : std::nullopt) {
+        heardMs = restored->heardMs.value_or(elapsedMs);
         m_listenTracker->resumeTrack(track, elapsedMs, playing, *restored);
     } else {
         m_listenTracker->resumeTrack(track, elapsedMs, playing);
     }
-    m_playEventRecorder->resumeTrack(track, elapsedMs, playing, "resume");
+    m_playEventRecorder->resumeTrack(track, heardMs, playing, "resume");
     m_listenBrainzHub->resumeTrack(track, elapsedMs, playing);
     if (m_lastFmScrobbler) {
         m_lastFmScrobbler->post([w = m_lastFmScrobbler, track, elapsedMs, playing]() {

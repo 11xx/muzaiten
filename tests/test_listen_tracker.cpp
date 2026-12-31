@@ -250,6 +250,18 @@ public:
             NT_TRY_COMPARE_WITH_TIMEOUT(reached.count(), std::size_t{1}, 3000);
         }
         {
+            // A saved time heard counts, wherever in the song it was heard.
+            ListenTracker tracker;
+            nt::SignalSpy reached(tracker.listenReached);
+            tracker.resumeTrack(track, 600'000, false,
+                ListenTracker::ResumeState{false, ListenTracker::Policy{50, 60}, 5'000});
+            NT_COMPARE(tracker.heardMs(), std::int64_t{5'000});
+            // A song that was heard long enough and not recorded still is.
+            tracker.resumeTrack(makeTrack("/music/due.flac", 1'200'000, "occ-due"), 0, true,
+                ListenTracker::ResumeState{false, ListenTracker::Policy{50, 60}, 60'000});
+            NT_TRY_COMPARE(reached.count(), std::size_t{1});
+        }
+        {
             // Without a saved state the position still counts as recorded.
             ListenTracker tracker;
             NT_VERIFY(tracker.setThreshold(50, 1));
