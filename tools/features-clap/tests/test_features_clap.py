@@ -5,6 +5,7 @@ import io
 import json
 import threading
 import sqlite3
+import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1161,6 +1162,63 @@ def test_download_artifacts_installs_verified_hosted_bundle(
     )
     assert again.downloaded is False
     assert calls == []
+
+
+def test_download_removes_what_a_killed_download_left_behind(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache = tmp_path / "cache"
+    monkeypatch.setattr(model, "model_cache_dir", lambda: cache)
+    payloads, _manifest = _hosted_bundle(tmp_path)
+    script = (
+        "import os, sys, pathlib\n"
+        "from muzaiten_features_clap import model\n"
+        "model.model_cache_dir = lambda: pathlib.Path(sys.argv[1])\n"
+        "source = pathlib.Path(sys.argv[2])\n"
+        "def opener(url, timeout):\n"
+        "    name = url.rsplit('/', 1)[-1]\n"
+        "    return (source / name).open('rb')\n"
+        "def progress(completed, total):\n"
+        "    if completed:\n"
+        "        if sys.argv[3] == 'die':\n"
+        "            os.kill(os.getpid(), 9)\n"
+        "        print('ready', flush=True)\n"
+        "        sys.stdin.read()\n"
+        "model.download_artifacts('https://example.invalid', progress=progress, opener=opener)\n"
+    )
+    source = tmp_path / "source"
+    source.mkdir()
+    for name, payload in payloads.items():
+        (source / name).write_bytes(payload)
+
+    def start(mode: str) -> subprocess.Popen[str]:
+        return subprocess.Popen(
+            [sys.executable, "-c", script, str(cache), str(source), mode],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+
+    killed = start("die")
+    killed.communicate()
+    leftovers = [path for path in cache.iterdir() if path.name.startswith(".")]
+    assert len(leftovers) == 1
+
+    running = start("wait")
+    assert running.stdout is not None
+    assert running.stdout.readline() == "ready\n"
+    active = [path for path in cache.iterdir() if path.name.startswith(".")]
+    assert len(active) == 1
+    assert active != leftovers
+
+    # A download in another process keeps its own directory.
+    model.download_artifacts("https://example.invalid", opener=_bundle_opener(payloads, []))
+    assert [path for path in cache.iterdir() if path.name.startswith(".")] == active
+    running.communicate("")
+    assert running.returncode == 0
+    assert [path.name for path in cache.iterdir()] == [model.ARTIFACT_DIRNAME]
+    assert artifact_status().valid is True
 
 
 def test_download_artifacts_audio_only_then_upgrade_to_full(
