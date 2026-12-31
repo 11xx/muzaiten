@@ -50,6 +50,52 @@ std::string scrobbleStorageOutcomeText(ScrobbleSessions::Result result)
     return "Credential storage is unavailable";
 }
 
+std::string scrobbleStorageLabel(const std::optional<ExtensionSecretBackend> &backend)
+{
+    if (!backend) return "player settings";
+    switch (*backend) {
+    case ExtensionSecretBackend::Keyring: return "System keyring";
+    case ExtensionSecretBackend::Passphrase: return "Passphrase vault";
+    case ExtensionSecretBackend::SessionMemory: return "Session memory";
+    }
+    return "credential storage";
+}
+
+std::string scrobbleLeftoverName(const ScrobbleSessions::Status &status)
+{
+    if (!status.leftover) return {};
+    return status.leftoverBackend ? vaultBackendRpcName(*status.leftoverBackend) : std::string("legacy");
+}
+
+// The reply after a credential change took effect. A copy that stayed behind
+// makes it an error that still names the storage in use.
+Json scrobbleCredentialReply(const std::string &id, const ScrobbleSessions::Status &status, Json reply)
+{
+    reply["id"] = id;
+    reply["token_set"] = status.backend.has_value();
+    if (status.backend) reply["storage_backend"] = vaultBackendRpcName(*status.backend);
+    if (status.leftover) {
+        const std::string outcome = status.backend
+            ? "The sign-in is in " + scrobbleStorageLabel(status.backend) : std::string("The sign-in is disconnected");
+        reply["storage_leftover"] = scrobbleLeftoverName(status);
+        reply["error"] = std::format("{}, but an old copy is still in {}. Unlock that storage and try again.",
+                                     outcome, scrobbleStorageLabel(status.leftoverBackend));
+        reply["code"] = "credential-cleanup-incomplete";
+    }
+    return reply;
+}
+
+// The refusal of a new address that needs the user's consent, or null.
+Json unencryptedAddressRefusal(const std::string &apiRoot, const Json &args)
+{
+    if (!ListenBrainzUrl::isUnencrypted(apiRoot) || nj::getBool(args, "allow_unencrypted", false)) return nullptr;
+    Json refusal = makeError(std::format("{} is not encrypted. Other people on the network could read your token and "
+                                         "listens. To use it anyway, set allow_unencrypted to true.", apiRoot),
+                             "unencrypted-confirmation-required");
+    refusal["endpoint"] = apiRoot;
+    return refusal;
+}
+
 } // namespace
 
 Json RuntimeIpcV2::handleHistoryList(const Json &args)
@@ -344,8 +390,8 @@ Json RuntimeIpcV2::handleScrobblerCredentialAction(const Json &args)
         m_core.retryScrobbleCredential(id);
         return Json{{"id", id}, {"retried", true}};
     }
-    if (action != "adopt") {
-        return makeError("Choose adopt or resume", "invalid-request");
+    if (action != "adopt" && action != "move") {
+        return makeError("Choose adopt, move or resume", "invalid-request");
     }
     const auto backend = parseVaultBackend(nj::getString(args, "backend"));
     if (!backend || *backend == ExtensionSecretBackend::SessionMemory) {
@@ -355,6 +401,23 @@ Json RuntimeIpcV2::handleScrobblerCredentialAction(const Json &args)
     if (!reply) {
         if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return Json::object();
         return makeError("Deferred IPC reply is unavailable");
+    }
+    if (action == "move") {
+        const auto alive = m_alive.token();
+        m_core.moveScrobbleCredential(id, *backend,
+            [this, alive, id, to = *backend, sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply))](
+                ScrobbleSessions::Result result) {
+                if (!alive.alive() || !*sharedReply) return;
+                if (result != ScrobbleSessions::Result::Ok) {
+                    (*sharedReply)(makeError(std::format("Not moved to {}. {}.", scrobbleStorageLabel(to),
+                                                         scrobbleStorageOutcomeText(result)),
+                                             "credential-storage-error"));
+                    return;
+                }
+                publishDomainEvent("scrobble", {"credentials"}, Json{{"id", id}});
+                (*sharedReply)(scrobbleCredentialReply(id, m_core.m_scrobbleSessions->status(id), Json{{"moved", true}}));
+            });
+        return Json::object();
     }
     m_core.adoptScrobbleCredential(id, *backend,
         [id, sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply))](ScrobbleSessions::Result result) {
@@ -621,6 +684,7 @@ Json RuntimeIpcV2::serializeScrobbleDestination(const ScrobbleDestination &d, in
         {"username", username},
         {"endpoint", endpoint},
         {"api_root", d.apiRoot},
+        {"unencrypted", ListenBrainzUrl::isUnencrypted(d.apiRoot)},
         {"reserved", d.isReserved()},
         {"status_text", statusText},
         {"queued_count", queuedCount},
@@ -628,6 +692,7 @@ Json RuntimeIpcV2::serializeScrobbleDestination(const ScrobbleDestination &d, in
         {"sent", sentCount},
         {"last_error", lastError},
         {"storage_backend", storageBackend},
+        {"storage_leftover", scrobbleLeftoverName(sessStatus)},
     };
 }
 
@@ -833,6 +898,7 @@ Json RuntimeIpcV2::handleScrobblerAdd(const Json &args)
                                                   : normalized.error,
                          "invalid-request");
     }
+    if (Json refusal = unencryptedAddressRefusal(normalized.apiRoot, args); !refusal.is_null()) return refusal;
 
     std::optional<ExtensionSecretBackend> explicitBackend;
     if (nj::hasField(args, "backend") && !muzaiten::native::trimUnicode(nj::getString(args, "backend")).empty()) {
@@ -905,19 +971,24 @@ Json RuntimeIpcV2::handleScrobblerAdd(const Json &args)
 
     auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
     const auto alive = m_alive.token();
-    auto finishStore = [this, alive, id, dest, sharedReply](ScrobbleSessions::Result result) mutable {
+    auto finishStore = [this, alive, id, dest, sharedReply](ExtensionSecretBackend usedBackend,
+                                                            ScrobbleSessions::Result result) mutable {
         if (!alive.alive() || !*sharedReply) return;
         publishDomainEvent("scrobble", {"destinations", "credentials"}, Json{
             {"id", id},
         });
         if (result != ScrobbleSessions::Result::Ok) {
-            (*sharedReply)(makeError(scrobbleStorageOutcomeText(result), "credential-storage-error"));
+            // The destination exists, so a retry must name it instead of adding another.
+            Json failed = makeError(std::format("Added without a token. Not saved in {}. {}.",
+                                                scrobbleStorageLabel(usedBackend), scrobbleStorageOutcomeText(result)),
+                                    "credential-storage-error");
+            failed["id"] = id;
+            (*sharedReply)(std::move(failed));
             return;
         }
-        (*sharedReply)(Json{
-            {"id", id},
+        (*sharedReply)(scrobbleCredentialReply(id, m_core.m_scrobbleSessions->status(id), Json{
             {"destination", serializeScrobbleDestination(dest, 0, 0, m_core.scrobbleOffline())},
-        });
+        }));
     };
 
     m_core.storeScrobbleCredential(
@@ -929,10 +1000,13 @@ Json RuntimeIpcV2::handleScrobblerAdd(const Json &args)
                 const ExtensionSecretBackend fallback = m_core.scrobbleSecrets().vaultState().unlocked
                     ? ExtensionSecretBackend::Passphrase
                     : ExtensionSecretBackend::SessionMemory;
-                m_core.storeScrobbleCredential(id, fallback, std::move(secretVal), std::move(finishStore));
+                m_core.storeScrobbleCredential(id, fallback, std::move(secretVal),
+                    [fallback, finishStore = std::move(finishStore)](ScrobbleSessions::Result fallbackResult) mutable {
+                        finishStore(fallback, fallbackResult);
+                    });
                 return;
             }
-            finishStore(result);
+            finishStore(chosenBackend, result);
         });
     return Json::object();
 }
@@ -1045,6 +1119,13 @@ Json RuntimeIpcV2::handleScrobblerCredentialsSet(const Json &args)
     const bool hasApiSecret = nj::hasField(args, "api_secret") || nj::hasField(args, "shared_secret");
 
     if (idStd == ScrobbleDestinationConfig::lastFmId()) {
+        if (hasToken && !muzaiten::native::trimUnicode(rawToken).empty()) {
+            return makeError("Last.fm sessions are created via browser authentication (scrobbler-lastfm-auth-begin).",
+                             "invalid-request");
+        }
+        if (clearToken && (hasApiKey || hasApiSecret || hasUsername)) {
+            return makeError("Disconnect Last.fm in a request of its own.", "invalid-request");
+        }
         if (hasApiKey) {
             std::string k = muzaiten::native::trimUnicode(rawApiKey);
             const auto wipeK = muzaiten::native::makeScopeGuard([&k] { wipeString(k); });
@@ -1075,13 +1156,9 @@ Json RuntimeIpcV2::handleScrobblerCredentialsSet(const Json &args)
                     return;
                 }
                 publishDomainEvent("scrobble", {"credentials"}, Json{{"id", id}});
-                reply(Json{{"id", id}, {"token_set", false}});
+                reply(scrobbleCredentialReply(id, m_core.m_scrobbleSessions->status(id), Json::object()));
             });
             return Json::object();
-        }
-        if (hasToken && !muzaiten::native::trimUnicode(rawToken).empty() && !hasApiKey && !hasApiSecret && !hasUsername) {
-            return makeError("Last.fm sessions are created via browser authentication (scrobbler-lastfm-auth-begin).",
-                             "invalid-request");
         }
         m_core.reconfigureScrobblers();
         m_scrobbleLastErrors.erase(id);
@@ -1095,8 +1172,7 @@ Json RuntimeIpcV2::handleScrobblerCredentialsSet(const Json &args)
     }
 
     // ListenBrainz / custom destination.
-    ScrobbleDestination updated = *existing;
-    bool destModified = false;
+    AppCore::ScrobbleDestinationChange change;
     if (hasEndpoint) {
         const ListenBrainzUrl::Normalized normalized = ListenBrainzUrl::normalizeBase(endpointRaw);
         if (!normalized.valid) {
@@ -1104,27 +1180,59 @@ Json RuntimeIpcV2::handleScrobblerCredentialsSet(const Json &args)
                                                       : normalized.error,
                              "invalid-request");
         }
-        if (updated.isReserved() && normalized.apiRoot != ListenBrainzUrl::officialApiRoot()) {
+        if (existing->isReserved() && normalized.apiRoot != ListenBrainzUrl::officialApiRoot()) {
             return makeError("Built-in ListenBrainz endpoint cannot be changed.",
                              "invalid-request");
         }
-        if (updated.apiRoot != normalized.apiRoot) {
-            updated.apiRoot = normalized.apiRoot;
-            destModified = true;
+        if (existing->apiRoot != normalized.apiRoot) {
+            if (Json refusal = unencryptedAddressRefusal(normalized.apiRoot, args); !refusal.is_null()) {
+                refusal["id"] = id;
+                return refusal;
+            }
         }
+        change.apiRoot = normalized.apiRoot;
     }
-    if (nj::hasField(args, "name") && !updated.isReserved()) {
+    if (nj::hasField(args, "name") && !existing->isReserved()) {
         const std::string newName = muzaiten::native::trimUnicode(nj::getString(args, "name"));
-        if (!newName.empty() && newName != updated.name) {
-            updated.name = newName;
-            destModified = true;
-        }
+        if (!newName.empty()) change.name = newName;
     }
-    // Check the token before anything is saved, so a refused request changes
-    // nothing.
-    const bool storesToken = hasToken && !clearToken;
+    if (hasUsername) change.username = username;
+
+    if (clearToken) {
+        auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+        if (!reply) {
+            if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return Json::object();
+            return makeError("Deferred IPC reply is unavailable");
+        }
+        const auto alive = m_alive.token();
+        m_core.disconnectScrobbleCredential(id, [this, alive, id, change, reply = std::move(reply)](ScrobbleSessions::Result result) mutable {
+            if (!alive.alive()) return;
+            if (result != ScrobbleSessions::Result::Ok) {
+                reply(makeError(scrobbleStorageOutcomeText(result)));
+                return;
+            }
+            m_core.changeScrobbleDestination(id, change);
+            m_scrobbleLastErrors.erase(id);
+            m_scrobbleLastTestStatus.erase(id);
+            publishDomainEvent("scrobble", {"credentials"}, Json{{"id", id}});
+            reply(scrobbleCredentialReply(id, m_core.m_scrobbleSessions->status(id), Json::object()));
+        });
+        return Json::object();
+    }
+
+    if (!hasToken) {
+        m_core.changeScrobbleDestination(id, change);
+        publishDomainEvent("scrobble", {"credentials"}, Json{{"id", id}});
+        const auto st = m_core.m_scrobbleSessions->status(idStd);
+        const bool tokenSet = st.backend.has_value() || st.legacyActive || st.environmentActive;
+        return Json{
+            {"id", id},
+            {"token_set", tokenSet},
+        };
+    }
+
     std::optional<ExtensionSecretBackend> explicitBackend;
-    if (storesToken && nj::hasField(args, "backend") && !muzaiten::native::trimUnicode(nj::getString(args, "backend")).empty()) {
+    if (nj::hasField(args, "backend") && !muzaiten::native::trimUnicode(nj::getString(args, "backend")).empty()) {
         explicitBackend = parseVaultBackend(nj::getString(args, "backend"));
         if (!explicitBackend) {
             return makeError("Invalid credential storage backend; expected keyring, passphrase, or memory",
@@ -1139,51 +1247,14 @@ Json RuntimeIpcV2::handleScrobblerCredentialsSet(const Json &args)
     const auto wipeTokenStd = muzaiten::native::makeScopeGuard([&tokenStd] { ExtensionSecrets::wipe(tokenStd); });
     wipeString(trimmedToken);
     auto secretVal = ScrobbleSessions::secret(std::move(tokenStd));
-    if (storesToken && !secretVal) {
+    if (!secretVal) {
         return makeError("Enter a valid single-line token of up to 16 KiB.",
                          "invalid-request");
     }
 
-    if (destModified) {
-        m_core.saveScrobbleDestination(updated, /*newDestination=*/false);
-    }
-    if (hasUsername) {
-        const std::string userKey = idStd == ScrobbleDestinationConfig::listenBrainzId()
-            ? std::string("listenbrainz.username")
-            : "scrobble.destination." + idStd + ".username";
-        if (username.empty()) m_core.scrobbleSettings().removeSetting(userKey);
-        else m_core.scrobbleSettings().setSetting(userKey, username);
-    }
-
-    if (clearToken) {
-        auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
-        if (!reply) {
-            if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return Json::object();
-            return makeError("Deferred IPC reply is unavailable");
-        }
-        const auto alive = m_alive.token();
-        m_core.disconnectScrobbleCredential(id, [this, alive, id, reply = std::move(reply)](ScrobbleSessions::Result result) mutable {
-            if (!alive.alive()) return;
-            if (result != ScrobbleSessions::Result::Ok) {
-                reply(makeError(scrobbleStorageOutcomeText(result)));
-                return;
-            }
-            m_scrobbleLastErrors.erase(id);
-            m_scrobbleLastTestStatus.erase(id);
-            publishDomainEvent("scrobble", {"credentials"}, Json{{"id", id}});
-            reply(Json{{"id", id}, {"token_set", false}});
-        });
-        return Json::object();
-    }
-
-    if (!hasToken) {
-        publishDomainEvent("scrobble", {"credentials"}, Json{{"id", id}});
-        const auto st = m_core.m_scrobbleSessions->status(idStd);
-        const bool tokenSet = st.backend.has_value() || st.legacyActive || st.environmentActive;
-        return Json{
-            {"id", id},
-            {"token_set", tokenSet},
-        };
+    const auto currentStatus = m_core.m_scrobbleSessions->status(idStd);
+    if (currentStatus.legacyActive) {
+        return makeError("Move the existing sign-in to private storage first.", "credential-storage-error");
     }
 
     auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
@@ -1192,7 +1263,8 @@ Json RuntimeIpcV2::handleScrobblerCredentialsSet(const Json &args)
         return makeError("Deferred IPC reply is unavailable");
     }
 
-    const auto currentStatus = m_core.m_scrobbleSessions->status(idStd);
+    // An existing sign-in changes storage only on an explicit choice.
+    const bool mayFallBack = !explicitBackend && !currentStatus.backend.has_value();
     ExtensionSecretBackend chosenBackend = explicitBackend.value_or(
         currentStatus.backend.value_or(
             m_core.m_extensions != nullptr ? m_core.m_extensions->secretStatus().backend : ExtensionSecretBackend::Keyring));
@@ -1207,24 +1279,22 @@ Json RuntimeIpcV2::handleScrobblerCredentialsSet(const Json &args)
     auto finishStore = [this, alive, id, sharedReply](ExtensionSecretBackend usedBackend, ScrobbleSessions::Result result) mutable {
         if (!alive.alive() || !*sharedReply) return;
         if (result != ScrobbleSessions::Result::Ok) {
-            (*sharedReply)(makeError(scrobbleStorageOutcomeText(result), "credential-storage-error"));
+            (*sharedReply)(makeError(std::format("Not saved in {}. {}.", scrobbleStorageLabel(usedBackend),
+                                                 scrobbleStorageOutcomeText(result)),
+                                     "credential-storage-error"));
             return;
         }
         m_scrobbleLastErrors.erase(id);
         m_scrobbleLastTestStatus.erase(id);
         publishDomainEvent("scrobble", {"credentials"}, Json{{"id", id}});
-        (*sharedReply)(Json{
-            {"id", id},
-            {"token_set", true},
-            {"storage_backend", vaultBackendRpcName(usedBackend)},
-        });
+        (*sharedReply)(scrobbleCredentialReply(id, m_core.m_scrobbleSessions->status(id), Json::object()));
     };
 
     m_core.storeScrobbleCredential(
         id, chosenBackend, secretVal,
-        [this, alive, id, explicitBackend, chosenBackend, secretVal, finishStore = std::move(finishStore)](ScrobbleSessions::Result result) mutable {
+        [this, alive, id, change, mayFallBack, chosenBackend, secretVal, finishStore = std::move(finishStore)](ScrobbleSessions::Result result) mutable {
             if (!alive.alive()) return;
-            if (result != ScrobbleSessions::Result::Ok && !explicitBackend
+            if (result != ScrobbleSessions::Result::Ok && mayFallBack
                 && chosenBackend != ExtensionSecretBackend::SessionMemory) {
                 const ExtensionSecretBackend fallback = m_core.scrobbleSecrets().vaultState().unlocked
                     ? ExtensionSecretBackend::Passphrase
@@ -1232,11 +1302,11 @@ Json RuntimeIpcV2::handleScrobblerCredentialsSet(const Json &args)
                 m_core.storeScrobbleCredential(id, fallback, std::move(secretVal),
                     [fallback, finishStore = std::move(finishStore)](ScrobbleSessions::Result fallbackResult) mutable {
                         finishStore(fallback, fallbackResult);
-                    });
+                    }, std::move(change));
                 return;
             }
             finishStore(chosenBackend, result);
-        });
+        }, change);
     return Json::object();
 }
 
@@ -1454,9 +1524,10 @@ Json RuntimeIpcV2::handleScrobblerLastFmAuthBegin(const Json &args)
                              "invalid-request");
         }
     }
-    ExtensionSecretBackend backend = explicitBackend.value_or(
-        m_core.m_extensions != nullptr ? m_core.m_extensions->secretStatus().backend : ExtensionSecretBackend::Keyring);
-    if (!explicitBackend && backend == ExtensionSecretBackend::Passphrase
+    const auto savedBackend = m_core.m_scrobbleSessions->status(ScrobbleDestinationConfig::lastFmId()).backend;
+    ExtensionSecretBackend backend = explicitBackend.value_or(savedBackend.value_or(
+        m_core.m_extensions != nullptr ? m_core.m_extensions->secretStatus().backend : ExtensionSecretBackend::Keyring));
+    if (!explicitBackend && !savedBackend && backend == ExtensionSecretBackend::Passphrase
         && !m_core.scrobbleSecrets().vaultState().unlocked) {
         backend = ExtensionSecretBackend::SessionMemory;
     }

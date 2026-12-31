@@ -1,8 +1,11 @@
 #include "scrobble/ListenBrainzUrl.h"
 
+#include "native/NetAddr.h"
 #include "native/Utf8.h"
 
+#include <array>
 #include <charconv>
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -169,6 +172,31 @@ Normalized normalizeBase(std::string_view input)
         result.apiRoot.append(seg);
     }
     return result;
+}
+
+bool isUnencrypted(std::string_view apiRoot)
+{
+    constexpr std::string_view scheme = "http://";
+    if (!apiRoot.starts_with(scheme)) {
+        return false;
+    }
+    const std::string_view authority = apiRoot.substr(scheme.size(), apiRoot.find('/', scheme.size()) - scheme.size());
+    const std::string_view host = authority.starts_with('[')
+        ? authority.substr(0, authority.find(']') + 1)
+        : authority.substr(0, authority.find(':'));
+    // libcurl resolves this name to a loopback address without asking a resolver.
+    if (host == "localhost") {
+        return false;
+    }
+    const auto address = muzaiten::native::parseIpAddress(host);
+    if (!address || host.contains('%')) {
+        return true;
+    }
+    if (address->family == muzaiten::native::IpFamily::IPv4) {
+        return address->bytes[0] != 127;
+    }
+    constexpr std::array<uint8_t, 16> loopback{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    return address->bytes != loopback;
 }
 
 std::string submitListensUrl(std::string_view apiRoot)

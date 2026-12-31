@@ -1326,6 +1326,11 @@ if(NOT MUZAITEN_SANITIZERS)
 endif()
 add_test(NAME test_make_smoke COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/test_make_smoke.py")
+add_test(NAME test_scrobbler_storage COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_scrobbler_storage.py" "$<TARGET_FILE_DIR:muzaiten>/muzaiten-runtime")
+add_test(NAME test_scrobbler_addresses COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_scrobbler_addresses.py" "$<TARGET_FILE_DIR:muzaiten>/muzaiten-runtime")
+set_tests_properties(test_scrobbler_storage test_scrobbler_addresses PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
 add_test(NAME test_gui_launcher COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/check_gui_launcher.py" "$<TARGET_FILE:muzaiten>")
 add_test(NAME test_storage_cli COMMAND "${Python3_EXECUTABLE}" -IB

@@ -16,6 +16,7 @@
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include <sys/stat.h>
 
@@ -97,6 +98,101 @@ std::optional<std::string> sqlLegacyValueOn(const std::filesystem::path &dbPath,
 
 } // namespace
 
+// One profile with a private vault and library, reopened on demand.
+struct Storage {
+    nt::TempDir dir;
+    std::string dbPath;
+    Database db;
+    std::unique_ptr<ExtensionSecrets> secrets;
+    std::unique_ptr<ScrobbleSessions> sessions;
+    const std::string id = ScrobbleDestinationConfig::listenBrainzId();
+
+    explicit Storage(bool openVault = true)
+        : dir("scrobble-sessions-storage-"), dbPath(dir.filePathString("library.sqlite")),
+          db("sessions-storage-" + nt::randomUuid())
+    {
+        NT_VERIFY(dir.isValid() && dir.mkpath("state"));
+        NT_COMPARE(::chmod(dir.filePath("state").c_str(), 0700), 0);
+        NT_VERIFY2(db.open(dbPath), db.lastError());
+        secrets = std::make_unique<ExtensionSecrets>(std::vector<std::string>{dir.pathString()},
+                                                     dir.filePathString("state"), Backend::Keyring);
+        if (openVault) {
+            secrets->openVault(true, ExtensionSecrets::passphrase("synthetic-storage-passphrase"));
+            NT_TRY_VERIFY(secrets->vaultState().unlocked);
+        }
+        reopen();
+    }
+
+    void reopen(ScrobbleSessions::RetainedSettings retained = {})
+    {
+        sessions = std::make_unique<ScrobbleSessions>(db, *secrets, dbPath, std::move(retained));
+    }
+
+    template <typename Start>
+    Result finish(Start start)
+    {
+        const auto results = std::make_shared<std::vector<Result>>();
+        start([results](Result r) { results->push_back(r); });
+        NT_TRY_VERIFY(!results->empty());
+        NT_VERIFY(!sessions->busy(id));
+        NT_WAIT(10);
+        NT_COMPARE(results->size(), std::size_t(1));
+        return results->empty() ? Result::Unavailable : results->front();
+    }
+    Result adopt(Backend backend) { return finish([&](auto done) { sessions->adopt(id, backend, done); }); }
+    Result store(Backend backend, std::string token)
+    {
+        return finish([&](auto done) { sessions->store(id, backend, ScrobbleSessions::secret(std::move(token)), done); });
+    }
+    Result move(Backend backend) { return finish([&](auto done) { sessions->move(id, backend, done); }); }
+    Result disconnect() { return finish([&](auto done) { sessions->disconnect(id, done); }); }
+
+    // The active token, or the reason that it cannot be read.
+    std::string token()
+    {
+        const auto answer = std::make_shared<std::optional<std::string>>();
+        sessions->read(id, [answer](Result r, std::string_view bytes) {
+            *answer = r == Result::Ok ? std::string(bytes) : "result-" + std::to_string(static_cast<int>(r));
+        });
+        NT_TRY_VERIFY(answer->has_value());
+        return answer->value_or("");
+    }
+
+    std::vector<std::string> column(std::string_view sql)
+    {
+        std::vector<std::string> rows;
+        if (auto open = native::SqliteDb::open(dbPath)) {
+            if (auto query = open->prepare(sql)) {
+                while (true) {
+                    auto row = query->step();
+                    if (!row || !*row) break;
+                    rows.push_back(query->columnText(0));
+                }
+            }
+        }
+        return rows;
+    }
+    std::string slot() { return column("SELECT slot FROM scrobbler_session_routes").at(0); }
+
+    Result slotOperation(Backend backend, const std::string &slot, ExtensionSecrets::HostOperation operation,
+                         const std::string &value = {})
+    {
+        const auto result = std::make_shared<std::optional<Result>>();
+        secrets->requestScrobbler(backend, id, slot, operation, value.empty() ? nullptr : ScrobbleSessions::secret(value),
+                                  [] { return true; }, [result](Result r, std::string_view) { *result = r; });
+        NT_TRY_VERIFY(result->has_value());
+        return result->value_or(Result::Unavailable);
+    }
+    Result held(Backend backend, const std::string &slot)
+    {
+        return slotOperation(backend, slot, ExtensionSecrets::HostOperation::Get);
+    }
+    void vaultWritable(bool writable)
+    {
+        NT_COMPARE(::chmod(dir.filePath("state/extension-credentials").c_str(), writable ? 0700 : 0500), 0);
+    }
+};
+
 class ScrobbleSessionsTest final {
 public:
     NT_SUITE(ScrobbleSessionsTest)
@@ -113,6 +209,19 @@ public:
         NT_CASE(storeBeforeFirstReadReconcilesIndeterminatePendingDisconnect)
         NT_CASE(storeAndReadRefuseToRetireLegacyCleanupWhenDeleteTriggerIgnores)
         NT_CASE(routeAndDisconnectWriteVerificationRejectsRaiseIgnoreTriggers)
+        NT_CASE(newTokenReplacesTheSignInInTheChosenStorage)
+        NT_CASE(moveKeepsTheTokenAndEmptiesTheOldStorage)
+        NT_CASE(moveFromPlayerSettingsRemovesTheSettingsRow)
+        NT_CASE(moveToALockedVaultKeepsTheOldSignIn)
+        NT_CASE(moveThatCannotPublishKeepsTheOldSignIn)
+        NT_CASE(moveReportsAnOldCopyUntilARepeatRemovesIt)
+        NT_CASE(moveInterruptedBeforePublicationIsFinishedByARepeat)
+        NT_CASE(disconnectRemovesALeftoverCopy)
+        NT_CASE(aRetiredCopyInUseIsKept)
+        NT_CASE(movingBackAfterARestartKeepsTheSignIn)
+        NT_CASE(repliesAfterTheEndTouchNothing)
+        NT_CASE(moveRemovesThePlainCopyOfAnAdoptedSignIn)
+        NT_CASE(settingsTakeOverWithTheirSignInOrNotAtAll)
     NT_END_SUITE()
 
     void openWaitsForConcurrentWriteLock()
@@ -781,7 +890,9 @@ public:
                 NT_TRY_VERIFY(stored->has_value());
 
                 if (kind == CaseKind::PreDeleteInterruptedDifferentBackend) {
-                    NT_COMPARE(**stored, Result::Conflict);
+                    NT_COMPARE(**stored, Result::Ok);
+                    NT_COMPARE(reopened.status(id).backend, std::optional<Backend>(Backend::SessionMemory));
+                    NT_VERIFY(!reopened.status(id).leftover);
                     NT_COMPARE(pendingCount(), 0);
                     NT_COMPARE(sqlLegacyValue(), std::optional<std::string>(initialToken));
                     const auto readBack = std::make_shared<std::optional<std::pair<Result, std::string>>>();
@@ -790,7 +901,7 @@ public:
                     });
                     NT_TRY_VERIFY(readBack->has_value());
                     NT_COMPARE((*readBack)->first, Result::Ok);
-                    NT_COMPARE((*readBack)->second, initialToken);
+                    NT_COMPARE((*readBack)->second, std::string("fresh-replacement-token"));
                     continue;
                 }
 
@@ -941,6 +1052,335 @@ public:
                 }
             }
         }
+    }
+
+    void newTokenReplacesTheSignInInTheChosenStorage()
+    {
+        Storage profile;
+        NT_COMPARE(profile.store(Backend::SessionMemory, "first-token"), Result::Ok);
+        const auto oldSlot = profile.slot();
+
+        NT_COMPARE(profile.store(Backend::Passphrase, "second-token"), Result::Ok);
+        NT_COMPARE(profile.sessions->status(profile.id).backend, std::optional<Backend>(Backend::Passphrase));
+        NT_COMPARE(profile.token(), std::string("second-token"));
+        NT_COMPARE(profile.held(Backend::SessionMemory, oldSlot), Result::Missing);
+        NT_VERIFY(!profile.sessions->status(profile.id).leftover);
+        NT_VERIFY(profile.column("SELECT slot FROM scrobbler_session_retired").empty());
+        // The choice for one scrobbler leaves the shared default alone.
+        NT_COMPARE(profile.secrets->status().backend, Backend::Keyring);
+    }
+
+    void moveKeepsTheTokenAndEmptiesTheOldStorage()
+    {
+        Storage profile;
+        NT_COMPARE(profile.move(Backend::Passphrase), Result::Missing);
+        NT_COMPARE(profile.store(Backend::SessionMemory, "moving-token"), Result::Ok);
+        const auto memorySlot = profile.slot();
+
+        NT_COMPARE(profile.move(Backend::Passphrase), Result::Ok);
+        const auto vaultSlot = profile.slot();
+        NT_COMPARE(profile.token(), std::string("moving-token"));
+        NT_COMPARE(profile.sessions->status(profile.id).backend, std::optional<Backend>(Backend::Passphrase));
+        NT_COMPARE(profile.held(Backend::SessionMemory, memorySlot), Result::Missing);
+
+        // A repeat has nothing left to do, and a reopened profile agrees.
+        NT_COMPARE(profile.move(Backend::Passphrase), Result::Ok);
+        NT_COMPARE(profile.slot(), vaultSlot);
+        profile.reopen();
+        NT_COMPARE(profile.token(), std::string("moving-token"));
+
+        NT_COMPARE(profile.move(Backend::SessionMemory), Result::Ok);
+        NT_COMPARE(profile.token(), std::string("moving-token"));
+        NT_COMPARE(profile.held(Backend::Passphrase, vaultSlot), Result::Missing);
+        NT_VERIFY(profile.column("SELECT slot FROM scrobbler_session_retired").empty());
+        NT_COMPARE(profile.secrets->status().backend, Backend::Keyring);
+    }
+
+    void moveFromPlayerSettingsRemovesTheSettingsRow()
+    {
+        Storage profile;
+        const auto key = ScrobbleSessions::legacyKey(profile.id);
+        NT_VERIFY(profile.db.setSetting(key, "settings-token"));
+        NT_COMPARE(profile.move(Backend::Passphrase), Result::Ok);
+        NT_COMPARE(profile.token(), std::string("settings-token"));
+        NT_VERIFY(profile.db.setting(key).empty());
+        NT_VERIFY(!sqlLegacyValueOn(profile.dbPath, key).has_value());
+        NT_VERIFY(!profile.sessions->status(profile.id).leftover);
+    }
+
+    void moveToALockedVaultKeepsTheOldSignIn()
+    {
+        Storage profile;
+        NT_COMPARE(profile.store(Backend::SessionMemory, "kept-token"), Result::Ok);
+        profile.secrets->lockVault();
+        NT_COMPARE(profile.move(Backend::Passphrase), Result::Locked);
+        NT_COMPARE(profile.store(Backend::Passphrase, "refused-token"), Result::Locked);
+        NT_COMPARE(profile.token(), std::string("kept-token"));
+        NT_COMPARE(profile.sessions->status(profile.id).backend, std::optional<Backend>(Backend::SessionMemory));
+        // Nothing was written, so nothing is reported as left behind.
+        NT_VERIFY(!profile.sessions->status(profile.id).leftover);
+    }
+
+    void moveThatCannotPublishKeepsTheOldSignIn()
+    {
+        Storage profile;
+        NT_COMPARE(profile.store(Backend::SessionMemory, "kept-token"), Result::Ok);
+        NT_VERIFY(execSqlOn(profile.dbPath,
+            "CREATE TABLE seen_slots(slot TEXT);"
+            "CREATE TRIGGER note_slot AFTER INSERT ON scrobbler_session_retired "
+            "BEGIN INSERT INTO seen_slots VALUES(new.slot); END;"
+            "CREATE TRIGGER reject_route BEFORE UPDATE ON scrobbler_session_routes "
+            "BEGIN SELECT RAISE(ABORT, 'blocked'); END"));
+        NT_COMPARE(profile.move(Backend::Passphrase), Result::Unavailable);
+        NT_COMPARE(profile.token(), std::string("kept-token"));
+        NT_COMPARE(profile.sessions->status(profile.id).backend, std::optional<Backend>(Backend::SessionMemory));
+        const auto attempted = profile.column("SELECT slot FROM seen_slots");
+        NT_COMPARE(attempted.size(), std::size_t(1));
+        NT_COMPARE(profile.held(Backend::Passphrase, attempted.at(0)), Result::Missing);
+        NT_VERIFY(!profile.sessions->status(profile.id).leftover);
+
+        NT_VERIFY(execSqlOn(profile.dbPath, "DROP TRIGGER reject_route"));
+        NT_COMPARE(profile.move(Backend::Passphrase), Result::Ok);
+        NT_COMPARE(profile.token(), std::string("kept-token"));
+    }
+
+    void moveReportsAnOldCopyUntilARepeatRemovesIt()
+    {
+        Storage profile;
+        NT_COMPARE(profile.store(Backend::Passphrase, "half-moved-token"), Result::Ok);
+        const auto oldSlot = profile.slot();
+        profile.vaultWritable(false);
+        NT_COMPARE(profile.move(Backend::SessionMemory), Result::Ok);
+        NT_COMPARE(profile.token(), std::string("half-moved-token"));
+        NT_COMPARE(profile.held(Backend::Passphrase, oldSlot), Result::Ok);
+
+        const auto unfinished = [&] {
+            const auto status = profile.sessions->status(profile.id);
+            return status.leftover && status.leftoverBackend == Backend::Passphrase
+                && status.backend == Backend::SessionMemory;
+        };
+        NT_VERIFY(unfinished());
+        profile.reopen();
+        NT_VERIFY(unfinished());
+        NT_COMPARE(profile.move(Backend::SessionMemory), Result::Ok);
+        NT_VERIFY(unfinished());
+
+        profile.vaultWritable(true);
+        NT_COMPARE(profile.move(Backend::SessionMemory), Result::Ok);
+        NT_VERIFY(!profile.sessions->status(profile.id).leftover);
+        NT_COMPARE(profile.held(Backend::Passphrase, oldSlot), Result::Missing);
+        NT_COMPARE(profile.token(), std::string("half-moved-token"));
+    }
+
+    void moveInterruptedBeforePublicationIsFinishedByARepeat()
+    {
+        Storage profile;
+        NT_COMPARE(profile.store(Backend::SessionMemory, "interrupted-token"), Result::Ok);
+        const std::string orphan = "0a0a0a0a-0b0b-4c0c-8d0d-0e0e0e0e0e0e";
+        const auto interrupt = [&] {
+            NT_VERIFY(execSqlOn(profile.dbPath, "INSERT INTO scrobbler_session_retired VALUES('listenbrainz','passphrase','"
+                                                    + orphan + "')"));
+            NT_COMPARE(profile.slotOperation(Backend::Passphrase, orphan, ExtensionSecrets::HostOperation::Copy,
+                                             "interrupted-token"), Result::Ok);
+            profile.reopen();
+        };
+
+        interrupt();
+        NT_COMPARE(profile.token(), std::string("interrupted-token"));
+        NT_COMPARE(profile.move(Backend::Passphrase), Result::Ok);
+        NT_COMPARE(profile.held(Backend::Passphrase, orphan), Result::Missing);
+        NT_COMPARE(profile.token(), std::string("interrupted-token"));
+        NT_VERIFY(!profile.sessions->status(profile.id).leftover);
+
+        // The sweep at startup also removes it, and leaves the active slot alone.
+        interrupt();
+        profile.sessions->sweepRetired();
+        NT_TRY_VERIFY(!profile.sessions->status(profile.id).leftover);
+        NT_COMPARE(profile.held(Backend::Passphrase, orphan), Result::Missing);
+        NT_COMPARE(profile.token(), std::string("interrupted-token"));
+    }
+
+    // A player without the retired list reuses the slot, or the settings row,
+    // that an interrupted change recorded for deletion.
+    void aRetiredCopyInUseIsKept()
+    {
+        for (const std::string storage : {"passphrase", "settings"}) {
+            Storage profile;
+            const auto key = ScrobbleSessions::legacyKey(profile.id);
+            std::string olderPlayer = "INSERT INTO scrobbler_session_retired VALUES('listenbrainz','" + storage + "','initial');"
+                "CREATE TRIGGER keep_record BEFORE DELETE ON scrobbler_session_retired BEGIN SELECT RAISE(ABORT, 'kept'); END;";
+            if (storage == "settings") {
+                NT_VERIFY(profile.db.setSetting(key, "older-token"));
+            } else {
+                NT_COMPARE(profile.slotOperation(Backend::Passphrase, "initial", ExtensionSecrets::HostOperation::Copy,
+                                                 "older-token"), Result::Ok);
+                olderPlayer += "INSERT INTO scrobbler_session_routes VALUES('listenbrainz','passphrase','initial','');";
+            }
+            NT_VERIFY(execSqlOn(profile.dbPath, olderPlayer));
+            // The record cannot be dropped at first, so the deletion itself has to refuse.
+            profile.reopen();
+            profile.sessions->sweepRetired();
+            NT_WAIT(100);
+            NT_COMPARE(profile.token(), std::string("older-token"));
+
+            NT_VERIFY(execSqlOn(profile.dbPath, "DROP TRIGGER keep_record"));
+            profile.reopen();
+            NT_VERIFY(!profile.sessions->status(profile.id).leftover);
+            NT_VERIFY(profile.column("SELECT slot FROM scrobbler_session_retired").empty());
+            profile.sessions->sweepRetired();
+            NT_WAIT(100);
+            NT_COMPARE(profile.token(), std::string("older-token"));
+        }
+    }
+
+    void settingsTakeOverWithTheirSignInOrNotAtAll()
+    {
+        Storage profile;
+        const auto save = [&](Backend backend, const char *token) {
+            return profile.finish([&](auto done) {
+                profile.sessions->store(profile.id, backend, ScrobbleSessions::secret(token), done, {}, {}, [] {
+                    return ScrobbleSessions::SettingRows{{"test.address", "second"}, {"test.user", std::nullopt}};
+                });
+            });
+        };
+        const auto rows = [&] { return profile.column("SELECT key || '=' || value FROM app_settings WHERE key LIKE 'test.%'"); };
+        const std::vector<std::string> before{"test.address=first", "test.user=listener"};
+        const auto unchanged = [&] {
+            NT_VERIFY(rows() == before);
+            NT_COMPARE(profile.db.setting("test.address"), std::string("first"));
+            NT_COMPARE(profile.db.setting("test.user"), std::string("listener"));
+            NT_COMPARE(profile.token(), std::string("old-token"));
+        };
+        NT_COMPARE(profile.store(Backend::SessionMemory, "old-token"), Result::Ok);
+        NT_VERIFY(profile.db.setSetting("test.address", "first") && profile.db.setSetting("test.user", "listener"));
+        NT_TRY_VERIFY(rows() == before);
+
+        profile.secrets->lockVault();
+        NT_TRY_VERIFY(!profile.secrets->vaultState().unlocked);
+        NT_COMPARE(save(Backend::Passphrase, "new-token"), Result::Locked);
+        unchanged();
+        // The route, then one of its settings, cannot be written.
+        for (const char *blocked : {"UPDATE ON scrobbler_session_routes", "DELETE ON app_settings"}) {
+            NT_VERIFY(execSqlOn(profile.dbPath, "CREATE TRIGGER blocked BEFORE " + std::string(blocked)
+                                                    + " BEGIN SELECT RAISE(ABORT, 'blocked'); END"));
+            NT_COMPARE(save(Backend::SessionMemory, "new-token"), Result::Unavailable);
+            unchanged();
+            NT_VERIFY(execSqlOn(profile.dbPath, "DROP TRIGGER blocked"));
+        }
+
+        // The commit that moves the route also holds the settings.
+        NT_VERIFY(execSqlOn(profile.dbPath,
+            "CREATE TABLE seen(rows INTEGER);"
+            "CREATE TRIGGER note BEFORE DELETE ON app_settings WHEN old.key = 'test.user' BEGIN INSERT INTO seen "
+            "SELECT count(*) FROM scrobbler_session_retired; END"));
+        NT_COMPARE(save(Backend::SessionMemory, "new-token"), Result::Ok);
+        NT_VERIFY(rows() == std::vector<std::string>{"test.address=second"});
+        NT_COMPARE(profile.column("SELECT rows FROM seen").at(0), std::string("1"));
+        NT_COMPARE(profile.db.setting("test.address"), std::string("second"));
+        NT_COMPARE(profile.db.setting("test.user"), std::string());
+        NT_COMPARE(profile.token(), std::string("new-token"));
+    }
+
+    void repliesAfterTheEndTouchNothing()
+    {
+        Storage profile;
+        NT_COMPARE(profile.store(Backend::Passphrase, "surviving-token"), Result::Ok);
+        const std::string orphan = "0a0a0a0a-0b0b-4c0c-8d0d-0e0e0e0e0e0e";
+        const auto recorded = [&] { return profile.column("SELECT slot FROM scrobbler_session_retired"); };
+        int completions = 0;
+        const auto end = [&](auto start) {
+            NT_VERIFY(execSqlOn(profile.dbPath, "INSERT OR IGNORE INTO scrobbler_session_retired "
+                                                "VALUES('listenbrainz','passphrase','" + orphan + "')"));
+            profile.reopen();
+            start();
+            profile.sessions.reset();
+            // The queue is in order, so this answer comes after every earlier one.
+            (void)profile.held(Backend::Passphrase, orphan);
+            NT_WAIT(20);
+            NT_COMPARE(completions, 0);
+            NT_COMPARE(recorded(), std::vector<std::string>{orphan});
+        };
+        const auto count = [&](Result) { ++completions; };
+        end([&] { profile.sessions->sweepRetired(); });
+        end([&] { profile.sessions->move(profile.id, Backend::SessionMemory, count); });
+        end([&] { profile.sessions->move(profile.id, Backend::Passphrase, count); });
+        end([&] { profile.sessions->store(profile.id, Backend::Passphrase, ScrobbleSessions::secret("late"), count); });
+
+        profile.reopen();
+        profile.sessions->sweepRetired();
+        NT_TRY_VERIFY(recorded().empty());
+        NT_COMPARE(profile.token(), std::string("surviving-token"));
+    }
+
+    void moveRemovesThePlainCopyOfAnAdoptedSignIn()
+    {
+        for (const Backend target : {Backend::Passphrase, Backend::SessionMemory}) {
+            Storage profile;
+            const auto key = ScrobbleSessions::legacyKey(profile.id);
+            NT_VERIFY(profile.db.setSetting(key, "adopted-token"));
+            NT_COMPARE(profile.adopt(Backend::Passphrase), Result::Ok);
+            NT_COMPARE(profile.db.setting(key), std::string("adopted-token"));
+
+            // Saving a new token and moving a retained profile leave the row alone.
+            NT_COMPARE(profile.store(Backend::Passphrase, "newer-token"), Result::Ok);
+            profile.reopen([&profile](const std::string &name) { return profile.db.setting(name); });
+            NT_COMPARE(profile.move(Backend::SessionMemory), Result::Ok);
+            NT_COMPARE(profile.move(Backend::Passphrase), Result::Ok);
+            NT_COMPARE(profile.db.setting(key), std::string("adopted-token"));
+            profile.reopen();
+
+            // The row goes with the change of storage or not at all.
+            NT_VERIFY(execSqlOn(profile.dbPath, "CREATE TRIGGER reject_plain BEFORE INSERT ON scrobbler_session_retired "
+                "WHEN new.backend = 'settings' BEGIN SELECT RAISE(ABORT, 'blocked'); END"));
+            NT_COMPARE(profile.move(target), Result::Unavailable);
+            NT_COMPARE(profile.sessions->status(profile.id).backend, std::optional<Backend>(Backend::Passphrase));
+            NT_COMPARE(profile.token(), std::string("newer-token"));
+            NT_COMPARE(profile.db.setting(key), std::string("adopted-token"));
+            NT_VERIFY(execSqlOn(profile.dbPath, "DROP TRIGGER reject_plain"));
+
+            NT_COMPARE(profile.move(target), Result::Ok);
+            NT_VERIFY(!sqlLegacyValueOn(profile.dbPath, key).has_value());
+            NT_VERIFY(!profile.sessions->status(profile.id).leftover);
+            NT_COMPARE(profile.token(), std::string("newer-token"));
+        }
+    }
+
+    void movingBackAfterARestartKeepsTheSignIn()
+    {
+        Storage profile;
+        NT_COMPARE(profile.store(Backend::Passphrase, "returning-token"), Result::Ok);
+        const auto firstSlot = profile.slot();
+        NT_VERIFY(firstSlot != "initial");
+        profile.vaultWritable(false);
+        NT_COMPARE(profile.move(Backend::SessionMemory), Result::Ok);
+        profile.vaultWritable(true);
+        profile.reopen();
+        NT_VERIFY(profile.sessions->status(profile.id).leftover);
+
+        NT_COMPARE(profile.move(Backend::Passphrase), Result::Ok);
+        profile.reopen();
+        profile.sessions->sweepRetired();
+        NT_WAIT(100);
+        NT_COMPARE(profile.token(), std::string("returning-token"));
+        NT_COMPARE(profile.held(Backend::Passphrase, firstSlot), Result::Missing);
+        NT_VERIFY(profile.column("SELECT slot FROM scrobbler_session_retired").empty());
+    }
+
+    void disconnectRemovesALeftoverCopy()
+    {
+        Storage profile;
+        NT_COMPARE(profile.store(Backend::Passphrase, "leftover-token"), Result::Ok);
+        const auto oldSlot = profile.slot();
+        profile.vaultWritable(false);
+        NT_COMPARE(profile.move(Backend::SessionMemory), Result::Ok);
+        NT_COMPARE(profile.disconnect(), Result::Ok);
+        NT_VERIFY(!profile.sessions->status(profile.id).backend.has_value());
+        NT_VERIFY(profile.sessions->status(profile.id).leftover);
+
+        profile.vaultWritable(true);
+        NT_COMPARE(profile.disconnect(), Result::Ok);
+        NT_VERIFY(!profile.sessions->status(profile.id).leftover);
+        NT_COMPARE(profile.held(Backend::Passphrase, oldSlot), Result::Missing);
     }
 
     void routeAndDisconnectWriteVerificationRejectsRaiseIgnoreTriggers()

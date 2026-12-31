@@ -7316,6 +7316,11 @@ static bool apply_scrobblers_status_reply(mzt_ipc *c, const mzt_json *msg) {
         copy_str(dst->status_text, sizeof(dst->status_text), mzt_json_str(mzt_json_get(d, "status_text"), ""));
         copy_str(dst->last_error, sizeof(dst->last_error), mzt_json_str(mzt_json_get(d, "last_error"), ""));
         copy_str(dst->health, sizeof(dst->health), mzt_json_str(mzt_json_get(d, "health"), "unknown"));
+        copy_str(dst->storage_backend, sizeof(dst->storage_backend),
+                 mzt_json_str(mzt_json_get(d, "storage_backend"), ""));
+        copy_str(dst->storage_leftover, sizeof(dst->storage_leftover),
+                 mzt_json_str(mzt_json_get(d, "storage_leftover"), ""));
+        dst->unencrypted = mzt_json_bool(mzt_json_get(d, "unencrypted"), false);
         dst->can_adopt = mzt_json_bool(mzt_json_get(d, "can_adopt"), false);
         dst->can_resume = mzt_json_bool(mzt_json_get(d, "can_resume"), false);
         dst->enabled = mzt_json_bool(mzt_json_get(d, "enabled"), false);
@@ -10716,7 +10721,9 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
                 reply->pending = false;
                 if (!ok) {
                     const char *error = mzt_json_str(mzt_json_get(msg, "error"), "IPC request rejected");
-                    mzt_ipc_push_notice(c, pr.cmd_name, error, NULL, true, false, 7000);
+                    /* The dialog that asked for the change asks for consent. */
+                    if (strcmp(mzt_json_str(mzt_json_get(msg, "code"), ""), MZT_SCROBBLER_NEEDS_CONSENT) != 0)
+                        mzt_ipc_push_notice(c, pr.cmd_name, error, NULL, true, false, 7000);
                 }
                 if (ok && pr.req_offset == MZT_WORKFLOW_REMOTE) c->catalogue.dirty = true;
                 if (ok && (pr.req_offset == MZT_WORKFLOW_DRAFT || pr.req_offset == MZT_WORKFLOW_REMOTE) &&
@@ -10783,6 +10790,18 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         }
         if (pr.kind == REQ_HELLO && !strncmp(code, "library-", 8)) {
             follow_upgrade(c, msg);
+            return true;
+        }
+        const char *address = mzt_json_str(mzt_json_get(msg, "endpoint"), "");
+        const bool consent = pr.kind == REQ_SCROBBLER_MUTATE && strcmp(code, MZT_SCROBBLER_NEEDS_CONSENT) == 0;
+        /* Consent is only asked for a whole address. */
+        if (consent && strlen(address) >= sizeof(s->scrobbler_address)) {
+            err = "The address is too long. Use a shorter one.";
+        } else if (consent) {
+            copy_str(s->scrobbler_address_id, sizeof(s->scrobbler_address_id), pr.aux_key);
+            copy_str(s->scrobbler_address, sizeof(s->scrobbler_address), address);
+            ++s->scrobbler_address_serial;
+            ++s->state_version;
             return true;
         }
         /* Disconnects discard pending writes. A rejected command needs fresh user intent. */
@@ -13651,7 +13670,9 @@ bool mzt_ipc_workflow_request(mzt_ipc *c, mzt_workflow slot, const char *command
     jbuf_append_raw(&jb, "}");
     reply->pending = !jb.failed && send_json_line_full(c, jb.data, REQ_WORKFLOW, (int)slot, 0,
                                                        (int64_t)reply->serial, NULL, NULL);
-    if (strcmp(command, "library-mpd") == 0 && jb.data != NULL) ipc_secure_zero(jb.data, jb.cap);
+    if ((strcmp(command, "library-mpd") == 0 || strncmp(command, "scrobbler-", 10U) == 0) && jb.data != NULL) {
+        ipc_secure_zero(jb.data, jb.cap);
+    }
     jbuf_free(&jb);
     return reply->pending;
 }
@@ -18405,64 +18426,36 @@ bool mzt_ipc_scrobbler_set_enabled(mzt_ipc *c, const char *id, bool enabled) {
     return c && mzt_scrobbler_target(&c->st, id) && set_scrobbler_switch(c, id, enabled);
 }
 
-bool mzt_ipc_scrobbler_add(mzt_ipc *c, const char *kind, const char *name,
-                           const char *endpoint, const char *username, const char *token) {
-    if (c == NULL || kind == NULL || kind[0] == '\0') return false;
-    if (c->st.conn == MZT_CONN_DEMO) {
-        if (c->st.scrobbler_count >= c->st.scrobbler_cap) {
-            size_t ncap = c->st.scrobbler_cap == 0U ? 8U : c->st.scrobbler_cap * 2U;
-            mzt_scrobbler_dest *nd = (mzt_scrobbler_dest *)realloc(c->st.scrobblers, ncap * sizeof(*nd));
-            if (nd == NULL) return false;
-            c->st.scrobblers = nd;
-            c->st.scrobbler_cap = ncap;
-        }
-        mzt_scrobbler_dest *d = &c->st.scrobblers[c->st.scrobbler_count++];
-        memset(d, 0, sizeof(*d));
-        snprintf(d->id, sizeof(d->id), "%s-%zu", kind, c->st.scrobbler_count);
-        copy_str(d->kind, sizeof(d->kind), kind);
-        copy_str(d->type, sizeof(d->type), kind);
-        copy_str(d->name, sizeof(d->name), (name != NULL && name[0] != '\0') ? name : kind);
-        copy_str(d->endpoint, sizeof(d->endpoint), endpoint != NULL ? endpoint : "");
-        copy_str(d->api_root, sizeof(d->api_root), d->endpoint);
-        copy_str(d->username, sizeof(d->username), username != NULL ? username : "");
-        d->enabled = true;
-        d->token_set = (token != NULL && token[0] != '\0');
-        d->authenticated = d->token_set;
-        copy_str(d->status_text, sizeof(d->status_text), d->authenticated ? "Configured" : "Credentials needed");
-        c->st.scrobblers_loaded = true;
-        copy_str(c->st.scrobbler_notice, sizeof(c->st.scrobbler_notice), "Scrobbler destination added.");
-        c->st.scrobbler_notice_is_error = false;
-        c->st.state_version++;
-        return true;
+static bool demo_scrobbler_add(mzt_ipc *c, const mzt_scrobbler_save *save) {
+    if (c->st.scrobbler_count >= c->st.scrobbler_cap) {
+        size_t ncap = c->st.scrobbler_cap == 0U ? 8U : c->st.scrobbler_cap * 2U;
+        mzt_scrobbler_dest *nd = (mzt_scrobbler_dest *)realloc(c->st.scrobblers, ncap * sizeof(*nd));
+        if (nd == NULL) return false;
+        c->st.scrobblers = nd;
+        c->st.scrobbler_cap = ncap;
     }
-    if (c->st.conn != MZT_CONN_CONNECTED) return false;
-    mzt_jbuf jb;
-    memset(&jb, 0, sizeof(jb));
-    jbuf_append_raw(&jb, "{\"command\":\"scrobbler-add\",\"args\":{\"kind\":");
-    jbuf_append_quoted(&jb, kind);
-    jbuf_append_raw(&jb, ",\"name\":");
-    jbuf_append_quoted(&jb, name != NULL ? name : "");
-    jbuf_append_raw(&jb, ",\"endpoint\":");
-    jbuf_append_quoted(&jb, endpoint != NULL ? endpoint : "");
-    jbuf_append_raw(&jb, ",\"username\":");
-    jbuf_append_quoted(&jb, username != NULL ? username : "");
-    jbuf_append_raw(&jb, ",\"token\":");
-    jbuf_append_quoted(&jb, token != NULL ? token : "");
-    jbuf_append_raw(&jb, "}}");
-    bool has_tok = (token != NULL && token[0] != '\0');
-    if (has_tok) c->tx_has_secret = true;
-    bool ok = !jb.failed && send_json_line_full(c, jb.data, REQ_SCROBBLER_MUTATE, 0, 0, 0, NULL,
-                                                "Scrobbler destination added.");
-    if (jb.data != NULL && jb.cap > 0U) {
-        ipc_secure_zero(jb.data, jb.cap);
-    }
-    jbuf_free(&jb);
-    return ok;
+    mzt_scrobbler_dest *d = &c->st.scrobblers[c->st.scrobbler_count++];
+    memset(d, 0, sizeof(*d));
+    snprintf(d->id, sizeof(d->id), "%s-%zu", save->kind, c->st.scrobbler_count);
+    copy_str(d->kind, sizeof(d->kind), save->kind);
+    copy_str(d->type, sizeof(d->type), save->kind);
+    copy_str(d->name, sizeof(d->name), (save->name != NULL && save->name[0] != '\0') ? save->name : save->kind);
+    copy_str(d->endpoint, sizeof(d->endpoint), save->endpoint != NULL ? save->endpoint : "");
+    copy_str(d->api_root, sizeof(d->api_root), d->endpoint);
+    copy_str(d->username, sizeof(d->username), save->username != NULL ? save->username : "");
+    d->enabled = true;
+    d->token_set = save->token != NULL && save->token[0] != '\0';
+    d->authenticated = d->token_set;
+    copy_str(d->status_text, sizeof(d->status_text), d->authenticated ? "Configured" : "Credentials needed");
+    c->st.scrobblers_loaded = true;
+    copy_str(c->st.scrobbler_notice, sizeof(c->st.scrobbler_notice), "Scrobbler destination added.");
+    c->st.scrobbler_notice_is_error = false;
+    c->st.state_version++;
+    return true;
 }
 
 static bool scrobbler_credentials_set(mzt_ipc *c, const char *id, const char *name,
-                                          const char *username, const char *endpoint, const char *token,
-                                          const char *api_key, const char *api_secret) {
+                                          const char *username, const char *endpoint, const char *token) {
     if (c == NULL || id == NULL || id[0] == '\0') return false;
     if (c->st.conn == MZT_CONN_DEMO) {
         for (size_t i = 0U; i < c->st.scrobbler_count; ++i) {
@@ -18509,17 +18502,9 @@ static bool scrobbler_credentials_set(mzt_ipc *c, const char *id, const char *na
         jbuf_append_raw(&jb, ",\"token\":");
         jbuf_append_quoted(&jb, token);
     }
-    if (api_key != NULL) {
-        jbuf_append_raw(&jb, ",\"api_key\":");
-        jbuf_append_quoted(&jb, api_key);
-    }
-    if (api_secret != NULL) {
-        jbuf_append_raw(&jb, ",\"api_secret\":");
-        jbuf_append_quoted(&jb, api_secret);
-    }
     jbuf_append_raw(&jb, "}}");
     bool has_tok = (token != NULL && token[0] != '\0');
-    if (has_tok || api_key != NULL || api_secret != NULL) c->tx_has_secret = true;
+    if (has_tok) c->tx_has_secret = true;
     bool ok = !jb.failed && send_json_line_full(c, jb.data, REQ_SCROBBLER_MUTATE, 0, 0, 0, id,
                                                 "Scrobbler destination updated.");
     if (jb.data != NULL && jb.cap > 0U) {
@@ -18529,14 +18514,37 @@ static bool scrobbler_credentials_set(mzt_ipc *c, const char *id, const char *na
     return ok;
 }
 
-bool mzt_ipc_scrobbler_credentials_set_lastfm(mzt_ipc *c, const char *id, const char *username,
-                                              const char *api_key, const char *api_secret) {
-    return scrobbler_credentials_set(c, id, NULL, username, NULL, NULL, api_key, api_secret);
+bool mzt_ipc_scrobbler_save(mzt_ipc *c, const mzt_scrobbler_save *save) {
+    if (c == NULL || save == NULL || (save->id == NULL && save->kind == NULL)) return false;
+    if (c->st.conn == MZT_CONN_DEMO) {
+        return save->id != NULL
+            ? scrobbler_credentials_set(c, save->id, save->name, save->username, save->endpoint, save->token)
+            : demo_scrobbler_add(c, save);
+    }
+    if (c->st.conn != MZT_CONN_CONNECTED) return false;
+    mzt_jbuf args = {0};
+    jbuf_append_raw(&args, save->id != NULL ? "{\"id\":" : "{\"kind\":");
+    jbuf_append_quoted(&args, save->id != NULL ? save->id : save->kind);
+    edit_string(&args, "name", save->name);
+    edit_string(&args, "endpoint", save->endpoint);
+    edit_string(&args, "username", save->username);
+    edit_string(&args, "token", save->token);
+    edit_string(&args, "api_key", save->api_key);
+    edit_string(&args, "api_secret", save->api_secret);
+    edit_string(&args, "backend", save->backend);
+    if (save->allow_unencrypted) jbuf_append_raw(&args, ",\"allow_unencrypted\":true");
+    jbuf_append_raw(&args, "}");
+    if (save->token != NULL || save->api_key != NULL || save->api_secret != NULL) c->tx_has_secret = true;
+    const bool ok = !args.failed && mzt_ipc_workflow_request(c, MZT_WORKFLOW_ACTION,
+        save->id != NULL ? "scrobbler-credentials-set" : "scrobbler-add", args.data);
+    if (args.data != NULL && args.cap > 0U) ipc_secure_zero(args.data, args.cap);
+    jbuf_free(&args);
+    return ok;
 }
 
 bool mzt_ipc_scrobbler_credentials_set_ex(mzt_ipc *c, const char *id, const char *name,
                                           const char *username, const char *endpoint, const char *token) {
-    return scrobbler_credentials_set(c, id, name, username, endpoint, token, NULL, NULL);
+    return scrobbler_credentials_set(c, id, name, username, endpoint, token);
 }
 
 bool mzt_ipc_scrobbler_credentials_set(mzt_ipc *c, const char *id, const char *username,
@@ -18907,7 +18915,7 @@ bool mzt_ipc_scrobbler_test(mzt_ipc *c, const char *id) {
     return ok;
 }
 
-bool mzt_ipc_scrobbler_lastfm_auth_begin(mzt_ipc *c) {
+bool mzt_ipc_scrobbler_lastfm_auth_begin(mzt_ipc *c, const char *backend) {
     if (c == NULL) return false;
     if (c->st.conn == MZT_CONN_DEMO) {
         copy_str(c->st.scrobbler_pending_auth_url, sizeof(c->st.scrobbler_pending_auth_url),
@@ -18918,8 +18926,9 @@ bool mzt_ipc_scrobbler_lastfm_auth_begin(mzt_ipc *c) {
         return true;
     }
     if (c->st.conn != MZT_CONN_CONNECTED) return false;
-    return send_json_line_full(c, "{\"command\":\"scrobbler-lastfm-auth-begin\",\"args\":{}}",
-                               REQ_SCROBBLER_LASTFM_AUTH, 0, 0, 0, NULL, NULL);
+    char line[160];
+    snprintf(line, sizeof(line), "{\"command\":\"scrobbler-lastfm-auth-begin\",\"args\":{\"backend\":\"%s\"}}", backend);
+    return send_json_line_full(c, line, REQ_SCROBBLER_LASTFM_AUTH, 0, 0, 0, NULL, NULL);
 }
 
 void mzt_ipc_scrobbler_take_auth_url(mzt_ipc *c, char *out_url, size_t out_cap) {

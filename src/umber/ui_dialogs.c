@@ -247,6 +247,8 @@ enum {
     DACT_SCROB_KIND_SEL,
     DACT_SCROB_REVEAL,
     DACT_SCROB_LASTFM_AUTH,
+    DACT_SCROB_MOVE,
+    DACT_SCROB_UNENCRYPTED,
     DACT_SCROB_VAULT_CREATE,
     DACT_SCROB_VAULT_UNLOCK,
     DACT_SCROB_VAULT_LOCK,
@@ -347,6 +349,10 @@ static bool dlg_scrobble_is_lastfm(const mzt_dialog_state *d) {
         : d->scrob_kind_idx == 3;
 }
 
+static bool scrob_address_shown(const mzt_dialog_state *d) {
+    return !d->scrob_edit_mode || d->scrob_address_open || dlg_scrobble_is_lastfm(d);
+}
+
 static p6_password_field *dlg_password_field(mzt_dialog_state *d, int slot) {
     switch (slot) {
     case SCROB_TOKEN: return &d->scrob_token_pw;
@@ -374,6 +380,7 @@ static const char *const SCROB_KIND_DEFAULTS[4] = {
 static const char *const SCROB_STORAGE_LABELS[3] = {
     "System keyring", "Passphrase vault", "Session memory"
 };
+static const char *const SCROB_BACKENDS[3] = {"keyring", "passphrase", "memory"};
 static const char *const SCROB_STORAGE_DESCS[3] = {
     "Use an unlocked persistent collection in the system keyring.",
     "Encrypt credentials locally in a passphrase-protected vault.",
@@ -1061,6 +1068,8 @@ void mzt_dialogs_close(mzt_ui *ui, SDL_Window *win) {
     mzt_dialogs_scrub_secret(ui);
     mzt_dialogs_blur_inputs(ui);
     mzt_dialog_state *d = &ui->dlg;
+    const bool declined = d->active == MZT_DLG_CONFIRM_ACTION &&
+        d->confirm_action == MZT_CONFIRM_UNENCRYPTED_SCROBBLER && d->confirm_scrobbler.id[0] != '\0';
     /* The dialog owns coalescing only while it is open. Hand off the final
      * complete change before a category switch releases its buffer. */
     if (d->active == MZT_DLG_RANKING && d->ranking_save_pending &&
@@ -1091,6 +1100,9 @@ void mzt_dialogs_close(mzt_ui *ui, SDL_Window *win) {
     dlg_hits_clear(&ui->dlg);
     mzt_smooth_cancel(&ui->dlg.smooth);
     mzt_ui_cancel_modal_sb_drags(ui);
+    if (declined && d->workflow_ipc != NULL) {
+        mzt_ui_reopen_scrob_address(ui, mzt_ipc_get_state(d->workflow_ipc), d->confirm_scrobbler.id);
+    }
     mzt_sync_text_input_mode(ui, win);
 }
 
@@ -1667,6 +1679,13 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
     case MZT_DLG_SCROBBLE_CREDS:
         d->scrob_edit_mode = false;
         d->scrob_edit_id[0] = '\0';
+        d->scrob_storage_idx = -1;
+        d->scrob_request = MZT_SCROB_REQUEST_NONE;
+        d->scrob_unencrypted[0] = '\0';
+        d->scrob_original_endpoint[0] = '\0';
+        d->scrob_original_user[0] = '\0';
+        d->scrob_address_open = false;
+        d->scrob_original_known = false;
         d->scrob_kind_idx = 0;
         (void)p6_text_input_set_text(&d->inputs[1], SCROB_KIND_DEFAULTS[0]);
         dlg_focus_input(ui, 99, win);
@@ -2494,7 +2513,7 @@ void mzt_dialogs_confirm(mzt_ui *ui, mzt_confirm_action action, const mzt_playli
     d->confirm_track_count = playlist != NULL ? playlist->track_count : -1;
     d->confirm_is_core = playlist != NULL ? playlist->is_core : false;
     d->confirm_remove_selected = false;
-    if (action == MZT_CONFIRM_REMOVE_SCROBBLER) {
+    if (action == MZT_CONFIRM_REMOVE_SCROBBLER || action == MZT_CONFIRM_UNENCRYPTED_SCROBBLER) {
         d->confirm_scrobbler = (mzt_scrobbler_dest){0};
         d->confirm_scrobble_rev = st != NULL ? st->scrobble_push_rev : 0U;
         return;
@@ -2539,12 +2558,112 @@ void mzt_dialogs_open_scrobble_creds(mzt_ui *ui, const mzt_scrobbler_dest *edit_
         if (!dlg_scrobble_is_lastfm(d)) {
             (void)p6_text_input_set_text(&d->inputs[1],
                                          edit_dest->endpoint[0] ? edit_dest->endpoint : edit_dest->api_root);
+        } else {
+            (void)p6_text_input_clear(&d->inputs[1]);
         }
         (void)p6_text_input_set_text(&d->inputs[2], edit_dest->username);
         cat_copy(d->scrob_original_endpoint, sizeof(d->scrob_original_endpoint), p6_text_input_text(&d->inputs[1]));
         cat_copy(d->scrob_original_user, sizeof(d->scrob_original_user), edit_dest->username);
+        d->scrob_original_known = true;
         dlg_focus_input(ui, dlg_scrobble_is_lastfm(d) ? 1 : SCROB_TOKEN, win);
     }
+}
+
+#define SCROB_UNENCRYPTED_RISK "This address is not encrypted. Other people on the network could read your token and listens."
+
+/* The refused address waits for consent until it is edited. */
+static bool scrob_needs_consent(const mzt_dialog_state *d) {
+    return d->scrob_unencrypted[0] != '\0' &&
+        strcmp(d->scrob_unencrypted, p6_text_input_text(&d->inputs[1])) == 0;
+}
+
+static int scrob_storage_index(const char *backend) {
+    for (int i = 0; i < 3; ++i) {
+        if (strcmp(backend, SCROB_BACKENDS[i]) == 0) return i;
+    }
+    return -1;
+}
+
+static const char *scrob_storage_label(const char *backend) {
+    const int idx = scrob_storage_index(backend);
+    return idx >= 0 ? SCROB_STORAGE_LABELS[idx] : "player settings";
+}
+
+/* The last known row, which stays on display while the list refreshes. */
+static const mzt_scrobbler_dest *scrob_saved(const mzt_dialog_state *d, const mzt_ipc_state *st) {
+    if (st == NULL || !d->scrob_edit_mode) return NULL;
+    for (size_t i = 0U; i < st->scrobbler_count; ++i) {
+        if (strcmp(st->scrobblers[i].id, d->scrob_edit_id) == 0) return &st->scrobblers[i];
+    }
+    return NULL;
+}
+
+/* The storage that the next save or sign-in uses. It is always the one on display. */
+static int scrob_storage(const mzt_dialog_state *d, const mzt_ipc_state *st) {
+    if (d->scrob_storage_idx >= 0) return d->scrob_storage_idx;
+    const mzt_scrobbler_dest *saved = scrob_saved(d, st);
+    const int current = saved != NULL ? scrob_storage_index(saved->storage_backend) : -1;
+    if (current >= 0) return current;
+    const int fallback = st != NULL && st->ext_vault.loaded ? scrob_storage_index(st->ext_vault.backend) : -1;
+    return fallback >= 0 ? fallback : 0;
+}
+
+static void scrob_wait(mzt_dialog_state *d, const mzt_ipc_state *st, mzt_scrob_request request) {
+    d->scrob_request = request;
+    d->workflow_serial = st->workflows[MZT_WORKFLOW_ACTION].serial;
+    cat_copy(d->scrob_sent_endpoint, sizeof(d->scrob_sent_endpoint), p6_text_input_text(&d->inputs[1]));
+    cat_copy(d->scrob_sent_user, sizeof(d->scrob_sent_user), p6_text_input_text(&d->inputs[2]));
+    d->scrob_sent_storage = d->scrob_storage_idx;
+    d->scrob_secret_edited = false;
+}
+
+static void scrob_finish_request(mzt_ui *ui, const mzt_json *reply, bool ok) {
+    mzt_dialog_state *d = &ui->dlg;
+    const bool save = d->scrob_request == MZT_SCROB_REQUEST_SAVE;
+    d->scrob_request = MZT_SCROB_REQUEST_NONE;
+    const char *id = workflow_text(reply, "id");
+    if (save && !d->scrob_edit_mode && id[0] != '\0') {
+        d->scrob_edit_mode = true;
+        cat_copy(d->scrob_edit_id, sizeof(d->scrob_edit_id), id);
+        cat_copy(d->scrob_original_endpoint, sizeof(d->scrob_original_endpoint), d->scrob_sent_endpoint);
+    }
+    /* A reply that names the storage reports where the sign-in is now, even with an error. */
+    const char *storage = workflow_text(reply, "storage_backend");
+    if (storage[0] != '\0' && d->scrob_storage_idx == d->scrob_sent_storage) {
+        d->scrob_storage_idx = scrob_storage_index(storage);
+    }
+    if (save && (ok || storage[0] != '\0')) {
+        if (!d->scrob_secret_edited) {
+            p6_password_clear(&d->scrob_token_pw);
+            p6_password_clear(&d->scrob_api_secret_pw);
+        }
+        cat_copy(d->scrob_original_endpoint, sizeof(d->scrob_original_endpoint), d->scrob_sent_endpoint);
+        cat_copy(d->scrob_original_user, sizeof(d->scrob_original_user), d->scrob_sent_user);
+        d->scrob_original_known = true;
+    }
+    if (save && d->scrob_edit_mode) {
+        d->scrob_address_open = strcmp(p6_text_input_text(&d->inputs[1]), d->scrob_original_endpoint) != 0;
+        if (d->inputs[0].focused || (d->inputs[1].focused && !scrob_address_shown(d))) {
+            dlg_focus_input(ui, dlg_scrobble_is_lastfm(d) ? SCROB_API_SECRET : SCROB_TOKEN, NULL);
+        }
+    }
+    const char *error = workflow_text(reply, "error");
+    d->scrob_unencrypted[0] = '\0';
+    if (save && strcmp(workflow_text(reply, "code"), MZT_SCROBBLER_NEEDS_CONSENT) == 0) {
+        cat_copy(d->scrob_unencrypted, sizeof(d->scrob_unencrypted), d->scrob_sent_endpoint);
+        d->notice[0] = '\0';
+        d->notice_is_error = false;
+        return;
+    }
+    if (!ok) {
+        cat_copy(d->notice, sizeof(d->notice), error[0] ? error : "Request failed.");
+    } else if (storage[0] != '\0') {
+        snprintf(d->notice, sizeof(d->notice), "%s %s.", save ? "Saved in" : "Moved to", scrob_storage_label(storage));
+    } else {
+        cat_copy(d->notice, sizeof(d->notice), "Saved.");
+    }
+    d->notice_is_error = !ok;
+    (void)mzt_ipc_fetch_scrobblers(d->workflow_ipc);
 }
 
 static void dlg_combo_track_pointer(mzt_dlg_combo_popup *combo, float mx, float my) {
@@ -2568,8 +2687,22 @@ bool mzt_dialogs_tick(mzt_ui *ui, double now_ms) {
     }
     if (d->workflow_serial && st != NULL) {
         const mzt_workflow_reply *reply = &st->workflows[MZT_WORKFLOW_ACTION];
+        if (d->scrob_request != MZT_SCROB_REQUEST_NONE && (reply->serial != d->workflow_serial ||
+                (reply->pending && st->conn != MZT_CONN_CONNECTED))) {
+            d->scrob_request = MZT_SCROB_REQUEST_NONE;
+            d->workflow_serial = 0U;
+            d->scrob_original_known = false;
+            cat_copy(d->notice, sizeof(d->notice),
+                     "The player did not answer, so the change may or may not be saved. Check it before you try again.");
+            d->notice_is_error = true;
+            return true;
+        }
         if (reply->serial == d->workflow_serial && !reply->pending) {
             d->workflow_serial = 0U;
+            if (d->active == MZT_DLG_SCROBBLE_CREDS && d->scrob_request != MZT_SCROB_REQUEST_NONE) {
+                scrob_finish_request(ui, reply->data, mzt_json_bool(mzt_json_get(reply->data, "ok"), false));
+                return true;
+            }
             if (mzt_json_bool(mzt_json_get(reply->data, "ok"), false)) {
                 if (d->active == MZT_DLG_RATING_REVIEW) {
                     const char *split = workflow_text(reply->data, "split");
@@ -4358,6 +4491,8 @@ static void dlg_desired_size(mzt_ui *ui, const mzt_ipc_state *ipc, float *out_w,
         } else if (d->confirm_action == MZT_CONFIRM_REMOVE_OLDER) {
             w = 460.0f;
             h = 164.0f + dlg_paragraph(ui, NULL, 0.0f, 0.0f, w - 28.0f, d->confirm_text, STYLE_SMALL, 0U, 0U);
+        } else if (d->confirm_action == MZT_CONFIRM_UNENCRYPTED_SCROBBLER) {
+            w = 480.0f; h = 236.0f;
         } else if (d->confirm_action == MZT_CONFIRM_DELETE_PLAYLIST ||
                    d->confirm_action == MZT_CONFIRM_DELETE_SELECTION) {
             w = 416.0f; h = 198.0f;
@@ -7580,6 +7715,8 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         dialog_title = "Remove scrobbler";
     } else if (d->active == MZT_DLG_CONFIRM_ACTION && d->confirm_action == MZT_CONFIRM_REMOVE_OLDER) {
         dialog_title = "Remove the older library?";
+    } else if (d->active == MZT_DLG_CONFIRM_ACTION && d->confirm_action == MZT_CONFIRM_UNENCRYPTED_SCROBBLER) {
+        dialog_title = "Address not encrypted";
     } else if (d->active == MZT_DLG_CONFIRM_ACTION &&
                (d->confirm_action == MZT_CONFIRM_DELETE_PLAYLIST || d->confirm_action == MZT_CONFIRM_DELETE_SELECTION)) {
         dialog_title = dlg_delete_confirm_title(d);
@@ -7713,6 +7850,19 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
             };
             for (size_t i = 0; i < sizeof(lines) / sizeof(lines[0]); ++i) {
                 dlg_emit_wrapped_2lines(ui, elem++, bx, y, bw, lines[i], i == 0 ? STYLE_HEADING : STYLE_SMALL,
+                                        th->text_primary, 20.0f, bclip, &height);
+                y += height + 6.0f;
+            }
+            break;
+        }
+        if (d->confirm_action == MZT_CONFIRM_UNENCRYPTED_SCROBBLER) {
+            const char *lines[] = {
+                mzt_arena_printf(ui, "Send listens to %s?", d->confirm_scrobbler.endpoint),
+                SCROB_UNENCRYPTED_RISK,
+                "The current address stays until you choose Use anyway."
+            };
+            for (size_t i = 0; i < sizeof(lines) / sizeof(lines[0]); ++i) {
+                dlg_emit_wrapped_2lines(ui, elem++, bx, y, bw, lines[i], i == 0 ? STYLE_SMALL_BOLD : STYLE_SMALL,
                                         th->text_primary, 20.0f, bclip, &height);
                 y += height + 6.0f;
             }
@@ -8637,23 +8787,41 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
 
     case MZT_DLG_SCROBBLE_CREDS: {
         bool lastfm = dlg_scrobble_is_lastfm(d);
-        const char *st_line = d->scrob_edit_mode
-            ? mzt_arena_printf(ui, "Credentials for %s", d->scrob_edit_id)
-            : "No credential in this storage";
+        const mzt_scrobbler_dest *saved = scrob_saved(d, ipc);
+        const int storage = scrob_storage(d, ipc);
+        const bool waiting = d->workflow_serial != 0U;
+        const bool consent = scrob_needs_consent(d);
+        const char *subject = saved != NULL ? saved->name : d->scrob_edit_id;
+        const char *st_line = !d->scrob_edit_mode ? "New destination"
+            : saved == NULL ? mzt_arena_printf(ui, "Credentials for %s", subject)
+            : strcmp(saved->storage_backend, "environment") == 0
+                ? mzt_arena_printf(ui, "%s: token from LISTENBRAINZ_TOKEN", subject)
+            : saved->token_set
+                ? mzt_arena_printf(ui, "%s: sign-in saved in %s", subject, scrob_storage_label(saved->storage_backend))
+                : mzt_arena_printf(ui, "%s: no saved sign-in", subject);
         gishur_box sl = {bx, y, bw, 18.0f, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_text(ui, elem++, &sl, st_line, STYLE_SMALL, th->text_primary, false, false, bclip);
+        mzt_emit_text(ui, elem++, &sl, mzt_arena_ellipsize(ui, st_line, bw, STYLE_SMALL),
+                      STYLE_SMALL, th->text_primary, false, false, bclip);
         y += 24.0f;
+        if (saved != NULL && saved->storage_leftover[0] != '\0') {
+            gishur_box old = {bx, y - 4.0f, bw, 18.0f, gishur_attach_idx_invalid(), 0U};
+            mzt_emit_text(ui, elem++, &old,
+                          mzt_arena_printf(ui, "An old copy is still in %s.", scrob_storage_label(saved->storage_leftover)),
+                          STYLE_CAPTION, th->err_red, false, false, bclip);
+            y += 18.0f;
+        }
 
         /* Storage combo row */
         gishur_box stlbl = {bx, y, 60.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
         mzt_emit_text(ui, elem++, &stlbl, "Storage", STYLE_SMALL, th->text_primary, false, false, bclip);
         gishur_box stcmb = {bx + 66.0f, y, bw - 66.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_combo(ui, elem++, &stcmb, DCOMBO_SCROB_STORAGE, SCROB_STORAGE_LABELS[d->scrob_storage_idx % 3],
+        dlg_emit_combo(ui, elem++, &stcmb, DCOMBO_SCROB_STORAGE, SCROB_STORAGE_LABELS[storage],
                        true, bclip, DACT_SCROB_STORAGE_SEL, 0, true);
         y += 32.0f;
 
         gishur_box sdesc = {bx, y, bw, 18.0f, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_text(ui, elem++, &sdesc, SCROB_STORAGE_DESCS[d->scrob_storage_idx % 3],
+        mzt_emit_text(ui, elem++, &sdesc, lastfm ? "For the sign-in. The API key and secret stay in player settings."
+                                                 : SCROB_STORAGE_DESCS[storage],
                       STYLE_CAPTION, th->text_secondary, false, false, bclip);
         y += 22.0f;
 
@@ -8663,7 +8831,7 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
             mzt_emit_text(ui, elem++, &klbl, "Service", STYLE_SMALL, th->text_primary, false, false, bclip);
             gishur_box kcmb = {bx + 66.0f, y, 140.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
             dlg_emit_combo(ui, elem++, &kcmb, DCOMBO_SCROB_KIND, SCROB_KIND_LABELS[d->scrob_kind_idx],
-                           true, bclip, DACT_SCROB_KIND_SEL, 0, true);
+                           !waiting, bclip, DACT_SCROB_KIND_SEL, 0, true);
             gishur_box nin = {bx + 212.0f, y, bw - 212.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
             if (!lastfm) dlg_emit_input_field(ui, elem++, &nin, 0, "Destination name", bclip);
             y += 32.0f;
@@ -8674,7 +8842,7 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         mzt_emit_text(ui, elem++, &user_label, "Username", STYLE_SMALL, th->text_primary, false, false, bclip);
         dlg_emit_input_field(ui, elem++, &user, 2, "", bclip);
         y += 32.0f;
-        if (lastfm || !d->scrob_edit_mode) {
+        if (scrob_address_shown(d)) {
             gishur_box label = {bx, y, 112.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
             gishur_box field = {bx + 112.0f, y, bw - 112.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
             mzt_emit_text(ui, elem++, &label, lastfm ? "Last.fm API key" : "Endpoint URL",
@@ -8694,18 +8862,34 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         }
         y += 36.0f;
 
-        /* 3-button token action row */
+        if (consent) y = rdlg_emit_callout(ui, &elem, bx, y, bw, SCROB_UNENCRYPTED_RISK, true, false, bclip) + 8.0f;
+
+        /* Token action row */
         float b3w = floorf((bw - 12.0f) / 3.0f);
-        gishur_box ba0 = {bx, y, b3w, 26.0f, gishur_attach_idx_invalid(), 0U};
-        gishur_box ba1 = {bx + b3w + 6.0f, y, b3w, 26.0f, gishur_attach_idx_invalid(), 0U};
-        gishur_box ba2 = {bx + (b3w + 6.0f) * 2.0f, y, bw - (b3w + 6.0f) * 2.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-        if (lastfm) {
-            dlg_emit_btn(ui, elem++, &ba0, "Last.fm sign in", false, false, bclip, DACT_SCROB_LASTFM_AUTH, 0, 0, true);
-        } else {
-            dlg_emit_btn(ui, elem++, &ba0, "Move to vault", false, false, bclip, DACT_SCROB_STORAGE_SEL, 1, 0, true);
+        const bool movable = saved == NULL || (saved->token_set &&
+            (strcmp(saved->storage_backend, "passphrase") != 0 || saved->storage_leftover[0] != '\0'));
+        const struct {
+            const char *label;
+            int action;
+            bool shown, enabled;
+        } actions[] = {
+            {"Last.fm sign in", DACT_SCROB_LASTFM_AUTH, lastfm, true},
+            {"Move to vault", DACT_SCROB_MOVE, d->scrob_edit_mode, movable && !waiting},
+            {"Save credentials", DACT_SCROB_SUBMIT, !consent, !waiting},
+            {"Use anyway", DACT_SCROB_UNENCRYPTED, consent, !waiting},
+            {"Disconnect", DACT_SCROB_DISCONNECT, d->scrob_edit_mode, !waiting},
+        };
+        const float action_w = lastfm ? floorf((bw - 18.0f) / 4.0f) : b3w;
+        float action_x = bx;
+        for (size_t i = 0U; i < sizeof(actions) / sizeof(actions[0]); ++i) {
+            if (!actions[i].shown) continue;
+            gishur_box ab = {action_x, y, action_w, 26.0f, gishur_attach_idx_invalid(), 0U};
+            const dlg_btn_tone tone = actions[i].action == DACT_SCROB_SUBMIT ? DLG_BTN_PRIMARY
+                : actions[i].action == DACT_SCROB_UNENCRYPTED ? DLG_BTN_DESTRUCTIVE_QUIET : DLG_BTN_SECONDARY;
+            dlg_emit_btn_tone(ui, elem++, &ab, actions[i].label, tone, false, actions[i].enabled, bclip,
+                              actions[i].action, 0, 0, true);
+            action_x += action_w + 6.0f;
         }
-        dlg_emit_btn(ui, elem++, &ba1, "Save credentials", true, false, bclip, DACT_SCROB_SUBMIT, 0, 0, true);
-        if (d->scrob_edit_mode) dlg_emit_btn(ui, elem++, &ba2, "Disconnect", false, false, bclip, DACT_SCROB_DISCONNECT, 0, 0, true);
         y += 34.0f;
 
         gishur_box pass = {bx, y, bw, 28.0f, gishur_attach_idx_invalid(), 0U};
@@ -8733,6 +8917,9 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         mzt_emit_text(ui, elem++, &vst, unlocked ? "Vault ready" : "Vault locked",
                       STYLE_CAPTION, th->text_secondary, false, false, bclip);
         y += 18.0f;
+        if (d->notice[0] != '\0') {
+            y = rdlg_emit_callout(ui, &elem, bx, y + 6.0f, bw, d->notice, d->notice_is_error, false, bclip);
+        }
         break;
     }
 
@@ -8795,7 +8982,8 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         if (mzt_confirm_is_final(d->confirm_action)) {
             dlg_footer_emit_pair_right(ui, &fb, &elem,
                                        "Cancel", d->confirm_remove_selected ? DLG_BTN_SECONDARY : DLG_BTN_PRIMARY,
-                                       "Remove", d->confirm_remove_selected ? DLG_BTN_DESTRUCTIVE : DLG_BTN_DESTRUCTIVE_QUIET,
+                                       d->confirm_action == MZT_CONFIRM_UNENCRYPTED_SCROBBLER ? "Use anyway" : "Remove",
+                                       d->confirm_remove_selected ? DLG_BTN_DESTRUCTIVE : DLG_BTN_DESTRUCTIVE_QUIET,
                                        true, DACT_CONFIRM_ACTION, 0, 0);
         } else {
             dlg_footer_emit_pair_right(ui, &fb, &elem,
@@ -9168,7 +9356,7 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
     /* Transient status notice in remaining non-overlapping footer span */
     const char *f_notice = d->notice[0] != '\0' ? d->notice
         : ((ipc != NULL && ipc->dialog_notice_rev != d->open_notice_rev) ? ipc->dialog_notice : "");
-    if (d->active == MZT_DLG_PLAYLIST_METADATA) {
+    if (d->active == MZT_DLG_PLAYLIST_METADATA || d->active == MZT_DLG_SCROBBLE_CREDS) {
         f_notice = "";
     }
     const bool playlist_dialog = d->active == MZT_DLG_PLAYLIST_ADD || d->active == MZT_DLG_PLAYLIST_ACTION;
@@ -9397,7 +9585,7 @@ static void dlg_open_combo(mzt_ui *ui, const mzt_dlg_hit *h, const mzt_ipc_state
             cat_copy(d->combo.labels[i], sizeof(d->combo.labels[i]), SCROB_STORAGE_LABELS[i]);
             d->combo.values[i] = i;
         }
-        d->combo.selected_idx = d->scrob_storage_idx % 3;
+        d->combo.selected_idx = scrob_storage(d, st);
         break;
     case DCOMBO_SCROB_KIND:
         d->combo.count = 4;
@@ -9553,12 +9741,36 @@ static bool dlg_open_scrobble_vault(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win, b
     return true;
 }
 
-static void dlg_submit_scrobble_creds(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win) {
+static void dlg_submit_scrobble_creds(mzt_ui *ui, bool allow_unencrypted, mzt_ipc *ipc, SDL_Window *win) {
     mzt_dialog_state *d = &ui->dlg;
+    if (d->workflow_serial != 0U) return;
+    bool lastfm = dlg_scrobble_is_lastfm(d);
+    /* An empty address means the service's own. Show what is sent. */
+    if (!lastfm && !d->scrob_edit_mode && p6_text_input_text(&d->inputs[1])[0] == '\0') {
+        (void)p6_text_input_set_text(&d->inputs[1], SCROB_KIND_DEFAULTS[d->scrob_kind_idx]);
+    }
     const char *name = p6_text_input_text(&d->inputs[0]);
     const char *field = p6_text_input_text(&d->inputs[1]);
     const char *user = p6_text_input_text(&d->inputs[2]);
-    bool lastfm = dlg_scrobble_is_lastfm(d);
+    /* What is sent has to be remembered whole, because consent and later edits compare with it. */
+    const bool long_address = !lastfm && strlen(field) >= sizeof(d->scrob_sent_endpoint);
+    if (long_address || strlen(user) >= sizeof(d->scrob_sent_user)) {
+        snprintf(d->notice, sizeof(d->notice), "The %s is too long. Use at most %zu characters.",
+                 long_address ? "address" : "username",
+                 (long_address ? sizeof(d->scrob_sent_endpoint) : sizeof(d->scrob_sent_user)) - 1U);
+        d->notice_is_error = true;
+        return;
+    }
+    const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
+    const int storage = scrob_storage(d, st);
+    const mzt_scrobbler_dest *saved = scrob_saved(d, st);
+    if (!lastfm && d->scrob_token_pw.byte_len == 0U && saved != NULL && saved->token_set &&
+        scrob_storage_index(saved->storage_backend) >= 0 &&
+        strcmp(saved->storage_backend, SCROB_BACKENDS[storage]) != 0) {
+        cat_copy(d->notice, sizeof(d->notice), "To change the storage, enter a new token or choose Move to vault.");
+        d->notice_is_error = true;
+        return;
+    }
     p6_password_field *pw = lastfm ? &d->scrob_api_secret_pw : &d->scrob_token_pw;
     char secret[sizeof(d->scrob_token_buf) + 1U];
     memcpy(secret, pw->backing_buf, pw->byte_len);
@@ -9566,26 +9778,43 @@ static void dlg_submit_scrobble_creds(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win)
 
     bool ok = false;
     if (lastfm) {
-        const char *id = d->scrob_edit_mode ? d->scrob_edit_id : "lastfm";
-        ok = mzt_ipc_scrobbler_credentials_set_lastfm(ipc, id, user,
-                                                 field[0] ? field : NULL, secret[0] ? secret : NULL);
+        ok = mzt_ipc_scrobbler_save(ipc, &(mzt_scrobbler_save){
+            .id = d->scrob_edit_mode ? d->scrob_edit_id : "lastfm",
+            .username = user,
+            .api_key = field[0] ? field : NULL,
+            .api_secret = secret[0] ? secret : NULL,
+        });
     } else if (d->scrob_edit_mode) {
         /* An inline URL edit can still be awaiting its reply when this dialog opens. */
-        ok = mzt_ipc_scrobbler_credentials_set(ipc, d->scrob_edit_id,
-            strcmp(user, d->scrob_original_user) ? user : NULL,
-            strcmp(field, d->scrob_original_endpoint) ? field : NULL, secret);
-    } else if (ipc != NULL) {
+        ok = mzt_ipc_scrobbler_save(ipc, &(mzt_scrobbler_save){
+            .id = d->scrob_edit_id,
+            .username = !d->scrob_original_known || strcmp(user, d->scrob_original_user) ? user : NULL,
+            .endpoint = field[0] && (!d->scrob_original_known || strcmp(field, d->scrob_original_endpoint)) ? field : NULL,
+            .token = secret[0] ? secret : NULL,
+            .backend = SCROB_BACKENDS[storage],
+            .allow_unencrypted = allow_unencrypted,
+        });
+    } else {
         int kind = d->scrob_kind_idx;
-        ok = mzt_ipc_scrobbler_add(ipc, SCROB_KINDS[kind],
-                                   name[0] ? name : SCROB_KIND_LABELS[kind],
-                                   field[0] ? field : SCROB_KIND_DEFAULTS[kind], user, secret);
+        ok = mzt_ipc_scrobbler_save(ipc, &(mzt_scrobbler_save){
+            .kind = SCROB_KINDS[kind],
+            .name = name[0] ? name : SCROB_KIND_LABELS[kind],
+            .endpoint = field,
+            .username = user,
+            .token = secret,
+            .backend = SCROB_BACKENDS[storage],
+            .allow_unencrypted = allow_unencrypted,
+        });
     }
     p6_secure_zero(secret, sizeof(secret));
-    if (ok) {
+    if (ok && st->conn == MZT_CONN_CONNECTED) {
+        scrob_wait(d, st, MZT_SCROB_REQUEST_SAVE);
+        cat_copy(d->notice, sizeof(d->notice), "Saving...");
+        d->notice_is_error = false;
+    } else if (ok) {
         mzt_ui_set_notice(ui, lastfm || d->scrob_edit_mode ? "Scrobbler credentials submitted" : "Scrobbler destination submitted");
         mzt_dialogs_close(ui, win);
     } else {
-        mzt_dialogs_scrub_secret(ui);
         cat_copy(d->notice, sizeof(d->notice), "Failed to submit scrobbler settings.");
         d->notice_is_error = true;
     }
@@ -10675,6 +10904,10 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
                                               : mzt_ipc_playlist_delete(ipc, entry->id, entry->key))) sent = false;
                     }
                     if (sent) mzt_pl_sb_sel_clear(ui);
+                } else if (d->confirm_action == MZT_CONFIRM_UNENCRYPTED_SCROBBLER) {
+                    sent = mzt_ipc_scrobbler_save(ipc, &(mzt_scrobbler_save){.id = d->confirm_scrobbler.id,
+                        .endpoint = d->confirm_scrobbler.endpoint, .allow_unencrypted = true});
+                    if (sent) d->confirm_scrobbler.id[0] = '\0';
                 } else {
                     sent = mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_ACTION, "library-remove-missing", "{}");
                 }
@@ -12192,13 +12425,24 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
     /* 20. Scrobbler Credentials */
     case DACT_SCROB_STORAGE_SEL:
         d->scrob_storage_idx = h->index % 3;
-        if (ipc != NULL) {
-            static const char *const BKS[3] = {"keyring", "passphrase", "memory"};
-            (void)mzt_ipc_ext_vault_select_backend(ipc, BKS[d->scrob_storage_idx]);
-        }
         return true;
+    case DACT_SCROB_MOVE: {
+        char id[580], args[660];
+        bool sent = d->workflow_serial == 0U && mzt_json_quote(d->scrob_edit_id, id, sizeof(id));
+        if (sent) {
+            snprintf(args, sizeof(args), "{\"id\":%s,\"action\":\"move\",\"backend\":\"passphrase\"}", id);
+            sent = mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_ACTION, "scrobbler-credential-action", args) &&
+                   st != NULL && st->conn == MZT_CONN_CONNECTED;
+        }
+        if (sent) scrob_wait(d, st, MZT_SCROB_REQUEST_MOVE);
+        cat_copy(d->notice, sizeof(d->notice), sent ? "Moving..." : "Could not move this sign-in.");
+        d->notice_is_error = !sent;
+        return true;
+    }
     case DACT_SCROB_KIND_SEL:
         if (h->index == d->scrob_kind_idx) return true;
+        /* A request on its way, and the destination it adds, keep their service. */
+        if (d->scrob_request != MZT_SCROB_REQUEST_NONE || d->scrob_edit_mode) return true;
         p6_password_clear(&d->scrob_api_secret_pw);
         p6_password_clear(&d->scrob_token_pw);
         d->scrob_kind_idx = h->index;
@@ -12210,7 +12454,7 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         return true;
     case DACT_SCROB_LASTFM_AUTH:
         if (ipc != NULL) {
-            (void)mzt_ipc_scrobbler_lastfm_auth_begin(ipc);
+            (void)mzt_ipc_scrobbler_lastfm_auth_begin(ipc, SCROB_BACKENDS[scrob_storage(d, st)]);
             char url[512] = "";
             mzt_ipc_scrobbler_take_auth_url(ipc, url, sizeof(url));
             if (url[0] != '\0') (void)SDL_OpenURL(url);
@@ -12240,8 +12484,11 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
     case DACT_SCROB_REFRESH:
         if (ipc != NULL) (void)mzt_ipc_fetch_scrobblers(ipc);
         return true;
+    case DACT_SCROB_UNENCRYPTED:
+        dlg_submit_scrobble_creds(ui, scrob_needs_consent(d), ipc, win);
+        return true;
     case DACT_SCROB_SUBMIT:
-        dlg_submit_scrobble_creds(ui, ipc, win);
+        dlg_submit_scrobble_creds(ui, false, ipc, win);
         return true;
 
     case DACT_PL_SUBTITLE:
@@ -12707,6 +12954,7 @@ bool mzt_dialogs_handle_text_input(mzt_ui *ui, const char *utf8, size_t len) {
     p6_password_field *pw = dlg_password_field(d, dlg_password_focused(d));
     if ((d->active == MZT_DLG_SCROBBLE_CREDS || d->active == MZT_DLG_MPD_CONFIG) && pw != NULL) {
         p6_status ps = p6_password_insert_utf8(pw, utf8, len);
+        if (ps == P6_OK && pw != &d->scrob_vault_pass_pw) d->scrob_secret_edited = true;
         if (ps == P6_ERR_NO_CAPACITY) {
             cat_copy(d->notice, sizeof(d->notice), "Protected field is full.");
             d->notice_is_error = true;
@@ -13126,7 +13374,7 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
                 const mzt_dlg_hit hit = {.action_id = DACT_MPD_APPLY};
                 return dlg_execute_action(ui, &hit, 0.0f, ipc, win);
             }
-            if (secret_slot != SCROB_VAULT_PASS) dlg_submit_scrobble_creds(ui, ipc, win);
+            if (secret_slot != SCROB_VAULT_PASS) dlg_submit_scrobble_creds(ui, false, ipc, win);
             return true;
         }
         if (key == SDLK_TAB) {
@@ -13134,11 +13382,24 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
                 : secret_slot == SCROB_VAULT_PASS ? 2 : SCROB_VAULT_PASS, win);
             return true;
         }
+        if (key == SDLK_V && (mod & SDL_KMOD_CTRL) != 0) {
+            /* The protected field leaves the clipboard to its owner. */
+            char *text = SDL_GetClipboardText();
+            if (text == NULL) return true;
+            const size_t copied = strlen(text);
+            const size_t len = strcspn(text, "\r\n"); /* copied tokens often end in a line break */
+            if (strspn(text + len, "\r\n") == copied - len) (void)mzt_dialogs_handle_text_input(ui, text, len);
+            p6_secure_zero(text, copied);
+            SDL_free(text);
+            return true;
+        }
         p6_key_event pev = dlg_sdl_to_p6_key(key, mod);
         char clip_unused[16] = {0};
         size_t clip_len = 0U;
-        p6_status ps = p6_password_handle_key(dlg_password_field(d, secret_slot), pev,
-                                              clip_unused, sizeof(clip_unused), &clip_len);
+        p6_password_field *pw = dlg_password_field(d, secret_slot);
+        const size_t before = pw->byte_len;
+        p6_status ps = p6_password_handle_key(pw, pev, clip_unused, sizeof(clip_unused), &clip_len);
+        if (secret_slot != SCROB_VAULT_PASS && pw->byte_len != before) d->scrob_secret_edited = true;
         if (ps == P6_ERR_PROTECTED) {
             d->scrob_clipboard_blocked++;
             cat_copy(d->notice, sizeof(d->notice), "Protected field: copy/cut refused.");
@@ -13230,7 +13491,7 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
                     st_cur->playlist_import.ok && st_cur->playlist_import.dry_run;
                 return dlg_playlist_import(ui, ipc, !run_import);
             } else if (d->active == MZT_DLG_SCROBBLE_CREDS) {
-                dlg_submit_scrobble_creds(ui, ipc, win);
+                dlg_submit_scrobble_creds(ui, false, ipc, win);
             } else if (d->active == MZT_DLG_CHECKPOINT_RESTORE && d->inputs[0].focused) {
                 const char *p = p6_text_input_text(&d->inputs[0]);
                 if (p[0] != '\0' && ipc != NULL) (void)mzt_ipc_recovery_folder_set(ipc, p);
@@ -13256,7 +13517,7 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
         if (key == SDLK_TAB) {
             if (d->active == MZT_DLG_SCROBBLE_CREDS) {
                 if (i == 0) dlg_focus_input(ui, 2, win);
-                else if (i == 2 && (dlg_scrobble_is_lastfm(d) || !d->scrob_edit_mode)) dlg_focus_input(ui, 1, win);
+                else if (i == 2 && scrob_address_shown(d)) dlg_focus_input(ui, 1, win);
                 else dlg_focus_input(ui, dlg_scrobble_is_lastfm(d) ? SCROB_API_SECRET : SCROB_TOKEN, win);
             } else if (d->active == MZT_DLG_RANKING) {
                 if (i == 0) {

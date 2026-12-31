@@ -50,7 +50,7 @@ for fixture in test_umber_access test_umber_access_actions test_umber_artwork te
                test_umber_row_rating test_umber_sidebar_reset test_umber_saved_queue_menu test_umber_search_marks \
                test_umber_source_lookup test_umber_unanswered_requests test_umber_offline_edits \
                test_umber_playlist_search_reconnect test_umber_reconnect_notices test_umber_mode_refusal \
-               test_umber_scrobbler_test_result test_umber_second_start test_umber_missed_changes \
+               test_umber_scrobbler_storage test_umber_scrobbler_test_result test_umber_second_start test_umber_missed_changes \
                test_umber_column_restart test_umber_extension_growth test_umber_extension_prefs \
                test_umber_layout_flush test_umber_history_refresh test_umber_refused_files test_umber_reconnect \
                test_umber_library_selection test_umber_long_artists test_umber_preset_hash test_umber_preset_trial \

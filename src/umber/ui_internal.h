@@ -1429,6 +1429,9 @@ struct mzt_ui {
     bool status_notice_is_error;
     bool status_notice_is_warning;
     uint64_t seen_ipc_notice_seq;
+    uint64_t seen_scrobbler_address;
+    char scrob_draft_id[96]; /* the last address sent from the list, as typed */
+    char scrob_draft[256];
 
     /* Pending cross-bridge requests from menu bar */
     bool request_toggle_studio;
@@ -2659,6 +2662,8 @@ bool mzt_scrobbler_is_builtin(const mzt_scrobbler_dest *dest);
 bool mzt_scrobbler_inline_editable(const mzt_scrobbler_dest *dest);
 bool mzt_ui_handle_history_hit(mzt_ui *ui, const mzt_hist_hit *hit, const mzt_ipc_state *st,
                                mzt_ipc *ipc, SDL_Window *win);
+/* Returns to the address that was typed in the list for this scrobbler. */
+void mzt_ui_reopen_scrob_address(mzt_ui *ui, const mzt_ipc_state *st, const char *id);
 void mzt_ui_commit_scrob_inline(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win);
 bool mzt_ui_sync_scrob_inline(mzt_ui *ui, mzt_history_pane *pane, const mzt_ipc_state *st);
 void mzt_ui_cancel_scrob_inline(mzt_ui *ui, SDL_Window *win);

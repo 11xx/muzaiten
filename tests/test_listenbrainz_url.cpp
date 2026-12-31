@@ -13,6 +13,7 @@ public:
         NT_CASE(lowercasesHost)
         NT_DATA_CASE(rejectsInvalidBases)
         NT_CASE(buildsEndpointsFromApiRoot)
+        NT_DATA_CASE(knowsWhichAddressesAreUnencrypted)
     NT_END_SUITE()
 
     void appendsVersionSegmentToServerRoot()
@@ -63,6 +64,54 @@ public:
     {
         NT_COMPARE(ListenBrainzUrl::normalizeBase("https://Koito.EXAMPLE/Music").apiRoot,
                    std::string("https://koito.example/Music/1"));
+    }
+
+    void knowsWhichAddressesAreUnencrypted_data()
+    {
+        const auto row = [](std::string address, bool unencrypted) {
+            nt::addRow(address.c_str(), address, unencrypted);
+        };
+        // This computer, by IPv4, IPv6 and name.
+        row("http://127.0.0.1:4110", false);
+        row("http://127.8.9.10/koito", false);
+        row("http://[::1]:4110", false);
+        row("http://[0:0:0:0:0:0:0:1]", false);
+        row("http://LocalHost:4110", false);
+        // Encrypted, whatever the host.
+        row("https://koito.example", false);
+        row("https://192.168.1.10", false);
+        // Home network, public address and names.
+        row("http://192.168.1.10:4110", true);
+        row("http://10.0.0.2", true);
+        row("http://[fd00::10]:4110", true);
+        row("http://203.0.113.7", true);
+        row("http://koito.lan", true);
+        // Lookalikes and other spellings.
+        row("http://localhost.example.com", true);
+        row("http://localhost.", true);
+        row("http://notlocalhost", true);
+        row("http://127.0.0.1.example.com", true);
+        row("http://127.0.0.1.", true);
+        row("http://127.1", true);
+        row("http://2130706433", true);
+        row("http://0x7f.0.0.1", true);
+        row("http://0177.0.0.1", true);
+        row("http://127.0.0.01", true);
+        row("http://0.0.0.0", true);
+        row("http://[::ffff:127.0.0.1]", true);
+        row("http://[::]", true);
+        row("http://[::1%25eth0]", true);
+        row("http://[localhost]", true);
+        row("http://example.com/127.0.0.1", true);
+        row("http://example.com/localhost:80", true);
+    }
+
+    void knowsWhichAddressesAreUnencrypted()
+    {
+        const auto &[address, unencrypted] = nt::fetch<std::string, bool>();
+        const auto result = ListenBrainzUrl::normalizeBase(address);
+        NT_VERIFY(result.valid);
+        NT_COMPARE(ListenBrainzUrl::isUnencrypted(result.apiRoot), unencrypted);
     }
 
     void rejectsInvalidBases_data()

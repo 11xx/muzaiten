@@ -84,6 +84,23 @@ scrobblers**. For a custom server use **History > Add scrobbler destination...**
 If your build needs Last.fm API credentials, use **Last.fm API settings...**
 on the **Scrobblers** tab.
 
+**Scrobbler Credentials** shows where a scrobbler's sign-in is saved. To change
+it, choose another **Storage**, enter a new token and use **Save credentials**.
+**Move to vault** moves the sign-in you already saved. Unlock the vault first.
+If the storage is locked, nothing changes and the dialog says so. That includes
+an address or username you edited along with the token. If the connection to the
+player ends while it saves, the dialog keeps what you typed. Check the sign-in
+then, because the change may or may not be saved. Other scrobblers and
+extensions keep their own storage. The Last.fm API key and secret stay in player
+settings.
+
+A server on your home network may only offer an `http` address, which is not
+encrypted. Muzaiten asks before it uses one, because other people on the network
+could read your token and listens. Choose **Use anyway** to accept it. Otherwise
+the address you typed stays open for another edit. The **Scrobblers** tab marks
+the address **Not encrypted**. Prefer `https` for a server you reach over the
+internet.
+
 By default a listen counts after half the song or four minutes, whichever
 comes first. Changes to this threshold apply from the next song.
 Select past listens and choose **Scrobble selected** to send them too.

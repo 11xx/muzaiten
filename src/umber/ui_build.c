@@ -2044,6 +2044,19 @@ static void emit_scrobbler_tools(mzt_ui *ui, const mzt_ipc_state *ipc, const mzt
     }
 }
 
+/* Marks a plain http address and returns the width left for the address itself. */
+static float emit_scrobbler_unencrypted(mzt_ui *ui, const mzt_scrobbler_dest *sd, const char *address,
+                                        const gishur_box *box, uint32_t elem, bool editing, uint16_t clip) {
+    if (!sd->unencrypted || editing) return box->width;
+    static const char label[] = "Not encrypted";
+    const float w = mzt_measure_text_w(ui, label, STYLE_CAPTION) + 2.0f;
+    const float field = mzt_measure_text_w(ui, address, STYLE_CAPTION) + 28.0f; /* with its padding and pencil */
+    const float left = fmaxf(24.0f, fminf(field, box->width - w - 6.0f));
+    gishur_box mark = hist_box(box->x + left + 6.0f, box->y, w, box->height);
+    mzt_emit_text(ui, elem, &mark, label, STYLE_CAPTION, ui->theme->status_warn, false, false, clip);
+    return left;
+}
+
 static void emit_scrobbler_row(mzt_ui *ui, const mzt_ipc_state *ipc, mzt_history_pane *pane,
                                const gishur_box *vp, const gishur_box *rb, int row,
                                bool demo, bool stacked, bool compact_key,
@@ -2058,8 +2071,9 @@ static void emit_scrobbler_row(mzt_ui *ui, const mzt_ipc_state *ipc, mzt_history
 
     if (ui->hover_deadline_ms > 0.0 &&
         mzt_hover_hit(ui, rb, allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, vp))) {
-        ui->hover_text = mzt_arena_printf(ui, "%s\n%s%s%s\n%d pending · %d sent",
+        ui->hover_text = mzt_arena_printf(ui, "%s\n%s%s%s%s\n%d pending · %d sent",
             s_name,
+            sd->unencrypted ? "Address not encrypted\n" : "",
             sd->status_text[0] ? sd->status_text : (sd->enabled ? "Enabled" : "Disabled"),
             sd->last_error[0] ? "\n" : "", sd->last_error, sd->pending, sd->sent);
     }
@@ -2083,6 +2097,7 @@ static void emit_scrobbler_row(mzt_ui *ui, const mzt_ipc_state *ipc, mzt_history
         } else {
             gishur_box nb = hist_box(id_x, rb->y + 6.0f, id_w, 22.0f);
             gishur_box ub = hist_box(id_x, rb->y + 29.0f, id_w, 20.0f);
+            ub.width = emit_scrobbler_unencrypted(ui, sd, s_url, &ub, elem + 3U, ed_url, clip);
             emit_scrobbler_inline_field(ui, pane, vp, &nb, elem + 2U, MZT_HHIT_SCROB_NAME, row,
                                         editable, ed_name, s_name, "Server name",
                                         STYLE_SMALL_BOLD, STYLE_SMALL_BOLD, th->text_primary, allow_hover, clip);
@@ -2131,6 +2146,7 @@ static void emit_scrobbler_row(mzt_ui *ui, const mzt_ipc_state *ipc, mzt_history
     } else {
         gishur_box nb = hist_box(cur_x, rb->y + 7.0f, id_w, 23.0f);
         gishur_box ub = hist_box(cur_x, rb->y + 32.0f, id_w, 21.0f);
+        ub.width = emit_scrobbler_unencrypted(ui, sd, s_url, &ub, elem + 3U, ed_url, clip);
         emit_scrobbler_inline_field(ui, pane, vp, &nb, elem + 2U, MZT_HHIT_SCROB_NAME, row,
                                     editable, ed_name, s_name, "Server name",
                                     STYLE_SMALL_BOLD, STYLE_SMALL_BOLD, th->text_primary, allow_hover, clip);

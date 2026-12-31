@@ -407,6 +407,8 @@ typedef struct mzt_history_row {
     char dest_summary[64];
 } mzt_history_row;
 
+#define MZT_SCROBBLER_NEEDS_CONSENT "unencrypted-confirmation-required"
+
 typedef struct mzt_scrobbler_dest {
     char id[96];
     char kind[32];
@@ -418,6 +420,9 @@ typedef struct mzt_scrobbler_dest {
     char status_text[192];
     char last_error[192];
     char health[16];
+    char storage_backend[16];  /* keyring, passphrase, memory, legacy, environment or none */
+    char storage_leftover[16]; /* storage that still holds an old copy, or empty */
+    bool unencrypted; /* plain http to another computer */
     bool can_adopt;
     bool can_resume;
     bool enabled;
@@ -1520,6 +1525,10 @@ typedef struct mzt_ipc_state {
     bool scrobblers_loaded;
     uint64_t scrobblers_revision;
     bool scrobbler_removal_pending;
+    /* The last inline address that the runtime refused as unencrypted. */
+    uint64_t scrobbler_address_serial;
+    char scrobbler_address_id[sizeof(((mzt_scrobbler_dest *)0)->id)];
+    char scrobbler_address[sizeof(((mzt_scrobbler_dest *)0)->endpoint)];
     size_t backlog_pending;
     char backlog_notice[256];
     double backlog_notice_until_ms;
@@ -2125,14 +2134,25 @@ bool mzt_ipc_scrobblers_set_offline(mzt_ipc *c, bool offline);
 void mzt_ipc_scrobble_wheel_target(const mzt_ipc *c, int *percent, int *seconds);
 bool mzt_ipc_scrobblers_set_threshold(mzt_ipc *c, int percent, int seconds);
 bool mzt_ipc_scrobbler_set_enabled(mzt_ipc *c, const char *id, bool enabled);
-bool mzt_ipc_scrobbler_add(mzt_ipc *c, const char *kind, const char *name,
-                           const char *endpoint, const char *username, const char *token);
+/* NULL fields are left out of the request. */
+typedef struct mzt_scrobbler_save {
+    const char *id; /* NULL adds a destination of `kind`. */
+    const char *kind;
+    const char *name;
+    const char *endpoint;
+    const char *username;
+    const char *token;
+    const char *api_key;
+    const char *api_secret;
+    const char *backend;
+    bool allow_unencrypted; /* The user accepted a plain http address. */
+} mzt_scrobbler_save;
+/* The outcome arrives in the MZT_WORKFLOW_ACTION reply. */
+bool mzt_ipc_scrobbler_save(mzt_ipc *c, const mzt_scrobbler_save *save);
 bool mzt_ipc_scrobbler_credentials_set(mzt_ipc *c, const char *id, const char *username,
                                        const char *endpoint, const char *token);
 bool mzt_ipc_scrobbler_credentials_set_ex(mzt_ipc *c, const char *id, const char *name,
                                           const char *username, const char *endpoint, const char *token);
-bool mzt_ipc_scrobbler_credentials_set_lastfm(mzt_ipc *c, const char *id, const char *username,
-                                              const char *api_key, const char *api_secret);
 bool mzt_ipc_history_scrobble_selected(mzt_ipc *c, const size_t *rows, size_t count,
                                         const char *const *destinations, size_t dest_count);
 bool mzt_ipc_history_forget_behavior(mzt_ipc *c, const mzt_history_row *row, bool include_imported);
@@ -2154,7 +2174,7 @@ bool mzt_scrobbler_removable(const mzt_ipc_state *st, const mzt_scrobbler_dest *
 const mzt_scrobbler_dest *mzt_scrobbler_removal_target(const mzt_ipc_state *st, const char *id);
 bool mzt_ipc_scrobbler_remove(mzt_ipc *c, const char *id);
 bool mzt_ipc_scrobbler_test(mzt_ipc *c, const char *id);
-bool mzt_ipc_scrobbler_lastfm_auth_begin(mzt_ipc *c);
+bool mzt_ipc_scrobbler_lastfm_auth_begin(mzt_ipc *c, const char *backend);
 void mzt_ipc_scrobbler_take_auth_url(mzt_ipc *c, char *out_url, size_t out_cap);
 bool mzt_ipc_scrobbler_backfill_start(mzt_ipc *c, const char *service);
 bool mzt_ipc_scrobbler_backfill_cancel(mzt_ipc *c);

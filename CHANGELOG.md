@@ -145,6 +145,18 @@
 - Saving many songs, listens or ratings at once takes much less processor time
   in a library that uses the new storage. Moving a library of about 100,000
   songs to it needs less than half of what it did.
+- **Move to vault** in **Scrobbler Credentials** moves that scrobbler's saved
+  sign-in to the passphrase vault, checks the copy and removes the old one.
+  The sign-in keeps working where it was if the vault is locked or the move
+  fails.
+- Muzaiten asks once before it uses a scrobbler address that is not encrypted,
+  such as `http://192.168.1.10:4110`. Choose **Use anyway** for a server you
+  trust on your own network. The Scrobblers tab marks these addresses **Not
+  encrypted**, including the ones you already use, which keep working. Servers
+  on this computer and `https` addresses need no confirmation.
+- The storage chosen in **Scrobbler Credentials** applies to that scrobbler
+  only. The dialog stays open after saving and names the storage in use, or
+  says why nothing was saved. Last.fm sign-in uses the chosen storage too.
 - Search readings come from the bundled libfold 0.3.0. Some wrong readings are
   gone: 天空 is no longer read `sora`, and Thai words are divided correctly
   more often. A few spellings that used to match do not any more, such as
@@ -246,6 +258,20 @@
 - A managed extension whose release files are intact can be approved again
   with **Approve local changes** when a program it uses outside the release
   has changed.
+- A new token replaces the saved one even when it goes to a different storage.
+  If an old copy cannot be removed yet, **Scrobbler Credentials** says where it
+  is, and removal is tried again when the player starts or the vault is
+  unlocked.
+- Saving a new token together with another address or username changes all of
+  them or none.
+- **Scrobbler Credentials** says when an address or username is too long to
+  save.
+- `Ctrl+V` pastes into the token and password fields of dialogs. A line break at
+  the end of the copied text is left out.
+- **Scrobbler Credentials** keeps what you typed when the connection to the
+  player ends while it saves, and says that the change may or may not be saved.
+- Saving a Last.fm username in **Scrobbler Credentials** keeps the stored API
+  key.
 - Detect a broken connection to an extension while the play buffer is
   full, even on systems where libcurl hides a paused stream's socket.
 
