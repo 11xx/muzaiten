@@ -1,5 +1,6 @@
 #include "mpris/MprisService.h"
 
+#include "core/AudioExtensions.h"
 #include "core/SdBusLoopDriver.h"
 #include "core/TrackJson.h"
 #include "core/Version.h"
@@ -7,6 +8,7 @@
 #include "native/Crypto.h"
 #include "native/Fs.h"
 #include "native/Json.h"
+#include "native/Url.h"
 #include "native/Utf8.h"
 
 #include <systemd/sd-bus.h>
@@ -287,6 +289,10 @@ int getRootSupportedMimeTypes(sd_bus *, const char *, const char *, const char *
 {
     int r = sd_bus_message_open_container(reply, 'a', "s");
     if (r < 0) return r;
+    for (const char *type : muzaiten::kSupportedAudioMimeTypes) {
+        r = sd_bus_message_append_basic(reply, 's', type);
+        if (r < 0) return r;
+    }
     return sd_bus_message_close_container(reply);
 }
 
@@ -332,11 +338,19 @@ int onPlayerPlay(sd_bus_message *m, void *userdata, sd_bus_error *)
     return sd_bus_reply_method_return(m, "");
 }
 
-int onPlayerOpenUri(sd_bus_message *m, void *, sd_bus_error *)
+int onPlayerOpenUri(sd_bus_message *m, void *userdata, sd_bus_error *error)
 {
     const char *uri = nullptr;
     const int r = sd_bus_message_read(m, "s", &uri);
     if (r < 0) return r;
+    const auto path = muzaiten::native::localPathFromFileUrlFlexible(uri);
+    if (!path)
+        return sd_bus_error_set_const(error, SD_BUS_ERROR_NOT_SUPPORTED, "Only local file addresses can be opened");
+    std::error_code ec;
+    if (!muzaiten::isSupportedAudioFilename(*path) || !std::filesystem::is_regular_file(*path, ec)
+        || ::access(path->c_str(), R_OK) != 0)
+        return sd_bus_error_set_const(error, SD_BUS_ERROR_INVALID_ARGS, "The address is not a readable audio file");
+    static_cast<MprisService *>(userdata)->openRequested(*path);
     return sd_bus_reply_method_return(m, "");
 }
 

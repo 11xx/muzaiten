@@ -216,6 +216,13 @@ class GuiLauncherTest(unittest.TestCase):
         self.assertEqual(res_xdg.returncode, 0, res_xdg.stderr)
         self.assertEqual(self.read_launch()["target"], "umber")
 
+    def test_open_without_files_launches_the_desktop(self) -> None:
+        res = self.run_cli("open", env_extra={"DISPLAY": ":synthetic"})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self.read_launch()["args"], [])
+        self.assertEqual(self.run_cli("open").returncode, 1)
+        self.assertFalse(self.record.exists())
+
     def test_bare_graphical_ui_flag(self) -> None:
         state_root = str(self.root / "bare-profile")
         res_default = self.run_cli(env_extra={"DISPLAY": ":synthetic"})

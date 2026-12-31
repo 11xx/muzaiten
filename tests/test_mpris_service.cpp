@@ -13,6 +13,9 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
+#include <format>
+#include <fstream>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -263,7 +266,7 @@ public:
         NT_VERIFY(getStrvProp(client.bus, svcName.c_str(), kRootIface, "SupportedUriSchemes", slval));
         NT_COMPARE(slval, (std::vector<std::string>{"file"}));
         NT_VERIFY(getStrvProp(client.bus, svcName.c_str(), kRootIface, "SupportedMimeTypes", slval));
-        NT_VERIFY(slval.empty());
+        NT_VERIFY(std::ranges::find(slval, std::string("audio/flac")) != slval.end());
 
         nt::SignalSpy raiseSpy(service.raiseRequested);
         NT_VERIFY(callWhilePumping([&] {
@@ -455,11 +458,26 @@ public:
         NT_COMPARE(stopSpy.count(), 1);
         NT_COMPARE(playSpy.count(), 1);
 
-        NT_VERIFY(callWhilePumping([&] {
-            ScopedError err;
-            return sd_bus_call_method(client.bus, svcName.c_str(), kPath, kPlayerIface, "OpenUri",
-                                      &err.err, nullptr, "s", "file:///tmp/ignored.flac") >= 0;
-        }));
+        nt::SignalSpy openSpy(service.openRequested);
+        const auto songDir = std::filesystem::temp_directory_path() / std::format("muzaiten-open-{}", ::getpid());
+        std::filesystem::create_directories(songDir);
+        const std::string song = (songDir / "a b.flac").string();
+        std::ofstream(song) << "x";
+        const auto opens = [&](const std::string &address) {
+            return callWhilePumping([&] {
+                ScopedError err;
+                return sd_bus_call_method(client.bus, svcName.c_str(), kPath, kPlayerIface, "OpenUri",
+                                          &err.err, nullptr, "s", address.c_str()) >= 0;
+            });
+        };
+        NT_VERIFY(opens("file://" + songDir.string() + "/a%20b.flac"));
+        NT_COMPARE(openSpy.count(), 1);
+        NT_COMPARE(openSpy.arg(0), song);
+        NT_VERIFY(!opens("file://" + songDir.string() + "/missing.flac"));
+        NT_VERIFY(!opens("file://" + songDir.string()));
+        NT_VERIFY(!opens("https://example.invalid/a.flac"));
+        NT_COMPARE(openSpy.count(), 1);
+        std::filesystem::remove_all(songDir);
 
         NT_VERIFY(callWhilePumping([&] {
             ScopedError err;

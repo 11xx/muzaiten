@@ -10,6 +10,7 @@
 #include <unordered_set>
 #include <vector>
 #include "native/Utf8.h"
+#include "runtime/LocalFileError.h"
 #include "native/Json.h"
 
 namespace {
@@ -2222,6 +2223,25 @@ Track AppCore::ipcPathTrack(const RadioSources &sources, const std::string &inpu
         track.title = completeBaseNameOf(path);
     }
     return track;
+}
+
+void AppCore::openLocalFile(const std::string &path)
+{
+    const auto play = [this](const Track &track) { submitQueueTracks({track}, QueuePlacement::Play); };
+    if (const auto track = ipcPathTrack(radioSources(), path); !track.path.empty()) {
+        play(track);
+        return;
+    }
+    if (!m_selectedHistory) return;
+    admitLocalFiles(m_alive.token(), {path}, [this, play](LocalFileAdmissionResult admitted) {
+        if (m_shutdownStarted) return;
+        if (!admitted.items.empty() && admitted.items.front().track) {
+            play(*admitted.items.front().track);
+            return;
+        }
+        const std::string &reason = admitted.items.empty() ? admitted.error : admitted.items.front().error;
+        notice(LocalFileError::formatPlaybackError(1, reason), 5000);
+    });
 }
 
 std::string AppCore::queuePrecondition(const muzaiten::native::Json &args) const

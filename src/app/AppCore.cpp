@@ -2440,6 +2440,8 @@ void AppCore::setupMprisWiring()
     }));
     m_mprisConns.push_back(m_mpris->volumeRequested.connectScoped(
         alive, [this](double vol) { m_player->setVolume(vol); }));
+    m_mprisConns.push_back(m_mpris->openRequested.connectScoped(
+        alive, [this](const std::string &path) { openLocalFile(path); }));
 
     m_nativeConns.push_back(m_player->repeatModeChanged.connectScoped(alive, [this](RepeatMode mode) {
         m_mpris->setRepeatMode(mode);

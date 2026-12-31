@@ -75,6 +75,8 @@ public:
     muzaiten::native::Signal<std::int64_t> seekRequested;
     muzaiten::native::Signal<std::int64_t> relativeSeekRequested;
     muzaiten::native::Signal<double> volumeRequested;
+    // The path of a readable song that another program asked to play.
+    muzaiten::native::Signal<std::string> openRequested;
 
 private:
     struct BusState;
