@@ -975,6 +975,15 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_playlist_long_edits
+    SOURCES test_playlist_long_edits.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 60
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+
+muzaiten_add_native_test(
     TARGET test_mpd_config
     SOURCES test_mpd_config.cpp
     LIBS testlib::mpd
