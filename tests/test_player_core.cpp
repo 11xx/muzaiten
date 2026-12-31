@@ -341,6 +341,7 @@ public:
         NT_CASE(stopAfterStartsUnarmed)
         NT_CASE(stopAfterDeadlineExpiresAfterShortDuration)
         NT_CASE(stopAfterDeadlineArmsWhilePlaying)
+        NT_CASE(stopAfterSongGivesTheNextItsOwnPlayInstance)
         NT_CASE(stopAfterDeadlineArmsWhilePaused)
         NT_CASE(stopAfterDeadlineDisarmsAtQueueExhaustion)
         NT_CASE(stopAfterPauseDoesNotDisarm)
@@ -482,6 +483,7 @@ public:
     void stopAfterStartsUnarmed();
     void stopAfterDeadlineExpiresAfterShortDuration();
     void stopAfterDeadlineArmsWhilePlaying();
+    void stopAfterSongGivesTheNextItsOwnPlayInstance();
     void stopAfterDeadlineArmsWhilePaused();
     void stopAfterDeadlineDisarmsAtQueueExhaustion();
     void stopAfterPauseDoesNotDisarm();
@@ -1677,6 +1679,35 @@ void PlayerCoreTest::stopAfterDeadlineExpiresAfterShortDuration()
     NT_COMPARE(m_backend->state(), PlaybackBackend::State::Paused);
     NT_VERIFY(m_backend->hasSource());
     NT_COMPARE(m_backend->position(), 321);
+}
+
+void PlayerCoreTest::stopAfterSongGivesTheNextItsOwnPlayInstance()
+{
+    std::vector<std::pair<std::string, muzaiten::PlayInstanceState>> states;
+    const auto connection = m_core->playInstanceChanged.connect(
+        [&states](const muzaiten::PlayInstanceId &id, muzaiten::PlayInstanceState state, const std::string &) {
+            states.emplace_back(id, state);
+        });
+    m_core->resetQueue(makeTracks({"/a", "/b"}));
+    m_core->playAt(0);
+    m_backend->firstAudioRendered(0);
+    m_backend->stateChanged(PlaybackBackend::State::Playing);
+    const auto finished = m_core->playInstanceId();
+    m_core->armStopAfterCompletions(1);
+    m_backend->finished();
+
+    // The next song waits, paused, with a play instance of its own.
+    NT_COMPARE(m_core->queueIndex(), 1);
+    const auto waiting = m_core->playInstanceId();
+    NT_VERIFY(waiting != finished);
+    NT_COMPARE(m_core->playInstanceOccurrenceId(), m_core->currentOccurrenceId());
+    m_backend->stateChanged(PlaybackBackend::State::Paused);
+    states.clear();
+    m_core->play();
+    m_backend->stateChanged(PlaybackBackend::State::Playing);
+    NT_COMPARE(states.size(), std::size_t{1});
+    NT_COMPARE(states.front().first, waiting);
+    NT_COMPARE(static_cast<int>(states.front().second), static_cast<int>(muzaiten::PlayInstanceState::Audible));
 }
 
 void PlayerCoreTest::stopAfterDeadlineArmsWhilePlaying()
