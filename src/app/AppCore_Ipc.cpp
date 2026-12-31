@@ -1,4 +1,5 @@
 #include "app/AppCoreInternal.h"
+#include "app/LegacyUpgrade.h"
 #include <cassert>
 #include <charconv>
 #include <cstdlib>
@@ -528,7 +529,7 @@ Json AppCore::ipcRuntimeInfo() const
     const std::string stateDir = !m_ipcStateDir.empty()
         ? m_ipcStateDir
         : AppPaths::stateDir(m_stores.profile(), false);
-    return Json{
+    Json info{
         {"protocol_version", RuntimeIpcV2::kProtocolVersion},
         {"multiplexed_requests", true},
         {"v2_capabilities", RuntimeIpcV2::v2Capabilities()},
@@ -543,6 +544,8 @@ Json AppCore::ipcRuntimeInfo() const
         {"connected_clients", m_ipc ? m_ipc->connectedClientCount() : 0},
         {"queue_total_count", m_player ? static_cast<int>(m_player->queue().size()) : 0},
     };
+    if (!m_libraryNotice.empty()) info["upgrade"] = m_libraryNotice;
+    return info;
 }
 
 std::unordered_map<std::string, std::string> AppCore::corePreferencesForTracks(const std::vector<Track> &tracks, int offset, int end) const
@@ -1640,6 +1643,7 @@ Json AppCore::handleIpcCommand(const std::string &command, const Json &args)
             };
         }
         out["queue_play_config"] = queuePlayConfigJson();
+        if (!m_libraryNotice.empty()) out["upgrade"] = m_libraryNotice;
         return out;
     }
 
@@ -2061,6 +2065,13 @@ Json AppCore::dispatchIpcCommand(const std::string &command, const Json &args,
     }
     if (command == "runtime-info") {
         return ipcRuntimeInfo();
+    }
+    if (command == "library-notice-dismiss") {
+        const auto state = nj::getString(m_libraryNotice, "state");
+        if (state == "refused" || state == "failed")
+            (void)LegacyUpgrade::recordDismissal(m_stores.profile(), nj::getString(m_libraryNotice, "reason"));
+        m_libraryNotice = {};
+        return Json{{"dismissed", true}};
     }
     if (command == "runtime-shutdown") {
         const bool wait = nj::getBool(args, "wait", false);

@@ -214,6 +214,7 @@ CommandCategory classifyRuntimeCommand(std::string_view command, const muzaiten:
         "semantic-search-query",
         "checkpoints-list",
         "legacy-adoption-status",
+        "older-library-status",
         "ui-legacy-settings-export",
         "prompt-status",
     };
@@ -234,6 +235,7 @@ CommandCategory classifyRuntimeCommand(std::string_view command, const muzaiten:
         "shuffle",
         "shuffle-percent",
         "stop-after-set",
+        "library-notice-dismiss",
         "playback-resume-apply",
         "queue-jump",
         "play-file",
@@ -364,6 +366,7 @@ CommandCategory classifyRuntimeCommand(std::string_view command, const muzaiten:
         || command == "checkpoint-restore"
         || command == "recovery-folder-set"
         || command == "legacy-adoption-run"
+        || command == "older-library-remove"
         || command == "extension-management-options"
         || command == "extension-capability-grant"
         || command == "extension-settings-get"

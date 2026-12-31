@@ -1478,7 +1478,7 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
     const bool resolved = !offscreen_only && !opts.demo_fixture &&
                           mzt_ipc_resolve_socket_paths(opts.socket_path, &paths, resolved_socket_label,
                                                        sizeof(resolved_socket_label));
-    if (resolved) mzt_ipc_set_runtime(ipc, &paths, &pcli, resolved_socket_label, may_start_runtime);
+    if (resolved) mzt_ipc_set_runtime(ipc, &paths, &pcli, resolved_socket_label, may_start_runtime, opts.startup_probe);
     if (interactive && resolved && !mzt_ipc_connect(ipc, resolved_socket_label) &&
         !opts.no_start_runtime && !opts.socket_path) {
         if (opts.start_runtime) {
@@ -2058,7 +2058,8 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
             }
 
             if (ev.type == SDL_EVENT_KEY_DOWN &&
-                ev.key.key == SDLK_Q && !mzt_ui_overlay_active(ui) &&
+                ev.key.key == SDLK_Q &&
+                (!mzt_ui_overlay_active(ui) || ui->dlg.active == MZT_DLG_LIBRARY_UPGRADE) &&
                 (ev.key.mod & SDL_KMOD_CTRL) != 0 &&
                 (ev.key.mod & SDL_KMOD_ALT) == 0) {
                 running = false;
@@ -2179,6 +2180,7 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
                 }
             }
         }
+        if (interactive && !opts.startup_probe && mzt_dialogs_follow_upgrade(ui, ipc, win)) dirty = true;
         if (ready) mzt_renderer_mark_ipc_ready(rnd);
         if (attaching && st->conn != MZT_CONN_CONNECTING) {
             bool expired = mzt_ipc_handshake_expired(ipc);
@@ -2230,7 +2232,8 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
             mzt_tray_set_owner(&tray, mzt_ipc_owns_runtime(ipc));
         }
 
-        if (!attaching) {
+        /* A long upgrade must not keep another launch from finding this window. */
+        if (!attaching || st->upgrade.state[0]) {
             bool picker_busy = true;
             if (pthread_mutex_trylock(&picker.lock) == 0) {
                 picker_busy = picker.in_flight || atomic_load_explicit(&picker.ready, memory_order_acquire);

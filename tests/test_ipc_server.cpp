@@ -184,9 +184,9 @@ public:
         NT_CASE(waitsForFileDescriptorsWithoutSpinning)
         NT_CASE(secondServerCannotStealLiveSocket)
         NT_CASE(recoversFreshDeadPidLockFile)
-        NT_CASE(refusesLockFileOwnedByLiveProcess)
+        NT_CASE(refusesLockFileHeldByLiveOwner)
+        NT_CASE(recoversUnheldLockFileAtOnce)
         NT_CASE(refusesConnectionsBeyondClientLimit)
-        NT_CASE(recoversAgedIncompleteLockFile)
         NT_CASE(rejectsOversizedCompleteRequest)
         NT_CASE(deferredReplyKeepsRequestOrder)
         NT_CASE(deferredReplyNotifiesOnClientDisconnect)
@@ -212,9 +212,9 @@ public:
     void waitsForFileDescriptorsWithoutSpinning();
     void secondServerCannotStealLiveSocket();
     void recoversFreshDeadPidLockFile();
-    void refusesLockFileOwnedByLiveProcess();
+    void refusesLockFileHeldByLiveOwner();
+    void recoversUnheldLockFileAtOnce();
     void refusesConnectionsBeyondClientLimit();
-    void recoversAgedIncompleteLockFile();
     void rejectsOversizedCompleteRequest();
     void deferredReplyKeepsRequestOrder();
     void deferredReplyNotifiesOnClientDisconnect();
@@ -398,47 +398,53 @@ void IpcServerTest::recoversFreshDeadPidLockFile()
     NT_VERIFY2(recovered.listen(path), recovered.lastError());
 }
 
-void IpcServerTest::refusesLockFileOwnedByLiveProcess()
+// A release that goes by the record holds the same kernel lock on the file.
+void IpcServerTest::refusesLockFileHeldByLiveOwner()
 {
-    const std::string path = m_dir.filePathString("live-pid.sock");
+    const std::string path = m_dir.filePathString("live-owner.sock");
     const std::string lockPath = path + ".lock";
-    std::string templateLock;
+    muzaiten::native::LockFile owner(lockPath);
+    NT_VERIFY(owner.tryLock());
+    const auto record = nt::readFile(lockPath);
+    NT_VERIFY(record.has_value() && !record->empty());
+
+    // Even a record that is missing or old does not weaken a held lock.
+    for (const std::string &written : {*record, std::string()}) {
+        NT_VERIFY(nt::writeFile(lockPath, written));
+        const std::time_t agedSeconds = std::time(nullptr) - 300;
+        const timespec times[2]{{agedSeconds, 0}, {agedSeconds, 0}};
+        NT_COMPARE(::utimensat(AT_FDCWD, lockPath.c_str(), times, 0), 0);
+        IpcServer contender;
+        NT_VERIFY(!contender.listen(path));
+        NT_VERIFY(contender.lastError().contains(lockPath));
+    }
+    owner.unlock();
+    IpcServer next;
+    NT_VERIFY2(next.listen(path), next.lastError());
+    // The other way round, the record keeps a release that goes by it away.
+    muzaiten::native::LockFile older(lockPath);
+    NT_VERIFY(!older.tryLock());
+}
+
+// A player killed before it wrote its record leaves an empty or partial file,
+// and its number can belong to another process by now. Nobody holds either.
+void IpcServerTest::recoversUnheldLockFileAtOnce()
+{
+    const std::string path = m_dir.filePathString("unheld.sock");
+    const std::string lockPath = path + ".lock";
+    std::string record;
     {
         muzaiten::native::LockFile seed(lockPath);
         NT_VERIFY(seed.tryLock());
-        const auto content = nt::readFile(lockPath);
-        NT_VERIFY(content.has_value());
-        templateLock = *content;
-        seed.unlock();
+        record = nt::readFile(lockPath).value_or(std::string());
     }
-    const auto lines = splitByNewline(templateLock);
-    NT_VERIFY(lines.size() >= 3);
-
-    nt::AsyncProcess holder;
-    NT_VERIFY(holder.start("/bin/sleep", {"30"}));
-    NT_VERIFY(holder.waitForStarted(5000));
-    const auto stopHolder = nt::makeScopeGuard([&] {
-        holder.kill();
-        (void)holder.waitForFinished(5000);
-    });
-    const std::int64_t livePid = static_cast<std::int64_t>(holder.pid());
-    NT_VERIFY(livePid > 0);
-
-    auto liveLines = lines;
-    liveLines[0] = std::to_string(livePid);
-    liveLines[1] = "sleep";
-    std::string payload;
-    for (std::size_t i = 0; i < liveLines.size(); ++i) {
-        if (i > 0) {
-            payload.push_back('\n');
-        }
-        payload += liveLines[i];
+    NT_VERIFY(record.starts_with(std::to_string(::getpid()) + "\n"));
+    for (const std::string &left : {std::string(), record.substr(0, 3), record}) {
+        NT_VERIFY(nt::writeFile(lockPath, left));
+        IpcServer recovered;
+        NT_VERIFY2(recovered.listen(path), recovered.lastError());
+        NT_COMPARE(nt::readFile(lockPath).value_or(std::string()), record);
     }
-    NT_VERIFY(nt::writeFile(lockPath, payload));
-
-    IpcServer contender;
-    NT_VERIFY(!contender.listen(path));
-    NT_VERIFY(contender.lastError().contains(lockPath));
 }
 
 void IpcServerTest::refusesConnectionsBeyondClientLimit()
@@ -470,23 +476,6 @@ void IpcServerTest::refusesConnectionsBeyondClientLimit()
     NT_VERIFY(nt::waitFor([&] { return m_server->connectedClientCount() == 1; }, 2000));
     const Json reply = roundTrip(R"({"command":"echo","args":{"n":1}})");
     NT_VERIFY(muzaiten::native::getBool(reply, "ok"));
-}
-
-void IpcServerTest::recoversAgedIncompleteLockFile()
-{
-    const std::string path = m_dir.filePathString("aged-incomplete.sock");
-    const std::string lockPath = path + ".lock";
-    NT_VERIFY(nt::writeFile(lockPath, ""));
-    const std::time_t agedSeconds = std::time(nullptr) - 300;
-    const timespec times[2]{{agedSeconds, 0}, {agedSeconds, 0}};
-    NT_COMPARE(::utimensat(AT_FDCWD, lockPath.c_str(), times, 0), 0);
-    NT_COMPARE(nt::fileSize(lockPath).value_or(1), std::uint64_t{0});
-    struct stat st {};
-    NT_COMPARE(::stat(lockPath.c_str(), &st), 0);
-    NT_VERIFY(std::time(nullptr) - st.st_mtime >= 240);
-
-    IpcServer recovered;
-    NT_VERIFY2(recovered.listen(path), recovered.lastError());
 }
 
 // Claim: a handler that defers its reply answers the request through the

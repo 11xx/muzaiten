@@ -33,7 +33,7 @@ def rows(path, sql, *values):
 def tree(root):
     """Every file with its bytes, so a refusal can be shown to change nothing."""
     return {str(path.relative_to(root)): path.read_bytes() if path.is_file() else None
-            for path in sorted(root.rglob("*")) if not {"cache", "xdg-cache"} & set(path.relative_to(root).parts)}
+            for path in sorted(root.rglob("*")) if not {"cache", ".cache"} & set(path.relative_to(root).parts)}
 
 
 class Case:
@@ -55,16 +55,19 @@ class Case:
         """The layout of an ordinary installation, whose start follows the selected library."""
         fixture = self.fixture
         env = {key: value for key, value in fixture.env.items() if not key.startswith("MUZAITEN_")}
-        for category in ("data", "state", "config", "cache"):
-            parent = self.root / f"xdg-{category}"
-            parent.mkdir(mode=0o700)
+        # Only the usual folders of an account are certain to serve one library.
+        env["HOME"] = str(self.root)
+        usual = {"data": self.root / ".local/share", "state": self.root / ".local/state",
+                 "config": self.root / ".config", "cache": self.root / ".cache"}
+        for category, parent in usual.items():
+            parent.mkdir(mode=0o700, parents=True)
             env[f"XDG_{category.upper()}_HOME"] = str(parent)
             if (self.root / category).exists():
                 (self.root / category).rename(parent / "muzaiten")
             else:
                 (parent / "muzaiten").mkdir(mode=0o700)
         fixture.env = env
-        fixture.data, fixture.state = (self.root / f"xdg-{category}/muzaiten" for category in ("data", "state"))
+        fixture.data, fixture.state = (usual[category] / "muzaiten" for category in ("data", "state"))
         fixture.library, fixture.history = (fixture.data / f"{store}.sqlite" for store in ("library", "history"))
 
     def live(self, store):

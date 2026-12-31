@@ -51,6 +51,17 @@ public:
     // SQLite finish the settings, state and delivery files of a new library
     // whose first player start was stopped.
     static void createIfRequested();
+    // Whether this process asks for a Core library.
+    static bool coreRequested();
+    // Refuses, before anything is written, a profile that a start with Core may
+    // not touch or cannot read.
+    static void checkCoreStart(const AppPaths::Profile &profile);
+    // Whether no library is selected and one of the four original databases is
+    // present. A new library uses two of their names, so this identifies none.
+    static bool holdsOlderStores(const AppPaths::Profile &profile);
+    // Whether an explicit legacy request would open an older library that is
+    // certain to be one, whatever else is selected or left in the profile.
+    static bool olderLibraryOpens(const AppPaths::Profile &profile);
 
     // In-process fixtures with independently managed profiles.
     static StoreGeneration select();

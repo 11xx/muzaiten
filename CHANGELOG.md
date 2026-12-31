@@ -4,6 +4,11 @@
 
 ### Added
 
+- After an upgrade of the library, **Settings > Recovery & checkpoints...**
+  shows the older databases with their size. **Remove...** deletes them once
+  the current library passed a check and each database, with its `-wal` file,
+  still holds what was upgraded. Going back is not possible afterwards. **Copy
+  command** copies the command that goes back to them with your changes.
 - `muzaiten legacy-bridge go-back` returns an upgraded library to the older
   databases with the changes made since: ratings, playlists, queues, listens,
   settings and songs they refer to. `--preview` lists by kind what goes back and
@@ -1171,6 +1176,8 @@
 
 ### Fixed
 
+- The player starts right away after it was killed in the first moment of an
+  earlier start. An empty lock file refused every start for about 30 seconds.
 - After an older library is upgraded, its songs can be browsed, searched,
   played, rated, liked, disliked and used for Radio and playlists before the
   first scan. A song whose file is found changed or missing when its turn is

@@ -1334,10 +1334,9 @@ bool IpcServer::listen(std::string path, std::string lockPath)
     }
     if (lockPath.empty()) lockPath = path + ".lock";
     auto lock = std::make_unique<muzaiten::native::LockFile>(std::filesystem::path(lockPath));
-    // Keep the default stale lock time so dead-PID locks on this host
-    // recover immediately, live owners are refused, and aged incomplete
-    // lockfiles (for example a 0-byte file left by a crash before PID write)
-    // still recover.
+    // An owner killed before it wrote its record leaves an empty file, and a
+    // recorded number can belong to a namesake. Only the held lock counts.
+    lock->setKernelOwnership();
     if (!lock->tryLock()) {
         m_lastError = "another muzaiten instance already owns " + lockPath;
         return false;

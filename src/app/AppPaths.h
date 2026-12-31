@@ -42,6 +42,10 @@ struct Profile {
 Profile resolveProfile();
 Profile ordinaryProfile();
 Profile xdgProfile();
+// Empty when the data and state folders belong to each other: both are the usual
+// ones in the account's home, or both lie directly in one combined root. Else the
+// folder of the two that a second library is more likely to use as well.
+std::string unpairedDir(const Profile &profile);
 void useProcessProfile(const Profile &profile);
 // Observe pending path configuration for cancellation of stale UI requests.
 std::string requestedDataDir();

@@ -1574,6 +1574,19 @@ void settleAdoption(const StoreGeneration &generation)
     (void)StoreGeneration::settleLegacyAdoption(home);
 }
 
+bool keepsScrobbleSettings(const StoreGeneration &generation)
+{
+    const auto runtime = generation.legacyContinuityProfile();
+    const auto library = pathIn(generation.profile().data, mainName(Store::Library));
+    if (!runtime) return false;
+    const auto kept = readScrobbleSettingsCache(pathIn(runtime->state, muzaiten::domain::legacyScrobbleSettingsName), nullptr);
+    try {
+        return kept && *kept == readOriginalScrobbleSettings(library, runtime->cache);
+    } catch (const StartupStorage::Failure &) {
+        return false;
+    }
+}
+
 std::string changedSinceAdoption(const StoreGeneration &generation, const Capture &source)
 {
     namespace nj = muzaiten::native;
