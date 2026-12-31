@@ -327,6 +327,13 @@ session across changed captures and never decodes unchanged files in an
 ordinary scan. Missing proof, walk overflow, multiple copies and
 unsupported evidence leave the proposed source pending.
 
+Moves settle in the order of their file identities. For this policy the
+revision limit bounds one commit, and moves that do not fit follow in further
+commits of the same scan. A single move over the limit stays unsettled. Before
+a move settles, the writer looks for other departed files whose content
+matches the destination. Two verified claims to one destination leave both
+unsettled.
+
 The private writer identifies ownership by the locally emitted revision
 and its recorded policy and command. A verified move can retire an
 ordinary recording or slot membership through the scanner's own ledger.
