@@ -4706,6 +4706,19 @@ PlayerCore::UndoOutcome PlayerCore::applyUndoOp(const std::string &actorId, Queu
         prepareNext();
         return {UndoStatus::Conflict, std::string("undo-conflict"), msg};
     };
+    // Without playback nothing else shows the row that became current.
+    const auto presentCurrent = [this, activePlayback] {
+        if (activePlayback || m_backend->hasSource()) return;
+        const std::string current = currentOccurrenceId();
+        if (current == m_currentTrack.queueOccurrenceId) return;
+        if (!current.empty()) {
+            presentTrack(m_queue.at(m_queueIndex));
+        } else {
+            m_currentTrack = {};
+            m_pendingStagedStartPath.clear();
+            playbackCleared();
+        }
+    };
 
     if (op.kind == QueueUndoOp::Kind::Insert) {
         // Inverse of Insert: remove only the occurrences introduced by this op.
@@ -4850,6 +4863,7 @@ PlayerCore::UndoOutcome PlayerCore::applyUndoOp(const std::string &actorId, Queu
                 currentIndexChanged(m_queueIndex, /*userInitiated=*/false);
             }
         }
+        presentCurrent();
         recordQueueHistory(key, isRedo ? std::string("redo") : std::string("undo"), touchedIds);
         return {UndoStatus::Applied, {}, {}};
     }
@@ -5079,6 +5093,7 @@ PlayerCore::UndoOutcome PlayerCore::applyUndoOp(const std::string &actorId, Queu
     if (m_queueIndex >= 0 && m_queueIndex != curIdxBefore) {
         currentIndexChanged(m_queueIndex, /*userInitiated=*/false);
     }
+    presentCurrent();
     recordQueueHistory(key, isRedo ? std::string("redo") : std::string("undo"), restoredIdList);
     return {UndoStatus::Applied, {}, {}};
 }
