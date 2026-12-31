@@ -11,6 +11,10 @@ to your library. After adding music on disk, choose **Library > Scan
 enabled source directories**. For a slower scan that reads tags again
 even on unchanged files, use **Library > Force full rescan**.
 
+DSDIFF songs (`.dff` and `.dsdiff`) are listed in the library but do not
+play. When one comes up in the queue, a notice gives the reason and the
+next song starts.
+
 If your music is on an MPD server, **Library > MPD source...** imports
 its catalogue. Set the host, port and music directory so muzaiten can
 find the files locally.
