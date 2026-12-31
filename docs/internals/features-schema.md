@@ -96,10 +96,14 @@ The native orchestrator creates the schema and holds the feature-store
 lock. The provider writes semantic generations, source evidence, vectors,
 neighbors and graph state. It can retire earlier generations.
 
-`muzaiten features query` accepts a selected pair. Refresh, model download and diagnostic
-parsers request `DomainSelection::Unavailable`, so a selected generation can
-cause refusal before the feature path is used, even with an explicit path.
-[AnalysisService](../../src/runtime/AnalysisService.cpp) invokes the same
+Every `muzaiten features` command accepts a selected pair. Refresh then takes
+its songs from Core: files the scanner placed in the enabled source folders,
+and files carried over from the older library that no scan has placed yet.
+The profile library file supplies only the source folders and excluded folders.
+Both kinds of song keep the recorded size and modification time, so an existing
+result still matches its file. A `--library` path other than the profile library
+is read as an older library. An ordinary profile accepts only its own store
+paths. [AnalysisService](../../src/runtime/AnalysisService.cpp) invokes the same
 refresh and provider-status commands for the desktop.
 
 ## Selected library source evidence
@@ -134,7 +138,7 @@ recorded top-k, and omits neighbors whose selected files or embeddings fail
 qualification. The surviving graph is a candidate list for radio.
 
 Schema-5 stores without source observations remain readable in the legacy
-profile. An explicit refresh before selecting Core records source evidence for
+profile. An explicit refresh, before or after selecting Core, records source evidence for
 eligible files it analyzes. Existing model output with no source observation
 requires a semantic refresh to become eligible. Selecting a generation never
 starts either refresh or writes the analysis database.
