@@ -1018,6 +1018,57 @@ TrackScorer::SeedContext RadioSession::permanentMultiContext(
     return context;
 }
 
+ReasonText::Facts RadioSession::factsFor(const TrackScorer::Candidate &candidate) const
+{
+    ReasonText::Facts facts;
+    // The listens of every service overlap with the local ones, so the larger
+    // number is the honest one.
+    const TrackScorer::Affinity affinity = lookupAffinity(m_affinities, candidate.path);
+    facts.plays = std::max(affinity.listenCount, affinity.baselineMax);
+    if (affinity.lastPlayedAtSecs > 0 && m_nowSecs >= affinity.lastPlayedAtSecs) {
+        facts.daysSincePlayed = (m_nowSecs - affinity.lastPlayedAtSecs) / (24 * 60 * 60);
+    }
+    facts.rating0To100 = candidate.effectiveRating0To100;
+    facts.ownRating = candidate.hasUserRating;
+    facts.year = candidate.year;
+
+    const auto inContext = [&](const std::string &genre) {
+        return std::ranges::contains(m_seed.genresFolded, genre)
+            || std::ranges::any_of(m_playedGenres, [&](const auto &genres) {
+                   return std::ranges::contains(genres, genre);
+               });
+    };
+    double rarest = 0.0;
+    for (const std::string &genre : candidate.genresFolded) {
+        const auto rarity = m_genreIdf.find(genre);
+        if (rarity != m_genreIdf.end() && rarity->second > rarest && inContext(genre)) {
+            rarest = rarity->second;
+            facts.sharedGenre = genre;
+        }
+    }
+
+    if (const std::vector<float> *own = candidateEmbedding(candidate, m_embeddingsByGroup)) {
+        const double ownNorm = validEmbeddingNorm(*own);
+        double closest = 0.0;
+        for (const auto &[path, title] : m_heardTitles) {
+            const auto it = m_byPath.find(path);
+            const std::vector<float> *heard = it != m_byPath.end()
+                ? candidateEmbedding(it->second, m_embeddingsByGroup) : nullptr;
+            if (heard == nullptr || title.empty() || heard->size() != own->size()) {
+                continue;
+            }
+            const double norms = ownNorm * validEmbeddingNorm(*heard);
+            const double similarity = norms > 0.0
+                ? std::inner_product(own->begin(), own->end(), heard->begin(), 0.0) / norms : 0.0;
+            if (similarity > closest) {
+                closest = similarity;
+                facts.soundsLikeTitle = title;
+            }
+        }
+    }
+    return facts;
+}
+
 void RadioSession::recordPick(const TrackScorer::Candidate &candidate, const TrackScorer::Scored &scored,
                               const std::string &resolvedPath)
 {
@@ -1032,8 +1083,10 @@ void RadioSession::recordPick(const TrackScorer::Candidate &candidate, const Tra
     }
     m_albumCounts[candidate.albumKey] += 1;
     m_pickReasons[candidate.path] = scored.components;
+    const ReasonText::Facts &facts = m_pickFacts[candidate.path] = factsFor(candidate);
     if (reasonPath != candidate.path) {
         m_pickReasons[reasonPath] = scored.components;
+        m_pickFacts[reasonPath] = ReasonText::Facts(facts);
         // A substituted best copy is not necessarily a pool row, but it carries
         // the same content as the scored candidate. Alias the row so notePlayed
         // and exclusion lookups resolve the played path to the candidate's
@@ -1399,7 +1452,8 @@ void RadioSession::aliasResolvedPath(const std::string &candidatePath, const std
     }
     const auto reason = m_pickReasons.find(candidatePath);
     if (reason != m_pickReasons.end()) {
-        m_pickReasons[resolvedPath] = reason->second;
+        m_pickReasons[resolvedPath] = std::vector<TrackScorer::Component>(reason->second);
+        m_pickFacts[resolvedPath] = reasonFactsFor(candidatePath);
     }
     for (std::string &path : m_pickReasonOrder) {
         if (path == candidatePath) {
@@ -1493,6 +1547,11 @@ void RadioSession::notePlayed(const Track &track)
         std::erase(m_pendingPaths, track.path);
     }
     const auto display = track.persistedDisplayFields(Track::Destination::Private);
+    std::erase_if(m_heardTitles, [&](const auto &heard) { return heard.first == track.path; });
+    m_heardTitles.emplace_back(track.path, display.title);
+    if (m_heardTitles.size() > static_cast<std::size_t>(kThrottleArtists)) {
+        m_heardTitles.erase(m_heardTitles.begin());
+    }
     pushRecentArtist(m_recentArtists, FoldKey::fold(display.artistName), kThrottleArtists);
 
     std::vector<std::string> genres;
@@ -1587,6 +1646,12 @@ std::vector<TrackScorer::Component> RadioSession::reasonComponentsFor(const std:
     return it != m_pickReasons.end() ? it->second : std::vector<TrackScorer::Component>{};
 }
 
+ReasonText::Facts RadioSession::reasonFactsFor(const std::string &path) const
+{
+    const auto it = m_pickFacts.find(path);
+    return it != m_pickFacts.end() ? it->second : ReasonText::Facts{};
+}
+
 std::vector<RadioSession::PickReason> RadioSession::pickReasons() const
 {
     std::vector<PickReason> reasons;
@@ -1594,7 +1659,7 @@ std::vector<RadioSession::PickReason> RadioSession::pickReasons() const
     for (const std::string &path : m_pickReasonOrder) {
         const auto it = m_pickReasons.find(path);
         if (it != m_pickReasons.end()) {
-            reasons.push_back(PickReason{path, it->second});
+            reasons.push_back(PickReason{path, it->second, reasonFactsFor(path)});
         }
     }
     return reasons;
@@ -1972,6 +2037,7 @@ void RadioSession::restoreConstraintState(const Json &stateObj)
         }
     }
     m_pickReasons.clear();
+    m_pickFacts.clear();
     m_pickReasonOrder.clear();
     ++m_mutationGeneration;
 }

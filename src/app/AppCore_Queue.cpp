@@ -1323,7 +1323,7 @@ std::string AppCore::radioPickReason(const std::string &path) const
         return {};
     }
 
-    const std::string sentence = ReasonText::sentence(components);
+    const std::string sentence = ReasonText::sentence(components, m_radioSession->reasonFactsFor(path));
     const std::string breakdown = ReasonText::breakdown(components);
     if (sentence.empty()) {
         return breakdown;

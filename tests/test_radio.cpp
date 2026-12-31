@@ -295,6 +295,8 @@ public:
         NT_CASE(deferredResolutionAliasesWorkerPick)
         NT_CASE(pickReasonsEnumeratesStoredComponents)
         NT_CASE(reasonSentencePicksTopPhrases)
+        NT_CASE(reasonSentenceNamesFacts)
+        NT_CASE(pickFactsDescribeTheSong)
         NT_CASE(reasonSentenceNamesAudio)
         NT_CASE(reasonSentenceNamesTempoAndEnergy)
         NT_CASE(reasonSentenceHandlesPenaltyOnly)
@@ -448,6 +450,8 @@ public:
     void deferredResolutionAliasesWorkerPick();
     void pickReasonsEnumeratesStoredComponents();
     void reasonSentencePicksTopPhrases();
+    void reasonSentenceNamesFacts();
+    void pickFactsDescribeTheSong();
     void reasonSentenceNamesAudio();
     void reasonSentenceNamesTempoAndEnergy();
     void reasonSentenceHandlesPenaltyOnly();
@@ -2406,8 +2410,74 @@ void RadioTest::reasonSentencePicksTopPhrases()
     };
 
     NT_COMPARE(ReasonText::sentence(components),
-             std::string("Radio pick: matches the session's mood \u00b7 you rate it highly "
+             std::string("Radio pick: matches the session's mood, you rate it highly "
                          "(held back: heard recently)"));
+}
+
+void RadioTest::reasonSentenceNamesFacts()
+{
+    ReasonText::Facts facts;
+    facts.plays = 1;
+    facts.daysSincePlayed = 3;
+    facts.rating0To100 = 20;
+    facts.soundsLikeTitle = "Night Bus";
+    facts.sharedGenre = "dub";
+    facts.year = 1994;
+    NT_COMPARE(ReasonText::sentence({{"audio", 1.1}, {"rating", 0.4}, {"history", 0.2}, {"recency", -0.6}}, facts),
+               std::string("Radio pick: sounds like \u201cNight Bus\u201d, rated 1 star in its file, "
+                           "played once (held back: played 3 days ago)"));
+
+    facts.ownRating = true;
+    facts.rating0To100 = 90;
+    facts.plays = 23;
+    // History and novelty would both say how often it was played.
+    NT_COMPARE(ReasonText::sentence({{"genre", 2.0}, {"rating", 1.6}, {"history", 0.8}, {"novelty", 0.2}}, facts),
+               std::string("Radio pick: also tagged dub, you gave it 4.5 stars, played 23 times"));
+
+    facts.plays = 0;
+    NT_COMPARE(ReasonText::sentence({{"era", 0.9}, {"novelty", 0.6}}, facts),
+               std::string("Radio pick: from a similar time (1994), no plays on record"));
+
+    facts.soundsLikeTitle = std::string(59, 'x') + "\u00e9 and more";
+    NT_COMPARE(ReasonText::sentence({{"audio", 1.0}}, facts),
+               "Radio pick: sounds like \u201c" + std::string(59, 'x') + "\u2026\u201d");
+}
+
+void RadioTest::pickFactsDescribeTheSong()
+{
+    const std::unordered_map<std::int64_t, std::vector<float>> embeddings{
+        {1, {1.0F, 0.0F}}, {2, {0.0F, 1.0F}}, {3, {0.2F, 0.98F}}};
+    constexpr std::int64_t now = 1'900'000'000;
+    const auto played = [](const std::string &path, const std::string &title) {
+        Track track;
+        track.path = path;
+        track.title = title;
+        return track;
+    };
+    TrackScorer::Candidate target = makeCandidate("/target", "c", {"pop", "dub"}, 1994, 80, true, {}, {}, 100.0, 0.5, 3);
+    TrackScorer::Affinity affinity;
+    affinity.listenCount = 4;
+    affinity.finished = 4;
+    affinity.baselineMax = 7;
+    affinity.lastPlayedAtSecs = now - 10 * 86'400;
+    std::mt19937_64 rng(1);
+    RadioSession session({makeCandidate("/heard", "b", {"pop"}, 0, -1, false, {}, {}, 100.0, 0.5, 2), target},
+                         {{"/target", affinity}}, {{"dub", 5.0}, {"pop", 1.0}},
+                         makeCandidate("/seed", "a", {"dub"}, 0, -1, false, {}, {}, 100.0, 0.5, 1), 0, now, &rng, {},
+                         embeddings);
+    session.notePlayed(played("/seed", "Starting song"));
+    session.notePlayed(played("/heard", "Night Bus"));
+    NT_COMPARE(session.nextTracks(1, {}, [&](const std::string &path) { return played(path, {}); }).size(),
+               std::size_t(1));
+
+    const ReasonText::Facts facts = session.reasonFactsFor("/target");
+    NT_COMPARE(facts.plays, 7);
+    NT_COMPARE(facts.daysSincePlayed, std::int64_t(10));
+    NT_COMPARE(facts.rating0To100, 80);
+    NT_VERIFY(facts.ownRating);
+    NT_COMPARE(facts.sharedGenre, std::string("dub"));
+    NT_COMPARE(facts.soundsLikeTitle, std::string("Night Bus"));
+    NT_COMPARE(session.reasonFactsFor("/never").plays, -1);
 }
 
 void RadioTest::reasonSentenceNamesAudio()
@@ -2418,7 +2488,7 @@ void RadioTest::reasonSentenceNamesAudio()
     };
 
     NT_COMPARE(ReasonText::sentence(components),
-             std::string("Radio pick: sounds similar \u00b7 similar energy"));
+             std::string("Radio pick: sounds similar, similar energy"));
 }
 
 void RadioTest::reasonSentenceNamesTempoAndEnergy()
@@ -2429,7 +2499,7 @@ void RadioTest::reasonSentenceNamesTempoAndEnergy()
     };
 
     NT_COMPARE(ReasonText::sentence(components),
-             std::string("Radio pick: similar energy \u00b7 matches the pace"));
+             std::string("Radio pick: similar energy, matches the pace"));
 }
 
 void RadioTest::reasonSentenceHandlesPenaltyOnly()
@@ -2440,7 +2510,7 @@ void RadioTest::reasonSentenceHandlesPenaltyOnly()
     };
 
     NT_COMPARE(ReasonText::sentence(components),
-             std::string("Radio pick (held back): often skipped early \u00b7 heard recently"));
+             std::string("Radio pick (held back): often skipped early, heard recently"));
 }
 
 void RadioTest::reasonSentenceEmptyOnEmptyInput()
@@ -2455,7 +2525,7 @@ void RadioTest::reasonBreakdownFormatsSigned()
         {"genre", 2.1},
     };
 
-    NT_COMPARE(ReasonText::breakdown(components), std::string("genre +2.1 \u00b7 recency -0.6"));
+    NT_COMPARE(ReasonText::breakdown(components), std::string("genre +2.1, recency -0.6"));
 }
 
 void RadioTest::setExplorationTakesEffectOnSubsequentPicks()
