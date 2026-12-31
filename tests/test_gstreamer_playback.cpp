@@ -351,6 +351,7 @@ public:
         NT_CASE(pipelineRebuildInvalidatesArmedHandoff)
         NT_CASE(pauseDuringArmedHandoffResumesTheAudibleTrack)
         NT_DATA_CASE(cancelledHandoffErrorCannotRestartPreroll)
+        NT_CASE(pauseStopsAPipelineThatRefusesReady)
         NT_CASE(playerCorePresentsEveryTrackOnceInAudibleOrder)
         NT_CASE(playNextDuringArmedHandoffChangesTheAudibleSuccessor)
         NT_CASE(hostStreamFetcherContract)
@@ -2412,6 +2413,51 @@ public:
         NT_COMPARE(advances.front(), std::int64_t{0});
         NT_COMPARE(backend.m_playingUri, fileUrlStd(second));
         NT_COMPARE(errors.count(), std::size_t{0});
+    }
+
+    // playbin can refuse the way down while it sets up the successor, and then
+    // goes on playing. The refusal is rare, so the test causes it once.
+    void pauseStopsAPipelineThatRefusesReady()
+    {
+        nt::TempDir dir;
+        const auto first = dir.filePathString("outgoing.wav");
+        const auto second = dir.filePathString("successor.wav");
+        NT_VERIFY(writeToneWav(first, 440.0, 2500));
+        NT_VERIFY(writeToneWav(second, 660.0, 1000));
+        GStreamerPlaybackBackend backend;
+        nt::SignalSpy needNext(backend.aboutToNeedNext);
+        nt::SignalSpy errors(backend.errorOccurred);
+        backend.play(fileUrlStd(first));
+        backend.prepareNext(fileUrlStd(second));
+        NT_TRY_VERIFY_WITH_TIMEOUT(needNext.count() >= 1, 3000);
+        NT_VERIFY(backend.m_gaplessAdvancePending);
+
+        using ChangeState = GstStateChangeReturn (*)(GstElement *, GstStateChange);
+        static ChangeState original;
+        static bool refused;
+        refused = false;
+        GstElementClass *const type = GST_ELEMENT_GET_CLASS(backend.m_playbin);
+        original = type->change_state;
+        type->change_state = [](GstElement *element, GstStateChange change) {
+            if (change == GST_STATE_CHANGE_PLAYING_TO_PAUSED && !std::exchange(refused, true))
+                return GST_STATE_CHANGE_FAILURE;
+            return original(element, change);
+        };
+        backend.pause();
+        type->change_state = original;
+        NT_VERIFY(refused);
+
+        GstState current = GST_STATE_NULL;
+        gst_element_get_state(backend.m_playbin, &current, nullptr, 0);
+        NT_COMPARE(current, GST_STATE_READY);
+        NT_COMPARE(backend.state(), PlaybackBackend::State::Paused);
+        const auto held = backend.resumePosition();
+        NT_VERIFY(held > 0);
+
+        backend.resume();
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() > held + 150, 3000);
+        NT_COMPARE(errors.count(), std::size_t{0});
+        backend.stop();
     }
 
     void playerCorePresentsEveryTrackOnceInAudibleOrder()

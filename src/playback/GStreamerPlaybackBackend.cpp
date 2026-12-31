@@ -258,7 +258,12 @@ bool seekPipeline(GstElement *pipeline, std::int64_t positionMs)
 
 void resetPlaybinForReload(GstElement *playbin, bool waitForResume)
 {
-    if (gst_element_set_state(playbin, GST_STATE_READY) != GST_STATE_CHANGE_SUCCESS) return;
+    // playbin can refuse to stop while it sets up the successor, and goes on
+    // playing then. The way to NULL always completes.
+    if (gst_element_set_state(playbin, GST_STATE_READY) != GST_STATE_CHANGE_SUCCESS) {
+        gst_element_set_state(playbin, GST_STATE_NULL);
+        if (gst_element_set_state(playbin, GST_STATE_READY) != GST_STATE_CHANGE_SUCCESS) return;
+    }
     // A queued PLAYING or ASYNC_DONE from the old load can trigger the new
     // seek before preroll finishes. Unlinking a successor can also post a
     // stream error. Discard the old load's messages until the next open.
