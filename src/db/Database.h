@@ -172,8 +172,9 @@ public:
     std::expected<std::unordered_map<std::string, TrackFingerprint>, std::string> trackFingerprints(const std::string &rootPrefix = {}) const;
     // Paths of enumerated-only placeholder rows (metadata_scanned=0) awaiting a tag
     // read, optionally scoped to one directory and/or capped, for the lazy fill.
+    // An included root inside an excluded one stays in.
     std::vector<std::string> enumeratedOnlyPaths(const std::string &parentDir = {}, int limit = 0,
-        const std::vector<std::string> &excludedRoots = {}) const;
+        const std::vector<std::string> &excludedRoots = {}, const std::vector<std::string> &includedRoots = {}) const;
     // Count of the pending metadata-fill backlog (metadata_scanned=0), one indexed
     // COUNT, for progress display and "queued for fill" messages.
     int enumeratedOnlyCount() const;

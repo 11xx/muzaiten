@@ -1789,9 +1789,11 @@ bool Database::insertEnumeratedPlaceholdersInTransaction(const std::vector<Track
 }
 
 std::vector<std::string> Database::enumeratedOnlyPaths(const std::string &parentDir, int limit,
-    const std::vector<std::string> &excludedRoots) const
+    const std::vector<std::string> &excludedRoots, const std::vector<std::string> &includedRoots) const
 {
     MUZAITEN_ASSERT_NOT_GUI("Database::enumeratedOnlyPaths");
+    const auto prefixOf = [](const std::string &root) { return root.ends_with('/') ? root : root + '/'; };
+    std::vector<std::string> prefixes;
     std::vector<std::string> paths;
     std::string sql = "SELECT t.path FROM tracks t WHERE t.metadata_scanned = 0 AND t.missing = 0";
     if (!parentDir.empty()) {
@@ -1800,8 +1802,16 @@ std::vector<std::string> Database::enumeratedOnlyPaths(const std::string &parent
     if (hasScanRoots(m_db)) {
         sql += " AND " + enabledLibraryRootPredicate("t", enabledLibraryRoots());
     }
-    for (std::size_t i = 0; i < excludedRoots.size(); ++i) {
-        sql += " AND substr(t.path, 1, length(?)) <> ?";
+    for (const std::string &root : excludedRoots) {
+        prefixes.push_back(prefixOf(root));
+        const std::string excluded = prefixes.back();
+        sql += " AND (substr(t.path, 1, length(?)) <> ?";
+        for (const std::string &included : includedRoots) {
+            if (!included.starts_with(excluded)) continue;
+            prefixes.push_back(prefixOf(included));
+            sql += " OR substr(t.path, 1, length(?)) = ?";
+        }
+        sql += ")";
     }
     if (limit > 0) {
         sql += " LIMIT " + std::to_string(limit);
@@ -1812,8 +1822,7 @@ std::vector<std::string> Database::enumeratedOnlyPaths(const std::string &parent
     if (!parentDir.empty()) {
         SqlUtil::bindText(*query, bind++, parentDir);
     }
-    for (const std::string &root : excludedRoots) {
-        const std::string prefix = root.ends_with('/') ? root : root + '/';
+    for (const std::string &prefix : prefixes) {
         SqlUtil::bindText(*query, bind++, prefix);
         SqlUtil::bindText(*query, bind++, prefix);
     }
