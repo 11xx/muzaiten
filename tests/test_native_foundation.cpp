@@ -90,6 +90,55 @@ struct TempDir {
 // 1. EventLoop tests
 // ---------------------------------------------------------------------------
 
+void testEventLoopNamesSlowCallbacks()
+{
+    std::vector<std::string> lines;
+    const LogSink previous = setLogSink([&](LogLevel, std::string_view, std::string_view message) {
+        lines.emplace_back(message);
+    });
+    const auto restore = makeScopeGuard([&] { setLogSink(previous); });
+    const auto sleep = [](int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); };
+
+    EventLoop quiet;
+    quiet.post([&] { sleep(60); });
+    quiet.runOnce(0);
+    CHECK(lines.empty());
+
+    EventLoop loop;
+    loop.logSlowCallbacks(std::chrono::milliseconds(40), "test");
+    loop.post([] {});
+    loop.runOnce(0);
+    CHECK(lines.empty());
+
+    const auto postLine = std::to_string(__LINE__ + 1);
+    loop.post([&] { sleep(60); });
+    loop.runOnce(0);
+    CHECK(lines.size() == 1);
+    CHECK(lines[0].starts_with("The test loop did nothing else for "));
+    CHECK(lines[0].ends_with("test_native_foundation.cpp:" + postLine));
+
+    // A timer is named by its owner, not by the helper that starts it.
+    NativeTimer timer(loop);
+    timer.setSingleShot(true);
+    const auto timerLine = std::to_string(__LINE__ + 1);
+    timer.onTimeout([&] { sleep(60); });
+    timer.start(1);
+    for (int i = 0; i < 50 && lines.size() < 2; ++i) loop.runOnce(20);
+    CHECK(lines.size() == 2);
+    CHECK(lines[1].ends_with("test_native_foundation.cpp:" + timerLine));
+
+    // A callback that runs the loop again keeps its own name.
+    loop.post([&] {
+        loop.describeCallback("outer");
+        loop.post([&] { loop.describeCallback("inner"); });
+        loop.runOnce(0);
+        sleep(60);
+    });
+    loop.runOnce(0);
+    CHECK(lines.size() == 3);
+    CHECK(lines[2].ends_with(", outer"));
+}
+
 void testEventLoopTimersAndPost()
 {
     EventLoop loop;
@@ -2578,6 +2627,7 @@ int main()
 
     const TestCase cases[] = {
         {"EventLoop timers and cross-thread post", &testEventLoopTimersAndPost},
+        {"EventLoop slow callbacks", &testEventLoopNamesSlowCallbacks},
         {"EventLoop FD watch and AliveGuard", &testEventLoopFdWatchAndAliveGuard},
         {"ThreadPool", &testThreadPool},
         {"SqliteDb", &testSqliteDb},

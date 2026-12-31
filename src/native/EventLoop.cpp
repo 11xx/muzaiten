@@ -1,5 +1,7 @@
 #include "native/EventLoop.h"
 
+#include "native/Log.h"
+
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
@@ -165,36 +167,36 @@ void EventLoop::drainWakeupFd() noexcept
     wakeupPending_.store(false, std::memory_order_seq_cst);
 }
 
-void EventLoop::post(Task task)
+void EventLoop::post(Task task, Origin origin)
 {
     if (!task) {
         return;
     }
     {
         std::scoped_lock lock(postMutex_);
-        postQueue_.push_back(std::move(task));
+        postQueue_.push_back({std::move(task), origin});
     }
     if (!(isRunning() && isOnLoopThread())) {
         wakeup();
     }
 }
 
-EventLoop::TimerId EventLoop::scheduleAfter(Duration delay, Task callback)
+EventLoop::TimerId EventLoop::scheduleAfter(Duration delay, Task callback, Origin origin)
 {
     if (!callback) {
         return 0;
     }
     const Duration clamped = std::max(delay, Duration{0});
-    return scheduleTimerImpl(clamped, Duration{0}, false, std::move(callback));
+    return scheduleTimerImpl(clamped, Duration{0}, false, std::move(callback), origin);
 }
 
-EventLoop::TimerId EventLoop::scheduleEvery(Duration interval, Task callback)
+EventLoop::TimerId EventLoop::scheduleEvery(Duration interval, Task callback, Origin origin)
 {
     if (!callback) {
         return 0;
     }
     const Duration clamped = std::max(interval, Duration{1});
-    return scheduleTimerImpl(clamped, clamped, true, std::move(callback));
+    return scheduleTimerImpl(clamped, clamped, true, std::move(callback), origin);
 }
 
 void EventLoop::maybeCompactTimerHeapLocked()
@@ -219,7 +221,8 @@ void EventLoop::maybeCompactTimerHeapLocked()
     cancelledTimers_ = 0;
 }
 
-EventLoop::TimerId EventLoop::scheduleTimerImpl(Duration delay, Duration interval, bool repeating, Task callback)
+EventLoop::TimerId EventLoop::scheduleTimerImpl(Duration delay, Duration interval, bool repeating, Task callback,
+                                                Origin origin)
 {
     const auto due = Clock::now() + delay;
     TimerId id = 0;
@@ -250,6 +253,7 @@ EventLoop::TimerId EventLoop::scheduleTimerImpl(Duration delay, Duration interva
         entry->interval = interval;
         entry->repeating = repeating;
         entry->callback = std::move(callback);
+        entry->origin = origin;
         timers_.emplace(id, std::move(entry));
         timerHeap_.push(TimerHeapItem{due, id, nextTimerSeq_++});
         maybeCompactTimerHeapLocked();
@@ -281,7 +285,7 @@ bool EventLoop::cancelTimer(TimerId id)
     return true;
 }
 
-bool EventLoop::addFd(int fd, uint32_t events, FdCallback callback)
+bool EventLoop::addFd(int fd, uint32_t events, FdCallback callback, Origin origin)
 {
     if (fd < 0 || !callback) {
         return false;
@@ -304,6 +308,7 @@ bool EventLoop::addFd(int fd, uint32_t events, FdCallback callback)
     watch->events = events;
     watch->generation = generation;
     watch->callback = std::move(callback);
+    watch->origin = origin;
     fdWatches_.emplace(fd, watch);
     watchesByGen_.emplace(generation, std::move(watch));
     return true;
@@ -352,6 +357,30 @@ bool EventLoop::removeFd(int fd)
     return true;
 }
 
+void EventLoop::logSlowCallbacks(Duration limit, std::string name)
+{
+    slowLimit_ = limit;
+    loopName_ = std::move(name);
+}
+
+void EventLoop::describeCallback(std::string_view what)
+{
+    if (slowLimit_ > Duration::zero()) {
+        callbackDetail_ = what;
+    }
+}
+
+void EventLoop::reportSlowCallback(const Origin &origin, Duration took) const
+{
+    std::string_view file = origin.file_name();
+    if (const auto at = file.rfind("src/"); at != std::string_view::npos) {
+        file.remove_prefix(at);
+    }
+    logWarnf("The %s loop did nothing else for %lld ms: %.*s:%u%s%s", loopName_.c_str(),
+             static_cast<long long>(took.count()), static_cast<int>(file.size()), file.data(),
+             static_cast<unsigned>(origin.line()), callbackDetail_.empty() ? "" : ", ", callbackDetail_.c_str());
+}
+
 void EventLoop::quit()
 {
     quitRequested_.store(true, std::memory_order_seq_cst);
@@ -360,7 +389,7 @@ void EventLoop::quit()
 
 bool EventLoop::drainPostedTasks()
 {
-    std::deque<Task> batch;
+    std::deque<PostedTask> batch;
     {
         std::scoped_lock lock(postMutex_);
         if (postQueue_.empty()) {
@@ -371,11 +400,11 @@ bool EventLoop::drainPostedTasks()
 
     bool didWork = false;
     while (!batch.empty()) {
-        Task task = std::move(batch.front());
+        PostedTask posted = std::move(batch.front());
         batch.pop_front();
-        if (task) {
+        if (posted.task) {
             didWork = true;
-            task();
+            dispatch(posted.origin, posted.task);
         }
         if (quitRequested_.load(std::memory_order_acquire)) {
             break;
@@ -438,7 +467,7 @@ bool EventLoop::drainDueTimers()
     for (size_t i = 0; i < dueEntries.size(); ++i) {
         auto &entry = dueEntries[i];
         if (!entry->cancelled.load(std::memory_order_acquire) && entry->callback) {
-            entry->callback();
+            dispatch(entry->origin, entry->callback);
         }
         if (entry->repeating) {
             std::scoped_lock lock(timerMutex_);
@@ -607,7 +636,7 @@ bool EventLoop::runOnce(int timeoutMs)
 
         if (watch != nullptr && !watch->removed.load(std::memory_order_acquire) && watch->callback) {
             didWork = true;
-            watch->callback(events[i].events);
+            dispatch(watch->origin, [&] { watch->callback(events[i].events); });
         }
         if (quitRequested_.load(std::memory_order_acquire)) {
             break;
@@ -713,10 +742,11 @@ int NativeTimer::interval() const noexcept
     return state_ != nullptr ? state_->intervalMs : 0;
 }
 
-void NativeTimer::onTimeout(std::function<void()> callback)
+void NativeTimer::onTimeout(std::function<void()> callback, EventLoop::Origin origin)
 {
     ensureState();
     state_->callback = std::move(callback);
+    state_->origin = origin;
 }
 
 void NativeTimer::start(int ms)
@@ -765,9 +795,9 @@ void NativeTimer::start()
     const auto dur = EventLoop::Duration(std::max(0, state_->intervalMs));
     state_->due = EventLoop::Clock::now() + dur;
     if (state_->singleShot) {
-        state_->timerId = loop->scheduleAfter(dur, std::move(fire));
+        state_->timerId = loop->scheduleAfter(dur, std::move(fire), state_->origin);
     } else {
-        state_->timerId = loop->scheduleEvery(dur, std::move(fire));
+        state_->timerId = loop->scheduleEvery(dur, std::move(fire), state_->origin);
     }
     if (state_->timerId == 0) {
         state_->active = false;
@@ -807,7 +837,7 @@ int NativeTimer::remainingTime() const noexcept
     return static_cast<int>(std::min<int64_t>(rem, std::numeric_limits<int>::max()));
 }
 
-void postGuarded(EventLoop &loop, AliveToken token, EventLoop::Task fn)
+void postGuarded(EventLoop &loop, AliveToken token, EventLoop::Task fn, EventLoop::Origin origin)
 {
     if (!token.alive() || !fn) {
         return;
@@ -816,7 +846,7 @@ void postGuarded(EventLoop &loop, AliveToken token, EventLoop::Task fn)
         if (token.alive()) {
             fn();
         }
-    });
+    }, origin);
 }
 
 } // namespace muzaiten::native
