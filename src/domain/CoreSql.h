@@ -1,6 +1,7 @@
 #pragma once
 
 #include "domain/CoreStore.h"
+#include "domain/RecordPacking.h"
 #include "domain/binding/FileContentProof.h"
 #include "app/StorePathChecks.h"
 #include "musicdata/CodecError.h"
@@ -85,7 +86,7 @@ public:
     Database(const std::filesystem::path &file, DatabaseAccess access,
         std::optional<CacheProfile> profile = std::nullopt);
     void check(int status) const;
-    void exec(const char *sql) const { check(sqlite3_exec(handle.get(), sql, nullptr, nullptr, nullptr)); }
+    void exec(const char *sql) const { check(defineSchema(handle.get(), sql)); }
     RowId inserted() const { return sqlite3_last_insert_rowid(handle.get()); }
     sqlite3 *get() const { return handle.get(); }
     void configureWal(bool persistent) const;

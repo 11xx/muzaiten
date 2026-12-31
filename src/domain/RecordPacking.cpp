@@ -4,6 +4,7 @@
 #include <zstd.h>
 
 #include <memory>
+#include <string_view>
 #include <vector>
 
 namespace muzaiten::domain::detail {
@@ -103,6 +104,18 @@ int viewPackedRecords(sqlite3 *connection)
             mzt_unpack(assignments) AS assignments,evidence,archive,archive_size,comparable,
             mzt_unpack(subject_evidence) AS subject_evidence,observed_at FROM main.ops_file_capture;)",
         nullptr, nullptr, nullptr);
+}
+
+int defineSchema(sqlite3 *connection, const char *statements)
+{
+    const std::string_view text(statements);
+    const bool onPacked = text.contains("ON ops_file_capture") || text.contains("ON record") || text.contains("ON ops_source_group");
+    if (!onPacked || (!text.contains("CREATE INDEX") && !text.contains("CREATE TRIGGER")))
+        return sqlite3_exec(connection, statements, nullptr, nullptr, nullptr);
+    sqlite3_exec(connection, "DROP VIEW IF EXISTS temp.record; DROP VIEW IF EXISTS temp.ops_source_group;"
+        "DROP VIEW IF EXISTS temp.ops_file_capture", nullptr, nullptr, nullptr);
+    const int status = sqlite3_exec(connection, statements, nullptr, nullptr, nullptr);
+    return status != SQLITE_OK ? status : viewPackedRecords(connection);
 }
 
 } // namespace muzaiten::domain::detail

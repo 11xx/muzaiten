@@ -17,4 +17,8 @@ int installRecordPacking(sqlite3 *connection);
 // so whoever creates the tables calls this again afterwards.
 int viewPackedRecords(sqlite3 *connection);
 
+// Runs statements that define the schema. An index or trigger on a packed table
+// needs the table and not its view, so the view steps aside meanwhile.
+int defineSchema(sqlite3 *connection, const char *statements);
+
 } // namespace muzaiten::domain::detail
