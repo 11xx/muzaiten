@@ -2,6 +2,7 @@
 #include "mzt_layout_dsl.h"
 #include "files_types.h"
 
+#include <sys/stat.h>
 #include <umber-shell/plat.h>
 
 #include <errno.h>
@@ -78,6 +79,10 @@ static bool read_whole_file(const char *path, char **out_buf, size_t *out_len) {
     }
     size_t rd = fread(buf, 1U, (size_t)sz, fp);
     fclose(fp);
+    if (rd != (size_t)sz) {
+        free(buf);
+        return false;
+    }
     buf[rd] = '\0';
     *out_buf = buf;
     *out_len = rd;
@@ -126,12 +131,14 @@ static bool parked_state_file(const char *ws_path, const char *base_path, const 
 
 /* Parks the adjustments of another layout or preset and takes back those of this one. A base with
  * a file keeps its place also while that file is refused. False leaves the adjustments of the
- * other layout in the active file. */
+ * other layout in the active file, also when that file cannot be read. */
 static bool switch_base(const char *ws_path, const char *base_path, bool has_file, const char *base_sha256) {
     char *text = NULL;
     size_t len = 0U;
     char old_path[PATH_MAX] = "", old_sha[65] = "", parked[PATH_MAX];
+    struct stat st;
     if (read_whole_file(ws_path, &text, &len)) read_base_header(text, old_path, old_sha);
+    else if (stat(ws_path, &st) == 0 ? st.st_size > 0 : errno != ENOENT) return false;
     free(text);
     if (old_sha[0] != '\0') {
         bool same_path = old_path[0] == '\0' || strcmp(old_path, base_path) == 0;
@@ -188,7 +195,7 @@ bool mzt_workspace_load(const mzt_paths *paths, const char *base_layout_path,
     if (ws_path[0] != '\0' && !switch_base(ws_path, eff_base, from_disk || base_refused, res.base_layout_sha256)) {
         res.workspace_locked = true;
         if (err != NULL && err_cap > 0U && err[0] == '\0')
-            snprintf(err, err_cap, "Adjustments of the other layout could not be set aside, so changes are not saved");
+            snprintf(err, err_cap, "The saved layout adjustments could not be read or set aside, so changes are not saved");
     }
     char *ws_buf = NULL;
     size_t ws_len = 0U;
