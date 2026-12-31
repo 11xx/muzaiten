@@ -6382,6 +6382,8 @@ void PlayerCore::prepareNext()
             || differs(m_currentTrack.bitDepth, candidate.bitDepth))
         && !m_backend->followsFormatChanges();
     if (!gapless || reopens || isDsdTrack(m_currentTrack) || isDsdTrack(candidate)) {
+        // Kept, so that asking again does not draw another song.
+        if (reopens) m_preparedOccurrenceId = candidate.queueOccurrenceId;
         m_preparedContext = decisionContext();
         m_backendGaplessCleared = true;
         m_backend->setGaplessStopPending(stopGapless);

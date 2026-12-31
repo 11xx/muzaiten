@@ -3249,38 +3249,43 @@ void PlayerCoreTest::libraryShufflePullRateMatchesPercent()
     // prepared pull pulls on p * p of natural ends (0.09). The seed makes the
     // 1,000 steps of each kind reproducible; the bound sits 5 standard
     // deviations from 0.30.
-    std::vector<Track> queue;
-    for (int row = 0; row < 8; ++row) {
-        queue.push_back(makeTrack(std::string("/q") + std::to_string(row)));
-    }
-    m_core->resetQueue(queue);
-    std::vector<std::string> proposed;
-    installCountingLibraryProvider(proposed);
-    m_core->seedRandom(20261019);
-    m_core->setRepeatMode(RepeatMode::All);
-    m_core->setShuffleMode(ShuffleMode::Library);
-    m_core->setLibraryShufflePercent(30);
-    m_core->playAt(0);
+    for (const bool joined : {true, false}) {
+        m_backend->followsFormats = joined;
+        std::vector<Track> queue;
+        for (int row = 0; row < 8; ++row) {
+            queue.push_back(makeTrack(std::string("/q") + std::to_string(row)));
+            // Neighbours in different formats cannot be joined by such an output.
+            if (!joined) queue.back().sampleRateHz = row % 2 == 0 ? 44100 : 48000;
+        }
+        m_core->resetQueue(queue);
+        std::vector<std::string> proposed;
+        installCountingLibraryProvider(proposed);
+        m_core->seedRandom(20261019);
+        m_core->setRepeatMode(RepeatMode::All);
+        m_core->setShuffleMode(ShuffleMode::Library);
+        m_core->setLibraryShufflePercent(30);
+        m_core->playAt(0);
 
-    constexpr int stepsPerKind = 1000;
-    int nextPulls = 0;
-    int naturalPulls = 0;
-    for (int step = 0; step < 2 * stepsPerKind; ++step) {
-        const std::size_t sizeBefore = m_core->queue().size();
-        const bool explicitNext = step % 2 == 0;
-        if (explicitNext) {
-            m_core->next();
-        } else {
-            endTrackNaturally();
+        constexpr int stepsPerKind = 1000;
+        int nextPulls = 0;
+        int naturalPulls = 0;
+        for (int step = 0; step < 2 * stepsPerKind; ++step) {
+            const std::size_t sizeBefore = m_core->queue().size();
+            const bool explicitNext = step % 2 == 0;
+            if (explicitNext) {
+                m_core->next();
+            } else {
+                endTrackNaturally();
+            }
+            if (m_core->queue().size() > sizeBefore) {
+                ++(explicitNext ? nextPulls : naturalPulls);
+            }
         }
-        if (m_core->queue().size() > sizeBefore) {
-            ++(explicitNext ? nextPulls : naturalPulls);
-        }
+        const double nextRate = double(nextPulls) / stepsPerKind;
+        const double naturalRate = double(naturalPulls) / stepsPerKind;
+        NT_VERIFY2(nextRate > 0.23 && nextRate < 0.37, std::to_string(nextRate).c_str());
+        NT_VERIFY2(naturalRate > 0.23 && naturalRate < 0.37, std::to_string(naturalRate).c_str());
     }
-    const double nextRate = double(nextPulls) / stepsPerKind;
-    const double naturalRate = double(naturalPulls) / stepsPerKind;
-    NT_VERIFY2(nextRate > 0.23 && nextRate < 0.37, std::to_string(nextRate).c_str());
-    NT_VERIFY2(naturalRate > 0.23 && naturalRate < 0.37, std::to_string(naturalRate).c_str());
 }
 
 void PlayerCoreTest::queueShuffleNextRepicksPreparedRow()

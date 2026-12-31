@@ -91,7 +91,8 @@ public:
     bool isOutputInitialized() const override { assertRuntimeEntry(); return m_gstInitialized; }
     DsdSupport dsdSupport() const override;
     bool supportsSharedEndpoint() const override { assertRuntimeEntry(); return true; }
-    bool followsFormatChanges() const override { return m_sinkFactory != "pipewiresink"; }
+    // Before the first song the output is not chosen yet and may be PipeWire's.
+    bool followsFormatChanges() const override { return !m_sinkFactory.empty() && m_sinkFactory != "pipewiresink"; }
     OutputStatus outputStatus() const override;
     std::vector<OutputEndpoint> sharedEndpoints(const std::string &sinkChoice) const override;
     void setDirectDeviceCheck(DirectDeviceCheck check) override { assertRuntimeEntry(); m_directCheck = std::move(check); }
