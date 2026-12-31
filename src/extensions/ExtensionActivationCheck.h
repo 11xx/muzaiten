@@ -32,8 +32,8 @@ public:
     static ExtensionActivationCheckResult parseOutput(int exitCode, ExitStatus exitStatus,
                                                       std::string_view stdoutBytes);
 
-    void start(const std::string &executable, const ExtensionActivationCheck &check,
-               int timeoutOverrideMs, std::function<void(ExtensionActivationCheckResult)> done);
+    void start(const ExtensionManifest &manifest, int timeoutOverrideMs,
+               std::function<void(ExtensionActivationCheckResult)> done);
     void cancel();
     bool running() const { return m_running; }
 

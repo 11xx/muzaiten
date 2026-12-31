@@ -272,6 +272,11 @@ static ExtensionManifest read(const std::string &path, bool verifyExecutable)
         || result.status.version.empty() || muzaiten::native::countUtf8CodePoints(result.status.version) > 80
         || muzaiten::native::countUtf8CodePoints(result.status.publisher) > 256)
         return fail("Invalid extension name, version or publisher");
+    if (const Json *files = muzaiten::native::findField(object, "file_access"); files != nullptr) {
+        if (!files->is_string() || files->get<std::string>() != "own")
+            return fail("Extension file_access must be \"own\"");
+        result.status.ownFilesOnly = true;
+    }
     if (const Json *recLabelVal = muzaiten::native::findField(object, "recommendation_label"); recLabelVal != nullptr) {
         if (!recLabelVal->is_string())
             return fail("Extension recommendation_label must be a string");
@@ -713,3 +718,17 @@ std::vector<ExtensionManifest> discover(const std::vector<std::string> &director
     return result;
 }
 } // namespace ExtensionManifestReader
+
+std::expected<std::shared_ptr<const muzaiten::native::FileAccessLimit>, std::string> limitToOwnFiles(
+    const ExtensionManifest &manifest, std::vector<std::filesystem::path> own)
+{
+    muzaiten::native::FileAccessLimit::Paths paths;
+    paths.readOnly = muzaiten::native::FileAccessLimit::systemPaths();
+    paths.readOnly.push_back(std::filesystem::path(manifest.path).parent_path());
+    // Only the program itself when it lives elsewhere, as its directory may
+    // hold anything.
+    paths.readOnly.emplace_back(manifest.status.executable);
+    paths.readWrite = std::move(own);
+    for (const auto *device : {"/dev/null", "/dev/zero", "/dev/urandom", "/dev/random"}) paths.readWrite.emplace_back(device);
+    return muzaiten::native::FileAccessLimit::create(paths);
+}

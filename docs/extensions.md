@@ -5,6 +5,11 @@ runs as a separate program with your permissions. Only install one you
 trust. The approvals in muzaiten control what it can request from the
 player. It can still read files and use the network on its own.
 
+`muzaiten extensions` shows a **Files** line for each extension. **Its own
+only** means that muzaiten starts the extension so that it cannot open your
+other files. It can still use the network. **Everything you can open** means
+that there is no such limit.
+
 ## Install and enable an extension
 
 Open **Extensions > Manage extensions**. Use **Install...** or **Manage >

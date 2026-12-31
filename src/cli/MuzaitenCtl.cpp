@@ -4774,6 +4774,8 @@ int main(int argc, char **argv) try
                 if (!missing.empty()) std::printf("  missing: %s\n", joinStd(missing, ", ").c_str());
                 std::printf("  %s, %s\n", nj::getString(extension, "source") == "managed" ? "Managed" : "Locally managed",
                             (nj::getString(extension, "trust")).c_str());
+                std::printf("  Files: %s\n", nj::getString(extension, "file_access") == "own"
+                    ? "its own only" : "everything you can open");
                 if (!nj::getString(extension, "remote_version").empty())
                     std::printf("  Update available: %s %s\n", (nj::getString(extension, "remote_version")).c_str(),
                                 (nj::getString(extension, "release_hold")).c_str());

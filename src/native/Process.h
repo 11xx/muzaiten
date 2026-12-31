@@ -1,6 +1,7 @@
 #pragma once
 
 #include "native/EventLoop.h"
+#include "native/FileAccessLimit.h"
 
 #include <chrono>
 #include <cstddef>
@@ -29,6 +30,8 @@ struct ProcessSpec {
     bool newProcessGroup = true;
     bool killOnParentDeath = true;
     bool mergeStderrToStdout = false;
+    // The child starts only if this limit could be applied to it.
+    std::shared_ptr<const FileAccessLimit> fileAccess = {};
 };
 
 struct ProcessResult {

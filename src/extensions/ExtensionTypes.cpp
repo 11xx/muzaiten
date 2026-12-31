@@ -1,5 +1,6 @@
 #include "extensions/ExtensionTypes.h"
 #include "native/Crypto.h"
+#include "native/FileAccessLimit.h"
 #include "native/Json.h"
 #include "native/Utf8.h"
 
@@ -200,6 +201,11 @@ Json ExtensionStatus::compatibilityJson() const
             {"missing", muzaiten::native::toJsonStringArray(missingRequirements)}};
 }
 
+std::string ExtensionStatus::fileAccess() const
+{
+    return ownFilesOnly && muzaiten::native::FileAccessLimit::available() ? "own" : "all";
+}
+
 std::string ExtensionStatus::compatibilityMessage() const
 {
     std::string joined;
@@ -287,6 +293,7 @@ Json extensionStatusJson(const ExtensionStatus &status)
         {"version", status.version},
         {"publisher", status.publisher},
         {"executable", status.executable},
+        {"file_access", status.fileAccess()},
         {"capabilities", muzaiten::native::toJsonStringArray(status.capabilities)},
         {"optional_capabilities", muzaiten::native::toJsonStringArray(status.optionalCapabilities)},
         {"available_optional", muzaiten::native::toJsonStringArray(status.availableOptional)},

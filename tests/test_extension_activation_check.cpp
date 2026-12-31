@@ -418,12 +418,16 @@ public:
         "    ;;\n"
         "esac\n", true));
 
-    auto runCheck = [&](const std::vector<std::string> &args, int timeoutOverrideMs = 0)
+    auto runCheck = [&](const std::vector<std::string> &args, int timeoutOverrideMs = 0, bool ownFilesOnly = false)
         -> std::optional<ExtensionActivationCheckResult> {
         ExtensionActivationCheckRunner runner;
-        ExtensionActivationCheck spec{true, args, 15000, false};
+        ExtensionManifest manifest;
+        manifest.path = dir.filePath("probe.extension.json").string();
+        manifest.status.executable = script.string();
+        manifest.status.ownFilesOnly = ownFilesOnly;
+        manifest.activationCheck = {true, args, 15000, false};
         std::optional<ExtensionActivationCheckResult> out;
-        runner.start(script.string(), spec, timeoutOverrideMs, [&](ExtensionActivationCheckResult r) {
+        runner.start(manifest, timeoutOverrideMs, [&](ExtensionActivationCheckResult r) {
             out = std::move(r);
         });
         (void)nt::waitFor([&] { return out.has_value(); }, 5000);
@@ -441,6 +445,15 @@ public:
         const auto childHome = nt::readFile(homeRecord);
         NT_VERIFY(childHome.has_value() && !childHome->empty());
         NT_VERIFY(!nt::fileExists(*childHome));
+    }
+
+    // The limit of the extension holds for its check too. The package can be read, not written.
+    if (muzaiten::native::FileAccessLimit::available()) {
+        const fs::path outside = dir.filePath("outside.txt");
+        const auto res = runCheck({"env", outside.string()}, 0, true);
+        NT_VERIFY(res.has_value());
+        NT_COMPARE(res->outcome, ExtensionActivationCheckResult::Outcome::Passed);
+        NT_VERIFY(!nt::fileExists(outside));
     }
 
     // Crash via signal.
