@@ -369,6 +369,9 @@ constexpr int replyTimeoutMs = 5000;
 constexpr int radioStartServerTimeoutMs = 30000;
 constexpr int radioStartClientTimeoutMs = 35000;
 constexpr int semanticQueryTimeoutMs = 10 * 60 * 1000;
+constexpr int releaseTimeoutMs = 2 * 60 * 1000;
+// The player ends a release download itself after ten minutes, then installs it.
+constexpr int releaseDownloadTimeoutMs = 10 * 60 * 1000 + releaseTimeoutMs;
 constexpr int defaultSemanticSearchLimit = 20;
 
 void printUsage()
@@ -4751,9 +4754,9 @@ int runProgram(int argc, char **argv) try
     const Json request{{"command", command}, {"args", args}};
     const std::string encodedRequest = muzaiten::native::dumpJsonSafe(request) + '\n';
 
-    const bool releaseRequest = command == "extensions-install" || command == "extensions-install-update"
-        || command == "extensions-check-updates";
-    const int waitTimeoutMs = releaseRequest ? 120000
+    const bool releaseRequest = command == "extensions-install" || command == "extensions-check-updates";
+    const int waitTimeoutMs = command == "extensions-install-update" ? releaseDownloadTimeoutMs
+        : releaseRequest ? releaseTimeoutMs
         : (command == "runtime-shutdown" && runtimeStopWait) ? runtimeStopTimeoutMs
         : deferredRadioStart ? radioStartClientTimeoutMs : replyTimeoutMs;
     muzaiten::native::Deadline deadline(waitTimeoutMs);
