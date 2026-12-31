@@ -385,9 +385,8 @@ Scored score(const Candidate &candidate, const Affinity &affinity, const SeedCon
             return it != seed.genreIdf.end() ? it->second : 0.0;
         };
         if (seed.weightedGenres.empty()) {
-            const std::unordered_set<std::string> seedGenres(seed.genresFolded.cbegin(), seed.genresFolded.cend());
             for (const std::string &genre : candidate.genresFolded) {
-                if (seedGenres.contains(genre)) {
+                if (std::ranges::find(seed.genresFolded, genre) != seed.genresFolded.end()) {
                     idfSum += idfFor(genre);
                 }
             }

@@ -602,10 +602,8 @@ RadioSession::RadioSession(std::vector<TrackScorer::Candidate> pool,
                            TrackScorer::Weights weights,
                            std::unordered_map<std::int64_t, std::vector<float>> embeddingsByGroup,
                            TrackScorer::RadioSessionDecay sessionDecay)
-    : m_pool(std::move(pool))
-    , m_affinities(std::move(affinities))
-    , m_genreIdf(std::move(genreIdf))
-    , m_embeddingsByGroup(std::move(embeddingsByGroup))
+    : m_library(makeLibrary(std::move(pool), std::move(affinities), std::move(genreIdf),
+                            std::move(embeddingsByGroup)))
     , m_seed(std::move(seed))
     , m_weights(std::move(weights))
     , m_sessionDecay(std::move(sessionDecay))
@@ -618,12 +616,8 @@ RadioSession::RadioSession(std::vector<TrackScorer::Candidate> pool,
     // genres enter it (notePlayed() filters the other entry point).
     m_seed.genresFolded = informativeGenres(m_seed.genresFolded);
 
-    m_byPath.reserve(m_pool.size() + 1);
-    for (const TrackScorer::Candidate &candidate : m_pool) {
-        m_byPath[candidate.path] = candidate;
-    }
     if (!m_seed.path.empty()) {
-        m_byPath[m_seed.path] = m_seed;
+        m_ownTracks[m_seed.path] = m_seed;
     }
     if (!m_seed.songKey.empty()) {
         m_usedSongKeys.insert(m_seed.songKey);
@@ -660,10 +654,8 @@ RadioSession::RadioSession(std::vector<TrackScorer::Candidate> pool,
     : m_contextMode(contextMode)
     , m_vectorAnchorSession(true)
     , m_anchors(std::move(anchors))
-    , m_pool(std::move(pool))
-    , m_affinities(std::move(affinities))
-    , m_genreIdf(std::move(genreIdf))
-    , m_embeddingsByGroup(std::move(embeddingsByGroup))
+    , m_library(makeLibrary(std::move(pool), std::move(affinities), std::move(genreIdf),
+                            std::move(embeddingsByGroup)))
     , m_weights(std::move(weights))
     , m_sessionDecay(std::move(sessionDecay))
     , m_exploration(std::clamp(exploration0To100, 0, 100))
@@ -691,13 +683,9 @@ RadioSession::RadioSession(std::vector<TrackScorer::Candidate> pool,
         }
     }
 
-    m_byPath.reserve(m_pool.size() + m_anchors.size());
-    for (const TrackScorer::Candidate &candidate : m_pool) {
-        m_byPath[candidate.path] = candidate;
-    }
     for (const TrackScorer::Candidate &anchor : m_anchors) {
         if (!anchor.path.empty()) {
-            m_byPath[anchor.path] = anchor;
+            m_ownTracks[anchor.path] = anchor;
         }
     }
     if (m_contextMode == ContextMode::PermanentAnchor) {
@@ -706,6 +694,45 @@ RadioSession::RadioSession(std::vector<TrackScorer::Candidate> pool,
         }
         pushRecentArtist(m_recentArtists, m_seed.artistFolded, kThrottleArtists);
     }
+}
+
+std::shared_ptr<const RadioSession::Library> RadioSession::makeLibrary(
+    std::vector<TrackScorer::Candidate> candidates,
+    std::unordered_map<std::string, TrackScorer::Affinity> affinities,
+    std::unordered_map<std::string, double> genreIdf,
+    std::unordered_map<std::int64_t, std::vector<float>> embeddingsByGroup)
+{
+    auto library = std::make_shared<Library>();
+    library->candidates = std::move(candidates);
+    library->affinities = std::move(affinities);
+    library->genreIdf = std::move(genreIdf);
+    library->embeddingsByGroup = std::move(embeddingsByGroup);
+    library->byPath.reserve(library->candidates.size());
+    for (const TrackScorer::Candidate &candidate : library->candidates) {
+        library->byPath.insert_or_assign(candidate.path, &candidate);
+    }
+    return library;
+}
+
+const TrackScorer::Candidate *RadioSession::knownTrack(const std::string &path) const
+{
+    if (const auto own = m_ownTracks.find(path); own != m_ownTracks.end()) {
+        return &own->second;
+    }
+    const auto candidate = m_library->byPath.find(path);
+    return candidate != m_library->byPath.end() ? candidate->second : nullptr;
+}
+
+std::unordered_map<std::string, double> RadioSession::genreWeights(const std::vector<std::string> &genres) const
+{
+    std::unordered_map<std::string, double> weights;
+    weights.reserve(genres.size());
+    for (const std::string &genre : genres) {
+        if (const auto it = m_library->genreIdf.find(genre); it != m_library->genreIdf.end()) {
+            weights.emplace(genre, it->second);
+        }
+    }
+    return weights;
 }
 
 std::vector<std::string> RadioSession::rollingGenres() const
@@ -754,11 +781,11 @@ std::vector<float> RadioSession::rollingAudioCentroid() const
 {
     std::vector<double> sum;
     int count = 0;
-    if (const std::vector<float> *seedEmbedding = candidateEmbedding(m_seed, m_embeddingsByGroup)) {
+    if (const std::vector<float> *seedEmbedding = candidateEmbedding(m_seed, m_library->embeddingsByGroup)) {
         addEmbedding(sum, count, *seedEmbedding);
     }
     for (std::int64_t groupId : m_playedContentGroups) {
-        if (const auto it = m_embeddingsByGroup.find(groupId); it != m_embeddingsByGroup.end()) {
+        if (const auto it = m_library->embeddingsByGroup.find(groupId); it != m_library->embeddingsByGroup.end()) {
             addEmbedding(sum, count, it->second);
         }
     }
@@ -769,9 +796,8 @@ std::vector<std::string> RadioSession::pendingArtists() const
 {
     std::vector<std::string> artists = m_recentArtists;
     for (const std::string &path : m_pendingPaths) {
-        const auto it = m_byPath.find(path);
-        if (it != m_byPath.end()) {
-            pushRecentArtist(artists, it->second.artistFolded, kThrottleArtists);
+        if (const TrackScorer::Candidate *known = knownTrack(path)) {
+            pushRecentArtist(artists, known->artistFolded, kThrottleArtists);
         }
     }
     return artists;
@@ -897,7 +923,7 @@ TrackScorer::SeedContext RadioSession::movingContext(const TrackScorer::Candidat
             energySum += weight * candidate.energy;
             energyWeightSum += weight;
         }
-        if (const std::vector<float> *embedding = candidateEmbedding(candidate, m_embeddingsByGroup)) {
+        if (const std::vector<float> *embedding = candidateEmbedding(candidate, m_library->embeddingsByGroup)) {
             addWeightedEmbedding(audioSum, audioWeightSum, *embedding, weight);
         }
     };
@@ -907,15 +933,13 @@ TrackScorer::SeedContext RadioSession::movingContext(const TrackScorer::Candidat
                                         / kAnchorContextHalfLifePicks));
     }
     for (const ConfirmedContextEntry &entry : m_confirmedContext) {
-        const auto it = m_byPath.find(entry.path);
-        if (it != m_byPath.end()) {
-            addCandidate(it->second, entry.weight);
+        if (const TrackScorer::Candidate *known = knownTrack(entry.path)) {
+            addCandidate(*known, entry.weight);
         }
     }
     for (const std::string &path : m_pendingPaths) {
-        const auto it = m_byPath.find(path);
-        if (it != m_byPath.end()) {
-            addCandidate(it->second, kPendingContextWeight);
+        if (const TrackScorer::Candidate *known = knownTrack(path)) {
+            addCandidate(*known, kPendingContextWeight);
         }
     }
 
@@ -935,14 +959,14 @@ TrackScorer::SeedContext RadioSession::movingContext(const TrackScorer::Candidat
     TrackScorer::SeedContext context;
     context.genresFolded = std::move(genres);
     context.weightedGenres = std::move(weightedGenres);
-    context.genreIdf = m_genreIdf;
+    context.genreIdf = genreWeights(context.genresFolded);
     const std::vector<std::string> artists = pendingArtists();
     context.recentArtistsFolded = recentArtistTokens(artists);
     context.contextYear = yearWeightSum > 0.0 ? yearSum / yearWeightSum : 0.0;
     context.contextTempoBpm = tempoWeightSum > 0.0 ? tempoSum / tempoWeightSum : -1.0;
     context.contextEnergy = energyWeightSum > 0.0 ? energySum / energyWeightSum : -1.0;
     context.audioCentroid = normalizedWeightedMean(audioSum, audioWeightSum);
-    context.embeddingsByGroup = &m_embeddingsByGroup;
+    context.embeddingsByGroup = &m_library->embeddingsByGroup;
     context.nowSecs = m_nowSecs;
     context.exploration0To100 = m_exploration;
     context.sessionTrackNumber = m_generatedPickCount + 1;
@@ -983,24 +1007,24 @@ TrackScorer::SeedContext RadioSession::permanentMultiContext(
 
     std::vector<double> audioSum;
     int audioCount = 0;
-    if (const std::vector<float> *baseEmbedding = candidateEmbedding(base, m_embeddingsByGroup)) {
+    if (const std::vector<float> *baseEmbedding = candidateEmbedding(base, m_library->embeddingsByGroup)) {
         addEmbedding(audioSum, audioCount, *baseEmbedding);
     }
     for (std::int64_t groupId : m_playedContentGroups) {
-        if (const auto it = m_embeddingsByGroup.find(groupId); it != m_embeddingsByGroup.end()) {
+        if (const auto it = m_library->embeddingsByGroup.find(groupId); it != m_library->embeddingsByGroup.end()) {
             addEmbedding(audioSum, audioCount, it->second);
         }
     }
 
     TrackScorer::SeedContext context;
     context.genresFolded = std::move(genres);
-    context.genreIdf = m_genreIdf;
+    context.genreIdf = genreWeights(context.genresFolded);
     context.recentArtistsFolded = recentArtistTokens(recentArtists);
     context.year = base.year;
     context.contextTempoBpm = tempoCount > 0 ? tempo / tempoCount : base.tempoBpm;
     context.contextEnergy = energyCount > 0 ? energy / energyCount : base.energy;
     context.audioCentroid = normalizedMean(audioSum, audioCount);
-    context.embeddingsByGroup = &m_embeddingsByGroup;
+    context.embeddingsByGroup = &m_library->embeddingsByGroup;
     context.nowSecs = m_nowSecs;
     context.exploration0To100 = m_exploration;
     context.sessionTrackNumber = m_generatedPickCount + 1;
@@ -1028,10 +1052,10 @@ void RadioSession::recordPick(const TrackScorer::Candidate &candidate, const Tra
         // the same content as the scored candidate. Alias the row so notePlayed
         // and exclusion lookups resolve the played path to the candidate's
         // genres, scalars, and content group instead of silently missing.
-        if (!m_byPath.contains(reasonPath)) {
+        if (knownTrack(reasonPath) == nullptr) {
             TrackScorer::Candidate alias = candidate;
             alias.path = reasonPath;
-            m_byPath.emplace(reasonPath, std::move(alias));
+            m_ownTracks.emplace(reasonPath, std::move(alias));
         }
     }
     if (m_contextMode == ContextMode::MovingContext) {
@@ -1087,9 +1111,8 @@ std::vector<Track> RadioSession::nextTracks(int count, const std::unordered_set<
 
     std::unordered_set<std::string> excludedSongKeys;
     for (const std::string &path : excludePaths) {
-        const auto it = m_byPath.find(path);
-        if (it != m_byPath.end() && !it->second.songKey.empty()) {
-            excludedSongKeys.insert(it->second.songKey);
+        if (const TrackScorer::Candidate *known = knownTrack(path); known != nullptr && !known->songKey.empty()) {
+            excludedSongKeys.insert(known->songKey);
         }
     }
 
@@ -1109,12 +1132,12 @@ std::vector<Track> RadioSession::nextTracks(int count, const std::unordered_set<
         // index, and update only rating/novelty in place if session decay steps.
         TrackScorer::SeedContext baseContext;
         baseContext.genresFolded = rollingGenres();
-        baseContext.genreIdf = m_genreIdf;
+        baseContext.genreIdf = genreWeights(baseContext.genresFolded);
         baseContext.year = m_seed.year;
         baseContext.contextTempoBpm = rollingTempoBpm();
         baseContext.contextEnergy = rollingEnergy();
         baseContext.audioCentroid = rollingAudioCentroid();
-        baseContext.embeddingsByGroup = &m_embeddingsByGroup;
+        baseContext.embeddingsByGroup = &m_library->embeddingsByGroup;
         baseContext.nowSecs = m_nowSecs;
         baseContext.exploration0To100 = m_exploration;
         baseContext.sessionTrackNumber = m_generatedPickCount + 1;
@@ -1123,8 +1146,8 @@ std::vector<Track> RadioSession::nextTracks(int count, const std::unordered_set<
         baseContext.tasteProfileName = m_tasteProfileName;
 
         std::vector<ScoredEntry> batchScored;
-        batchScored.reserve(m_pool.size());
-        for (const TrackScorer::Candidate &candidate : std::as_const(m_pool)) {
+        batchScored.reserve(m_library->candidates.size());
+        for (const TrackScorer::Candidate &candidate : m_library->candidates) {
             if (candidate.path.empty() || m_usedPaths.contains(candidate.path)
                 || excludePaths.contains(candidate.path) || anchorExcluded(candidate)) {
                 continue;
@@ -1137,7 +1160,7 @@ std::vector<Track> RadioSession::nextTracks(int count, const std::unordered_set<
                 continue;
             }
             batchScored.emplace_back(
-                TrackScorer::score(candidate, lookupAffinity(m_affinities, candidate.path), baseContext, m_weights),
+                TrackScorer::score(candidate, lookupAffinity(m_library->affinities, candidate.path), baseContext, m_weights),
                 &candidate);
         }
         if (batchScored.empty()) {
@@ -1171,7 +1194,7 @@ std::vector<Track> RadioSession::nextTracks(int count, const std::unordered_set<
                     const double base = newRatingWeight * (candidate.effectiveRating0To100 / 100.0);
                     newRating = candidate.hasUserRating ? base * m_weights.userRatingBoost : base;
                 }
-                const TrackScorer::Affinity affinity = lookupAffinity(m_affinities, candidate.path);
+                const TrackScorer::Affinity affinity = lookupAffinity(m_library->affinities, candidate.path);
                 const int totalPlays = TrackScorer::timesPlayed(affinity);
                 const double noveltyRatio = std::max(0.0, 1.0 - totalPlays / m_weights.noveltyZeroAt);
                 const double newNovelty = noveltyRatio > 0.0
@@ -1292,8 +1315,8 @@ std::vector<Track> RadioSession::nextTracks(int count, const std::unordered_set<
         context.tasteProfileName = m_tasteProfileName;
 
         std::vector<ScoredEntry> scored;
-        scored.reserve(m_pool.size());
-        for (const TrackScorer::Candidate &candidate : std::as_const(m_pool)) {
+        scored.reserve(m_library->candidates.size());
+        for (const TrackScorer::Candidate &candidate : m_library->candidates) {
             if (candidate.path.empty() || m_usedPaths.contains(candidate.path)
                 || excludePaths.contains(candidate.path) || anchorExcluded(candidate)
                 || failedPaths.contains(candidate.path)) {
@@ -1309,7 +1332,7 @@ std::vector<Track> RadioSession::nextTracks(int count, const std::unordered_set<
                 continue;
             }
             scored.emplace_back(
-                TrackScorer::score(candidate, lookupAffinity(m_affinities, candidate.path), context, m_weights),
+                TrackScorer::score(candidate, lookupAffinity(m_library->affinities, candidate.path), context, m_weights),
                 &candidate);
         }
         if (scored.empty()) {
@@ -1379,12 +1402,12 @@ void RadioSession::aliasResolvedPath(const std::string &candidatePath, const std
     if (candidatePath.empty() || resolvedPath.empty() || candidatePath == resolvedPath) {
         return;
     }
-    const auto candidate = m_byPath.find(candidatePath);
-    if (candidate != m_byPath.end() && !m_byPath.contains(resolvedPath)) {
+    const TrackScorer::Candidate *candidate = knownTrack(candidatePath);
+    if (candidate != nullptr && knownTrack(resolvedPath) == nullptr) {
         ++m_mutationGeneration;
-        TrackScorer::Candidate alias = candidate->second;
+        TrackScorer::Candidate alias = *candidate;
         alias.path = resolvedPath;
-        m_byPath.emplace(resolvedPath, std::move(alias));
+        m_ownTracks.emplace(resolvedPath, std::move(alias));
     }
     m_usedPaths.insert(resolvedPath);
     if (m_contextMode == ContextMode::MovingContext) {
@@ -1416,7 +1439,7 @@ bool RadioSession::retainPendingPaths(const std::vector<std::string> &orderedPat
     for (const std::string &path : orderedPaths) {
         if (!seen.contains(path)
             && std::ranges::find(m_pendingPaths, path) != m_pendingPaths.end()
-            && m_byPath.contains(path)) {
+            && knownTrack(path) != nullptr) {
             seen.insert(path);
             retained.push_back(path);
         }
@@ -1494,23 +1517,21 @@ void RadioSession::notePlayed(const Track &track)
     std::string albumKey = FoldKey::albumGroupKey(track.musicBrainz.releaseGroupId,
                                                   display.albumArtistName, display.albumTitle);
     std::string songKey = FoldKey::songKey(track.musicBrainz.recordingId, display.artistName, display.title);
-    auto it = m_byPath.find(track.path);
-    if (m_contextMode == ContextMode::MovingContext && it == m_byPath.end()) {
-        const TrackScorer::Candidate candidate = candidateFromTrack(track);
-        m_byPath[candidate.path] = candidate;
-        m_contextSourcePaths[candidate.path] = candidate.path;
-        it = m_byPath.find(track.path);
+    const TrackScorer::Candidate *known = knownTrack(track.path);
+    if (m_contextMode == ContextMode::MovingContext && known == nullptr) {
+        known = &(m_ownTracks[track.path] = candidateFromTrack(track));
+        m_contextSourcePaths[track.path] = track.path;
     }
-    if (it != m_byPath.end()) {
+    if (known != nullptr) {
         // Filter here too: pool candidates already carry canonical genre keys,
         // and this is the other chokepoint genres enter the rolling context
         // through.
-        genres = informativeGenres(it->second.genresFolded);
-        scalars.tempoBpm = it->second.tempoBpm;
-        scalars.energy = it->second.energy;
-        contentGroupId = it->second.contentGroupId;
-        albumKey = it->second.albumKey;
-        songKey = it->second.songKey;
+        genres = informativeGenres(known->genresFolded);
+        scalars.tempoBpm = known->tempoBpm;
+        scalars.energy = known->energy;
+        contentGroupId = known->contentGroupId;
+        albumKey = known->albumKey;
+        songKey = known->songKey;
     }
     if (m_contextMode == ContextMode::MovingContext) {
         const double decay = std::exp2(-1.0 / kConfirmedContextDecayPicks);
@@ -1522,7 +1543,7 @@ void RadioSession::notePlayed(const Track &track)
                 ++entry;
             }
         }
-        if (it != m_byPath.end()) {
+        if (known != nullptr) {
             m_confirmedContext.push_back({track.path, 1.0});
             m_contextSourcePaths[track.path] = lookupOrDefault(m_contextSourcePaths, track.path, track.path);
         }
@@ -1650,10 +1671,9 @@ Json RadioSession::constraintState() const
         std::sort(sortedContextPaths.begin(), sortedContextPaths.end());
         Json contextCandidates = Json::array();
         for (const std::string &path : sortedContextPaths) {
-            const auto candidate = m_byPath.find(path);
-            if (candidate != m_byPath.end()) {
+            if (const TrackScorer::Candidate *known = knownTrack(path)) {
                 contextCandidates.push_back(candidateToJson(
-                    candidate->second, lookupOrDefault(m_contextSourcePaths, path, path)));
+                    *known, lookupOrDefault(m_contextSourcePaths, path, path)));
             }
         }
 
@@ -1861,10 +1881,10 @@ void RadioSession::restoreConstraintState(const Json &stateObj)
                 || !confirmedReferencePaths.contains(snapshot.candidate.path)) {
                 continue;
             }
-            if (!m_byPath.contains(snapshot.candidate.path)) {
-                m_byPath.emplace(snapshot.candidate.path, snapshot.candidate);
+            if (knownTrack(snapshot.candidate.path) == nullptr) {
+                m_ownTracks.emplace(snapshot.candidate.path, snapshot.candidate);
             }
-            if (m_byPath.contains(snapshot.candidate.path)) {
+            if (knownTrack(snapshot.candidate.path) != nullptr) {
                 m_contextSourcePaths[snapshot.candidate.path] = snapshot.candidate.path;
             }
         }
@@ -1873,21 +1893,21 @@ void RadioSession::restoreConstraintState(const Json &stateObj)
                 || snapshot.sourcePath == snapshot.candidate.path) {
                 continue;
             }
-            const auto source = m_byPath.find(snapshot.sourcePath);
-            if (source == m_byPath.end()
-                || !candidateIdentityCompatible(source->second, snapshot.candidate)) {
+            const TrackScorer::Candidate *source = knownTrack(snapshot.sourcePath);
+            if (source == nullptr
+                || !candidateIdentityCompatible(*source, snapshot.candidate)) {
                 continue;
             }
-            const auto destination = m_byPath.find(snapshot.candidate.path);
-            if (destination != m_byPath.end()) {
-                if (!candidateIdentityCompatible(source->second, destination->second)) {
+            const TrackScorer::Candidate *destination = knownTrack(snapshot.candidate.path);
+            if (destination != nullptr) {
+                if (!candidateIdentityCompatible(*source, *destination)) {
                     rejectedContextPaths.insert(snapshot.candidate.path);
                     continue;
                 }
             } else {
-                TrackScorer::Candidate alias = source->second;
+                TrackScorer::Candidate alias = *source;
                 alias.path = snapshot.candidate.path;
-                m_byPath.emplace(alias.path, std::move(alias));
+                m_ownTracks.emplace(snapshot.candidate.path, std::move(alias));
             }
             m_contextSourcePaths[snapshot.candidate.path] = snapshot.sourcePath;
         }
@@ -1895,7 +1915,7 @@ void RadioSession::restoreConstraintState(const Json &stateObj)
         std::vector<ConfirmedContextEntry> validConfirmed;
         validConfirmed.reserve(restoredConfirmed.size());
         for (const ConfirmedContextEntry &entry : restoredConfirmed) {
-            if (!rejectedContextPaths.contains(entry.path) && m_byPath.contains(entry.path)) {
+            if (!rejectedContextPaths.contains(entry.path) && knownTrack(entry.path) != nullptr) {
                 validConfirmed.push_back(entry);
             }
         }
@@ -1907,7 +1927,7 @@ void RadioSession::restoreConstraintState(const Json &stateObj)
         m_confirmedContext = std::move(validConfirmed);
         m_pendingPaths.clear();
         for (const std::string &path : restoredPending) {
-            if (!rejectedContextPaths.contains(path) && m_byPath.contains(path)) {
+            if (!rejectedContextPaths.contains(path) && knownTrack(path) != nullptr) {
                 m_pendingPaths.push_back(path);
             }
         }
