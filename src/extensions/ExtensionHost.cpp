@@ -2073,7 +2073,9 @@ std::int64_t ExtensionHost::Impl::wakeAt(const Entry &entry) const
         || !containsStr(status.granted, "connections") || !row
         || row->fingerprint != entry.manifest.fingerprint || row->status.work.nextWakeMs == 0) return 0;
     if (entry.process && entry.process->ready() && entry.binding != row->status.ref) return 0;
-    return std::max(row->status.work.nextWakeMs, entry.retryAt);
+    // The wake is a time of day, the retry delay a span.
+    const std::int64_t delay = std::max<std::int64_t>(0, entry.retryAt - monotonicNow());
+    return delay ? std::max(row->status.work.nextWakeMs, wakeNow() + delay) : row->status.work.nextWakeMs;
 }
 
 void ExtensionHost::Impl::scheduleWakes()
@@ -2203,7 +2205,7 @@ bool ExtensionHost::Impl::eligible(const Entry &entry)
     return !entry.updating && entry.enabled && entry.manifest.valid && !entry.blocked && !shuttingDown
         && entry.manifest.status.state != ExtensionStatus::State::NeedsApproval
         && entry.manifest.status.state != ExtensionStatus::State::Refused
-        && entry.retryAt <= now();
+        && entry.retryAt <= monotonicNow();
 }
 
 bool ExtensionHost::Impl::dispatchArtworkClear(Entry &entry)
@@ -2354,15 +2356,16 @@ bool ExtensionHost::Impl::start(Entry &entry, std::optional<ExtensionConnectionR
         const auto retries = std::exchange(current->helloRetries, 0);
         if (crashed && !shuttingDown && current->enabled) {
             auto &crashes = current->crashes;
-            crashes.erase(std::remove_if(crashes.begin(), crashes.end(), [](std::int64_t t) { return now() - t > 120000; }), crashes.end());
-            crashes.push_back(now());
+            const std::int64_t crashedAt = monotonicNow();
+            std::erase_if(crashes, [crashedAt](std::int64_t t) { return crashedAt - t > 120000; });
+            crashes.push_back(crashedAt);
             // A suspended host can outlive the rolling crash window during one startup.
             const bool missedHello = reason == "extension_hello_timeout" && !current->checkingLaunch
                 && !current->removing && !current->updating;
             const auto failures = missedHello ? std::max(crashes.size(), retries + 1) : crashes.size();
             current->blocked = current->blocked || failures >= 3;
             constexpr std::int64_t delays[] = {1000, 5000, 30000};
-            current->retryAt = now() + delays[std::min<std::size_t>(failures - 1, 2)];
+            current->retryAt = crashedAt + delays[std::min<std::size_t>(failures - 1, 2)];
             current->manifest.status.state = current->blocked ? ExtensionStatus::State::Crashed : ExtensionStatus::State::Stopped;
             current->manifest.status.lastError = reason;
             if (current->blocked) {
@@ -2989,7 +2992,7 @@ void ExtensionHost::Impl::checkShutdown()
                 }
             }
         }
-        if (!drainBusy || now() >= shutdownDrainUntil) {
+        if (!drainBusy || monotonicNow() >= shutdownDrainUntil) {
             beginShutdownStop();
         } else {
             return;
@@ -2999,7 +3002,7 @@ void ExtensionHost::Impl::checkShutdown()
         const auto &entry = kv.second;
         return entry.pendingWrites > 0 || entry.reportAppendInFlight || entry.hasDrainableReportAppends();
     });
-    if (!outboxClosing && ((correlationsDrained && reportWritesDrained) || now() >= shutdownDeadline)) {
+    if (!outboxClosing && ((correlationsDrained && reportWritesDrained) || monotonicNow() >= shutdownDeadline)) {
         outboxClosing = true;
         outbox.shutdown([this] { outboxClosed = true; storageHealthy = false; checkShutdown(); });
     }
@@ -3007,12 +3010,12 @@ void ExtensionHost::Impl::checkShutdown()
     for (auto &[id, entry] : entries) {
         if (entry.process && entry.process->running()) running = true;
     }
-    if (!shutdownExpired && now() >= shutdownDeadline) {
+    if (!shutdownExpired && monotonicNow() >= shutdownDeadline) {
         shutdownExpired = true;
         q->notice(std::string("Extension shutdown exceeded its budget; retained reports will recover on restart"), 12000);
     }
     const bool hardTimeoutReached = shutdownExpired && outboxClosed && !running
-        && now() >= shutdownDeadline + 2000;
+        && monotonicNow() >= shutdownDeadline + 2000;
     if ((outboxClosed && !running && secrets.idle() && artwork.empty()
          && !libraryRead && approvalRunning == 0) || hardTimeoutReached) {
         finishShutdown(!shutdownExpired && correlationsDrained && shutdownStorageClean);
@@ -4400,7 +4403,7 @@ void ExtensionHost::shutdown(std::chrono::milliseconds budget, std::function<voi
     d->shutdownStarting = true;
     if (done) d->shutdownDone.push_back(std::move(done));
     const std::int64_t budgetMs = std::max<std::int64_t>(0, budget.count());
-    d->shutdownDeadline = now() + budgetMs;
+    d->shutdownDeadline = d->monotonicNow() + budgetMs;
     d->correlationsDrained = !drainCorrelations;
 
     d->refreshPlaybackArtwork();
@@ -4461,7 +4464,7 @@ void ExtensionHost::shutdown(std::chrono::milliseconds budget, std::function<voi
 
     if (hasPermittedDrain) {
         d->shutdownDraining = true;
-        d->shutdownDrainUntil = now() + std::min<std::int64_t>(budgetMs / 2, 500);
+        d->shutdownDrainUntil = d->monotonicNow() + std::min<std::int64_t>(budgetMs / 2, 500);
         for (auto &[id, entry] : d->entries) {
             if (entry.enabled && entry.process && entry.process->ready()
                 && containsStr(entry.manifest.status.granted, "playback.report")

@@ -352,6 +352,7 @@ public:
     NT_CASE(crashBeforeAckRedeliversUnackedAndSkipsAcked)
     NT_CASE(ackAheadIsRefusedAndChangesNothing)
     NT_CASE(threeConsecutiveCrashesBackOffAndEnterCrashed)
+    NT_CASE(retryDelayIgnoresTheTimeOfDay)
     NT_CASE(hangOnShutdownCompletesWithinBudget)
     NT_CASE(helloTimeoutFailsPendingRequestAndRecordsError)
     NT_CASE(slowCancelTerminatesHelperOnCancelTimeout)
@@ -572,6 +573,35 @@ public:
 
 // A helper that sleeps indefinitely on stdin EOF must still be terminated
 // within the host shutdown budget, leaving the outbox cleanly closed.
+    void retryDelayIgnoresTheTimeOfDay()
+{
+    // Claim: the delay after a crash is measured as elapsed time. Rejects a
+    // clock correction that ends the delay early or stretches it by hours.
+    HostFixture fixture;
+    fixture.timing.maintenanceMs = 50;
+    std::int64_t elapsed = 1'000'000;
+    fixture.timing.monotonicClock = [&elapsed] { return elapsed; };
+    NT_VERIFY(fixture.directory.isValid());
+    const std::string id = "example.clock";
+    NT_VERIFY(fixture.add(id, "crash-before-ack"));
+    NT_VERIFY(fixture.start());
+    fixture.recordSession(id);
+    NT_VERIFY(nt::waitFor([&] { return fixture.retained(id, 2); }, 5000));
+    NT_VERIFY(fixture.host->setEnabled(id, true));
+    NT_VERIFY(nt::waitFor([&] {
+        const auto st = fixture.status(id);
+        return fixture.acceptedRows(id, true) == 1 && st && st->state == ExtensionStatus::State::Stopped;
+    }, 5000));
+
+    // The time of day passes the one second delay. No elapsed time does.
+    const nj::Deadline pastDelay(1500);
+    NT_VERIFY(nt::waitFor([&] { return pastDelay.hasExpired(); }, 3000));
+    NT_COMPARE(fixture.acceptedRows(id, true), std::int64_t{1});
+
+    elapsed += 1000;
+    NT_VERIFY(nt::waitFor([&] { return fixture.acceptedRows(id, true) == 2; }, 5000));
+}
+
     void hangOnShutdownCompletesWithinBudget()
 {
     HostFixture fixture;
