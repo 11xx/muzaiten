@@ -216,15 +216,18 @@ int runResolve(std::vector<std::string> arguments, bool json)
 
     // Each reply is saved before the next request, so an interrupted run keeps
     // the records it has already looked up.
-    if (!targets.empty()) {
+    // An interrupted run can leave a saved answer whose files are not linked
+    // yet, so a pending run looks for such work even without a new answer.
+    if (!targets.empty() || (pending && applyBindings)) {
         muzaiten::native::EventLoop loop;
         muzaiten::native::EventLoopScope loopScope(&loop);
         std::size_t nextIndex = 0;
-        bool shouldApplyBindings = false;
+        bool shouldApplyBindings = pending;
         int bindingPasses = 0;
         DomainCoordinator owner(*selected, DomainOpen::ExistingPair, [&](CoreResult<void> opened) {
             if (!opened) {
-                coordinatorError = opened.error().detail;
+                // Without a lookup to save, linking waits for the next run.
+                if (!targets.empty()) coordinatorError = opened.error().detail;
                 owner.close([&] { loop.quit(); });
                 return;
             }
