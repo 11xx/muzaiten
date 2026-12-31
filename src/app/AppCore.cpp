@@ -1838,7 +1838,7 @@ void AppCore::removeScrobbleDestination(const std::string &id)
             remove(m_delivery->forgetDestination(idStd) >= 0);
         } else {
             // Legacy barriers order removal behind already accepted listens.
-            m_historyWriter->write([idStd](ListenHistoryStore &store) { return store.forgetDestination(idStd); },
+            m_historyWriter->forgetDestination(idStd,
                 [remove](Async::Result<std::int64_t> cleaned) { remove(cleaned.ok()); });
         }
     });

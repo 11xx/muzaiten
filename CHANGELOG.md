@@ -242,7 +242,8 @@
 - On the older storage, a finished listen that cannot be saved at once, because
   the disk is full or another program holds the history, is kept and tried again
   while the player runs and once more when it closes. It was missing from the
-  history and never scrobbled.
+  history and never scrobbled. **Clear backlog** and removing a scrobbler also
+  apply to a listen that still waits.
 - Radio goes on in a library with few artists or albums. It stopped after a
   handful of songs although others had not been played. When no song is left
   under its rules, it first takes more than two songs from an album and then

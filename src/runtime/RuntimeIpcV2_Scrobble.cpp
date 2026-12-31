@@ -11,6 +11,7 @@
 #include <vector>
 #include "native/Utf8.h"
 #include "native/Json.h"
+#include "scrobble/HistoryWriter.h"
 
 namespace {
 
@@ -534,7 +535,12 @@ Json RuntimeIpcV2::handleScrobblerClearBacklog(const Json &args)
                 : err);
         }
     } else if (m_core.m_listenHistory != nullptr) {
-        cleared = m_core.m_listenHistory->clearPending(destIdsStd);
+        const auto clear = [&] {
+            cleared = m_core.m_listenHistory->clearPending(destIdsStd);
+            return cleared >= 0;
+        };
+        if (m_core.m_historyWriter) m_core.m_historyWriter->clearOwed(destIdsStd, clear);
+        else clear();
         if (cleared < 0) {
             const auto err = m_core.m_listenHistory->lastError();
             return makeError(err.empty()

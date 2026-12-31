@@ -11,6 +11,7 @@
 #include <pthread.h>
 #include <stdexcept>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 
 namespace {
@@ -127,8 +128,9 @@ public:
     }
 
     // The functions from here to retryLater run on the worker.
-    Attempt attempt(const Batch &batch)
+    Attempt attempt(const Batch &batch, const std::string &forgotten = {})
     {
+        std::scoped_lock writing(writeMutex);
         try {
             if (!stores) stores = std::make_unique<HistoryStores>(filePath, bridgedPath);
             std::string error;
@@ -142,6 +144,7 @@ public:
             }
             const std::int64_t value = stores->run(batch);
             laneFailed = false;
+            if (!forgotten.empty()) release({forgotten});
             return {Async::Status::Ok, {}, value};
         } catch (const HistoryRejection &rejection) {
             const Async::Error &err = rejection.error();
@@ -175,6 +178,25 @@ public:
         if (waiting.empty() || retryTimer.isActive()) return;
         retryTimer.start(retryMs);
         retryMs = std::min(retryMs * 2, lastRetryMs);
+    }
+
+    // Listens recorded so far owe nothing to these destinations. Needs writeMutex.
+    void release(const std::vector<std::string> &destinations)
+    {
+        std::scoped_lock lock(mutex);
+        ++releases;
+        for (const auto &destination : destinations) releasedAt.insert_or_assign(destination, releases);
+    }
+
+    // `recorded` is the value of `releases` when the listen was recorded.
+    std::vector<std::string> stillOwed(std::vector<std::string> destinations, std::uint64_t recorded)
+    {
+        std::scoped_lock lock(mutex);
+        std::erase_if(destinations, [&](const std::string &destination) {
+            const auto it = releasedAt.find(destination);
+            return it != releasedAt.end() && it->second > recorded;
+        });
+        return destinations;
     }
 
     void requestStop()
@@ -217,7 +239,11 @@ public:
     muzaiten::native::NativeTimer retryTimer;
     int retryMs = firstRetryMs;
 
+    // Held while a batch is written. Taken before `mutex`.
+    std::mutex writeMutex;
     std::mutex mutex;
+    std::uint64_t releases = 0;
+    std::unordered_map<std::string, std::uint64_t> releasedAt;
     bool stopping = false;
     bool stoppedFlag = false;
     Async::RequestId lastRequest = 0;
@@ -242,7 +268,22 @@ Async::RequestId HistoryWriter::write(std::function<std::int64_t(ListenHistorySt
     return enqueue(std::move(batch), std::move(done), /*keep=*/false);
 }
 
-Async::RequestId HistoryWriter::enqueue(std::function<std::int64_t(ListenHistoryStore &)> batch, Completion done, bool keep)
+Async::RequestId HistoryWriter::forgetDestination(std::string destination, Completion done)
+{
+    return enqueue([destination](ListenHistoryStore &store) { return store.forgetDestination(destination); },
+                   std::move(done), /*keep=*/false, destination);
+}
+
+bool HistoryWriter::clearOwed(const std::vector<std::string> &destinations, const std::function<bool()> &clear)
+{
+    std::scoped_lock writing(m_impl->writeMutex);
+    if (!clear()) return false;
+    m_impl->release(destinations);
+    return true;
+}
+
+Async::RequestId HistoryWriter::enqueue(std::function<std::int64_t(ListenHistoryStore &)> batch, Completion done, bool keep,
+                                        std::string forgotten)
 {
     const Async::RequestId id = ++m_impl->lastRequest;
     const Async::Revision revision = ++m_impl->revision;
@@ -288,13 +329,13 @@ Async::RequestId HistoryWriter::enqueue(std::function<std::int64_t(ListenHistory
         muzaiten::native::postGuarded(*ownerLoop, ownerAlive,
                                       [this, id, error = std::move(error)] { writeFailed(id, error); });
     };
-    m_impl->workerLoop.post([impl, keep, batch = std::move(batch), deliver = std::move(deliver),
+    m_impl->workerLoop.post([impl, keep, forgotten = std::move(forgotten), batch = std::move(batch), deliver = std::move(deliver),
                              notSaved = std::move(notSaved)]() mutable {
         impl->saveWaitingListens();
         // A listen never overtakes one that still waits.
         Attempt result;
         if (keep && !impl->waiting.empty()) result.storageFailed = true;
-        else result = impl->attempt(batch);
+        else result = impl->attempt(batch, forgotten);
         if (keep && result.storageFailed) {
             if (impl->waiting.empty()) notSaved(result.error.message);
             impl->waiting.push_back({std::move(batch), std::move(deliver)});
@@ -309,12 +350,19 @@ Async::RequestId HistoryWriter::enqueue(std::function<std::int64_t(ListenHistory
 Async::RequestId HistoryWriter::recordListen(Track track, std::int64_t at, std::vector<std::string> destinations,
                                              Completion done)
 {
-    return enqueue([track = std::move(track), at, destinations = std::move(destinations)](ListenHistoryStore &store) {
+    auto *impl = m_impl.get();
+    std::uint64_t recorded = 0;
+    {
+        std::scoped_lock lock(impl->mutex);
+        recorded = impl->releases;
+    }
+    return enqueue([impl, recorded, track = std::move(track), at,
+                    destinations = std::move(destinations)](ListenHistoryStore &store) {
         const auto display = track.persistedDisplayFields(Track::Destination::Private);
         const std::string trimmedTitle = muzaiten::native::trimUnicode(display.title);
         const std::string title = trimmedTitle.empty() ? track.filename : trimmedTitle;
         if (at <= 0 || title.empty()) return std::int64_t(-1);
-        const std::int64_t id = store.recordListen(track, at, destinations);
+        const std::int64_t id = store.recordListen(track, at, impl->stillOwed(destinations, recorded));
         // A valid duplicate is an accepted no-op; scoped query failures still
         // fail the outer batch before its durable completion.
         return id < 0 ? std::int64_t(0) : id;
