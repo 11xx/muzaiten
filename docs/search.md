@@ -32,8 +32,8 @@ When a name has several readings, try the original spelling too.
 | `dur:>3:30` | Songs longer than three and a half minutes |
 | `khz:>=96`, `hz:=44100`, `kbps:>320`, `ch:=2` | Sample rate, bitrate or channel count |
 
-With numbers, use `=` for an exact value. A bare number means “at least”
-except for duration, where it means an exact length.
+With numbers and durations, use `=` for an exact value. A bare one means
+“at least”.
 
 Put spaces around `|` for alternatives. In `artist:davis | artist:coltrane !live`
 either artist can match and the exclusion applies to both. The bar joins
