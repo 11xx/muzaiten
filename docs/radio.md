@@ -36,7 +36,8 @@ song takes a while to appear, raise the threshold.
 keeps comparing picks with the song or artist you started from. **Drift
 with what plays** lets the songs that play set the direction.
 
-Radio uses genre, year, ratings and listening history. For a closer match,
+Radio uses genre, year, ratings and listening history. One or two stars make
+a song less likely than no rating at all. For a closer match,
 run [sound analysis](semantic-analysis.md). When both songs have compatible
 measurements and sound comparisons, Radio uses tempo, energy and sound
 similarity in place of genre tags. With incomplete analysis it falls back
