@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 from .db import normalize_vector
+from .embedder import AudioDecodeError
 from .install import download_directory, install_directory
 
 MODEL_NAME = "laion-clap-music-audioset"
@@ -438,6 +439,9 @@ def _run_ffmpeg(command: list[str], timeout: float | None = None):
         raise RuntimeError(
             "ffmpeg is required to decode audio; install ffmpeg and ensure it is on PATH"
         ) from exc
+    except subprocess.CalledProcessError as exc:
+        detail = exc.stderr.decode("utf-8", "replace").strip() if exc.stderr else ""
+        raise AudioDecodeError(detail or f"ffmpeg exited with status {exc.returncode}") from exc
 
 
 def decode_audio_ffmpeg(path: Path, duration_ms: int | None = None, offset_ms: int | None = None):
@@ -465,7 +469,7 @@ def decode_audio_ffmpeg(path: Path, duration_ms: int | None = None, offset_ms: i
         completed = _run_ffmpeg(_decode_audio_command(path))
     audio = np.frombuffer(completed.stdout, dtype="<f4").astype("float32", copy=True)
     if audio.size == 0:
-        raise RuntimeError(f"ffmpeg decoded no audio from {path}")
+        raise AudioDecodeError(f"ffmpeg decoded no audio from {path}")
     return audio.reshape(1, -1)
 
 
