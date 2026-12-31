@@ -185,6 +185,8 @@ if(MUZAITEN_ALLOCATOR_UPPER STREQUAL "AUTO" OR MUZAITEN_ALLOCATOR_UPPER STREQUAL
     if(MIMALLOC_FOUND)
         set(MUZAITEN_ACTIVE_ALLOCATOR "mimalloc")
         set(MUZAITEN_ALLOCATOR_TARGET PkgConfig::MIMALLOC)
+        include(cmake/MimallocOptions.cmake)
+        muzaiten_mimalloc_definitions(MUZAITEN_MIMALLOC_DEFINITIONS "${MIMALLOC_VERSION}" "${MIMALLOC_INCLUDE_DIRS}")
     elseif(MUZAITEN_ALLOCATOR_UPPER STREQUAL "MIMALLOC")
         message(FATAL_ERROR "MUZAITEN_ALLOCATOR=MIMALLOC requested, but pkg-config could not find mimalloc")
     endif()
@@ -738,7 +740,10 @@ target_link_libraries(muzaiten_core_native
     PRIVATE PkgConfig::ZSTD
 )
 if(MUZAITEN_ACTIVE_ALLOCATOR STREQUAL "mimalloc")
-    target_compile_definitions(muzaiten_core_native PUBLIC MUZAITEN_HAVE_MIMALLOC=1)
+    target_compile_definitions(muzaiten_core_native
+        PUBLIC MUZAITEN_HAVE_MIMALLOC=1
+        PRIVATE ${MUZAITEN_MIMALLOC_DEFINITIONS}
+    )
 elseif(MUZAITEN_ACTIVE_ALLOCATOR STREQUAL "jemalloc")
     target_compile_definitions(muzaiten_core_native PUBLIC MUZAITEN_HAVE_JEMALLOC=1)
 endif()
