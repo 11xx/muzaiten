@@ -142,10 +142,16 @@ public:
     Async::Revision playlistRevision() const { return m_playlistRevision; }
     void bumpPlaylistRevision();
     QueuePlaylistDiffResult currentPlaylistDiff(bool includeEphemeral = false) const;
-    bool applyTracksToBackingPlaylist(const std::vector<Track> &targetTracks, const std::string &revisionLabel = {});
+    // Core storage saves after the call returns. `done` then gets an empty text, or
+    // the reason of a refusal, which otherwise goes to `failed`. The older storage
+    // has finished on return and does not call it.
+    using PlaylistSaveDone = std::function<void(const std::string &error)>;
+    bool applyTracksToBackingPlaylist(const std::vector<Track> &targetTracks, const std::string &revisionLabel = {},
+                                      PlaylistSaveDone done = {});
     PreconditionStatus applyTracksToBackingPlaylistFenced(const std::vector<Track> &targetTracks,
                                                           const PlaylistDiffPrecondition &precondition,
-                                                          const std::string &revisionLabel = {});
+                                                          const std::string &revisionLabel = {},
+                                                          PlaylistSaveDone done = {});
     bool forkQueueAsNewPlaylist(const std::string &name, const std::vector<Track> &tracks);
     void resetQueueToBasePlaylist();
     PreconditionStatus resetQueueToBasePlaylistFenced(const PlaylistDiffPrecondition &precondition,
@@ -261,6 +267,7 @@ private:
     PlaylistSyncMode m_playlistSyncMode = PlaylistSyncMode::Staged;
     Async::Revision m_playlistRevision = 1;
     PlaylistLinks m_playlistLinks;
+    bool m_playlistSaving = false;
     std::vector<Track> m_basePlaylistTracks;
     std::unordered_set<std::string> m_ephemeralOccurrenceIds;
     std::unordered_set<std::string> m_explicitEphemeralIds;

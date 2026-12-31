@@ -716,7 +716,7 @@ Json RuntimeIpcV2::handleQueuePlaylistDiff(const Json &args, const std::string &
     const bool argsRemote = nj::getBool(args, "remote_options", false);
     const auto complete = [this, liveQueue, ephemeralIds, playNextBegin, playNextEnd, includeEphemeral, argsRemote,
                            queueRevision, playlistRevision, isLinkedTarget, edit, action, token, selected, name, actor]
-        (const Playlist &pl, std::vector<Track> baseTracks) -> Json {
+        (const Playlist &pl, std::vector<Track> baseTracks, IpcServer::Reply later) -> std::optional<Json> {
         Json basis = Json::array({pl.id, pl.coreId, static_cast<std::int64_t>(queueRevision),
                                   static_cast<std::int64_t>(playlistRevision), includeEphemeral, playNextBegin, playNextEnd});
         for (const auto &track : baseTracks) {
@@ -776,11 +776,21 @@ Json RuntimeIpcV2::handleQueuePlaylistDiff(const Json &args, const std::string &
             if (linked) session->setPlaylistLinks(std::move(links));
             const auto targetVec = applySelectedDiffHunks(baseVec, liveVec, diff, hunks);
             const std::vector<Track> target(targetVec.begin(), targetVec.end());
-            if (session->applyTracksToBackingPlaylistFenced(target, {queueRevision, playlistRevision})
+            const bool deferred = static_cast<bool>(later);
+            QueueSession::PlaylistSaveDone done;
+            if (deferred) {
+                done = [this, alive = m_alive.token(), later = std::move(later)](const std::string &error) {
+                    if (!alive) return;
+                    later(error.empty() ? Json{{"applied", true}, {"status", m_core.ipcStatus()}}
+                                        : makeError(error, "playlist-error"));
+                };
+            }
+            if (session->applyTracksToBackingPlaylistFenced(target, {queueRevision, playlistRevision}, {}, std::move(done))
                 != QueueSession::PreconditionStatus::Ok) {
                 if (linked) session->setPlaylistLinks(priorLinks);
                 return makeError("Could not apply the selected queue changes", "playlist-error");
             }
+            if (deferred) return std::nullopt;
         } else {
             if (linked) session->setPlaylistLinks(std::move(links));
             auto target = action == "reset" ? baseVec : revertSelectedDiffHunks(baseVec, liveVec, diff, hunks);
@@ -840,7 +850,7 @@ Json RuntimeIpcV2::handleQueuePlaylistDiff(const Json &args, const std::string &
                     track.queueOccurrenceId = it.occurrenceId;
                     baseTracks.push_back(std::move(track));
                 }
-                reply(complete(*found, baseTracks));
+                if (const auto out = complete(*found, baseTracks, reply)) reply(*out);
             });
         return Json::object();
     }
@@ -874,7 +884,7 @@ Json RuntimeIpcV2::handleQueuePlaylistDiff(const Json &args, const std::string &
         track.queueOccurrenceId = std::to_string(it.id);
         baseTracks.push_back(std::move(track));
     }
-    return complete(pl, baseTracks);
+    return *complete(pl, baseTracks, {});
 }
 
 

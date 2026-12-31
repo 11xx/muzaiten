@@ -239,6 +239,10 @@
 
 ### Reliability
 
+- **Apply selected changes** and **Update Playlist from Queue** keep every song
+  of the playlist when the save is refused. The new songs go in before any song
+  comes out, and the window says why a save was refused. On the older storage a
+  save that fails halfway leaves the playlist as it was.
 - A stop after the album or at the end of the queue, asked for by a script or an
   extension, stays correct after a skip or a change of the queue. With shuffle
   it waits until every song was heard, and Repeat One waits until it is over.
