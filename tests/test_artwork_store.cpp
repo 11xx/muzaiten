@@ -595,6 +595,42 @@ void testFolderProbeCacheAndInvalidation()
     std::cout << "PASS testFolderProbeCacheAndInvalidation\n";
 }
 
+// An interrupted download can leave an empty or damaged cover.jpg.
+void testDamagedCoverFallsBackToAnotherImage()
+{
+    TempDir tmp;
+    StoreConfig cfg;
+    cfg.cacheDir = (tmp.path / "cache").string();
+    cfg.workerThreads = 1;
+    ArtworkStore store(cfg);
+    const auto front = makeSolidPngBytes(300, 300, 220, 20, 20);
+    const auto other = makeSolidPngBytes(300, 300, 20, 210, 40);
+    const auto embedded = makeSolidPngBytes(300, 300, 20, 40, 230);
+
+    const fs::path empty = tmp.path / "empty";
+    writeFileBytes(empty / "cover.jpg", {});
+    writeFileBytes(empty / "front.png", front);
+    writeFileBytes(empty / "page 2.png", other);
+    CHECK(resolveLocalSync(store, empty.string(), "", 256).contentId == sha256Hex(front));
+
+    // A song's own picture still comes before the remaining images.
+    const fs::path damaged = tmp.path / "damaged";
+    writeFileBytes(damaged / "cover.jpg", {0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3});
+    writeFileBytes(damaged / "page 2.png", other);
+    writeFlacWithPicture(damaged / "a.flac", embedded, "image/png");
+    CHECK(resolveLocalSync(store, "", (damaged / "a.flac").string(), 256).contentId == sha256Hex(embedded));
+
+    // Repairing the file restores it.
+    writeFileBytes(empty / "cover.jpg", other);
+    CHECK(resolveLocalSync(store, empty.string(), "", 256).contentId == sha256Hex(other));
+
+    const fs::path none = tmp.path / "none";
+    writeFileBytes(none / "cover.jpg", {});
+    writeFileBytes(none / "front.png", {1, 2, 3});
+    CHECK(resolveLocalSync(store, none.string(), "", 256).status == ResolveStatus::DefinitiveMissing);
+    std::cout << "PASS testDamagedCoverFallsBackToAnotherImage\n";
+}
+
 // 5. Extension ref alias lookup (without sha256) + survival across extension upgrade / reconnect.
 void testExtensionAliasAndReconnectSurvival()
 {
@@ -1678,6 +1714,7 @@ int main()
     testLocalSourceRevalidation();
     testLocalEmbeddedSelectionAcrossRestart();
     testFolderProbeCacheAndInvalidation();
+    testDamagedCoverFallsBackToAnotherImage();
     testExtensionAliasAndReconnectSurvival();
     testOneDialBudgetLruAndOrphanSweep();
     testLegacyMigrationCleanup();
