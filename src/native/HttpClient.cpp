@@ -518,9 +518,21 @@ struct HttpClient::Impl {
         tr.cancelled = true;
         if (inCurlCallback_) {
             // Returning an abort from the active callback lets drainMultiInfo
-            // clean up cleanly without re-entering libcurl.
+            // clean up cleanly without re-entering libcurl. Any other transfer
+            // may stay silent for long, so it is finished right after.
+            postGuarded(loop_, alive_.token(), [this, id]() { finishCancelled(id); });
             return;
         }
+        finishCancelled(id);
+    }
+
+    void finishCancelled(RequestId id)
+    {
+        const auto it = transfers_.find(id);
+        if (it == transfers_.end()) {
+            return;
+        }
+        Transfer &tr = *it->second;
         HttpResponse resp;
         resp.statusCode = tr.statusCode;
         resp.effectiveUrl = tr.currentUrl;
