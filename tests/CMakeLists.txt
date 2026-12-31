@@ -830,6 +830,12 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_store_path_checks
+    SOURCES test_store_path_checks.cpp
+    LIBS muzaiten_store_paths
+)
+
+muzaiten_add_native_test(
     TARGET test_path_resolver
     SOURCES test_path_resolver.cpp
     LIBS testlib::core
