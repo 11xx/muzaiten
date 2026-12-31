@@ -239,6 +239,8 @@
 
 ### Reliability
 
+- **Rebuild search index** in Search, also with `F5`, rebuilds the index. It
+  started a library scan and left the index alone.
 - New songs get their tags while another music folder is missing, such as a
   drive that is not connected, on the new storage too. The songs of the missing
   folder keep their ratings and wait until it is back.

@@ -18809,7 +18809,8 @@ bool mzt_ipc_search_rebuild_index(mzt_ipc *c) {
         c->st.state_version++;
         return true;
     }
-    return mzt_ipc_library_scan_start(c, false);
+    if (c->st.conn != MZT_CONN_CONNECTED) return false;
+    return send_simple_action(c, "search-rebuild", "{}", REQ_ACTION);
 }
 
 bool mzt_scrobbler_removable(const mzt_ipc_state *st, const mzt_scrobbler_dest *dest) {
