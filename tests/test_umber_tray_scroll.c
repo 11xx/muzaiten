@@ -61,6 +61,21 @@ int main(void) {
     CHECK(mzt_tray_volume(&tray, 15, -30, 3010) == 0);
     CHECK(mzt_tray_volume(&tray, 99, 5, 9000) == 100);
 
+    /* An exclusive output has no player volume, and the window hides its control. */
+    mzt_ipc *ipc = mzt_ipc_create();
+    CHECK(ipc);
+    mzt_ipc_load_demo_fixture(ipc);
+    mzt_ipc_state *state = (mzt_ipc_state *)mzt_ipc_get_state(ipc);
+    state->volume_percent = 50;
+    state->audio_profile.shared_software_volume = true;
+    state->audio_profile.exclusive_mode = false;
+    mzt_tray_scroll(&tray, ipc, 5, 20000);
+    CHECK(state->volume_percent == 55);
+    state->audio_profile.exclusive_mode = true;
+    mzt_tray_scroll(&tray, ipc, 5, 30000);
+    CHECK(state->volume_percent == 55);
+    mzt_ipc_destroy(ipc);
+
     ush_tray_close(tray.item);
     sd_bus_flush_close_unref(host);
     return 0;

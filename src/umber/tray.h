@@ -1,6 +1,8 @@
 #ifndef MUZAITEN_TRAY_H
 #define MUZAITEN_TRAY_H
 
+#include "ipc.h"
+
 #include <SDL3/SDL.h>
 #include <umber-shell/plat.h>
 
@@ -38,6 +40,8 @@ void mzt_tray_update(mzt_tray *tray, bool showing, bool always_visible, bool pla
 void mzt_tray_set_owner(mzt_tray *tray, bool owns_runtime);
 /* The volume that DELTA percent asks for. Quick steps add up before the player has answered. */
 double mzt_tray_volume(mzt_tray *tray, double reported, int delta, double now_ms);
+/* Sends a scroll to the player when its volume is the one in use. */
+void mzt_tray_scroll(mzt_tray *tray, mzt_ipc *ipc, int delta, double now_ms);
 mzt_tray_action mzt_tray_poll(mzt_tray *tray, int *volume_delta);
 
 #endif
