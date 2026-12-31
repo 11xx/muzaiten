@@ -1073,26 +1073,39 @@ CoreResult<std::vector<HistoryRuntimeRecord>> HistoryStore::recentRuntimeRecords
     });
 }
 
-CoreResult<void> HistoryStore::appendRuntime(const HistoryRuntimeRecord &event, const std::function<bool()> &cancelled)
+CoreResult<void> HistoryStore::appendRuntime(std::span<const RuntimeWrite> events)
 {
     return storeResult([&] {
         const auto &sql = connection(true).sql;
-        if (event.id.empty() || !oneOf(event.kind, "play-event/1|org.muzaiten.queue-removal/1|org.muzaiten.radio-pick/1|org.muzaiten.forget-behavior/1"))
-            fail(CoreErrorCode::Rejected, "Invalid History event");
-        const ByteView body(reinterpret_cast<const std::uint8_t *>(event.body.data()), event.body.size());
         Transaction tx(sql);
-        Query previous(sql, "SELECT kind,body FROM history_runtime WHERE event_id=?1", event.id);
-        if (previous.next()) {
-            if (previous.text(0) != event.kind || !std::ranges::equal(previous.bytes(1), body))
-                fail(CoreErrorCode::Rejected, "History event ID reused");
-            PairProtocol::publish(*this);
-            return;
+        bool changed = false;
+        for (const auto &[event, cancelled, result] : events) {
+            const auto refuse = [&](CoreErrorCode code, const char *detail) {
+                result = std::unexpected(CoreError{code, detail});
+            };
+            if (event.id.empty() || !oneOf(event.kind, "play-event/1|org.muzaiten.queue-removal/1|org.muzaiten.radio-pick/1|org.muzaiten.forget-behavior/1")) {
+                refuse(CoreErrorCode::Rejected, "Invalid History event");
+                continue;
+            }
+            if (cancelled && cancelled()) {
+                refuse(CoreErrorCode::Cancelled, "History write cancelled");
+                continue;
+            }
+            const ByteView body(reinterpret_cast<const std::uint8_t *>(event.body.data()), event.body.size());
+            Query previous(sql, "SELECT kind,body FROM history_runtime WHERE event_id=?1", event.id);
+            if (previous.next()) {
+                if (previous.text(0) != event.kind || !std::ranges::equal(previous.bytes(1), body))
+                    refuse(CoreErrorCode::Rejected, "History event ID reused");
+                continue;
+            }
+            write(sql, "INSERT INTO history_runtime(event_id,kind,body) VALUES(?1,?2,?3)", event.id, event.kind, body);
+            historyFrontier(sql, true);
+            changed = true;
         }
-        write(sql, "INSERT INTO history_runtime(event_id,kind,body) VALUES(?1,?2,?3)", event.id, event.kind, body);
-        historyFrontier(sql, true);
-        recordStamp(sql);
-        checkCancelled(cancelled);
-        tx.commit();
+        if (changed) {
+            recordStamp(sql);
+            tx.commit();
+        }
         PairProtocol::publish(*this);
     });
 }
