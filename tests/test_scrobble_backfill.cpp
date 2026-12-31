@@ -429,6 +429,13 @@ public:
         NT_COMPARE(store.recordImportedListens(rows), 2);
         NT_COMPARE(store.importedListenCount(ListenHistoryStore::ListenBrainz), 2);
         NT_COMPARE(store.playcountBaselines(ListenHistoryStore::ListenBrainz).size(), std::size_t{0});
+
+        std::vector<std::pair<std::string, bool>> seen;
+        NT_VERIFY(store.visitListens([&](const ListenHistoryStore::HistoryRow &row) {
+            seen.emplace_back(row.track.title, row.locallyRecorded);
+            return true;
+        }));
+        NT_COMPARE(seen, (std::vector<std::pair<std::string, bool>>{{"Song", false}, {"Mine", true}}));
     }
 
     void importedCoordinatesAreScopedAndAtomic()

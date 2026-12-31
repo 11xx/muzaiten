@@ -804,7 +804,7 @@ bool ListenBrainzScrobbler::submitPayload(const muzaiten::native::Json &payload,
     return dispatched;
 }
 
-muzaiten::native::Json ListenBrainzScrobbler::listenObject(const Track &track, std::int64_t listenedAt) const
+muzaiten::native::Json ListenBrainzScrobbler::listenObject(const Track &track, std::int64_t listenedAt)
 {
     return muzaiten::native::Json{
         {"listened_at", listenedAt},
@@ -812,7 +812,7 @@ muzaiten::native::Json ListenBrainzScrobbler::listenObject(const Track &track, s
     };
 }
 
-muzaiten::native::Json ListenBrainzScrobbler::metadataObject(const Track &track) const
+muzaiten::native::Json ListenBrainzScrobbler::metadataObject(const Track &track)
 {
     const auto display = track.persistedDisplayFields(Track::Destination::Private);
     muzaiten::native::Json metadata{
@@ -824,7 +824,7 @@ muzaiten::native::Json ListenBrainzScrobbler::metadataObject(const Track &track)
     return metadata;
 }
 
-muzaiten::native::Json ListenBrainzScrobbler::additionalInfoObject(const Track &track) const
+muzaiten::native::Json ListenBrainzScrobbler::additionalInfoObject(const Track &track)
 {
     const auto display = track.persistedDisplayFields(Track::Destination::Private);
     muzaiten::native::Json additionalInfo = muzaiten::native::Json::object();

@@ -623,6 +623,24 @@ std::optional<MatchedPage> matchedPage(const HistoryFilterIndex &index, const st
 
 } // namespace
 
+std::expected<void, std::string> LibraryReader::visitListens(const muzaiten::domain::HistoryPath &path,
+    const std::function<bool(const ListenHistoryStore::HistoryRow &)> &visit)
+{
+    using namespace muzaiten;
+    const auto snapshot = domain::HistoryStore::open(path);
+    if (!snapshot) return std::unexpected(Async::errorFromCore(snapshot.error()).message);
+    ListenTitles titles(path, nullptr);
+    try {
+        const auto visited = snapshot->visitRecentListens(0, 0, [&](domain::HistoryDisplayRow &&displayed) {
+            return visit(selectedHistoryRow(displayed, titles, nullptr));
+        });
+        if (!visited) return std::unexpected(Async::errorFromCore(visited.error()).message);
+    } catch (const musicdata::CodecError &) {
+        return std::unexpected("Could not decode a listen");
+    }
+    return {};
+}
+
 std::vector<ListenHistoryStore::HistoryRow> LibraryReader::Stores::historyRows(int limit, int offset) const
 {
     const int safeOffset = std::max(0, offset);

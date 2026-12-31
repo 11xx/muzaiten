@@ -86,6 +86,10 @@ public:
     static std::expected<std::vector<ScrobbleDeliveryStore::Listen>, std::string> selectedListens(
         const muzaiten::domain::HistoryPath &path, const std::vector<std::string> &ids);
 
+    // Streams every listen of a Core history, newest first, without deliveries.
+    static std::expected<void, std::string> visitListens(const muzaiten::domain::HistoryPath &path,
+        const std::function<bool(const ListenHistoryStore::HistoryRow &)> &visit);
+
     explicit LibraryReader(Paths paths);
     LibraryReader(Paths paths, std::shared_ptr<const muzaiten::domain::CorePath> catalogue);
     ~LibraryReader();
