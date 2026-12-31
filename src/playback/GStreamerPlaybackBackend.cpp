@@ -649,6 +649,8 @@ bool GStreamerPlaybackBackend::outputConfigDiffers(const PlaybackProfile &a,
         || a.device != b.device
         || a.softwareVolume != b.softwareVolume
         || a.replayGain != b.replayGain
+        || (b.replayGain
+            && (a.replayGainMode != b.replayGainMode || a.replayGainPreampDb != b.replayGainPreampDb))
         || a.allowResample != b.allowResample
         || a.releaseSinkOnPause != b.releaseSinkOnPause
         || (a.mode == std::string("shared")
@@ -3136,6 +3138,8 @@ void GStreamerPlaybackBackend::rebuildPipeline(bool resetPosition)
         && factoryExists("rgvolume")) {
         if (GstElement *rg = gst_element_factory_make("rgvolume", "muzaiten-rgvolume")) {
             gst_object_ref_sink(rg);
+            g_object_set(G_OBJECT(rg), "album-mode", m_profile.replayGainMode != "track" ? TRUE : FALSE,
+                         "pre-amp", m_profile.replayGainPreampDb, nullptr);
             g_object_set(G_OBJECT(m_playbin), "audio-filter", rg, nullptr);
             gst_object_unref(rg);
         }
