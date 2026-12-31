@@ -311,6 +311,11 @@ bool write(const std::string &path, const RadioProfile &profile, bool allowLearn
     if (!replace && existsOrLink) {
         return reject(error, "Export file already exists. Explicit replace is required.");
     }
+    // Renaming over a link would leave a file in its place and the linked file
+    // unchanged, so replacement is limited to a regular file.
+    if (existsOrLink && !std::filesystem::is_regular_file(st)) {
+        return reject(error, "Export needs a regular file destination. Links are not replaced.");
+    }
     const FilePublish::Outcome outcome = FilePublish::publish(
         path,
         std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t *>(bytes.data()), bytes.size()),

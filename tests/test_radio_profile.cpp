@@ -64,6 +64,7 @@ public:
         NT_CASE(atomicExportAndConsent)
         NT_CASE(exportPublishesCompleteFile)
         NT_CASE(exportRefusesExistingSymlink)
+        NT_CASE(exportReplaceKeepsLink)
         NT_CASE(exportRefusesDestinationAppearingBeforePublication)
         NT_CASE(exportRefusesSymlinkAppearingBeforePublication)
         NT_CASE(exportRefusesDestinationWithoutHardLinks)
@@ -507,6 +508,27 @@ public:
         std::error_code ec;
         NT_VERIFY(std::filesystem::is_symlink(path, ec));
         NT_COMPARE(contents(target), std::string(foreignContent));
+    }
+
+    void exportReplaceKeepsLink()
+    {
+        NT_VERIFY(m_temp.mkpath("replace-link"));
+        const auto directory = m_temp.filePath("replace-link");
+        const auto target = directory / "target.json";
+        const auto dangling = directory / "dangling.json";
+        const auto path = directory / "export.json";
+        NT_VERIFY(writeFile(target, foreignContent));
+        NT_VERIFY(makeSymlink(target, path));
+        NT_VERIFY(makeSymlink(directory / "missing.json", dangling));
+        for (const auto &link : {path, dangling}) {
+            std::string error;
+            NT_VERIFY(!RadioProfileExchange::write(link.string(), RadioProfileStore::defaultProfile(), false, true, &error));
+            NT_COMPARE(error, std::string("Export needs a regular file destination. Links are not replaced."));
+            std::error_code ec;
+            NT_VERIFY(std::filesystem::is_symlink(link, ec));
+        }
+        NT_COMPARE(contents(target), std::string(foreignContent));
+        NT_COMPARE(entries(directory), (std::vector<std::string>{"dangling.json", "export.json", "target.json"}));
     }
 
     void exportRefusesDestinationAppearingBeforePublication()
