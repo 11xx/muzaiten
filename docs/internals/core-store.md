@@ -615,8 +615,8 @@ A current Core file capture exposes the raw presence and ordered text values
 of `RATING` and `FMPS_RATING`. The native header read preserves blanks and
 repeats. Historical property-map archives and unqualified headers retain
 whatever TagLib reported with unsupported coverage. A fresh qualified read
-can establish the fields. Opus captures identify the inspected stream by its
-Ogg serial. A walk of at most 8,192 audio page headers checks continuity and
+can establish the fields. Opus and Vorbis captures identify the inspected
+stream by its Ogg serial. A walk of at most 8,192 audio page headers checks continuity and
 requires the stream to end at the physical end of the file. It reads up to
 282 bytes per page, skipping packet payloads without hashing, decoding or
 checking their CRC. A chain, multiplexed stream, incomplete walk or older
@@ -656,17 +656,22 @@ padding and the tag length to vary for offset-independent frames. A tag with
 chapters, seek positions or unclassified frames uses the existing space.
 The verifier checks its audio start offset as well as frame contents. Opus preserves the identification and
 audio pages, comment vendor, unrelated comments and comment packet suffix.
-Comment page checksums and the final comment page's lacing can vary. The
-source and stage receipts record native identity, stat signature, rating
+Comment page checksums and the final comment page's lacing can vary. Vorbis
+preserves the identification page, the setup packet, the audio pages, the
+number of header pages, comment vendor, unrelated comments and comment packet
+suffix. Its comment and setup packets share pages, so the division of the two
+over those pages can vary. The source and stage receipts record native identity, stat signature, rating
 fields and digests for the whole file, non-rating header and the tail.
 
 Staging qualifies FLAC with one native comment block, MP3 with a plain
 ID3v2.3 or ID3v2.4 header and directly interpretable rating text frames, and
-single-stream Opus with isolated comment pages. Opus edits that require
+single-stream Opus with isolated comment pages and single-stream Vorbis whose
+audio starts on a new page. Opus edits that require
 changing the comment page count or redistributing data across page boundaries
-can be refused. Other containers, alternate rating layouts and headers
+can be refused, and so can Vorbis edits that no longer fit the same number of
+header pages. Other containers, alternate rating layouts and headers
 beyond the resource limits can yield a refused staging result. Native reads
-remain bounded to tag headers and the Opus page-header walk. Explicit
+remain bounded to tag headers and the Ogg page-header walk. Explicit
 staging and verification stream the
 tail without decoding it. Creating a stage leaves source publication and
 any durable intent to the caller.

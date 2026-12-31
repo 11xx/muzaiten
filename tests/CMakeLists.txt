@@ -811,6 +811,13 @@ add_test(NAME test_file_rating_mirrors
         "$<TARGET_FILE:file_rating_mirror_caller>" "$<TARGET_FILE:test_domain_source_index>")
 set_tests_properties(test_file_rating_mirrors PROPERTIES TIMEOUT 90)
 
+add_library(no_inode_flags MODULE scanner/no_inode_flags.c)
+target_link_libraries(no_inode_flags PRIVATE ${CMAKE_DL_LIBS})
+add_test(NAME test_rating_without_inode_flags
+    COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/scanner/check_rating_without_inode_flags.py"
+        "$<TARGET_FILE:test_domain_source_index>" "$<TARGET_FILE:no_inode_flags>")
+set_tests_properties(test_rating_without_inode_flags PROPERTIES TIMEOUT 90)
+
 muzaiten_add_native_test(
     TARGET test_scan_ingest_service
     SOURCES test_scan_ingest_service.cpp
@@ -824,8 +831,50 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_tag_reader_totals
+    SOURCES test_tag_reader_totals.cpp
+    LIBS testlib::scanner
+)
+
+muzaiten_add_native_test(
     TARGET test_tag_rating
     SOURCES test_tag_rating.cpp
+    LIBS testlib::scanner
+)
+
+muzaiten_add_native_test(
+    TARGET test_directory_walker
+    SOURCES test_directory_walker.cpp
+    LIBS testlib::scanner
+)
+
+muzaiten_add_native_test(
+    TARGET test_directory_exclusion
+    SOURCES test_directory_exclusion.cpp
+    LIBS testlib::scanner
+)
+
+muzaiten_add_native_test(
+    TARGET test_apple_double_files
+    SOURCES test_apple_double_files.cpp
+    LIBS testlib::scanner
+)
+
+muzaiten_add_native_test(
+    TARGET test_tag_rating_writer
+    SOURCES test_tag_rating_writer.cpp
+    LIBS testlib::scanner
+)
+
+muzaiten_add_native_test(
+    TARGET test_tag_rating_attributes
+    SOURCES test_tag_rating_attributes.cpp
+    LIBS testlib::scanner
+)
+
+muzaiten_add_native_test(
+    TARGET test_tag_rating_refusal
+    SOURCES test_tag_rating_refusal.cpp
     LIBS testlib::scanner
 )
 
@@ -1441,6 +1490,7 @@ set(_muzaiten_ld_preload_tests
     test_extension_switch_stall
     test_extension_service_gapless_core
     test_extension_service_gapless_leases
+    test_rating_without_inode_flags
 )
 set_property(TEST ${_muzaiten_ld_preload_tests} APPEND PROPERTY LABELS no-sanitizer)
 

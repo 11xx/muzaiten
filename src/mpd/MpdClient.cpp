@@ -38,40 +38,64 @@ std::int64_t parseInt64(std::string_view value)
     return (res.ec == std::errc{} && res.ptr == trimmed.data() + trimmed.size()) ? out : 0;
 }
 
+// MPD sends one line for each value of a tag. Credits are joined the way the
+// file scanner joins them, and every other field keeps its first value.
+void addCredit(std::string &field, std::string_view value)
+{
+    if (value.empty()) return;
+    if (!field.empty()) field.append("; ");
+    field.append(value);
+}
+
+void keepFirst(std::string &field, std::string_view value)
+{
+    if (field.empty()) field = std::string(value);
+}
+
 void applyField(MpdTrack *track, std::string_view key, std::string_view value)
 {
     const std::string lower = muzaiten::native::toLowerAscii(key);
     if (lower == "file") {
         track->uri = std::string(value);
     } else if (lower == "title") {
-        track->title = std::string(value);
+        keepFirst(track->title, value);
     } else if (lower == "artist") {
-        track->artistName = std::string(value);
+        addCredit(track->artistName, value);
     } else if (lower == "albumartist" || lower == "album artist") {
-        track->albumArtistName = std::string(value);
+        addCredit(track->albumArtistName, value);
     } else if (lower == "album") {
-        track->albumTitle = std::string(value);
-    } else if (lower == "track") {
+        keepFirst(track->albumTitle, value);
+    } else if (lower == "track" && track->trackNumber == 0) {
         track->trackNumber = leadingNumber(value);
-    } else if (lower == "disc") {
+    } else if (lower == "disc" && track->discNumber == 0) {
         track->discNumber = leadingNumber(value);
     } else if (lower == "duration") {
         track->durationMs = static_cast<std::int64_t>(parseDouble(value) * 1000.0);
     } else if (lower == "time" && track->durationMs <= 0) {
         track->durationMs = parseInt64(value) * 1000;
     } else if (lower == "date") {
-        track->date = std::string(value);
+        keepFirst(track->date, value);
     } else if (lower == "musicbrainz_artistid") {
-        track->musicBrainz.artistId = std::string(value);
+        keepFirst(track->musicBrainz.artistId, value);
     } else if (lower == "musicbrainz_albumartistid") {
-        track->musicBrainz.albumArtistId = std::string(value);
+        keepFirst(track->musicBrainz.albumArtistId, value);
     } else if (lower == "musicbrainz_albumid") {
-        track->musicBrainz.releaseId = std::string(value);
+        keepFirst(track->musicBrainz.releaseId, value);
     } else if (lower == "musicbrainz_trackid") {
-        track->musicBrainz.recordingId = std::string(value);
+        keepFirst(track->musicBrainz.recordingId, value);
     } else if (lower == "musicbrainz_releasetrackid") {
-        track->musicBrainz.trackId = std::string(value);
+        keepFirst(track->musicBrainz.trackId, value);
     }
+}
+
+std::string quotedArgument(std::string_view argument)
+{
+    std::string out = "\"";
+    for (const char ch : argument) {
+        if (ch == '\\' || ch == '"') out.push_back('\\');
+        out.push_back(ch);
+    }
+    return out + '"';
 }
 
 } // namespace
@@ -96,6 +120,9 @@ bool MpdClient::isReadOnlyCommand(std::string_view command)
 
 bool MpdClient::connectToServer(std::string_view host, std::uint16_t port, int timeoutMs, std::string *error)
 {
+    m_host = std::string(host);
+    m_port = port;
+    m_timeoutMs = timeoutMs;
     if (!m_socket.connect(host, port, timeoutMs)) {
         if (error != nullptr) {
             *error = m_socket.lastErrorString();
@@ -126,21 +153,15 @@ bool MpdClient::authenticate(std::string_view password, int timeoutMs, std::stri
         || password.find('\0') != std::string_view::npos) {
         return fail();
     }
-    std::string escaped;
-    escaped.reserve(password.size());
-    for (const char ch : password) {
-        if (ch == '\\' || ch == '"') {
-            escaped.push_back('\\');
-        }
-        escaped.push_back(ch);
-    }
-    const std::string request = "password \"" + escaped + "\"\n";
+    const std::string request = "password " + quotedArgument(password) + "\n";
     m_sentCommands.push_back("password");
     if (!m_socket.writeAll(request, timeoutMs)) {
         return fail();
     }
     const auto response = readLine(timeoutMs, nullptr);
-    return response && *response == "OK" ? true : fail();
+    if (!response || *response != "OK") return fail();
+    m_password = std::string(password);
+    return true;
 }
 
 std::vector<MpdTrack> MpdClient::listAllInfo(std::string *error)
@@ -161,9 +182,63 @@ bool MpdClient::streamListAllInfo(const std::function<bool(MpdTrack)> &receive, 
         if (error) *error = m_socket.lastErrorString();
         return false;
     }
+    bool received = false, refused = false;
+    std::string failure;
+    const auto count = [&](MpdTrack track) {
+        received = true;
+        refused = !receive(std::move(track));
+        return !refused;
+    };
+    if (readListing(count, nullptr, &failure)) return true;
+    // MPD drops a client whose answer outgrows max_output_buffer_size. The
+    // default of 8 MiB is reached at about 20,000 songs, so ask by folder.
+    const auto lost = m_socket.lastError();
+    if (!received && !refused && !isCancelled()
+        && (lost == muzaiten::native::SocketError::PeerClosed || lost == muzaiten::native::SocketError::Other)) {
+        return streamFolders(receive, error);
+    }
+    if (error) *error = std::move(failure);
+    return false;
+}
 
+bool MpdClient::streamFolders(const std::function<bool(MpdTrack)> &receive, std::string *error)
+{
+    const std::string host = m_host, password = m_password;
+    if (!connectToServer(host, m_port, m_timeoutMs, error) || !authenticate(password, m_timeoutMs, error))
+        return false;
+    std::vector<std::string> folders{std::string()};
+    while (!folders.empty()) {
+        const std::string folder = std::move(folders.back());
+        folders.pop_back();
+        m_sentCommands.push_back("lsinfo");
+        if (!m_socket.writeAll("lsinfo " + quotedArgument(folder) + '\n', 3000)) {
+            if (error) *error = m_socket.lastErrorString();
+            return false;
+        }
+        std::string failure;
+        if (readListing(receive, &folders, &failure)) continue;
+        // The folder was removed from MPD's database after its parent was read.
+        if (!folder.empty() && failure.starts_with("ACK [50@")) continue;
+        if (error) {
+            *error = m_socket.lastError() == muzaiten::native::SocketError::PeerClosed
+                ? "MPD closed the connection. Raise max_output_buffer_size in mpd.conf and import again"
+                : std::move(failure);
+        }
+        return false;
+    }
+    return true;
+}
+
+bool MpdClient::readListing(const std::function<bool(MpdTrack)> &receive, std::vector<std::string> *directories,
+                            std::string *error)
+{
     MpdTrack track;
-    const auto flush = [&] { return track.uri.empty() || receive(std::exchange(track, {})); };
+    const auto flush = [&] {
+        if (track.uri.empty()) return true;
+        // Browsing groups by album artist, and MPD sends that tag only when the file has it.
+        if (track.albumArtistName.empty()) track.albumArtistName = track.artistName;
+        return receive(std::exchange(track, {}));
+    };
     while (const auto raw = readLine(5000, error)) {
         if (*raw == "OK") return flush();
         if (std::string_view(*raw).starts_with("ACK ")) {
@@ -173,12 +248,18 @@ bool MpdClient::streamListAllInfo(const std::function<bool(MpdTrack)> &receive, 
         const std::size_t colon = raw->find(": ");
         if (colon == std::string::npos) continue;
         const std::string_view key = std::string_view(*raw).substr(0, colon);
+        const std::string_view value = std::string_view(*raw).substr(colon + 2);
+        if (directories && key == "directory") {
+            if (!flush()) return false;
+            directories->emplace_back(value);
+            continue;
+        }
         if (muzaiten::native::toLowerAscii(key) == "file") {
             if (!flush()) return false;
         } else if (track.uri.empty()) {
             continue;
         }
-        applyField(&track, key, std::string_view(*raw).substr(colon + 2));
+        applyField(&track, key, value);
     }
     return false;
 }
