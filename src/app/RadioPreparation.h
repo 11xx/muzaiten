@@ -3,6 +3,7 @@
 #include "app/StoreFile.h"
 
 #include "core/Track.h"
+#include "reco/RadioMix.h"
 #include "reco/TasteProfile.h"
 #include "reco/SelectedRadioLibrary.h"
 #include "reco/TrackScorer.h"
@@ -82,6 +83,13 @@ public:
                                                      const std::unordered_map<std::string, std::string> &genreAliases,
                                                      const std::unordered_set<std::string> &ignoredRadioGenres,
                                                      const std::unordered_map<std::string, std::string> &resolvedSongKeys) const;
+    // The candidates of a mix, chosen from the whole library. A large result
+    // is a random selection of at most `limit`.
+    std::vector<TrackScorer::Candidate> mixPool(RadioMix::Mode mode, int limit, std::int64_t nowSecs,
+                                                const std::unordered_map<std::string, TrackScorer::Affinity> &affinities,
+                                                const std::unordered_map<std::string, std::string> &genreAliases,
+                                                const std::unordered_set<std::string> &ignoredRadioGenres,
+                                                const std::unordered_map<std::string, std::string> &resolvedSongKeys) const;
     std::unordered_map<std::string, double> genreIdf(const std::unordered_map<std::string, std::string> &genreAliases,
                                                      const std::unordered_set<std::string> &ignoredRadioGenres) const;
     std::unordered_map<std::string, TrackScorer::Affinity> affinities(
