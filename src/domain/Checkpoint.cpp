@@ -1233,6 +1233,7 @@ void writeCheckpoint(Publication &work, const PairedCut &cut, const std::functio
         // listener from the matching pair when an older root omitted it.
         next.cut = prior->cut;
         next.capturedAtMs = prior->capturedAtMs;
+        inventory.placePublishedWitnesses(stop);
     } else {
         next.cut = cut;
         inventory.pruneExtensions(stop);
@@ -1299,6 +1300,9 @@ void writeCheckpoint(Publication &work, const PairedCut &cut, const std::functio
             }
             if (!inventory.prepareRolloverCandidate(stop))
                 continue;
+            // A listen can name a song of a queue that ended since. Without the
+            // ancestor that defined the place, a sidecar has to carry its ID.
+            inventory.placeListenWitnesses(stop);
             try {
                 std::tie(stage, verifiedStage) = stageAndVerify(true);
                 break;

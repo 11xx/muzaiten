@@ -1125,6 +1125,13 @@ muzaiten_add_native_test(
     TIMEOUT 30
 )
 
+muzaiten_add_native_test(
+    TARGET test_ended_queue_recovery
+    SOURCES test_ended_queue_recovery.cpp
+    LIBS testlib::runtime testlib::domain
+    TIMEOUT 120
+)
+
 # Offline matcher benchmark tool (dev only; not a registered test). Needs a real
 # library.sqlite copy: ./playlist_match_bench <library.sqlite> <playlist.jsonl ...>
 # Off by default so a normal build pays nothing; enable with

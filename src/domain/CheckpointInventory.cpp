@@ -2496,6 +2496,40 @@ void CheckpointInventory::placeListenWitnesses(const std::function<bool()> &canc
     tx.commit();
 }
 
+void CheckpointInventory::placePublishedWitnesses(const std::function<bool()> &cancelled)
+{
+    // The chain defines a place in the segment that held its section. One root
+    // has only the sections that are still active.
+    Transaction tx(db);
+    std::unordered_set<std::string> defined;
+    Query places(db, "SELECT kind,raw FROM section WHERE side=1 AND kind IN (?1,?2)", rank(Occurrence), rank(Former));
+    while (places.next()) {
+        cancel(cancelled);
+        const auto wrapped = decodeRecord(places.bytes(1));
+        const auto kind = static_cast<RecordKind>(places.integer(0));
+        if (const auto *place = member(wrapped, recordName(kind))) defined.emplace(textMember(*place, "id"));
+    }
+    std::vector<std::string> listens;
+    Query rows(db, "SELECT key FROM fact WHERE side=1 AND kind=?1", rank(Listen));
+    while (rows.next()) listens.emplace_back(rows.text(0));
+    for (const auto &id : listens) {
+        cancel(cancelled);
+        Query row(db, R"(SELECT b.raw FROM fact f JOIN fact_blob b ON b.blob_id=f.blob_id
+            WHERE f.side=1 AND f.kind=?1 AND f.key=?2)", rank(Listen), id);
+        if (!row.next()) continue;
+        auto current = decodeRecord(row.bytes(0));
+        auto *listen = editMember(current, "listen");
+        auto *place = listen ? editMember(*listen, "occurrence") : nullptr;
+        if (!place || marked(place) || defined.contains(std::string(text(place)))) continue;
+        auto fallback = occurrenceFallback(id, text(place));
+        shared(Previous, Ext, fallback, encodeNamed(Ext, fallback));
+        eraseMember(*listen, "occurrence");
+        const auto raw = encodeNamed(Listen, *listen);
+        write(db, "UPDATE fact SET blob_id=?1 WHERE side=1 AND kind=?2 AND key=?3", internFactBlob(raw), rank(Listen), id);
+    }
+    tx.commit();
+}
+
 bool CheckpointInventory::compareAdvance(const std::function<bool()> &cancelled)
 {
     // Missing rows must never be silently interpreted as deletion. Whole

@@ -102,6 +102,8 @@ public:
     void pruneExtensions(const std::function<bool()> &cancelled);
     void validatePassages(const std::function<bool()> &cancelled) const;
     void placeListenWitnesses(const std::function<bool()> &cancelled);
+    // The same for a standalone copy of the published chain.
+    void placePublishedWitnesses(const std::function<bool()> &cancelled);
     bool compareAdvance(const std::function<bool()> &cancelled);
 
 private:
