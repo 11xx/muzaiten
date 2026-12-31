@@ -1197,10 +1197,13 @@ WorkOutcome planContentMatches(const Database &db, const ApplyFileBindings &comm
     if (more) keys.resize(bindingWorkPage);
     if (keys.empty()) return {};
 
+    // The limit bounds one commit. Keys that do not fit stay queued for the
+    // next one, and only a key over the limit by itself is withheld.
     const auto startActions = actions.size();
     std::vector<std::pair<std::string, std::string_view>> evaluated;
     evaluated.reserve(keys.size());
     bool limited = false;
+    bool full = false;
     const auto cap = static_cast<RowId>(maxBucketEntries + 1);
 
     for (const auto &contentKey : keys) {
@@ -1343,6 +1346,8 @@ WorkOutcome planContentMatches(const Database &db, const ApplyFileBindings &comm
             if (!placed) clusters.push_back({&copy});
         }
 
+        const auto keyActions = actions.size();
+        bool overLimit = false;
         bool linkedAny = false;
         bool blockedByConflict = false;
         for (const auto &cluster : clusters) {
@@ -1362,32 +1367,36 @@ WorkOutcome planContentMatches(const Database &db, const ApplyFileBindings &comm
                     actions.push_back(std::move(*change));
                     linkedAny = true;
                     if (actions.size() - startActions > command.changeLimit) {
-                        limited = true;
+                        overLimit = true;
                         break;
                     }
                 } else {
                     blockedByConflict = true;
                 }
             }
-            if (limited) break;
+            if (overLimit) break;
         }
-        if (limited) break;
+        if (overLimit) {
+            actions.resize(keyActions);
+            if (keyActions != startActions) {
+                full = true;
+                break;
+            }
+            limited = true;
+            evaluated.emplace_back(contentKey, "change-limit");
+            continue;
+        }
         evaluated.emplace_back(contentKey, linkedAny ? "qualified"
             : (blockedByConflict ? "standing-negative" : "conflicting-metadata"));
     }
 
-    if (limited) {
-        actions.resize(startActions);
-        for (const auto &key : keys)
-            write(db, "UPDATE ops_binding_content_work SET pending=3,reason='change-limit' WHERE content_key=?1", key);
-        return {.more = more, .limited = true};
-    }
     for (const auto &[key, reason] : evaluated) {
-        const Work state = (reason == "incomplete" || reason == "input-limit") ? Work::Withheld : Work::Settled;
+        const Work state = reason == "incomplete" || reason == "input-limit" || reason == "change-limit"
+            ? Work::Withheld : Work::Settled;
         write(db, "UPDATE ops_binding_content_work SET pending=?2,reason=?3 WHERE content_key=?1",
             key, static_cast<RowId>(state), reason);
     }
-    return {.more = more, .limited = false};
+    return {.more = more || full, .limited = limited};
 }
 
 }
@@ -1877,7 +1886,7 @@ void wakeBindingRoot(const Database &db, RowId root)
         WHERE scope='recording' AND pending<>1 AND reason='incomplete'
         AND subject IN (SELECT key FROM ops_binding_blocked_root WHERE root=?1))", root);
     if (hasTable(db, "ops_binding_content_work"))
-        write(db, "UPDATE ops_binding_content_work SET pending=1,reason='pending' WHERE reason='incomplete'");
+        write(db, "UPDATE ops_binding_content_work SET pending=1,reason='pending' WHERE reason IN ('incomplete','change-limit')");
 }
 
 void queueBindingFile(const Database &db, std::string_view file)
@@ -1936,6 +1945,8 @@ CoreCommandOutcome applyFileBindings(const Database &db, std::string_view id, co
         write(db, "UPDATE ops_binding_work SET pending=1,reason='pending' WHERE pending<>1");
         write(db, "UPDATE ops_binding_loss SET reason='pending' WHERE reason NOT IN ('pending','qualified')");
         write(db, "UPDATE ops_binding_restore SET status='pending' WHERE status='candidate'");
+        if (hasTable(db, "ops_binding_content_work"))
+            write(db, "UPDATE ops_binding_content_work SET pending=1,reason='pending' WHERE reason='change-limit'");
     }
     GraphBudget budget(cancelled);
     RootCoverage coverage(db);
