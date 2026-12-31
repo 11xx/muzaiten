@@ -248,7 +248,7 @@ struct Comments {
 };
 
 std::expected<Comments, Error> comments(std::string_view input, FileRatingFields &fields,
-    bool rawWitness, const FileRatingFields *desired, bool opus)
+    bool rawWitness, const FileRatingFields *desired, bool trailingAllowed)
 {
     Comments result;
     const auto vendor = takeLengthPrefixed(input);
@@ -276,7 +276,7 @@ std::expected<Comments, Error> comments(std::string_view input, FileRatingFields
             if (rawWitness) appendLengthPrefixed(others, *entry);
         }
     }
-    if (!opus && !input.empty()) return std::unexpected(Error::Malformed);
+    if (!trailingAllowed && !input.empty()) return std::unexpected(Error::Malformed);
     if (!rawWitness) return result;
     appendLengthPrefixed(result.preserved, *vendor);
     appendLittle32(result.preserved, otherCount);
@@ -487,12 +487,15 @@ std::expected<bool, Error> id3Rating(std::string_view payload, FileRatingFields 
     return true;
 }
 
-// Chapter and seek frames can address bytes from the start of the file.
-// Opaque frames also keep their original audio offset.
+// Chapter, seek, index and buffer frames can address bytes from the start of
+// the file. Those, private frames and unknown ones keep the original audio
+// offset. The frames below hold no position in the file.
 bool offsetIndependentFrame(std::string_view id)
 {
-    return id.starts_with('T') || id.starts_with('W') || id == "APIC"
-        || id == "COMM" || id == "USLT" || id == "POPM";
+    constexpr std::array<std::string_view, 24> frames{"APIC", "COMM", "COMR", "EQU2", "EQUA", "ETCO", "GRP1", "IPLS",
+        "MCDI", "MVIN", "MVNM", "OWNE", "PCNT", "PCST", "POPM", "POSS", "RVA2", "RVAD", "RVRB", "SYLT", "SYTC", "UFID",
+        "USER", "USLT"};
+    return id.starts_with('T') || id.starts_with('W') || std::ranges::binary_search(frames, id);
 }
 
 std::expected<RatingContainerHeader, Error> mp3(RawFdReader &file, bool rawWitness, const FileRatingFields *desired)
@@ -651,23 +654,20 @@ std::string renderTagPage(const OggPage &original, std::string_view payload, boo
     return page;
 }
 
-std::expected<RatingContainerHeader, Error> opus(RawFdReader &file, bool rawWitness, const FileRatingFields *desired)
+std::expected<RatingContainerHeader, Error> opus(RawFdReader &file, const OggPage &head, bool rawWitness,
+    const FileRatingFields *desired)
 {
-    const auto head = readPage(file);
-    if (!head) return std::unexpected(head.error());
-    if (head->flags != 2 || head->number != 0 || !singlePacketPrefix(*head) || byte(head->lacing().back()) == 255
-        || !head->body().starts_with("OpusHead") || head->body().size() < 19)
-        return std::unexpected(Error::Unsupported);
+    if (head.body().size() < 19) return std::unexpected(Error::Unsupported);
 
     RatingContainerHeader result;
     std::vector<OggPage> pages;
     std::string packet;
-    if (rawWitness) result.original = result.preserved = head->bytes;
+    if (rawWitness) result.original = result.preserved = head.bytes;
     auto number = 1u;
     for (;;) {
         auto tag = readPage(file);
         if (!tag) return std::unexpected(tag.error());
-        if (tag->flags != (number == 1 ? 0u : 1u) || tag->serial != head->serial || tag->number != number++
+        if (tag->flags != (number == 1 ? 0u : 1u) || tag->serial != head.serial || tag->number != number++
             || !singlePacketPrefix(*tag))
             return std::unexpected(Error::Unsupported);
         const bool finished = byte(tag->lacing().back()) != 255;
@@ -686,12 +686,12 @@ std::expected<RatingContainerHeader, Error> opus(RawFdReader &file, bool rawWitn
     if (!packet.starts_with("OpusTags")) return std::unexpected(Error::Unsupported);
     const auto parsed = comments(std::string_view(packet).substr(8), result.fields, rawWitness, desired, true);
     if (!parsed) return std::unexpected(parsed.error());
-    result.ogg = RatingContainerHeader::OggTail{head->serial, number};
+    result.ogg = RatingContainerHeader::OggTail{head.serial, number};
     if (rawWitness) result.preserved.append(parsed->preserved);
     if (desired) {
         const std::string edited = "OpusTags" + parsed->replacement;
         std::string_view remainder(edited);
-        result.replacement = head->bytes;
+        result.replacement = head.bytes;
         // Keep the existing page numbers and granule positions. Only the
         // final comment page may change its size.
         for (const auto &page : pages) {
@@ -705,6 +705,115 @@ std::expected<RatingContainerHeader, Error> opus(RawFdReader &file, bool rawWitn
     return result;
 }
 
+struct LacedPackets {
+    std::string lacing, bytes;
+
+    void add(std::string_view packet)
+    {
+        lacing.append(packet.size() / 255, static_cast<char>(255));
+        lacing.push_back(static_cast<char>(packet.size() % 255));
+        bytes.append(packet);
+    }
+};
+
+// Lay the packets out over as many pages as before, so every later page keeps
+// its number. A page keeps its number of segments while the rest still fits.
+std::expected<std::string, Error> renderHeaderPages(const std::vector<OggPage> &original, const LacedPackets &packets)
+{
+    std::string_view lacing(packets.lacing), bytes(packets.bytes);
+    std::string result;
+    bool continued = false;
+    for (std::size_t i = 0; i < original.size(); ++i) {
+        const auto after = original.size() - i - 1;
+        if (lacing.size() < after + 1 || lacing.size() > (after + 1) * 255) return std::unexpected(Error::Unsupported);
+        const auto least = lacing.size() > after * 255 ? lacing.size() - after * 255 : 1;
+        const auto most = std::min<std::size_t>(255, lacing.size() - after);
+        const auto segments = after == 0 ? lacing.size() : std::clamp(original[i].segments, least, most);
+        const auto laced = *take(lacing, segments);
+        const bool finishes = std::ranges::any_of(laced, [](char c) { return byte(c) != 255; });
+        std::size_t payload = 0;
+        for (auto octet : laced) payload += byte(octet);
+
+        std::string page = original[i].bytes.substr(0, 26);
+        page[5] = continued ? 1 : 0;
+        muzaiten::native::writeLe64(page.data() + 6, finishes ? 0 : ~std::uint64_t{0});
+        page.push_back(static_cast<char>(segments));
+        page.append(laced);
+        page.append(*take(bytes, payload));
+        muzaiten::native::writeLe32(page.data() + 22, oggCrc(page));
+        result.append(page);
+        continued = byte(laced.back()) == 255;
+    }
+    return result;
+}
+
+std::expected<RatingContainerHeader, Error> vorbis(RawFdReader &file, const OggPage &head, bool rawWitness,
+    const FileRatingFields *desired)
+{
+    if (head.body().size() != 30) return std::unexpected(Error::Unsupported);
+
+    RatingContainerHeader result;
+    std::vector<OggPage> pages;
+    // The comment and setup packets share pages. Audio starts on a new page.
+    std::array<std::string, 2> packets;
+    std::size_t packet = 0;
+    auto number = 1u;
+    bool continued = false;
+    if (rawWitness) result.original = result.preserved = head.bytes;
+    while (packet < packets.size()) {
+        auto page = readPage(file);
+        if (!page) return std::unexpected(page.error());
+        if (page->flags != (continued ? 1u : 0u) || page->serial != head.serial || page->number != number++
+            || page->segments == 0)
+            return std::unexpected(Error::Unsupported);
+        if (static_cast<std::size_t>(file.pos()) > maxHeaderBytes || number > 1024) return std::unexpected(Error::TooLarge);
+        auto body = page->body();
+        bool finishes = false;
+        for (const auto octet : page->lacing()) {
+            if (packet == packets.size()) return std::unexpected(Error::Unsupported);
+            packets[packet].append(*take(body, byte(octet)));
+            continued = byte(octet) == 255;
+            finishes |= !continued;
+            if (!continued) ++packet;
+        }
+        // Some writers leave 0 on a page where no packet ends.
+        const auto granule = static_cast<std::int64_t>(muzaiten::native::readLe64(page->bytes.data() + 6));
+        if (granule != 0 && (finishes || granule != -1)) return std::unexpected(Error::Unsupported);
+        if (rawWitness) result.original.append(page->bytes);
+        if (desired) pages.push_back(std::move(*page));
+    }
+    const auto &[comment, setup] = packets;
+    if (!comment.starts_with("\3vorbis") || !setup.starts_with("\5vorbis")) return std::unexpected(Error::Unsupported);
+    const auto parsed = comments(std::string_view(comment).substr(7), result.fields, rawWitness, desired, true);
+    if (!parsed) return std::unexpected(parsed.error());
+    result.ogg = RatingContainerHeader::OggTail{head.serial, number};
+    if (rawWitness) {
+        appendLittle32(result.preserved, number);
+        appendLengthPrefixed(result.preserved, parsed->preserved);
+        appendLengthPrefixed(result.preserved, setup);
+    }
+    if (desired) {
+        LacedPackets edited;
+        edited.add("\3vorbis" + parsed->replacement);
+        edited.add(setup);
+        const auto rendered = renderHeaderPages(pages, edited);
+        if (!rendered) return std::unexpected(rendered.error());
+        result.replacement = head.bytes + *rendered;
+    }
+    return result;
+}
+
+std::expected<RatingContainerHeader, Error> ogg(RawFdReader &file, bool rawWitness, const FileRatingFields *desired)
+{
+    const auto head = readPage(file);
+    if (!head) return std::unexpected(head.error());
+    if (head->flags != 2 || head->number != 0 || !singlePacketPrefix(*head) || byte(head->lacing().back()) == 255)
+        return std::unexpected(Error::Unsupported);
+    if (head->body().starts_with("OpusHead")) return opus(file, *head, rawWitness, desired);
+    if (head->body().starts_with("\1vorbis")) return vorbis(file, *head, rawWitness, desired);
+    return std::unexpected(Error::Unsupported);
+}
+
 }
 
 std::expected<RatingContainerHeader, RatingLayoutError> readRatingContainer(RawFdReader &file, std::string_view extension,
@@ -712,7 +821,7 @@ std::expected<RatingContainerHeader, RatingLayoutError> readRatingContainer(RawF
 {
     if (extension == "flac") return flac(file, rawWitness, replacement);
     if (extension == "mp3") return mp3(file, rawWitness, replacement);
-    if (extension == "opus" || extension == "ogg" || extension == "oga") return opus(file, rawWitness, replacement);
+    if (extension == "opus" || extension == "ogg" || extension == "oga") return ogg(file, rawWitness, replacement);
     return std::unexpected(Error::Unsupported);
 }
 

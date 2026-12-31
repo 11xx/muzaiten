@@ -3,11 +3,14 @@
 #include "core/ScanReadWitness.h"
 #include "scanner/DirectoryExclusion.h"
 #include "scanner/LibraryScanner.h"
+#include "scanner/TagRatingWriter.h"
 
+#include <array>
 #include <condition_variable>
 #include <cerrno>
 #include <deque>
 #include <mutex>
+#include <string_view>
 #include <thread>
 #include <unordered_set>
 
@@ -42,6 +45,19 @@ std::string lowerSuffix(const char *name, std::size_t length)
         c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     }
     return suffix;
+}
+
+// macOS keeps the attributes of "song.mp3" in "._song.mp3" on drives that
+// cannot store them, such as exFAT and network shares.
+bool isAppleDouble(const std::string &path, std::string_view name)
+{
+    if (!name.starts_with("._")) return false;
+    const int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return false;
+    std::array<char, 4> magic{};
+    const auto count = pread(fd, magic.data(), magic.size(), 0);
+    close(fd);
+    return count == 4 && std::string_view(magic.data(), magic.size()) == std::string_view("\0\x05\x16\x07", 4);
 }
 
 } // namespace
@@ -160,6 +176,9 @@ std::vector<DirectoryWalker::Found> DirectoryWalker::enumerate(const std::string
                             ++pending;
                             cv.notify_one();
                         } else if (type == DT_REG) {
+                            if (std::string_view(name).starts_with(kTagRatingCopyPrefix)) {
+                                continue;
+                            }
                             const std::size_t len = std::char_traits<char>::length(name);
                             const std::string suffix = lowerSuffix(name, len);
                             if (suffix.empty() || audioExtensions.find(suffix) == audioExtensions.end()) {
@@ -171,6 +190,9 @@ std::vector<DirectoryWalker::Found> DirectoryWalker::enumerate(const std::string
                             }
                             if (!S_ISREG(st.st_mode)) {
                                 report(childPath, ESTALE);
+                                continue;
+                            }
+                            if (isAppleDouble(childPath, name)) {
                                 continue;
                             }
                             results.push_back({std::move(childPath), *scanReadWitness(st)});

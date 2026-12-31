@@ -29,6 +29,8 @@ using State = RatingFilePublication::State;
 constexpr std::size_t maxAttributes = 128 * 1024;
 constexpr std::size_t maxAttributeNames = 64 * 1024;
 constexpr auto sourceFlags = O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+// Inode flags that a new file can be given again after its data is written.
+constexpr int preservedFlags = FS_NOCOMP_FL | FS_COMPR_FL;
 
 class Descriptor {
 public:
@@ -141,7 +143,10 @@ struct Attributes {
             stream.writeBe32(static_cast<std::uint32_t>(value.size()));
             stream.writeBytes(value.data(), value.size());
         }
-        if (flags & FS_NOCOMP_FL) stream.writeBe32(static_cast<std::uint32_t>(FS_NOCOMP_FL));
+        // A clear flag adds nothing, so a journal stays valid for a file that
+        // has neither.
+        for (const int flag : {FS_NOCOMP_FL, FS_COMPR_FL})
+            if (flags & flag) stream.writeBe32(static_cast<std::uint32_t>(flag));
         const auto hash = muzaiten::native::sha256Bytes(stream.bytes());
         return std::string(reinterpret_cast<const char *>(hash.data()), hash.size());
     }
@@ -153,10 +158,16 @@ std::optional<Attributes> metadata(const Descriptor &file)
     if (!info || !S_ISREG(info->st_mode) || info->st_nlink != 1 || info->st_uid != geteuid()
         || (info->st_mode & (S_ISUID | S_ISGID | S_ISVTX))) return {};
     int flags = 0;
-    if (ioctl(file, FS_IOC_GETFLAGS, &flags) < 0 || (flags & ~(FS_EXTENT_FL | FS_NOCOMP_FL))) return {};
+    if (ioctl(file, FS_IOC_GETFLAGS, &flags) < 0) {
+        // exFAT, most network mounts and FUSE have no inode flags to lose.
+        if (errno != ENOTTY && errno != EOPNOTSUPP) return {};
+        flags = 0;
+    }
+    if (flags & ~(FS_EXTENT_FL | preservedFlags)) return {};
     Attributes result{info->st_uid, info->st_gid, info->st_mode & 0777, flags, {}};
     std::string list(maxAttributeNames, '\0');
-    const auto length = flistxattr(file, list.data(), list.size());
+    auto length = flistxattr(file, list.data(), list.size());
+    if (length < 0 && errno == EOPNOTSUPP) length = 0;
     if (length < 0) return {};
     list.resize(static_cast<std::size_t>(length));
     std::size_t total = list.size();
@@ -166,7 +177,9 @@ std::optional<Attributes> metadata(const Descriptor &file)
         const std::size_t end = nul == std::string::npos ? list.size() : nul;
         if (end > pos) {
             std::string key = list.substr(pos, end - pos);
-            if (!key.starts_with("user.") && key != "system.posix_acl_access") return {};
+            // Btrfs keeps the compression method of a file in an attribute.
+            if (!key.starts_with("user.") && key != "system.posix_acl_access" && key != "btrfs.compression")
+                return {};
             const auto size = fgetxattr(file, key.c_str(), nullptr, 0);
             if (size < 0 || static_cast<std::size_t>(size) > maxAttributes - total) return {};
             std::string value(static_cast<std::size_t>(size), '\0');
@@ -189,8 +202,11 @@ bool setMetadata(const Descriptor &file, const Attributes &source)
         if (!source.extended.contains(key) && fremovexattr(file, key.c_str()) != 0) return false;
     for (const auto &[key, value] : source.extended)
         if (fsetxattr(file, key.c_str(), value.data(), value.size(), 0) != 0) return false;
-    auto flags = (existing->flags & ~FS_NOCOMP_FL) | (source.flags & FS_NOCOMP_FL);
-    if (flags != existing->flags && ioctl(file, FS_IOC_SETFLAGS, &flags) != 0) return false;
+    // An attribute above may already have changed the flags.
+    const auto current = metadata(file);
+    if (!current) return false;
+    auto flags = (current->flags & ~preservedFlags) | (source.flags & preservedFlags);
+    if (flags != current->flags && ioctl(file, FS_IOC_SETFLAGS, &flags) != 0) return false;
     const auto applied = metadata(file);
     return applied && applied->fingerprint() == source.fingerprint();
 }
