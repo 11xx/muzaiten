@@ -1029,6 +1029,31 @@ public:
             modelFinishedMessages.push_back(msg);
         });
 
+        // 0. A forced start reaches the command line, also after a wait or with another
+        // power, and an ordinary one does not carry it over.
+        {
+            const auto calls = stateRoot.filePath("calls");
+            const auto refresh = stateRoot.filePath("refresh.sh");
+            NT_VERIFY(nt::writeFile(refresh, "#!/bin/sh\necho \"$@\" >> " + calls.string()
+                + "\necho '{\"scanned\":0}'\n"));
+            NT_COMPARE(::chmod(refresh.c_str(), 0700), 0);
+            const auto forced = [&] {
+                NT_VERIFY(nt::waitFor([&] { return service->idle(); }, 5000));
+                const std::string text = nt::readFile(calls).value_or("");
+                const auto lines = muzaiten::native::split(muzaiten::native::trim(text), '\n', true);
+                return lines.back().ends_with(" --force");
+            };
+            service->start(refresh.string(), 1, true);
+            NT_VERIFY(forced());
+            service->start(refresh.string(), 1);
+            NT_VERIFY(!forced());
+            service->setIndexMaintenanceRunning(true);
+            service->start(refresh.string(), 1, true);
+            service->setIndexMaintenanceRunning(false);
+            NT_VERIFY(forced());
+            statusEvents.clear();
+        }
+
         // 1. Waiting behind index maintenance emits statusChanged on start() and cancel().
         service->setIndexMaintenanceRunning(true);
         service->start(helperPath.string(), 1);

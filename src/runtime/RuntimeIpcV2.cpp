@@ -4760,7 +4760,7 @@ Json RuntimeIpcV2::handleAnalysisStart(const Json &args)
     }
     const int power = std::clamp(nj::getInt(args, "power", 0), 0, 2);
     const bool force = nj::getBool(args, "force", false);
-    m_core.m_analysisService->start(binary, power);
+    m_core.m_analysisService->start(binary, power, force);
     publishDomainEvent("library", {"analysis"});
     return Json{
         {"running", m_core.m_analysisService->running()},

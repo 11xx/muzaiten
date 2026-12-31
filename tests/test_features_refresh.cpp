@@ -37,6 +37,7 @@ public:
         NT_CASE(groupIdsStayStableWhenLibraryGrows)
         NT_CASE(incrementalRegroupSplitsAndMergesAffectedGroup)
         NT_CASE(retaggedSongKeepsItsGroup)
+        NT_CASE(forceMeasuresKnownSongsAgain)
         NT_CASE(contentGroupLookupIsIndexed)
         NT_CASE(powerOptionsReportEffectiveJobs)
         NT_CASE(cancelPersistsCompletedRowsAndRerunSkipsThem)
@@ -61,6 +62,7 @@ public:
     void groupIdsStayStableWhenLibraryGrows();
     void incrementalRegroupSplitsAndMergesAffectedGroup();
     void retaggedSongKeepsItsGroup();
+    void forceMeasuresKnownSongsAgain();
     void contentGroupLookupIsIndexed();
     void powerOptionsReportEffectiveJobs();
     void cancelPersistsCompletedRowsAndRerunSkipsThem();
@@ -1142,6 +1144,45 @@ void IndexerScanTest::retaggedSongKeepsItsGroup()
     NT_VERIFY(group() != original);
     NT_COMPARE(count("embeddings"), 0);
     NT_COMPARE(count("features"), 1);
+}
+
+// Claim: --force measures songs with a stored result again, replaces what is
+// stored and keeps their group ids. Without it nothing is measured twice.
+void IndexerScanTest::forceMeasuresKnownSongsAgain()
+{
+    requireTool("ffmpeg");
+
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    const std::string first = dir.filePathString("first.wav");
+    const std::string second = dir.filePathString("second.wav");
+    const std::string library = dir.filePathString("library.sqlite");
+    const std::string features = dir.filePathString("features.sqlite");
+    ffmpeg({"-f", "lavfi", "-i", "sine=frequency=440:duration=10:sample_rate=44100", first});
+    ffmpeg({"-f", "lavfi", "-i", "sine=frequency=660:duration=15:sample_rate=44100", second});
+    createLibrary(library, {first, second});
+    std::vector<std::string> arguments{
+        "refresh", "--library", library, "--features", features,
+        "--state", dir.filePathString("state.sqlite"), "--json"};
+    runIndexer(arguments);
+    std::vector<std::string> measured;
+    {
+        auto db = muzaiten::native::SqliteDb::open(features);
+        NT_VERIFY(db.has_value());
+        measured = featureRows(*db);
+        std::string error;
+        NT_VERIFY2(execSql(*db, "UPDATE features SET energy = 9", &error), error);
+        NT_VERIFY2(execSql(*db, "UPDATE file_features SET energy = 9", &error), error);
+    }
+    NT_COMPARE(muzaiten::native::getInt(runIndexer(arguments), "scanned"), 0);
+
+    arguments.push_back("--force");
+    const Json forced = runIndexer(arguments);
+    NT_COMPARE(muzaiten::native::getInt(forced, "scanned"), 2);
+    NT_COMPARE(muzaiten::native::getInt(forced, "skipped"), 0);
+    auto db = openReadOnly(features);
+    NT_VERIFY(db.has_value());
+    NT_COMPARE(featureRows(*db), measured);
 }
 
 void IndexerScanTest::contentGroupLookupIsIndexed()
