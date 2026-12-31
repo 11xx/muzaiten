@@ -12,6 +12,7 @@
 #include "native/ScopeGuard.h"
 #include "playback/GStreamerInit.h"
 #include "playback/OutputEndpointMonitor.h"
+#include "playback/PipeWireStreamWatch.h"
 #include "playback/PlaybackProfileJson.h"
 #include "player/PlayerCore.h"
 
@@ -32,6 +33,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -377,6 +379,7 @@ public:
         NT_CASE(localRestoreSeekRoutesThroughIssueSeekAndCoalescesScrubs)
         NT_DATA_CASE(seekRightAfterAStartIsKept)
         NT_CASE(gstreamerInitUsesPrivateAudioPluginRegistry)
+        NT_CASE(startWithoutPipeWireDoesNotHang)
     NT_END_SUITE()
 
     void initTestCase()
@@ -3762,6 +3765,30 @@ public:
                          registry.c_str());
             }
         }
+    }
+
+    // Every start is given up right after its thread was made, which PipeWire
+    // can wait for forever when that thread has not reached its loop yet.
+    void startWithoutPipeWireDoesNotHang()
+    {
+        if (!PipeWireStreamWatch::supported()) NT_SKIP("built without PipeWire");
+        const nt::ScopedEnv remote("PIPEWIRE_REMOTE", "muzaiten-test-no-such-daemon");
+        const auto starts = std::make_shared<std::atomic<int>>(0);
+        const auto refused = std::make_shared<std::atomic<bool>>(true);
+        std::promise<void> done;
+        auto ended = done.get_future();
+        // A hung start cannot be joined, so it must not hold up the report.
+        auto *loop = &muzaiten::native::EventLoop::requireCurrent();
+        std::thread([loop, starts, refused, done = std::move(done)]() mutable {
+            PipeWireStreamWatch watch(loop);
+            for (; *starts < 2000; ++*starts) {
+                if (watch.start("muzaiten-test")) *refused = false;
+            }
+            done.set_value();
+        }).detach();
+        const auto finished = ended.wait_for(std::chrono::seconds(20)) == std::future_status::ready;
+        NT_VERIFY2(finished, ("hangs in start " + std::to_string(*starts + 1)).c_str());
+        NT_VERIFY(*refused);
     }
 };
 
