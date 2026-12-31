@@ -297,6 +297,7 @@ public:
         NT_CASE(repeatAllGaplesslyPreparesFirstTrack)
         NT_CASE(repeatOneReplaysCurrentTrack)
         NT_CASE(shuffleVisitsEveryTrackOnceThenStops)
+        NT_CASE(previousRestartsASongThatHasPlayedForAWhile)
         NT_CASE(shufflePreviousRetracesHistory)
         NT_CASE(shuffleNextReplaysForwardAfterPrevious)
         NT_CASE(shuffleManualPickRefreshesBucketAndPreservesPrevious)
@@ -431,6 +432,7 @@ public:
     void repeatAllGaplesslyPreparesFirstTrack();
     void repeatOneReplaysCurrentTrack();
     void shuffleVisitsEveryTrackOnceThenStops();
+    void previousRestartsASongThatHasPlayedForAWhile();
     void shufflePreviousRetracesHistory();
     void shuffleNextReplaysForwardAfterPrevious();
     void shuffleManualPickRefreshesBucketAndPreservesPrevious();
@@ -1020,6 +1022,33 @@ void PlayerCoreTest::shuffleVisitsEveryTrackOnceThenStops()
     // Both tracks have played and repeat is off: Next is a no-op.
     m_core->next();
     NT_COMPARE(m_core->queueIndex(), 1);
+}
+
+void PlayerCoreTest::previousRestartsASongThatHasPlayedForAWhile()
+{
+    for (const ShuffleMode shuffle : {ShuffleMode::Off, ShuffleMode::Queue}) {
+        m_core->setShuffleMode(shuffle);
+        m_core->resetQueue(makeTracks({"/a", "/b", "/c"}));
+        m_core->playAt(0);
+        m_core->next();
+        const int song = m_core->queueIndex();
+        const std::size_t plays = m_backend->playedUrls.size();
+        nt::SignalSpy finished(m_core.get()->trackFinished);
+
+        m_backend->positionMs = 40000;
+        m_backend->lastSeekMs = -1;
+        m_core->previous();
+        NT_COMPARE(m_core->queueIndex(), song);
+        NT_COMPARE(m_backend->lastSeekMs, std::int64_t{0});
+        NT_COMPARE(m_backend->playedUrls.size(), plays);
+        NT_COMPARE(finished.count(), std::size_t{0});
+
+        m_backend->positionMs = 2999;
+        m_core->previous();
+        NT_COMPARE(m_core->queueIndex(), 0);
+        NT_COMPARE(m_backend->playedUrls.size(), plays + 1);
+        m_backend->positionMs = 0;
+    }
 }
 
 void PlayerCoreTest::shufflePreviousRetracesHistory()

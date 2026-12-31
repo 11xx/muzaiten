@@ -35,6 +35,7 @@ constexpr std::int64_t kServiceHandoffArmWindowMs = 8000;
 constexpr std::int64_t kPreparedRefreshWindowMs = 16000;
 constexpr std::int64_t kArmedRefreshLeadMs = 5000;
 constexpr int kMaxPreparedRefreshes = 3;
+constexpr std::int64_t kPreviousRestartsAfterMs = 3000;
 Track queueOccurrence(Track track, const std::vector<Track> &queue)
 {
     if (track.queueOccurrenceId.empty() || std::ranges::any_of(queue, [&](const Track &row) {
@@ -3135,6 +3136,13 @@ void PlayerCore::previous()
     const auto attempt = PlaybackTiming::request(!m_queue.empty());
     m_routeWait.reset();
     if (m_queue.empty()) {
+        return;
+    }
+    // Well into a song, Previous goes to its start. A second press, or one near
+    // the start, goes to the song before.
+    if (m_backend->hasSource() && currentOccurrenceId() == m_currentTrack.queueOccurrenceId
+        && seekPosition() >= kPreviousRestartsAfterMs) {
+        seekTo(0);
         return;
     }
     if (m_shuffleMode != ShuffleMode::Off && !m_shuffleHistory.empty()) {

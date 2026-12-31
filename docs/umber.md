@@ -65,6 +65,9 @@ To seek with the keyboard, use **Tab** to reach the timeline from a list.
 Left and Right step five seconds on a song with a known length. **Esc**
 returns to your list. In Search, Tab marks songs instead.
 
+Previous starts the song again after its first three seconds. Press it
+again to go to the song before.
+
 ## History
 
 Open **History** to see what you played. To send listens to Last.fm,
