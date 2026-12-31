@@ -1686,6 +1686,15 @@ void ArtworkStore::readLocalSource(const Job &job, const std::string &dir, Resol
             }
         }
 
+        // A file that cannot be opened right now, with too many files open or a
+        // network drive away, says nothing about its cover.
+        const int fd = ::open(fsPath.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0 && errno != EACCES && errno != EPERM) {
+            out.status = ResolveStatus::TransientMissing;
+            return true;
+        }
+        if (fd >= 0) ::close(fd);
+
         // Cold path (or missing higher tier): read original bytes and hash SHA-256.
         std::vector<std::uint8_t> raw = isEmbedded
             ? extractEmbeddedPictureBytes(fsPath)
