@@ -2977,7 +2977,9 @@ CoreCommandOutcome admitAuthorityResolution(const Database &db, const AdmitAutho
     std::set<std::string> emittedEntities;
 
     const auto ensureRecordingEntity = [&](const std::string &entityId, const AuthorityRecordingMetadata *meta) {
-        if (identityRow(db, entityId) || !emittedEntities.insert(entityId).second) return;
+        // A link can name the authority recording before any record holds it.
+        if (Query(db, "SELECT 1 FROM identity i JOIN entity e USING(rid) WHERE i.public_id=?1", entityId).next()
+            || !emittedEntities.insert(entityId).second) return;
         auto rec = object();
         setMember(rec, "id", stringValue(entityId));
         if (meta) {
