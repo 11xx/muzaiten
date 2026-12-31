@@ -2915,6 +2915,20 @@ void testTcpConnectReachesSecondAddress()
 
     TcpClientSocket client;
     CHECK_MSG(client.connect(kTwoAddressHost, ntohs(addr.sin_port), 2000), client.lastErrorString());
+    client.close();
+
+    // A slow first address still wins when the second one refuses. The kernel
+    // repeats a dropped attempt after a second, past the share of the first.
+    ::shutdown(answering, SHUT_RDWR);
+    std::jthread drain([&](std::stop_token stop) {
+        while (!stop.stop_requested()) {
+            pollfd next{.fd = silent, .events = POLLIN, .revents = 0};
+            if (::poll(&next, 1, 20) != 1) continue;
+            const int fd = ::accept4(silent, nullptr, nullptr, SOCK_CLOEXEC);
+            if (fd >= 0) ::close(fd);
+        }
+    });
+    CHECK_MSG(client.connect(kTwoAddressHost, ntohs(addr.sin_port), 1900), client.lastErrorString());
 }
 
 } // namespace
