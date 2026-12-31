@@ -2015,6 +2015,7 @@ void ArtworkStore::executeStartupSweep()
     std::uint64_t stale = 0;
     std::uint64_t batches = 0;
     while (cursor < through) {
+        if (abandonSweep_.load(std::memory_order_relaxed)) return;
         std::vector<Entry> entries;
         {
             std::scoped_lock lock(dbMutex_);
@@ -2069,6 +2070,7 @@ void ArtworkStore::executeStartupSweep()
 
     std::array<PruneCursor, 4> cursors{};
     for (;;) {
+        if (abandonSweep_.load(std::memory_order_relaxed)) return;
         std::scoped_lock lock(dbMutex_);
         if (!pruneAliasesLocked(cursors)) break;
     }
@@ -2087,6 +2089,7 @@ void ArtworkStore::executeStartupSweep()
     for (const auto &shard : std::filesystem::directory_iterator(storeDir_, ec)) {
         if (!shard.is_directory(ec) || shard.is_symlink(ec)) continue;
         for (const auto &file : std::filesystem::directory_iterator(shard.path(), ec)) {
+            if (abandonSweep_.load(std::memory_order_relaxed)) return;
             if (!file.is_regular_file(ec)) continue;
             const auto name = file.path().filename().string();
             if (name.starts_with(".tmp.")) {
@@ -2989,6 +2992,7 @@ void ArtworkStore::shutdown()
         std::scoped_lock lock(queueMutex_);
         if (stopping_ && workers_.empty()) return;
         stopping_ = true;
+        abandonSweep_.store(true, std::memory_order_relaxed);
         for (Job &job : pendingJobs_) {
             for (auto &w : job.waiters) {
                 if (w.callback) canceledCallbacks.push_back(std::move(w.callback));
