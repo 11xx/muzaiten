@@ -32,6 +32,12 @@ Snapshots pin their own transaction and remain readable after the
 coordinator closes. Close those snapshots before reopening the owner in
 the same process. Core and History snapshots have independent frontiers.
 
+The History writer closes its connection after 30 seconds without work and
+opens it again for the next command. History snapshots in the owner process
+map the WAL index for writing until the lease ends, so the writer can return
+while one is open. The returning writer checks the schema and its write
+witness on that connection.
+
 ## Commands and completion
 
 Submit an owned `CoreCommand` or `ListenCommand` from the frontend.

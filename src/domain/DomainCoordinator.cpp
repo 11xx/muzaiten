@@ -931,8 +931,9 @@ void DomainCoordinator::start(HistoryPath path, DomainOpen mode)
                                partner = core->value().installation]() -> CoreResult<HistoryStore> {
                     auto locked = weakOwner.lock();
                     if (!locked) return std::unexpected(CoreError{CoreErrorCode::Unopened, "Generation lease is unavailable"});
-                    return HistoryStore::open(path, HistoryOpen::WriteExisting, std::move(locked), &partner);
+                    return HistoryStore::open(path, HistoryOpen::ResumeWriter, std::move(locked), &partner);
                 };
+                HistoryStore::keepWriterResumable(path, owner);
             } else {
                 if (result.error().operation == StoreOperation::None)
                     result.error().operation = StoreOperation::OpenHistory;
