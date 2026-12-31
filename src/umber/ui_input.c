@@ -11318,15 +11318,21 @@ static void files_text_stop(mzt_ui *ui, SDL_Window *win) {
     mzt_sync_text_input_mode(ui, win);
 }
 
+/* A negative caret marks the whole path as selected. */
+enum { FILES_PATH_ALL = -1 };
+
+static void files_path_reset(mzt_ui *ui) {
+    mzt_files_explorer *x = &ui->files_x;
+    cat_copy(x->path_edit, sizeof(x->path_edit), ui->files_current_path);
+    x->path_caret = (int)strlen(x->path_edit);
+}
+
 static void files_text_start(mzt_ui *ui, SDL_Window *win, bool path) {
     mzt_files_explorer *x = &ui->files_x;
     const bool editing = x->path_editing;
     if (ui->psb_open) mzt_psb_close(ui, win);
     mzt_blur_all_text_inputs(ui);
-    if (path && !editing) {
-        cat_copy(x->path_edit, sizeof(x->path_edit), ui->files_current_path);
-        x->path_caret = (int)strlen(x->path_edit);
-    }
+    if (path && !editing) files_path_reset(ui);
     x->path_editing = path;
     x->filter_focused = !path;
     ui->player_focus = 0;
@@ -11350,6 +11356,7 @@ static void files_text_insert(mzt_ui *ui, const char *text) {
     size_t add = strcspn(text, "\r\n");
     if (add == 0U) return;
     if (x->path_editing) {
+        if (x->path_caret < 0 && add < sizeof(x->path_edit)) x->path_edit[0] = '\0';
         size_t len = strlen(x->path_edit);
         size_t caret = (size_t)clamp_int(x->path_caret, 0, (int)len);
         if (len + add >= sizeof(x->path_edit)) return;
@@ -11453,6 +11460,14 @@ static bool files_text_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc 
     const bool ctrl = (mod & SDL_KMOD_CTRL) != 0;
     if ((mod & (SDL_KMOD_ALT | SDL_KMOD_GUI)) != 0 || (key >= SDLK_F1 && key <= SDLK_F12)) return false;
     if (ctrl) {
+        if (x->path_editing && key == SDLK_A) {
+            if (x->path_edit[0] != '\0') x->path_caret = FILES_PATH_ALL;
+            return true;
+        }
+        if (x->path_editing && key == SDLK_L) {
+            files_path_reset(ui);
+            return true;
+        }
         if (key == SDLK_V) {
             char *text = SDL_GetClipboardText();
             if (text != NULL) files_text_insert(ui, text);
@@ -11484,6 +11499,11 @@ static bool files_text_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc 
             files_path_commit(ui, st, win);
         } else if (key == SDLK_TAB) {
             files_path_complete(ui, ipc);
+        } else if (x->path_caret < 0 && (key == SDLK_LEFT || key == SDLK_RIGHT)) {
+            x->path_caret = key == SDLK_LEFT ? 0 : (int)strlen(x->path_edit);
+        } else if (x->path_caret < 0 && (key == SDLK_BACKSPACE || key == SDLK_DELETE)) {
+            x->path_edit[0] = '\0';
+            x->path_caret = 0;
         } else if (key == SDLK_LEFT || key == SDLK_RIGHT) {
             x->path_caret = files_text_step(x->path_edit, x->path_caret, key == SDLK_LEFT ? -1 : 1);
         } else if (key == SDLK_HOME) {
