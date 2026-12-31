@@ -2980,7 +2980,7 @@ void AppCore::setupScrobbleWiring()
         // interruptions alike (they all shape mood continuity).
         if (!radioShuffleResynced && m_radioSession
             && (m_player->radioActive() || m_radioShuffleSessionActive)) {
-            m_radioSession->notePlayed(track);
+            m_radioSession->notePlayed(m_selectedHistory ? track : radioSources().withReleaseGroup(track));
             ++m_radioSessionRevision;
             saveRadioSessionState();
             reconcileRadioPendingState();
