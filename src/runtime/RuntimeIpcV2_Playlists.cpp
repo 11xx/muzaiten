@@ -3887,25 +3887,27 @@ Json RuntimeIpcV2::handlePlaylistCreate(const Json &args)
     if (!inputs.empty() && !resolveLegacyPlaylistInputs(inputs, /*strictLocalFiles=*/false, resolvedTracks, parseErr)) {
         return makeError(parseErr.empty() ? "Invalid playlist tracks" : parseErr);
     }
-    const std::int64_t id = m_core.m_playlistDb->createPlaylist(name, comment);
-    if (id == 0) {
-        return makeError(m_core.m_playlistDb->lastError());
+    std::vector<PlaylistItem> items;
+    items.reserve(resolvedTracks.size());
+    for (const Track &t : resolvedTracks) {
+        items.push_back(playlistItemFromTrack(t));
     }
-    int added = 0;
-    if (!resolvedTracks.empty()) {
-        std::vector<PlaylistItem> items;
-        items.reserve(static_cast<std::size_t>(resolvedTracks.size()));
-        for (const Track &t : resolvedTracks) {
-            items.push_back(playlistItemFromTrack(t));
-        }
-        added = static_cast<int>(m_core.m_playlistDb->appendItems(id, items).size());
+    auto &db = *m_core.m_playlistDb;
+    if (!db.beginBatch()) {
+        return makeError(db.lastError());
+    }
+    const std::int64_t id = db.createPlaylist(name, comment);
+    if (id == 0 || db.appendItems(id, items).size() != items.size() || !db.commitBatch()) {
+        const std::string error = db.lastError();
+        db.rollbackBatch();
+        return makeError(error.empty() ? "Could not create the playlist" : error);
     }
     notifyPlaylistsChanged();
     return Json{
         {"id", id},
         {"name", name},
         {"comment", comment},
-        {"added", added},
+        {"added", static_cast<int>(items.size())},
         {"is_core", false},
     };
 }
