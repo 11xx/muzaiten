@@ -3275,7 +3275,8 @@ QueuePlaylistDiffResult QueueSession::currentPlaylistDiff(bool includeEphemeral)
                                     includeEphemeral);
 }
 
-bool QueueSession::applyTracksToBackingPlaylist(const std::vector<Track> &targetTracksRef, const std::string &revisionLabel)
+bool QueueSession::applyTracksToBackingPlaylist(const std::vector<Track> &targetTracksRef, const std::string &revisionLabel,
+                                                PlaylistSaveDone done, std::optional<std::string> storedRevision)
 {
     if (m_queueSourceKind != "playlist") {
         return false;
@@ -3295,13 +3296,20 @@ bool QueueSession::applyTracksToBackingPlaylist(const std::vector<Track> &target
     };
 
     if (m_core) {
-        if (m_queueSourcePlaylistCoreId.empty()) {
+        // A second save would read the playlist halfway through the first one.
+        if (m_queueSourcePlaylistCoreId.empty() || m_playlistSaving) {
             return false;
         }
         const std::string playlistCore = m_queueSourcePlaylistCoreId;
         auto store = CoreStore::open(m_core->ratingCorePath());
         if (!store) {
             return false;
+        }
+        // Read before the rows: a change in between refuses the save.
+        if (!storedRevision) {
+            const auto stored = store->playlist(playlistCore);
+            if (!stored || !*stored) return false;
+            storedRevision = std::string(textMember((**stored).header, "revision"));
         }
         const auto existingRows = store->playlistOccurrences(playlistCore);
         if (!existingRows) {
@@ -3525,93 +3533,77 @@ bool QueueSession::applyTracksToBackingPlaylist(const std::vector<Track> &target
                     }
                 }
                 resolvedOrder.push_back(std::move(matched));
-            } else {
+            } else if (!track.path.empty()) {
                 newTrackIndices.push_back(static_cast<int>(resolvedOrder.size()));
                 resolvedOrder.push_back({});
                 newTracks.push_back(track);
             }
         }
 
-        std::vector<std::string> toRemove;
-        for (const std::string &existingId : allExistingIds) {
-            if (!usedIds.contains(existingId)) {
-                toRemove.push_back(existingId);
+        const auto saved = [this, playlistCore, queue = m_queueId, tracks = targetTracks, pushRevision]
+            (const std::vector<std::string> &order) {
+            m_playlistSaving = false;
+            if (queue == m_queueId && playlistCore == m_queueSourcePlaylistCoreId && order.size() == tracks.size()) {
+                PlaylistLinks links;
+                for (std::size_t i = 0; i < tracks.size(); ++i) {
+                    const auto &id = tracks[i].queueOccurrenceId;
+                    if (!id.empty()) links.insert_or_assign(id, order[i]);
+                }
+                setPlaylistLinks(std::move(links));
+                pushRevision();
+                m_basePlaylistTracks = tracks;
+                ++m_playlistRevision;
+                sourceChanged();
             }
-        }
-
-        pushRevision();
-
-        auto finalizeReorder = [this, playlistCore, targetTracks, queue = m_queueId](std::vector<std::string> finalOrder) {
-            if (queue != m_queueId || playlistCore != m_queueSourcePlaylistCoreId) return;
-            if (finalOrder.size() != static_cast<std::size_t>(targetTracks.size())) return;
-            PlaylistLinks links;
-            for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(targetTracks.size()); ++i) {
-                const auto &id = targetTracks.at(i).queueOccurrenceId;
-                if (!id.empty()) links.insert_or_assign(id, finalOrder[static_cast<std::size_t>(i)]);
-            }
-            setPlaylistLinks(std::move(links));
-            if (!finalOrder.empty()) {
-                submitCore({newQueueIdentity(),
-                            PlaylistCommand{ReorderPlaylistOccurrences{playlistCore, std::move(finalOrder)}}, {}});
-            }
-            m_basePlaylistTracks = targetTracks;
-            ++m_playlistRevision;
-            sourceChanged();
             playlistItemsChanged();
         };
-
-        if (!toRemove.empty()) {
-            submitCore({newQueueIdentity(),
-                        PlaylistCommand{RemovePlaylistOccurrences{playlistCore, std::move(toRemove)}}, {}});
+        if (newTracks.empty() && toUpdate.empty() && resolvedOrder == allExistingIds) {
+            saved(resolvedOrder);
+            if (done) done({}, false);
+            return true;
         }
 
-        for (auto &update : toUpdate) {
-            submitCore({newQueueIdentity(),
-                        PlaylistCommand{UpdatePlaylistOccurrence{playlistCore, std::move(update.occId),
-                                                                 std::move(update.input)}}, {}});
-        }
-
+        SavePlaylistOccurrences edit{playlistCore, std::move(*storedRevision), resolvedOrder};
+        // Missing titles are filled in a few thousand at a time. The next save goes on.
+        constexpr std::size_t maxUpdates = 4096;
+        if (toUpdate.size() > maxUpdates) toUpdate.resize(maxUpdates);
+        for (auto &update : toUpdate)
+            edit.updates.push_back({playlistCore, std::move(update.occId), std::move(update.input)});
         if (!newTracks.empty()) {
             const auto routing = m_serviceRouting ? m_serviceRouting() : nullptr;
-            auto inputs = playlistMirrorInputs(newTracks, m_core->ratingCorePath(), routing.get(),
+            edit.occurrences = playlistMirrorInputs(newTracks, m_core->ratingCorePath(), routing.get(),
                 [this](const Track &track) { return entryProvenanceForTrack(track); });
-            if (!inputs.empty()) {
-                const auto admitted = m_core->submit(m_alive.token(),
-                    {newQueueIdentity(),
-                     PlaylistCommand{AppendPlaylistOccurrences{playlistCore, std::move(inputs)}}, {}},
-                    [finalizeReorder, resolvedOrder = std::move(resolvedOrder), newTrackIndices = std::move(newTrackIndices)]
-                    (CoreResult<CoreCommandOutcome> outcome) mutable {
-                        if (!outcome) return;
-                        std::size_t appendCursor = 0;
-                        for (int slot : newTrackIndices) {
-                            if (appendCursor < outcome->occurrenceIds.size()) {
-                                resolvedOrder[slot] = outcome->occurrenceIds[appendCursor++];
-                            }
-                        }
-                        std::vector<std::string> compact;
-                        compact.reserve(static_cast<std::size_t>(resolvedOrder.size()));
-                        for (const std::string &id : resolvedOrder) {
-                            if (!id.empty()) compact.push_back(id);
-                        }
-                        finalizeReorder(std::move(compact));
-                    });
-                return admitted.has_value();
-            }
         }
-
-        std::vector<std::string> compact;
-        compact.reserve(static_cast<std::size_t>(resolvedOrder.size()));
-        for (const std::string &id : resolvedOrder) {
-            if (!id.empty()) compact.push_back(id);
-        }
-        finalizeReorder(std::move(compact));
+        const auto refused = [this, done](const CoreError &error) {
+            m_playlistSaving = false;
+            if (done) done(error.detail.empty() ? "The playlist could not be saved" : error.detail,
+                           error.code == CoreErrorCode::StaleRevision);
+            else failed(error.detail);
+        };
+        m_playlistSaving = true;
+        const auto sent = m_core->submit(m_alive.token(), {newQueueIdentity(), PlaylistCommand{std::move(edit)}, {}},
+            [saved, refused, done, order = std::move(resolvedOrder), slots = std::move(newTrackIndices)]
+            (const CoreResult<CoreCommandOutcome> &result) mutable {
+                if (!result) return refused(result.error());
+                for (std::size_t i = 0; i < slots.size() && i < result->occurrenceIds.size(); ++i)
+                    order[static_cast<std::size_t>(slots[i])] = result->occurrenceIds[i];
+                saved(order);
+                if (done) done({}, false);
+            });
+        if (!sent) refused(sent.error());
         return true;
     }
 
     if (!m_legacyPlaylists || m_queueSourcePlaylistId <= 0) {
         return false;
     }
-    pushRevision();
+    // One transaction, so a failed write leaves the playlist as it was.
+    if (!m_playlists.beginBatch()) return false;
+    auto suppliedDisplay = m_legacyExtensionSuppliedDisplay;
+    const auto unchanged = [this] {
+        m_playlists.rollbackBatch();
+        return false;
+    };
     const std::vector<PlaylistItem> currentItems = m_playlists.items(m_queueSourcePlaylistId);
     std::unordered_map<std::string, std::vector<std::int64_t>> idsByPath;
     std::unordered_map<std::int64_t, PlaylistItem> itemById;
@@ -3627,10 +3619,18 @@ bool QueueSession::applyTracksToBackingPlaylist(const std::vector<Track> &target
     std::vector<std::int64_t> desiredIds;
     desiredIds.reserve(static_cast<std::size_t>(targetTracks.size()));
     for (const Track &track : targetTracks) {
-        if (track.path.empty()) continue;
         const std::string qTrackOcc = track.queueOccurrenceId;
         std::int64_t itemId = parseInt64Or(mapValue(m_playlistLinks, qTrackOcc), 0);
+        if (track.path.empty() && itemId <= 0) itemId = parseInt64Or(qTrackOcc, 0);
         if (!allCurrentIds.contains(itemId) || keptIds.contains(itemId)) itemId = 0;
+        if (track.path.empty()) {
+            // A song that still waits for its file. It never plays, but it stays in the playlist.
+            if (itemId <= 0) return unchanged();
+            if (!m_playlistLinks.empty() && !qTrackOcc.empty()) links.insert_or_assign(qTrackOcc, std::to_string(itemId));
+            keptIds.insert(itemId);
+            desiredIds.push_back(itemId);
+            continue;
+        }
         const auto it = idsByPath.find(track.path);
         if (m_playlistLinks.empty() && it != idsByPath.end()) {
             std::size_t &cursor = cursorByPath[track.path];
@@ -3650,7 +3650,7 @@ bool QueueSession::applyTracksToBackingPlaylist(const std::vector<Track> &target
             item.status = track.missing ? PlaylistItemStatus::Missing : PlaylistItemStatus::Matched;
             item.effectiveRating0To100 = track.effectiveRating0To100;
             itemId = m_playlists.addItem(m_queueSourcePlaylistId, item);
-            if (itemId <= 0) return false;
+            if (itemId <= 0) return unchanged();
             if (isExtTrack) {
                 ExtensionSuppliedDisplay supplied;
                 if ((track.extensionAccountDisplayMask & Track::AccountDisplayTitle) != 0 && !display.title.empty())
@@ -3658,11 +3658,11 @@ bool QueueSession::applyTracksToBackingPlaylist(const std::vector<Track> &target
                 if ((track.extensionAccountDisplayMask & Track::AccountDisplayDuration) != 0 && display.durationMs > 0)
                     supplied.durationMs = display.durationMs;
                 if (supplied.title || supplied.durationMs)
-                    m_legacyExtensionSuppliedDisplay.insert_or_assign(itemId, supplied);
+                    suppliedDisplay.insert_or_assign(itemId, supplied);
             }
         } else if (const auto existingIt = itemById.find(itemId); existingIt != itemById.cend()) {
-            const auto prevIt = m_legacyExtensionSuppliedDisplay.find(itemId);
-            const ExtensionSuppliedDisplay *prev = prevIt != m_legacyExtensionSuppliedDisplay.cend() ? &prevIt->second : nullptr;
+            const auto prevIt = suppliedDisplay.find(itemId);
+            const ExtensionSuppliedDisplay *prev = prevIt != suppliedDisplay.cend() ? &prevIt->second : nullptr;
             const auto canFillText = [](const std::string &stored, const std::string &incoming,
                                         const std::optional<std::string> &prevSupplied) {
                 if (incoming.empty() || stored == incoming) return false;
@@ -3699,10 +3699,10 @@ bool QueueSession::applyTracksToBackingPlaylist(const std::vector<Track> &target
             }
             if (changed) {
                 if (!m_playlists.updateItem(updated)) {
-                    return false;
+                    return unchanged();
                 }
                 if (isExtTrack) {
-                    m_legacyExtensionSuppliedDisplay.insert_or_assign(itemId, filled);
+                    suppliedDisplay.insert_or_assign(itemId, filled);
                 }
             }
         }
@@ -3712,13 +3712,16 @@ bool QueueSession::applyTracksToBackingPlaylist(const std::vector<Track> &target
     }
     for (std::int64_t id : allCurrentIds) {
         if (!keptIds.contains(id)) {
-            if (!m_playlists.removeItem(id)) return false;
-            m_legacyExtensionSuppliedDisplay.erase(id);
+            if (!m_playlists.removeItem(id)) return unchanged();
+            suppliedDisplay.erase(id);
         }
     }
     if (!desiredIds.empty() && !m_playlists.reorderItems(m_queueSourcePlaylistId, desiredIds)) {
-        return false;
+        return unchanged();
     }
+    if (!m_playlists.commitBatch()) return unchanged();
+    m_legacyExtensionSuppliedDisplay = std::move(suppliedDisplay);
+    pushRevision();
     if (!m_playlistLinks.empty()) setPlaylistLinks(std::move(links));
     m_basePlaylistTracks = targetTracks;
     ++m_playlistRevision;
@@ -3730,7 +3733,8 @@ bool QueueSession::applyTracksToBackingPlaylist(const std::vector<Track> &target
 QueueSession::PreconditionStatus QueueSession::applyTracksToBackingPlaylistFenced(
     const std::vector<Track> &targetTracks,
     const PlaylistDiffPrecondition &precondition,
-    const std::string &revisionLabel)
+    const std::string &revisionLabel,
+    PlaylistSaveDone done)
 {
     if (m_queueSourceKind != "playlist") {
         return PreconditionStatus::NotPlaylistSourced;
@@ -3743,7 +3747,7 @@ QueueSession::PreconditionStatus QueueSession::applyTracksToBackingPlaylistFence
         && *precondition.expectedPlaylistRevision != m_playlistRevision) {
         return PreconditionStatus::StalePlaylist;
     }
-    return applyTracksToBackingPlaylist(targetTracks, revisionLabel)
+    return applyTracksToBackingPlaylist(targetTracks, revisionLabel, std::move(done), precondition.storedRevision)
         ? PreconditionStatus::Ok
         : PreconditionStatus::Failed;
 }

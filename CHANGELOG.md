@@ -252,6 +252,34 @@
   open, and an open **Recovery & checkpoints...** follows a copy by itself.
 - Recovery copies go on after a recovery folder did not answer for a moment, and
   no sleep or change of the clock makes the wait for the next copy longer.
+- On the older storage, a finished listen that cannot be saved at once, because
+  the disk is full or another program holds the history, is kept and tried again
+  while the player runs and once more when it closes. It was missing from the
+  history and never scrobbled.
+- Radio goes on in a library with few artists or albums. It stopped after a
+  handful of songs although others had not been played. When no song is left
+  under its rules, it first takes more than two songs from an album and then
+  plays an artist again sooner.
+- The button for columns and the filter of the song list in the Library stands
+  in the header of the list. It covered the rating stars of the first songs, and
+  a click there opened a menu instead of rating.
+- **Rebuild search index** in Search, also with `F5`, rebuilds the index. It
+  started a library scan and left the index alone.
+- New songs get their tags while another music folder is missing, such as a
+  drive that is not connected, on the new storage too. The songs of the missing
+  folder keep their ratings and wait until it is back.
+- **Library > Source directories...** shows when each folder was last scanned,
+  and the error of a failed scan, on the new storage too. It said "Not scanned
+  yet" for every folder.
+- **Apply to file** and **Keep file** under **Library > Rating tags > Review
+  pending ratings...** work. Each answer was refused because the rating had
+  supposedly changed, so it stayed in the list.
+- **Apply selected changes** and **Update Playlist from Queue** save all changes
+  or none. A refused save could take songs out of the playlist without putting
+  the new ones in. The window says why a save was refused. It is also refused when
+  another window changed the playlist meanwhile, so a song added there stays. On
+  the older storage, songs that still wait for their file stay in the playlist
+  unless you choose to remove them.
 - A stop after the album or at the end of the queue, asked for by a script or an
   extension, stays correct after a skip or a change of the queue. With shuffle
   it waits until every song was heard, and Repeat One waits until it is over.

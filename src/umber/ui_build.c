@@ -11477,6 +11477,9 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             uint32_t hdr_fg = (dragging_col || sorted_col) ? th->accent : th->text_secondary;
             uint32_t hdr_st = sorted_col ? STYLE_SMALL_BOLD : STYLE_CAPTION_BOLD;
             gishur_box htb = b;
+            /* The columns button stands at the end of the header. */
+            if (ui->view == MZT_VIEW_LIBRARY && has_hdr_box)
+                htb.width = fminf(htb.width, fmaxf(1.0f, hdr_box_saved.x + hdr_box_saved.width - 26.0f - htb.x));
             if (sorted_col && ui->active_cols[c].right_align && htb.width > 20.0f) {
                 htb.width -= 14.0f;
             }
@@ -11487,16 +11490,12 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             if (sorted_col && b.width > 16.0f) {
                 float lw = mzt_measure_text_w(ui, ui->active_cols[c].label, hdr_st);
                 float ix = ui->active_cols[c].right_align
-                    ? (b.x + b.width - 11.0f)
-                    : fminf(b.x + lw + 5.0f, b.x + b.width - 11.0f);
+                    ? (b.x + htb.width + 3.0f)
+                    : fminf(b.x + lw + 5.0f, b.x + htb.width - 11.0f);
                 mzt_emit_image_xywh(ui, (uint32_t)(ID_TH_BASE + c),
                                     ui->track_sort_desc ? MZT_IMG_CHEVRON_DOWN : MZT_IMG_CHEVRON_UP,
                                     ix, floorf(b.y + (b.height - 10.0f) * 0.5f),
                                     10.0f, 10.0f, 0.0f, hdr_fg, 0U);
-            }
-            if (ui->view == MZT_VIEW_LIBRARY && ui->active_cols[c].col_kind == COL_KIND_RATING) {
-                mzt_emit_image_xywh(ui, (uint32_t)(ID_TH_BASE + c), MZT_IMG_CHEVRON_DOWN,
-                                    b.x + b.width - 13.0f, b.y + 4.0f, 10.0f, 10.0f, 0.0f, th->text_muted, 0U);
             }
             if (c + 1 < ui->active_col_count) {
                 bool h_act = !ui->drag_col_is_ext &&
@@ -12114,14 +12113,26 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                                        ui->last_list_max_scroll, (double)table_vp.height, ID_SCROLLBAR_THUMB);
             }
             if (ui->view == MZT_VIEW_LIBRARY && ui->last_track_pane_box.width > 40.0f) {
+                /* In the header, where it covers no song. */
                 gishur_box cbtn = {
-                    ui->last_track_pane_box.x + ui->last_track_pane_box.width - 31.0f,
-                    table_vp.y + 6.0f,
-                    24.0f, 24.0f, gishur_attach_idx_invalid(), 0U
+                    ui->last_track_pane_box.x + ui->last_track_pane_box.width - 25.0f,
+                    has_hdr_box ? hdr_box_saved.y : table_vp.y + 6.0f,
+                    24.0f, has_hdr_box ? hdr_box_saved.height - 1.0f : 24.0f, gishur_attach_idx_invalid(), 0U
                 };
                 ui->last_track_corner_box = cbtn;
-                emit_floating_corner_btn(ui, ID_TRACK_CORNER_BTN, &cbtn, MZT_IMG_COLUMNS,
-                                         ui->track_cols_popover_open, trk_flt[0] != '\0', allow_hover, list_clip);
+                if (has_hdr_box) {
+                    const bool open = ui->track_cols_popover_open, filtered = trk_flt[0] != '\0';
+                    if (open || (allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &cbtn)))
+                        mzt_emit_fill(ui, ID_TRACK_CORNER_BTN, &cbtn, 3.0f, open ? th->tab_active_bg : th->btn_hover, 0U);
+                    mzt_emit_image_xywh(ui, ID_TRACK_CORNER_BTN, MZT_IMG_COLUMNS,
+                                        floorf(cbtn.x + (cbtn.width - 13.0f) * 0.5f),
+                                        floorf(cbtn.y + (cbtn.height - 13.0f) * 0.5f), 13.0f, 13.0f, 0.0f,
+                                        open || filtered ? th->accent : th->text_secondary, 0U);
+                    if (mzt_hover_hit(ui, &cbtn, allow_hover)) ui->hover_text = "Columns and filter";
+                } else {
+                    emit_floating_corner_btn(ui, ID_TRACK_CORNER_BTN, &cbtn, MZT_IMG_COLUMNS,
+                                             ui->track_cols_popover_open, trk_flt[0] != '\0', allow_hover, list_clip);
+                }
             }
         }
 

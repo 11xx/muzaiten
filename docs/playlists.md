@@ -25,6 +25,9 @@ Restore saved queue...**.
   them or **Revert selected changes** to undo them in the queue.
 - With nothing ticked, **Update Playlist from Queue** applies the changes
   together. **Reset Queue to Playlist** restores the saved order.
+- A save happens completely or not at all. If the playlist changed in the
+  meantime, for example in another window, nothing is saved. Open **Review
+  Diff...** again to see the current changes.
 - **Fork as New Playlist...** saves the queue as a new playlist and leaves
   the linked one alone.
 - Temporary additions and recommendations stay out of the comparison by

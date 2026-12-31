@@ -11,6 +11,7 @@ public:
     NT_SUITE(ScanUnavailableFolderTest)
         NT_CASE(otherFoldersStillReadTheirTags)
         NT_CASE(folderOfAReturnedDriveReadsItsTags)
+        NT_CASE(coreReadsTheOtherFoldersToo)
     NT_END_SUITE()
 
 private:
@@ -126,6 +127,56 @@ private:
         NT_TRY_COMPARE_WITH_TIMEOUT(title(fx, returned), std::string("Harbor Light"), 20000);
         NT_VERIFY(nt::waitFor([&] { return jBool(client.request("library-scan-status"), "idle"); }, 20000));
         NT_COMPARE(title(fx, other), "file-name");
+    }
+
+    static Json shown(JsonIpcClient &client, const std::string &path)
+    {
+        for (const auto &row : jArr(client.request("library-tracks"), "tracks"))
+            if (jStr(row, "path") == path) return row;
+        return Json::object();
+    }
+
+    static std::string shownTitle(JsonIpcClient &client, const std::string &path)
+    {
+        return jStr(shown(client, path), "title");
+    }
+
+    void coreReadsTheOtherFoldersToo()
+    {
+        RuntimeFixture fx;
+        NT_VERIFY(fx.seedSlice2Core());
+        const std::string drive = joinPath(fx.tempDir.pathString(), "drive");
+        const std::string kept = joinPath(drive, "Album/01-kept.wav");
+        const std::string waiting = joinPath(drive, "Album/02-file-name.wav");
+        const std::string added = joinPath(fx.mediaDir, "New/01-file-name.wav");
+        NT_VERIFY(writeTagged(kept, "Harbor Light"));
+        {
+            Database library("scan-unavailable-folder-core");
+            NT_VERIFY(library.open(joinPath(fx.dataDir, "library.sqlite")));
+            ScanRoot root;
+            root.name = "Drive";
+            root.path = drive;
+            NT_VERIFY(library.saveScanRoot(root));
+        }
+        NT_VERIFY(fx.start());
+        JsonIpcClient client;
+        NT_VERIFY(client.connectTo(fx.socketPath));
+        NT_VERIFY(scan(client));
+        NT_COMPARE(shownTitle(client, kept), "Harbor Light");
+        NT_VERIFY(jBool(client.request("rate", {{"path", kept}, {"rating", 80}}), "ok"));
+
+        const std::string unmounted = drive + "-unmounted";
+        NT_VERIFY(writeTagged(waiting, "Low Water"));
+        std::filesystem::rename(drive, unmounted);
+        NT_VERIFY(writeTagged(added, "Paper Lantern"));
+        NT_VERIFY(scan(client));
+        NT_COMPARE(shownTitle(client, added), "Paper Lantern");
+
+        std::filesystem::rename(unmounted, drive);
+        NT_VERIFY(scan(client));
+        NT_COMPARE(shownTitle(client, waiting), "Low Water");
+        NT_COMPARE(shownTitle(client, kept), "Harbor Light");
+        NT_COMPARE(jInt(shown(client, kept), "rating"), 80);
     }
 };
 

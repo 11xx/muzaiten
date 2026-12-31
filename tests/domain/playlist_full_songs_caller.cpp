@@ -169,6 +169,13 @@ void exercise(DomainCoordinator &owner, const HistoryPath &pair, const nt::TempD
     require(order(pair, id) == full, "Undo did not bring the removed songs back");
     run(owner, "remove again", {RemovePlaylistOccurrences{id, {ids[1]}}});
 
+    // One save can add, remove and move songs.
+    const auto playlist = take(take(CoreStore::open(pair.corePath())).playlist(id));
+    const auto joined = run(owner, "save", {SavePlaylistOccurrences{id,
+        std::string(textMember(playlist->header, "revision")), {added[0], "", ids[0]}, {newSong("Joined")}}}).occurrenceIds;
+    require(joined.size() == 1 && order(pair, id) == std::vector{added[0], joined[0], ids[0]},
+        "A save did not store its whole result");
+
     std::size_t versions = 0, baselines = 0, episodes = 0;
     std::string opening;
     for (const auto &[kind, record] : take(take(CoreStore::open(pair.corePath())).playlistHistory(id))) {
@@ -178,8 +185,8 @@ void exercise(DomainCoordinator &owner, const HistoryPath &pair, const nt::TempD
         if (kind == RecordKind::Trace) episodes += items(member(record, "episodes")).size();
     }
     require(versions == 1 && baselines == 1 && opening == made.opening, "Editing changed the imported history");
-    // Three imported songs, two added ones and two that came back.
-    require(episodes == 7, "Songs did not record when they joined the playlist");
+    // Three imported songs, three added ones and two that came back.
+    require(episodes == 8, "Songs did not record when they joined the playlist");
 
     // A library that holds the original accepts the edited copy, so every
     // imported record still means what it did.

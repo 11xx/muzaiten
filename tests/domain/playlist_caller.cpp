@@ -89,6 +89,67 @@ void validateDocument(const CorePath &path, const CoreStore &reader, const std::
     require(readDocumentFile(file).carrier == Carrier::Mzt, "Native reader refused stored playlist history");
 }
 
+// A save of a whole edit happens completely or not at all.
+void exerciseSaves()
+{
+    nt::TempDir scratch;
+    require(scratch.isValid(), "Private playlist test root missing");
+    nt::ScopedEnv stateEnv("MUZAITEN_STATE_ROOT", scratch.pathString());
+    const auto pair = take(HistoryPath::checked(AppPaths::resolveProfile(), GenerationId::mint()));
+    const auto &path = pair.corePath();
+    muzaiten::test::ProcessCoordinator owner;
+    take(await<void>([&](auto ready) {
+        owner = muzaiten::test::makeProcessCoordinator(pair, DomainOpen::InitializePair, ready);
+    }));
+    unsigned changes = 0;
+    owner->observePlaylistChanges(owner->aliveToken(), [&] { ++changes; });
+    const auto created = take(submit(*owner, {"create", PlaylistCommand{CreatePlaylist{.name = "Fixture",
+        .description = {}, .occurrences = {occurrence("Chorus", "missing", {}), occurrence("Interlude", "missing", {}),
+            occurrence("Bridge", "missing", {}), occurrence("Absent", "missing", {})}}}, {}}));
+    const auto id = *created.playlistId;
+    const auto ids = created.occurrenceIds;
+    const auto state = [&] {
+        auto reader = take(CoreStore::open(path));
+        auto playlist = take(reader.playlist(id));
+        std::string text(textMember(playlist->header, "revision"));
+        for (const auto &row : take(reader.playlistOccurrences(id))) {
+            text += '\n' + std::string(textMember(row.body, "id"))
+                + ' ' + std::string(textMember(*member(row.body, "display"), "title"));
+        }
+        return text;
+    };
+    const auto revision = [&] {
+        return std::string(textMember(take(take(CoreStore::open(path)).playlist(id))->header, "revision"));
+    };
+    const auto before = state();
+    const auto seen = revision();
+    const auto added = [] { return std::vector{occurrence("Joined", "missing", {})}; };
+    const auto refusedSave = [&](std::string token, SavePlaylistOccurrences edit, CoreErrorCode code) {
+        const auto result = submit(*owner, {std::move(token), PlaylistCommand{std::move(edit)}, {}});
+        require(!result && result.error().code == code, "A save was not refused for the expected reason");
+        require(state() == before && changes == 1, "A refused save changed the playlist");
+    };
+    refusedSave("save-other-revision", {id, TypeId::mint("revision").format(), {"", ids[1]}, added()},
+        CoreErrorCode::StaleRevision);
+    refusedSave("save-unknown-row", {id, seen, {"", ids[1], TypeId::mint("occurrence").format()}, added()},
+        CoreErrorCode::Rejected);
+    refusedSave("save-row-twice", {id, seen, {"", ids[1], ids[1]}, added()}, CoreErrorCode::Rejected);
+    refusedSave("save-new-row-left-over", {id, seen, {ids[1]}, added()}, CoreErrorCode::Rejected);
+    refusedSave("save-bad-update", {id, seen, {ids[1], ""}, added(),
+        {{id, ids[1], occurrence("Good", "missing", {})}, {id, ids[2], occurrence("Bad", "resolved", {})}}},
+        CoreErrorCode::Rejected);
+
+    const auto saved = take(submit(*owner, {"save", PlaylistCommand{SavePlaylistOccurrences{id, seen,
+        {ids[3], "", ids[0]}, added(), {{id, ids[0], occurrence("Refrain", "missing", {})}}}}, {}}));
+    require(saved.occurrenceIds.size() == 1 && changes == 2, "A save is one change");
+    require(state() == revision() + '\n' + ids[3] + " Absent\n" + saved.occurrenceIds.front() + " Joined\n"
+        + ids[0] + " Refrain", "A save must add, remove, move and change rows together");
+    const auto after = state();
+    const auto again = submit(*owner, {"save-again", PlaylistCommand{SavePlaylistOccurrences{id, seen, ids}}, {}});
+    require(!again && again.error().code == CoreErrorCode::StaleRevision && state() == after,
+        "A save from an outdated view must be refused");
+}
+
 void exercise()
 {
     nt::TempDir scratch;
@@ -553,6 +614,7 @@ int main(int argc, char **argv)
         else if (argc == 2 && std::string_view(argv[1]) == "--queues") exerciseQueues();
         else {
             exercise();
+            exerciseSaves();
             exerciseArtworkExport();
         }
     } catch (const CoreError &error) {

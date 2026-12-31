@@ -870,6 +870,13 @@ muzaiten_add_native_helper(
 )
 
 muzaiten_add_native_test(
+    TARGET test_playlist_save_outdated
+    SOURCES test_playlist_save_outdated.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    TIMEOUT 60
+    ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+muzaiten_add_native_test(
     TARGET test_long_queue_saves
     SOURCES test_long_queue_saves.cpp
     LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
@@ -1632,6 +1639,15 @@ muzaiten_add_native_test(
     LIBS testlib::ipc
     DEPENDS muzaiten-runtime
     TIMEOUT 120
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+
+muzaiten_add_native_test(
+    TARGET test_rating_review_answer
+    SOURCES test_rating_review_answer.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 60
     ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
 )
 

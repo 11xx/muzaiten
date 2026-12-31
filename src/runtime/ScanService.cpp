@@ -295,9 +295,9 @@ void ScanService::scanDirectory(const std::string &root, int rootId)
                             else if (!m_pendingRoots.empty()) startNext();
                             else {
                                 m_force = false;
-                                // An unavailable folder does not hold back the others. Core settles
-                                // a song it cannot open, so there the songs of a missing drive wait.
-                                if (m_completedRoot && !wasStopped && !m_persistedFillPaused && !m_store->ownsFilePlacements())
+                                // An unavailable folder does not hold back the others. The songs of a
+                                // missing drive keep waiting for their tags.
+                                if (m_completedRoot && !wasStopped && !m_persistedFillPaused)
                                     m_pauseFill = false;
                                 pumpMetadataFill();
                             }

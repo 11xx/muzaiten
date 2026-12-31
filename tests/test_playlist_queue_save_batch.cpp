@@ -10,6 +10,7 @@ public:
     NT_SUITE(PlaylistQueueSaveBatchTest)
         NT_CASE(failedSaveChangesNothing)
         NT_CASE(savedPlaylistMatchesTheQueue)
+        NT_CASE(failedSaveOfItsOwnQueueChangesNothing)
     NT_END_SUITE()
 
 private:
@@ -77,6 +78,26 @@ private:
         const Json saved = session.save();
         NT_VERIFY2(jBool(saved, "ok"), jDump(saved).c_str());
         NT_COMPARE(session.songs(), "0 01-neon-drift.wav, 1 01-cafe-sunrise.wav, 2 01-neon-drift.wav");
+    }
+
+    void failedSaveOfItsOwnQueueChangesNothing()
+    {
+        Session session;
+        NT_VERIFY(session.open(/*refuseRemovals=*/true));
+        auto &client = session.client;
+        NT_VERIFY(jBool(client.request("playlist-play", {{"id", session.playlist}, {"index", 1}}), "ok"));
+        NT_VERIFY(jBool(client.request("pause"), "ok"));
+        const auto rows = jArr(client.request("sync"), "tracks");
+        NT_COMPARE(rows.size(), std::size_t{3});
+        NT_VERIFY(jBool(client.request("queue-remove",
+            {{"occurrences", Json::array({jStr(rows.front(), "occurrence_id")})}}), "ok"));
+        NT_VERIFY(jBool(client.request("queue-append", {{"paths", Json::array({session.fx.track3Path})}}), "ok"));
+        const std::string before = session.songs();
+        const Json saved = session.save();
+        NT_COMPARE(jBool(saved, "ok"), false);
+        NT_COMPARE(session.songs(), before);
+        // The playlist can still be changed afterwards.
+        NT_VERIFY(jBool(client.request("playlist-rename", {{"id", session.playlist}, {"name", "Later"}}), "ok"));
     }
 };
 

@@ -112,6 +112,9 @@ public:
     void setExploration(int exploration0To100);
     void setWeights(TrackScorer::Weights weights);
     void setSessionDecay(TrackScorer::RadioSessionDecay decay);
+    // Lets the artist and album throttles give way, step by step, for a pick
+    // that they would leave without any candidate. Off, such a session ends.
+    void setThrottlesGiveWay(bool giveWay) { m_throttlesGiveWay = giveWay; }
 
     // Terse, data-driven explanation for a pick made this session (component
     // names + rounded contributions). Empty when the path was never picked here.
@@ -225,6 +228,7 @@ private:
     std::string m_tasteProfileName;
     int m_generatedPickCount = 0;
     int m_exploration = 30;
+    bool m_throttlesGiveWay = false;
     std::int64_t m_nowSecs = 0;
     std::mt19937_64 *m_rng = nullptr;
 
