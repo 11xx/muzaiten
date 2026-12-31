@@ -329,6 +329,7 @@ public:
         NT_CASE(preparedPullYieldsToMissingTrack)
         NT_CASE(providerInstalledAfterPreparingIsConsulted)
         NT_CASE(dsdTakeoverDefersThenStartsNatively)
+        NT_CASE(aStartCarriesItsPosition)
         NT_CASE(deferredDsdTakeoverRestoresSavedPosition)
         NT_CASE(deferredDsdTakeoverWithoutAutoSeekLeavesTransportToCaller)
         NT_CASE(declinedDsdSkipsContiguousBlockUntilPlaybackStarts)
@@ -463,6 +464,7 @@ public:
     void preparedPullYieldsToMissingTrack();
     void providerInstalledAfterPreparingIsConsulted();
     void dsdTakeoverDefersThenStartsNatively();
+    void aStartCarriesItsPosition();
     void deferredDsdTakeoverRestoresSavedPosition();
     void deferredDsdTakeoverWithoutAutoSeekLeavesTransportToCaller();
     void declinedDsdSkipsContiguousBlockUntilPlaybackStarts();
@@ -1284,6 +1286,19 @@ void PlayerCoreTest::dsdTakeoverDefersThenStartsNatively()
     NT_COMPARE(m_backend->playedUrls.back(), fileUrl(dsd.path));
     NT_COMPARE(m_backend->outputModes.back(), PlaybackBackend::OutputMode::NativeDsd);
     NT_COMPARE(m_backend->outputDevices.back(), std::string("hw:3"));
+}
+
+void PlayerCoreTest::aStartCarriesItsPosition()
+{
+    m_core->resetQueue(makeTracks({"/a", "/b"}), 0);
+    m_core->playAtPosition(1, 42000, false);
+    NT_COMPARE(m_backend->playedUrls.back(), fileUrl("/b"));
+    NT_COMPARE(m_backend->lastSeekMs, std::int64_t{42000});
+
+    m_backend->lastSeekMs = -1;
+    m_core->playAtPosition(0, 7000, true);
+    NT_COMPARE(m_backend->loadedPausedUrls.back(), fileUrl("/a"));
+    NT_COMPARE(m_backend->lastSeekMs, std::int64_t{7000});
 }
 
 void PlayerCoreTest::deferredDsdTakeoverRestoresSavedPosition()

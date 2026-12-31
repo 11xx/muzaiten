@@ -65,6 +65,8 @@ private:
         std::uint64_t generation = 0;
         ResumePhase phase = ResumePhase::PendingStart;
         std::optional<ListenTracker::ResumeState> listenState;
+        // The start itself carried the position, so settling must not seek again.
+        bool positioned = false;
     };
     void resumeAtWithListenState(int queueIndex, std::int64_t positionMs, bool playing, int settleDelayMs,
                                  std::optional<ListenTracker::ResumeState> listenState);

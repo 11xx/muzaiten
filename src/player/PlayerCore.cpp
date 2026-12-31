@@ -1983,6 +1983,11 @@ void PlayerCore::playAt(int index, bool notifyScrobbler, bool startPaused,
     startAt(index, {notifyScrobbler, startPaused, false, timingAttempt}, explicitJump, userInitiated, purpose);
 }
 
+void PlayerCore::playAtPosition(int index, std::int64_t positionMs, bool startPaused)
+{
+    startAt(index, {false, startPaused, false, 0, std::max<std::int64_t>(0, positionMs)}, false, true, ResolvePurpose::Play);
+}
+
 void PlayerCore::restoreServicePaused(int index, std::int64_t positionMs)
 {
     startAt(index, {false, true, false, 0, std::max<std::int64_t>(0, positionMs)}, false, false, ResolvePurpose::Play);
@@ -2243,7 +2248,8 @@ void PlayerCore::playCurrent(ServiceStart start, ResolvePurpose purpose)
             presentTrack(m_queue.at(m_queueIndex));
         }
     };
-    const bool keepPausedOnFailure = start.restoredPositionMs >= 0 || start.startPaused || start.stagedStart;
+    const bool keepPausedOnFailure = (track.hasServiceSource() && start.restoredPositionMs >= 0)
+        || start.startPaused || start.stagedStart;
     if (track.hasServiceSource()) {
         if (!m_mediaResolver) {
             transitionPlayInstanceState(muzaiten::PlayInstanceState::Refused,
@@ -2576,16 +2582,18 @@ void PlayerCore::playCurrent(ServiceStart start, ResolvePurpose purpose)
         return;
     }
 
-    startTrack(track, playbackPath, start.notifyScrobbler, start.startPaused, plan, timingAttempt);
+    startTrack(track, playbackPath, start.notifyScrobbler, start.startPaused, plan, timingAttempt,
+               start.restoredPositionMs);
 }
 
 void PlayerCore::startTrack(Track track, const std::string &playbackPath, bool notifyScrobbler,
-                            bool startPaused, const PlaybackStartPlan &plan, std::uint64_t timingAttempt)
+                            bool startPaused, const PlaybackStartPlan &plan, std::uint64_t timingAttempt,
+                            std::int64_t positionMs)
 {
     auto source = localSource(localFileUrl(playbackPath));
     source.timingAttempt = timingAttempt;
     startResolvedTrack(std::move(track), std::move(source),
-                       notifyScrobbler, startPaused, plan);
+                       notifyScrobbler, startPaused, plan, false, nullptr, positionMs);
 }
 
 void PlayerCore::admitResolvedTrack(Track track, PlayableSource source, ServiceStart start, std::uint64_t generation,
