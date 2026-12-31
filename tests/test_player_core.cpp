@@ -345,6 +345,7 @@ public:
         NT_CASE(stopAfterBackendFinishConsumesOnce)
         NT_CASE(stopAfterGaplessAdvanceConsumesOnce)
         NT_CASE(stopAfterFinalGaplessAdvancePausesActualRow)
+        NT_CASE(nextStartsAQueueWithoutCurrentSong)
         NT_CASE(stagedStartResumesStoppedSourceViaToggle)
         NT_CASE(pausedSilentStartDoesNotNotifyOnPlay)
         NT_CASE(stagedStartSurvivesQueuePreservingMutations)
@@ -479,6 +480,7 @@ public:
     void stopAfterBackendFinishConsumesOnce();
     void stopAfterGaplessAdvanceConsumesOnce();
     void stopAfterFinalGaplessAdvancePausesActualRow();
+    void nextStartsAQueueWithoutCurrentSong();
     void stagedStartResumesStoppedSourceViaToggle();
     void pausedSilentStartDoesNotNotifyOnPlay();
     void stagedStartSurvivesQueuePreservingMutations();
@@ -1573,6 +1575,40 @@ void PlayerCoreTest::stopAfterGaplessAdvanceConsumesOnce()
     NT_COMPARE(m_core->stopAfterStatus().remainingCompletions, 1);
     NT_COMPARE(m_core->queueIndex(), 1);
     NT_VERIFY(m_backend->gaplessStopPending);
+}
+
+void PlayerCoreTest::nextStartsAQueueWithoutCurrentSong()
+{
+    const auto next = [this](const std::vector<std::string> &paths) {
+        m_core->clearAll();
+        m_core->appendTracks(makeTracks(paths));
+        NT_COMPARE(m_core->queueIndex(), -1);
+        m_backend->playedUrls.clear();
+        m_core->next();
+        NT_COMPARE(m_backend->playedUrls.size(), std::size_t{1});
+        NT_COMPARE(fileUrl(m_core->currentTrack().path), m_backend->playedUrls.back());
+    };
+    next({"/a", "/b"});
+    NT_COMPARE(m_core->queueIndex(), 0);
+
+    m_core->setRepeatMode(RepeatMode::All);
+    next({"/a", "/b"});
+    NT_COMPARE(m_core->queueIndex(), 0);
+
+    for (const RepeatMode repeat : {RepeatMode::Off, RepeatMode::All}) {
+        m_core->setRepeatMode(repeat);
+        for (const ShuffleMode mode : {ShuffleMode::Queue, ShuffleMode::Library, ShuffleMode::Radio}) {
+            m_core->setShuffleMode(mode);
+            next({"/a", "/b"});
+            next({"/only"});
+        }
+    }
+
+    // At the end of a queue Next still does nothing.
+    m_core->setRepeatMode(RepeatMode::Off);
+    m_backend->playedUrls.clear();
+    m_core->next();
+    NT_VERIFY(m_backend->playedUrls.empty());
 }
 
 void PlayerCoreTest::stopAfterFinalGaplessAdvancePausesActualRow()
