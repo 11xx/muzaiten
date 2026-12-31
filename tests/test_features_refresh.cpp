@@ -41,6 +41,7 @@ public:
         NT_CASE(contentGroupLookupIsIndexed)
         NT_CASE(powerOptionsReportEffectiveJobs)
         NT_CASE(cancelPersistsCompletedRowsAndRerunSkipsThem)
+        NT_CASE(storeWriteErrorsAreReported)
         NT_CASE(incrementalRescanPreservesFeatureRows)
         NT_CASE(recordedFailuresAreRetriedOnce)
         NT_CASE(unavailableSongsKeepTheirResults)
@@ -71,6 +72,7 @@ public:
     void contentGroupLookupIsIndexed();
     void powerOptionsReportEffectiveJobs();
     void cancelPersistsCompletedRowsAndRerunSkipsThem();
+    void storeWriteErrorsAreReported();
     void incrementalRescanPreservesFeatureRows();
     void unavailableSongsKeepTheirResults();
     void recordedFailuresAreRetriedOnce();
@@ -1379,6 +1381,69 @@ void IndexerScanTest::cancelPersistsCompletedRowsAndRerunSkipsThem()
     NT_COMPARE(muzaiten::native::getBool(rerun, "canceled"), false);
     NT_COMPARE(muzaiten::native::getInt(rerun, "skipped"), persisted);
     NT_COMPARE(muzaiten::native::getInt(rerun, "scanned"), static_cast<int>(files.size()) - persisted);
+}
+
+// Claim: a store that refuses a write, as on a full disk, ends the run with an
+// error message and exit 4 in both decode phases. Rejects an abort.
+void IndexerScanTest::storeWriteErrorsAreReported()
+{
+    requireTool("ffmpeg");
+
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    std::vector<std::string> files;
+    for (int index = 0; index < 6; ++index) {
+        files.push_back(dir.filePathString("tone-" + std::to_string(index) + ".wav"));
+        ffmpeg({"-f", "lavfi", "-i",
+                "sine=frequency=440:sample_rate=44100:duration=" + std::to_string(5 + 4 * index), files.back()});
+    }
+    const std::string library = dir.filePathString("library.sqlite");
+    const std::string empty = dir.filePathString("empty.sqlite");
+    const std::string features = dir.filePathString("features.sqlite");
+    createLibrary(library, files);
+    createLibrary(empty, {});
+    const auto arguments = [&](const std::string &source) {
+        return std::vector<std::string>{
+            "refresh", "--library", source, "--features", features,
+            "--state", dir.filePathString("state.sqlite"), "--no-semantic", "--jobs", "4", "--json"};
+    };
+    const auto change = [&](const std::string &sql) {
+        auto db = muzaiten::native::SqliteDb::open(features);
+        NT_VERIFY(db.has_value());
+        std::string error;
+        NT_VERIFY2(execSql(*db, sql, &error), error);
+    };
+    const auto refused = [&] {
+        const auto result = nt::runProcess([&] {
+            nt::ProcessSpec spec;
+            spec.executable = muzaitenIndexPath();
+            spec.args = arguments(library);
+            spec.args.insert(spec.args.begin(), "features");
+            return spec;
+        }(), 60'000);
+        NT_COMPARE(result.termSignal, 0);
+        NT_COMPARE(result.exitCode, 4);
+        NT_VERIFY2(result.stderrData.contains("no room left"), result.stderrData);
+    };
+
+    runIndexer(arguments(empty));
+    {
+        change("CREATE TRIGGER refuse BEFORE INSERT ON files BEGIN SELECT RAISE(ABORT, 'no room left'); END");
+        refused();
+        change("DROP TRIGGER refuse");
+        NT_COMPARE(fileRowCount(features), 0);
+    }
+
+    NT_COMPARE(muzaiten::native::getInt(runIndexer(arguments(library)), "scanned"), 6);
+    change("DELETE FROM features");
+    change("DELETE FROM file_features");
+    change("CREATE TRIGGER refuse BEFORE INSERT ON features BEGIN SELECT RAISE(ABORT, 'no room left'); END");
+    refused();
+    change("DROP TRIGGER refuse");
+    runIndexer(arguments(library));
+    auto db = openReadOnly(features);
+    NT_VERIFY(db.has_value());
+    NT_COMPARE(featureRows(*db).size(), std::size_t{6});
 }
 
 void IndexerScanTest::incrementalRescanPreservesFeatureRows()
