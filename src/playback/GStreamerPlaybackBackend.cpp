@@ -4148,15 +4148,14 @@ void GStreamerPlaybackBackend::commitGaplessAdvance(std::uint64_t generation, st
     }
 
     // Duration was held while the handoff was pending. Publish the successor's
-    // length in the same event-loop turn as the queue advance.
-    gint64 duration = GST_CLOCK_TIME_NONE;
-    if (m_playbin != nullptr
-        && gst_element_query_duration(m_playbin, GST_FORMAT_TIME, &duration)) {
-        const std::int64_t durationMs = clockTimeToMs(duration);
-        if (durationMs != m_durationMs) {
-            m_durationMs = durationMs;
-            durationChanged(m_durationMs);
-        }
+    // length in the same event-loop turn as the queue advance. While nothing
+    // knows it, the outgoing length must not stand in for it.
+    gint64 duration = 0;
+    if (m_playbin == nullptr || !gst_element_query_duration(m_playbin, GST_FORMAT_TIME, &duration)) duration = 0;
+    const std::int64_t durationMs = clockTimeToMs(duration);
+    if (durationMs != m_durationMs) {
+        m_durationMs = durationMs;
+        durationChanged(m_durationMs);
     }
 }
 
@@ -4289,7 +4288,10 @@ void GStreamerPlaybackBackend::pollPosition()
         m_positionMs = *queriedPositionMs;
         positionChanged(m_positionMs);
     }
-    if (!handoffPending && gst_element_query_duration(m_playbin, GST_FORMAT_TIME, &duration)) {
+    // A short song is read to its end before it is heard, so the next handoff can
+    // be pending through all of it. There is no length to hold until one is known.
+    const bool lengthUnknown = m_durationMs <= 0 && !m_serviceSource;
+    if ((!handoffPending || lengthUnknown) && gst_element_query_duration(m_playbin, GST_FORMAT_TIME, &duration)) {
         const std::int64_t durationMs = clockTimeToMs(duration);
         if (durationMs != m_durationMs) {
             m_durationMs = durationMs;
