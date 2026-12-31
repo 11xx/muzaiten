@@ -72,6 +72,7 @@ private:
     std::string m_exportMessage;
     bool m_exporting = false;
     bool m_cancelled = false;
+    bool m_cancelRequested = false;
     bool m_unavailable = false;
     bool m_pausedOnFailure = false;
     bool m_bulkActive = false;
