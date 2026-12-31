@@ -73,7 +73,7 @@ pkgdesc="Native music player for local libraries (local dev build for packaging 
 arch=('${arch}')
 url="https://github.com/11xx/muzaiten"
 license=('Unlicense' 'Unicode-3.0' 'OGDL-Taiwan-1.0' 'Apache-2.0')
-depends=('qt6-base' 'taglib' 'chromaprint' 'gstreamer' 'gst-plugins-base-libs' 'glib2' 'libsecret' 'libsodium' 'zstd' 'libpng' 'libjpeg-turbo' 'sdl3' 'libjxl' 'freetype2' 'harfbuzz' 'fontconfig' 'python')
+depends=('taglib' 'chromaprint' 'gstreamer' 'gst-plugins-base-libs' 'glib2' 'libsecret' 'libsodium' 'zstd' 'zlib' 'sqlite' 'curl' 'json-c' 'libutf8proc' 'systemd-libs' 'ffmpeg' 'libpipewire' 'mimalloc' 'libpng' 'libjpeg-turbo' 'libwebp' 'libtiff' 'giflib' 'libjxl' 'sdl3' 'freetype2' 'harfbuzz' 'fontconfig' 'python')
 optdepends=('gst-plugins-good: extra audio decoders and sinks'
             'gst-plugin-pipewire: PipeWire audio output'
             'gst-plugins-bad: additional codecs and native DSF DSD playback'
