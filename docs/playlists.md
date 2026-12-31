@@ -17,7 +17,9 @@ To keep the current queue, use **Playlists > Play playlist next** or
 **Playlists > Add playlist to queue** instead.
 
 While the queue is linked to a playlist, you can try a different order.
-By default those edits wait for you to choose **Review Diff...**.
+By default those edits wait for you to choose **Review Diff...**. If you
+play something else first, the edited queue is kept under **Queue >
+Restore saved queue...**.
 
 - Tick individual changes and choose **Apply selected changes** to keep
   them or **Revert selected changes** to undo them in the queue.
