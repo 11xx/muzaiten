@@ -75,6 +75,8 @@ public:
     SnapshotPublisher *inlinePublisher() const;
     std::string storeGeneration() const;
     void setStoreGeneration(std::string generation);
+    // Before start(): the outcome of an upgrade that clients read until a listener dismisses it.
+    void setLibraryNotice(muzaiten::native::Json outcome);
     std::uint64_t incarnation() const;
     void bumpIncarnation();
     void setClock(std::function<std::int64_t()> clock);

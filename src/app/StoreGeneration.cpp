@@ -9,6 +9,7 @@
 #include "native/Utf8.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <charconv>
@@ -184,6 +185,20 @@ void refuseLostSelection(const AppPaths::Profile &profile)
             && !muzaiten::domain::isUnpublishedInstallation(profile, entry.path().filename().native()))
             throw StoreGeneration::Refusal(child(generations, selectedGenerationName),
                 "The selection of this profile's library is missing");
+}
+
+// A pair that nothing selects may hold the listener's changes. Whoever asks for
+// Core does not get the older library beside it without saying so.
+void refuseUnselectedPair(const std::string &generations)
+{
+    std::error_code ec;
+    for (const auto &entry : std::filesystem::directory_iterator(generations, ec))
+        if (entry.symlink_status(ec).type() == std::filesystem::file_type::directory
+            && muzaiten::domain::GenerationId::parse(entry.path().filename().native()))
+            throw StoreGeneration::Refusal(entry.path().native(), "A new library is present that is not selected, and it may "
+                "hold your changes. To open the older library instead, use MUZAITEN_STORE_GENERATION=legacy.");
+    if (ec && ec != std::errc::no_such_file_or_directory)
+        throw StoreGeneration::Refusal(generations, "Cannot tell whether this directory holds a library");
 }
 
 std::uint64_t filesystemIdForPath(const std::string &native)
@@ -847,6 +862,43 @@ void finishFirstStores(const AppPaths::Profile &profile)
 
 } // namespace
 
+bool StoreGeneration::coreRequested()
+{
+    return storeRequest() == "core";
+}
+
+void StoreGeneration::checkCoreStart(const AppPaths::Profile &profile)
+{
+    const auto generations = child(profile.data, "generations");
+    if (entryPresent(child(generations, selectedGenerationName))) return;
+    if (const auto stage = muzaiten::domain::HistoryPath::checkNotUnpublishedFreshRestoreStage(profile); !stage)
+        throw Refusal(profile.installationPath(), stage.error().detail);
+    if (profile.root.empty()) StorePaths::ordinaryDataRoot(profile);
+    else validateDarkProfile(profile, {});
+    for (const auto &directory : {profile.data, profile.state, generations}) refuseEntries(directory, {}, {});
+}
+
+bool StoreGeneration::holdsOlderStores(const AppPaths::Profile &profile)
+{
+    if (entryPresent(child(child(profile.data, "generations"), selectedGenerationName))) return false;
+    return std::ranges::any_of(std::array{child(profile.data, libraryName), child(profile.data, playlistsName),
+        child(profile.data, historyName), child(profile.state, settingsName)}, entryPresent);
+}
+
+bool StoreGeneration::olderLibraryOpens(const AppPaths::Profile &profile)
+{
+    try {
+        if (!entryPresent(child(profile.data, libraryName))) return false;
+        // A library without an adoption keeps settings of its own in that file.
+        refuseLostSelection(profile);
+        if (const auto restored = muzaiten::domain::HistoryPath::readFreshRestoreReceipt(profile);
+            restored || restored.error().code != muzaiten::domain::CoreErrorCode::Unopened) return false;
+        return inspectLegacyAdoption(profile, true).status != LegacyAdoption::Interrupted;
+    } catch (const Refusal &) {
+        return false;
+    }
+}
+
 void StoreGeneration::createIfRequested()
 {
     using namespace std::chrono_literals;
@@ -864,10 +916,7 @@ void StoreGeneration::createIfRequested()
         }
     };
     if (!entryPresent(selected)) {
-        if (const auto stage = muzaiten::domain::HistoryPath::checkNotUnpublishedFreshRestoreStage(profile); !stage)
-            throw Refusal(profile.installationPath(), stage.error().detail);
-        if (profile.root.empty()) StorePaths::ordinaryDataRoot(profile);
-        else validateDarkProfile(profile, {});
+        checkCoreStart(profile);
         refuseUnlessPublished();
     }
     const auto state = AppPaths::stateDir(profile, true);
@@ -914,10 +963,17 @@ StoreGeneration StoreGeneration::select(const std::vector<std::string> &explicit
     const bool ordinary = profile.root.empty();
     const auto parent = child(profile.data, "generations");
     if (request == "core") {
-        if (!entryPresent(child(parent, selectedGenerationName)) && !entryPresent(child(parent, legacyAdoptionName)))
-            throw Refusal(profile.installationPath(),
-                "This profile has no Core library yet. Start Muzaiten once to create it.");
         request = "selected";
+        if (!entryPresent(child(parent, selectedGenerationName))) {
+            const bool adopted = entryPresent(child(parent, legacyAdoptionName));
+            if (!adopted && !holdsOlderStores(profile))
+                throw Refusal(profile.installationPath(),
+                    "This profile has no Core library yet. Start Muzaiten once to create it.");
+            // An older library stays in use until a start of the player upgrades it.
+            refuseLostSelection(profile);
+            if (!adopted) refuseUnselectedPair(parent);
+            request = "legacy";
+        }
     }
     // The profile lease keeps the receipts steady from here to the return.
     std::optional<InspectedLegacyAdoption> inspected;

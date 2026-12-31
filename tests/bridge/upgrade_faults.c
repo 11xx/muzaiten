@@ -8,6 +8,9 @@
  *                    ENOSPC, as a full disk does. freed does the same, but
  *                    64 MiB are free when somebody looks, as after a failed
  *                    step removed its files.
+ *                    stall keeps this call waiting for a minute.
+ * UPGRADE_FAULT_DELAY_US how long each call waits, so that a test can follow
+ *                    a small upgrade.
  * UPGRADE_FAULT_FREE the free bytes that every file system reports, or only
  *                    the one of UPGRADE_FAULT_FREE_BELOW. */
 #define _GNU_SOURCE
@@ -29,6 +32,7 @@ static pthread_once_t once = PTHREAD_ONCE_INIT;
 static const char *root;
 static size_t root_length;
 static long at, calls;
+static useconds_t delay;
 static char kind;
 static int log_fd = -1;
 static ssize_t (*real_write)(int, const void *, size_t);
@@ -43,6 +47,8 @@ static void prepare(void)
     value = getenv("UPGRADE_FAULT_KIND");
     kind = !value ? 'k' : strcmp(value, "freed") == 0 ? 'r' : value[0];
     real_write = dlsym(RTLD_NEXT, "write");
+    value = getenv("UPGRADE_FAULT_DELAY_US");
+    delay = value ? (useconds_t)strtoul(value, NULL, 10) : 0;
     if (log) log_fd = open(log, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
 }
 
@@ -57,6 +63,8 @@ static int judge(char letter)
     if (at && call == at && kind == 'e') error = EIO;
     if (at && call >= at && (kind == 'f' || kind == 'r') && letter == 'w') error = ENOSPC;
     pthread_mutex_unlock(&lock);
+    if (delay) usleep(delay);
+    if (at && call == at && kind == 's') sleep(60);
     return error;
 }
 

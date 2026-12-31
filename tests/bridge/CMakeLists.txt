@@ -98,6 +98,16 @@ add_test(NAME test_legacy_upgrade
 # The fault library must be preloaded, which a sanitizer runtime refuses.
 set_tests_properties(test_legacy_upgrade PROPERTIES TIMEOUT 240 LABELS "publication;no-sanitizer")
 
+# Each part is a class of its own, so they run beside each other.
+foreach(part Listening Outcomes Interrupted)
+    add_test(NAME test_legacy_upgrade_at_start_${part}
+        COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_upgrade_at_start.py"
+            "$<TARGET_FILE:muzaiten>" "${MUZAITEN_RUNTIME_SYMLINK}" "$<TARGET_FILE:test_legacy_upgrade_caller>"
+            "$<TARGET_FILE:test_legacy_upgrade_faults>" "$<TARGET_FILE:test_legacy_return_caller>" ${part})
+    set_tests_properties(test_legacy_upgrade_at_start_${part} PROPERTIES TIMEOUT 240 LABELS "publication;no-sanitizer"
+        ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1")
+endforeach()
+
 # Each part spoils a third of the disk operations, about a minute of work.
 foreach(kind IN ITEMS kill error)
     foreach(part RANGE 1 3)

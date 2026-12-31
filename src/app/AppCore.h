@@ -170,6 +170,8 @@ public:
     void completeShutdownReplies(bool clean);
     std::string ipcStoreGeneration() const;
     void setIpcStoreGeneration(std::string generation);
+    void setLibraryNotice(muzaiten::native::Json outcome) { m_libraryNotice = std::move(outcome); }
+    const muzaiten::native::Json &libraryNotice() const { return m_libraryNotice; }
     std::uint64_t ipcIncarnation() const { return m_ipcIncarnation; }
     void bumpIpcIncarnation();
     void setIpcClock(std::function<std::int64_t()> clock);
@@ -1045,6 +1047,7 @@ private:
     IpcServer        *m_ipc = nullptr;
     RuntimeIpcV2     *m_runtimeIpcV2 = nullptr;
     std::string       m_ipcStateDir;
+    muzaiten::native::Json m_libraryNotice;
     std::atomic<bool> m_startupComplete{false};
     std::vector<std::function<void(const muzaiten::native::Json &)>> m_pendingShutdownReplies;
     bool              m_ipcWired = false;

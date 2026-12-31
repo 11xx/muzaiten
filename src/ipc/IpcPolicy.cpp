@@ -234,6 +234,7 @@ CommandCategory classifyRuntimeCommand(std::string_view command, const muzaiten:
         "shuffle",
         "shuffle-percent",
         "stop-after-set",
+        "library-notice-dismiss",
         "playback-resume-apply",
         "queue-jump",
         "play-file",

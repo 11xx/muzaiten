@@ -21,6 +21,7 @@
 #include "cli/AuthorityCli.h"
 #include "cli/LegacyBridgeCli.h"
 #include "app/LegacySource.h"
+#include "app/LegacyUpgrade.h"
 #include "app/RuntimeMain.h"
 #include "app/StoreGeneration.h"
 #include "core/AllocatorTuning.h"
@@ -3899,7 +3900,16 @@ std::optional<int> dispatchFront(int argc, char **argv, std::vector<char *> &cli
             std::fprintf(stderr, "muzaiten: GUI is not installed (%s)\n", exeName);
             return 1;
         }
-        if (probe) return runStartupProbe(desktop, argc, argv, command, skipArgs);
+        if (probe) {
+            if (!profile.apply()) return 1;
+            LegacyUpgrade::Options look{AppPaths::resolveProfile()};
+            look.checkOnly = true;
+            if (StoreGeneration::coreRequested() && LegacyUpgrade::run(look).status == LegacyUpgrade::Status::Ready) {
+                std::fputs("muzaiten: This library needs an upgrade first. Start Muzaiten once.\n", stderr);
+                return 2;
+            }
+            return runStartupProbe(desktop, argc, argv, command, skipArgs);
+        }
         const std::string executable = desktop;
         std::vector<char *> forwarded{const_cast<char *>(executable.data())};
         for (int i = 1; i < argc; ++i) {
@@ -4202,12 +4212,16 @@ int main(int argc, char **argv) try
                 }
                 return fail(message);
             };
-            StoreGeneration::createIfRequested();
-            const auto generation = StoreGeneration::process();
-            const std::string expectedGen = generation.selectedCore()
-                ? generation.selectedCore()->generationId().text()
-                : std::string();
-            const std::string stateDir = AppPaths::stateDir(generation.profile(), true);
+            // With Core asked for, the player itself creates, upgrades and
+            // selects the library, which nobody else may hold meanwhile.
+            const bool core = StoreGeneration::coreRequested();
+            std::string expectedGen;
+            if (!core) {
+                StoreGeneration::createIfRequested();
+                if (const auto selected = StoreGeneration::process().selectedCore())
+                    expectedGen = selected->generationId().text();
+            }
+            const std::string stateDir = AppPaths::stateDir(AppPaths::resolveProfile(), true);
             const std::string serverPath = IpcSocket::serverPath(stateDir);
 
             const auto probeRuntimeInfo = [&](Json &outInfo, int connectMs, int readMs) -> bool {
@@ -4287,12 +4301,24 @@ int main(int argc, char **argv) try
             Json readyInfo = Json::object();
             bool becameReady = false;
             while (!waitDeadline.hasExpired()) {
-                if (probeRuntimeInfo(readyInfo, 200, 1000)
-                    && nj::getBool(readyInfo, "startup_complete")) {
-                    becameReady = true;
-                    break;
+                if (probeRuntimeInfo(readyInfo, 200, 1000)) {
+                    if (nj::getBool(readyInfo, "startup_complete")) {
+                        becameReady = true;
+                        break;
+                    }
+                    // The time limit is for the start of the player, not for a large library.
+                    if (nj::getString(nj::getObjectOrEmpty(readyInfo, "upgrade"), "state") == "running")
+                        waitDeadline = muzaiten::native::Deadline(timeoutMs);
                 }
                 if (::kill(static_cast<pid_t>(spawnedPid), 0) != 0 && errno == ESRCH) {
+                    if (core) {
+                        // The player has no terminal. The same look says why nothing opens.
+                        LegacyUpgrade::Options look{AppPaths::resolveProfile()};
+                        look.checkOnly = true;
+                        if (const auto found = LegacyUpgrade::run(look); found.status == LegacyUpgrade::Status::Refused)
+                            return reportStartError(found.detail);
+                        StoreGeneration::process();
+                    }
                     return reportStartError("muzaiten-runtime exited before becoming ready");
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(25));
@@ -4683,10 +4709,12 @@ int main(int argc, char **argv) try
         }
     }
 
-    const auto generation = StoreGeneration::process();
-    if (const auto core = generation.selectedCore())
-        args["store_generation"] = core->generationId().text();
-    const std::string stateDirStd = AppPaths::stateDir(generation.profile(), true);
+    const bool startsUp = command == "runtime-info" || command == "runtime-shutdown";
+    if (!startsUp || !runtimeWithoutLibrary()) {
+        if (const auto core = StoreGeneration::process().selectedCore())
+            args["store_generation"] = core->generationId().text();
+    }
+    const std::string stateDirStd = AppPaths::stateDir(AppPaths::resolveProfile(), true);
     const std::string stateDir = stateDirStd;
     const std::string encodedServerPath = IpcSocket::serverPath(stateDirStd);
     const std::string serverPath = encodedServerPath;
@@ -5009,6 +5037,8 @@ int main(int argc, char **argv) try
 } catch (const StartupStorage::Failure &failure) {
     return fail(failure.report.summary());
 } catch (const StoreGeneration::Refusal &refusal) {
+    if (const auto info = runtimeWithoutLibrary(); info && nj::getString(*info, "state") == "running")
+        return fail("The library is being upgraded. Try again when it is ready.");
     const std::string reason(refusal.what());
     return fail(refusal.path.empty() ? reason : std::format("{} ({})", reason, refusal.path));
 }

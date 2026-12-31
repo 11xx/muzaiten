@@ -201,6 +201,21 @@ std::string connectToDesktopOwner(muzaiten::native::UnixClientSocket &socket, co
     }
 }
 
+std::optional<Json> runtimeWithoutLibrary()
+{
+    muzaiten::native::UnixClientSocket socket;
+    if (!socket.connect(IpcSocket::serverPath(AppPaths::stateDir(AppPaths::resolveProfile(), false)), 250)
+        || !socket.writeAll("{\"command\":\"runtime-info\"}\n", 1000)) return std::nullopt;
+    const auto line = socket.readLine(1024 * 1024, 1000);
+    if (!line) return std::nullopt;
+    const auto info = nj::parseJsonObject(*line);
+    if (!info || nj::getBool(*info, "startup_complete", true)) return std::nullopt;
+    auto upgrade = nj::getObjectOrEmpty(*info, "upgrade");
+    const auto state = nj::getString(upgrade, "state");
+    if (state != "running" && state != "closed") return std::nullopt;
+    return upgrade;
+}
+
 int runDesktopControlCli(const std::string &command, std::vector<std::string> arguments, bool json)
 {
     const bool quit = command == "quit";
@@ -279,8 +294,10 @@ int runDesktopControlCli(const std::string &command, std::vector<std::string> ar
             args["store_generation"] = core->generationId().text();
         stateDir = AppPaths::stateDir(generation.profile(), false);
     } catch (const StoreGeneration::Refusal &refusal) {
-        if (!quit) throw;
-        return fail(refusal.what());
+        // Neither the window nor a stop needs the library that is being prepared.
+        if (runtimeWithoutLibrary()) stateDir = AppPaths::stateDir(AppPaths::resolveProfile(), false);
+        else if (!quit) throw;
+        else return fail(refusal.what());
     }
     muzaiten::native::UnixClientSocket socket;
     if (force) return forceQuitProfile(stateDir, nj::getString(args, "store_generation"), timeout, json);

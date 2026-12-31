@@ -252,10 +252,10 @@ class Refusals(Profile):
         self.assertEqual({path: after[path] for path in before}, before)
 
     def test_nothing_is_created_beside_anything_that_could_be_a_library(self):
-        places = {self.data: ("library.sqlite", "playlists.sqlite-wal", "history.sqlite-journal", "legacy-return.json",
+        places = {self.data: ("library.sqlite-wal", "playlists.sqlite-wal", "history.sqlite-journal", "legacy-return.json",
                               "go-back-20270101-000000", "legacy-upgrade", "generations/.legacy-adoption.json",
                               "generations/.legacy-rollback.cbor", "generations/unknown", "generations/.muzaiten-restore.owner"),
-                  self.state: ("state.sqlite", "state.sqlite-shm", "scrobble-delivery.sqlite", "go-back-20270101-000000")}
+                  self.state: ("state.sqlite-shm", "scrobble-delivery.sqlite", "go-back-20270101-000000")}
         if not self.ordinary:
             places[self.root] = ("checkpoint-restore.cbor",)
         for directory, names in places.items():
@@ -316,7 +316,7 @@ class Refusals(Profile):
         self.generations.chmod(0o100)
         self.start(generation=None, expected=2 if self.ordinary else 0)
         self.generations.chmod(0o700)
-        self.refuses(self.data / "")
+        self.refuses("needs an upgrade first")
 
     def test_an_unfinished_file_that_is_linked_stays_as_it_is(self):
         self.start()
@@ -429,9 +429,13 @@ class Interrupted(Profile):
                                         stderr=subprocess.STDOUT, text=True)
                 try:
                     until(mark.exists, "the held start")
-                    # It has seen no selection, and finds the files of the library that another start made.
-                    self.start()
-                    self.assertTrue((self.data / "library.sqlite").is_file())
+                    if listing == 1:
+                        # It has seen no selection, and finds the files of the library that another start made.
+                        self.start()
+                        self.assertTrue((self.data / "library.sqlite").is_file())
+                    else:
+                        # From its second look on it owns the profile.
+                        self.assertIn("Cannot own this profile", self.start(expected=1))
                 finally:
                     mark.unlink(missing_ok=True)
                     said = held.communicate(timeout=30)[0]
@@ -472,6 +476,14 @@ class Interrupted(Profile):
             with self.subTest(step):
                 killed = subprocess.run([CALLER, "create-phase", self.root, step], env=self.env, timeout=30)
                 self.assertEqual(killed.returncode, -signal.SIGKILL)
+        self.start()
+        self.created()
+
+    def test_a_library_that_was_never_published_is_no_used_one(self):
+        for name in ("data", "state", "cache", "config"):
+            (self.root / name).mkdir(mode=0o700, exist_ok=True)
+        killed = subprocess.run([CALLER, "create-phase", self.root, "after-stage-promote"], env=self.env, timeout=30)
+        self.assertEqual(killed.returncode, -signal.SIGKILL)
         self.start()
         self.created()
 

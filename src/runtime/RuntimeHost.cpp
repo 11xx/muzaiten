@@ -73,6 +73,7 @@ struct RuntimeHost::State {
     std::atomic<Async::Revision> latestSnapshotRevision = 0;
     mutable std::mutex policyMutex;
     std::string storeGeneration;
+    muzaiten::native::Json libraryNotice;
     std::uint64_t incarnation = 1;
     std::function<std::int64_t()> clock;
     std::int64_t dedupWindowMs = 60000;
@@ -845,6 +846,11 @@ std::string RuntimeHost::storeGeneration() const
     return m_state->storeGeneration;
 }
 
+void RuntimeHost::setLibraryNotice(muzaiten::native::Json outcome)
+{
+    m_state->libraryNotice = std::move(outcome);
+}
+
 void RuntimeHost::setStoreGeneration(std::string generation)
 {
     {
@@ -1140,6 +1146,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                 if (initialClock) core.setIpcClock(std::move(initialClock));
                 core.setIpcDedupPolicy(initialWindowMs, initialMaxEntries);
             }
+            core.setLibraryNotice(std::move(state->libraryNotice));
             StartupTiming::mark("runtime_services_constructed");
             state->publisher = std::make_unique<SnapshotPublisher>(core);
             auto *publisher = state->publisher.get();

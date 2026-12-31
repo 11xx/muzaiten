@@ -15,10 +15,12 @@ Set `MUZAITEN_STORE_GENERATION` to `selected` or a valid generation ID to
 open a pair there. An explicit `legacy` request also checks for interruption.
 
 `core` opens the selected pair as `selected` does. A player start with this
-value also creates the pair in a profile that holds no library. Every other
-command asks for a player start first. Creation holds the profile's state
-directory lock alone, so a second start waits up to ten seconds, then opens
-the result or refuses. It refuses, naming what it found, beside an older
+value also upgrades an older library, or creates the pair in a profile that
+holds no library. Without a selection, every other command opens the older
+library that it finds, and otherwise asks for a player start first. It refuses
+the older library beside a pair that nothing selects. Creation holds the
+profile's state directory lock alone, so a second start waits up to ten
+seconds, then opens the result or refuses. It refuses, naming what it found, beside an older
 database or its journal, an entry under `generations`, a record that an
 adoption, rollback or return left, an unfinished restore, or a directory it
 cannot read.
@@ -54,6 +56,56 @@ The local radio annotation command commits boolean flags and pins in one
 Core transaction and advances the catalogue revision. A flag is keyed by
 the file's own observed recording. A pin is keyed by the file ID. The
 command supersedes heads on the original listener and subject key.
+
+### Upgrade at the start
+
+[`LibraryStart::open`](../../src/app/LibraryStart.cpp) is the part of a player
+start with `core` that comes before any library is open. A selected pair opens
+at once. The upgrade is only looked at when no pair is selected beside an older
+database or an adoption, or when an upgrade or a return left something
+unfinished. The player takes the instance lock before the first look and keeps
+it until it ends, so creation, upgrade and opening have one owner.
+
+`LegacyUpgrade::run` works on a thread of its own. It shares two things with
+the main thread: the phase with its two numbers under a mutex, and an atomic
+stop flag. The main thread runs its event loop and answers on the profile's
+ordinary socket. The worker has ended and the socket is closed before the main
+thread selects a pair and starts the runtime, which opens the socket again. No
+`StoreGeneration` exists during the upgrade, because its lease would keep the
+driver out. A profile that another program holds for a moment is tried again
+for ten seconds.
+
+`runtime-info` answers with `startup_complete: false` and `upgrade`:
+
+| `state` | Members | Meaning |
+| --- | --- | --- |
+| `running` | `phase`, `done`, `total` | The upgrade works. `total` is 0 in a phase that cannot be measured. |
+| `closed` | `reason`, `detail`, `older_library` | No library opens. |
+| `upgraded` | | The new library is open. |
+| `refused`, `failed` | `reason`, `detail` | The older library is open. |
+
+The last two rows come from the running player, in `runtime-info` and `hello`,
+until a client sends `library-notice-dismiss`. During the upgrade
+`runtime-shutdown` stops it. Every other request fails with the code
+`library-upgrading`, or `library-closed` while nothing opens.
+`runtime start --wait` does not count the time of the upgrade.
+
+A refusal or failure opens the older library. The exceptions are
+`unproven-switch`, `damaged-selection`, `interrupted-return` and
+`reviewed-adoption`: a pair may hold the listener's changes, or the older
+databases may not be whole. A headless start then ends with status 2. Under a
+window (`--desktop-child`) the player stays on the socket as `closed`.
+`library-open-older` starts it again on the older library, once and without a
+record. `older_library` says whether that is possible: an explicit `legacy`
+request has to open it too, and a library without an adoption is never taken
+for an older one.
+
+SIGTERM, SIGINT and the end of the window stop the upgrade between two steps. A
+step that lasts longer than eight seconds is cut off with the process, which
+the upgrade treats like a kill. `--startup-probe`, `--no-upgrade` and
+`--check-storage` never upgrade.
+[`check_upgrade_at_start.py`](../../tests/bridge/check_upgrade_at_start.py)
+stops and kills a start in every phase.
 
 ## Path and installation
 
