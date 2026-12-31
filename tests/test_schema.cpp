@@ -5,7 +5,9 @@
 #include "core/MetadataBlob.h"
 #include "db/Database.h"
 #include "db/Schema.h"
+#include "db/SettingsStore.h"
 #include "db/SqlUtil.h"
+#include "native/EventLoop.h"
 #include "native/SqliteDb.h"
 #include "search/IndexCache.h"
 #include "search/SearchRecord.h"
@@ -17,6 +19,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -29,6 +32,7 @@ public:
         NT_CASE(searchRevisionSnapshotsAndRollback)
         NT_CASE(missingSearchTriggerInvalidatesIdentity)
         NT_CASE(migratesFreshDatabase)
+        NT_CASE(concurrentOpenersShareOneMigration)
         NT_CASE(enumeratedPlaceholdersStayIsolatedUntilScanned)
         NT_DATA_CASE(trackFingerprintsRejectsLateFetchError)
         NT_CASE(guessedPlaceholdersFollowVisibilitySetting)
@@ -72,6 +76,7 @@ public:
     void searchRevisionSnapshotsAndRollback();
     void missingSearchTriggerInvalidatesIdentity();
     void migratesFreshDatabase();
+    void concurrentOpenersShareOneMigration();
     void enumeratedPlaceholdersStayIsolatedUntilScanned();
     void trackFingerprintsRejectsLateFetchError_data();
     void trackFingerprintsRejectsLateFetchError();
@@ -1134,6 +1139,49 @@ void SchemaTest::mpdTracksRoundTrip()
     NT_COMPARE(database.mpdTrackCount(sourceId), 1);
     NT_VERIFY2(database.clearMpdTracksForSource(sourceId), database.lastError());
     NT_COMPARE(database.mpdTrackCount(sourceId), 0);
+}
+
+// Claim: connections that open the same new or older library together all
+// succeed, because one migrates it while the others wait. Rejects an opener
+// that finds the write lock taken and gives up at once.
+void SchemaTest::concurrentOpenersShareOneMigration()
+{
+    const auto openTogether = [](const auto &open) {
+        std::vector<std::string> errors(6);
+        std::vector<std::thread> threads;
+        for (std::string &error : errors) {
+            threads.emplace_back([&open, &error] {
+                muzaiten::native::EventLoop loop;
+                muzaiten::native::EventLoopScope scope(&loop);
+                error = open();
+            });
+        }
+        for (std::thread &thread : threads) thread.join();
+        std::erase(errors, std::string());
+        return errors;
+    };
+    for (int round = 0; round < 10; ++round) {
+        nt::TempDir temp;
+        NT_VERIFY(temp.isValid());
+        const std::string path = temp.filePathString("library.sqlite");
+        const auto openLibrary = [&] {
+            Database database(uniqueConn("schema-together-"));
+            return database.open(path) ? std::string() : database.lastError();
+        };
+        NT_COMPARE(openTogether(openLibrary), std::vector<std::string>{});
+
+        auto raw = muzaiten::native::SqliteDb::open(std::filesystem::path(path));
+        NT_VERIFY(raw.has_value());
+        NT_VERIFY(raw->exec("DELETE FROM schema_migrations WHERE version BETWEEN 11 AND 19").has_value());
+        raw->close();
+        NT_COMPARE(openTogether(openLibrary), std::vector<std::string>{});
+
+        const std::string settingsPath = temp.filePathString("state.sqlite");
+        NT_COMPARE(openTogether([&] {
+            const SettingsStore::PreparedOpen opened = SettingsStore::openStorage(settingsPath);
+            return opened.ready ? std::string() : "not ready: " + opened.lastError;
+        }), std::vector<std::string>{});
+    }
 }
 
 void SchemaTest::enumeratedPlaceholdersStayIsolatedUntilScanned()

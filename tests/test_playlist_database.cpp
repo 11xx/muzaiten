@@ -27,6 +27,7 @@ public:
         NT_CASE(externalIdRoundTripAndV2Migration)
         NT_CASE(sourceTextRoundTripAndImmutability)
         NT_CASE(openInitializesWalBeforeFirstEdit)
+        NT_CASE(concurrentOpenersShareOneMigration)
         NT_CASE(addingItemsKeepsTheWalCheckpointed)
         NT_CASE(appendWaitsForAnotherWriter)
     NT_END_SUITE()
@@ -41,6 +42,7 @@ public:
     void externalIdRoundTripAndV2Migration();
     void sourceTextRoundTripAndImmutability();
     void openInitializesWalBeforeFirstEdit();
+    void concurrentOpenersShareOneMigration();
     void addingItemsKeepsTheWalCheckpointed();
     void appendWaitsForAnotherWriter();
 
@@ -320,6 +322,36 @@ void TestPlaylistDatabase::sourceTextRoundTripAndImmutability()
     const PlaylistItem after = db.items(id).front();
     NT_COMPARE(after.titleSnapshot, std::string("Different Title"));
     NT_COMPARE(after.sourceText, std::string("Static-X - Skinnyman (Clean)"));
+}
+
+// Claim: connections that open the same new or older store together all
+// succeed, because one migrates it while the others wait.
+void TestPlaylistDatabase::concurrentOpenersShareOneMigration()
+{
+    const auto openTogether = [](const std::string &path) {
+        std::vector<std::string> errors(6);
+        std::vector<std::thread> threads;
+        for (std::size_t i = 0; i < errors.size(); ++i) {
+            threads.emplace_back([&errors, &path, i] {
+                PlaylistDatabase db("pl-test-together-" + std::to_string(i));
+                if (!db.open(path)) errors[i] = db.lastError();
+            });
+        }
+        for (std::thread &thread : threads) thread.join();
+        std::erase(errors, std::string());
+        return errors;
+    };
+    for (int round = 0; round < 10; ++round) {
+        nt::TempDir dir;
+        const std::string path = dir.filePathString("playlists.sqlite");
+        NT_COMPARE(openTogether(path), std::vector<std::string>{});
+
+        auto raw = muzaiten::native::SqliteDb::open(std::filesystem::path(path));
+        NT_VERIFY(raw.has_value());
+        NT_VERIFY(raw->exec("DELETE FROM schema_migrations WHERE version > 3").has_value());
+        raw->close();
+        NT_COMPARE(openTogether(path), std::vector<std::string>{});
+    }
 }
 
 // Claim: opening a current store leaves a WAL frame behind, so the session's

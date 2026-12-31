@@ -3,6 +3,8 @@
 
 #include "native/Crypto.h"
 
+#include <chrono>
+#include <thread>
 #include <utility>
 
 namespace SqlUtil {
@@ -134,6 +136,21 @@ bool Savepoint::rollback()
         m_outerTransaction = false;
     }
     return true;
+}
+
+bool enableWal(muzaiten::native::SqliteDb &database, std::string *error)
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (true) {
+        auto res = database.exec("PRAGMA journal_mode = WAL;");
+        if (res) return true;
+        if (!muzaiten::native::isBusyErrorCode(database.lastErrorCode())
+            || std::chrono::steady_clock::now() >= deadline) {
+            recordError(res.error(), error);
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
 }
 
 bool validateSchemaVersion(muzaiten::native::SqliteDb &database, std::string_view table,
