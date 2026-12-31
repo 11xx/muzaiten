@@ -1534,9 +1534,14 @@ Json RuntimeIpcV2::handleQueuePlaylistRemote(const Json &args)
                                                "playlist_edit_uncertain");
                     if (!bound()) return (*send)(uncertain);
                     if (!applied.ok() || !applied.value) {
-                        if (!applied.error.code.empty()
-                            && applied.error.code != "timeout"
-                            && applied.error.code != "extension_exited")
+                        // These end a request whose answer never arrived or could not be read.
+                        // The service may hold the playlist by then.
+                        static const std::unordered_set<std::string> unanswered{
+                            "timeout", "canceled", "stale_connection", "invalid_playlist_apply",
+                            "extension_exited", "extension_protocol_error", "extension_output_limit",
+                            "extension_cancel_timeout", "extension_write_failed",
+                        };
+                        if (!applied.error.code.empty() && !unanswered.contains(applied.error.code))
                             return (*send)(makeError(applied.error.message.empty()
                                 ? "Could not create the playlist on the service." : applied.error.message,
                                 applied.error.code));
