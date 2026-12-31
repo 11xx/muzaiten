@@ -169,7 +169,8 @@ public:
     void serviceRoutingChanged();
     int mergeSnapshot(const muzaiten::native::Json &snapshot, const std::string &actorId);
     std::vector<std::string> enqueueEphemeral(std::vector<Track> tracks, bool playNext, const std::string &actorId);
-    void restoreSnapshot(const muzaiten::native::Json &snapshot, const std::string &snapshotKey, int playIndex);
+    // Returns false when nothing was restored and the current queue stays.
+    bool restoreSnapshot(const muzaiten::native::Json &snapshot, const std::string &snapshotKey, int playIndex);
     int removeSnapshots(const std::vector<std::string> &keys);
     void applySavedQueueLimits(bool regularUnlimited, bool radioUnlimited,
                                int regularLimit = 15, int radioLimit = 15);

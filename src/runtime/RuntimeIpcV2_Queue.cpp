@@ -1815,7 +1815,10 @@ Json RuntimeIpcV2::handleQueueSnapshotRestore(const Json &args)
         return makeError("Queue snapshot not found", "not-found");
     }
     const int playIndex = nj::getInt(args, "play_index", 0);
-    m_core.m_queueSession->restoreSnapshot(snap, key, playIndex);
+    if (!m_core.m_queueSession->restoreSnapshot(snap, key, playIndex)) {
+        return makeError("The saved queue could not be restored. Its songs are not available.",
+                         "unavailable");
+    }
     return Json{
         {"restored", true},
         {"key", key},
