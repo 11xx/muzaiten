@@ -1284,6 +1284,8 @@
   start, without a scan.
 - A song keeps its rating when its folder gets an earlier name back and is then
   renamed once more.
+- **Files** shows the rating of a renamed song. It showed the rating in the file,
+  or none.
 - The player starts right away after it was killed in the first moment of an
   earlier start. An empty lock file refused every start for about 30 seconds.
 - After an older library is upgraded, its songs can be browsed, searched,

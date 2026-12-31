@@ -20,6 +20,7 @@
 #include "native_test/NativeTest.h"
 #include "native_test/NativeTestSupport.h"
 #include "runtime/CoreClient.h"
+#include "runtime/LibraryReader.h"
 #include "runtime/ScanService.h"
 
 #include <taglib/fileref.h>
@@ -266,6 +267,7 @@ public:
         NT_CASE(movedSongsAreListedOnce)
         NT_CASE(usedRecordingStaysListed)
         NT_CASE(olderStoreListsMovedSongsOnce)
+        NT_CASE(foldersShowTheRatingOfAMovedSong)
     NT_END_SUITE()
 
     void flacKeepsItsRating() { editMovedSong(".flac"); }
@@ -277,6 +279,7 @@ public:
     void movedSongsAreListedOnce();
     void usedRecordingStaysListed();
     void olderStoreListsMovedSongsOnce();
+    void foldersShowTheRatingOfAMovedSong();
 
 private:
     void editMovedSong(const std::string &extension);
@@ -482,6 +485,40 @@ void CoreRetagAfterMoveTest::usedRecordingStaysListed()
             NT_VERIFY(std::ranges::any_of(later, [&](const auto &row) { return row.contains(recording); }));
         NT_VERIFY(library.fixture.shutdown());
     }
+}
+
+// Files reads a folder without the stored list.
+void CoreRetagAfterMoveTest::foldersShowTheRatingOfAMovedSong()
+{
+    Library library;
+    const auto first = library.root / "first.mp3", second = library.root / "second.mp3";
+    NT_VERIFY(writeSong(first));
+    NT_VERIFY(library.start() && library.scan());
+    NT_VERIFY(library.rate(library.recording(first), 60));
+    fs::rename(first, second);
+    NT_VERIFY(library.scan());
+
+    LibraryReader reader({library.fixture.core().m_stores.library(false), {}, {}, {}},
+        std::make_shared<const domain::CorePath>(*library.corePath));
+    std::optional<std::vector<Track>> present, recorded;
+    reader.localDirectory(library.fixture.client().aliveToken(), 1, library.root.string(), [&](auto result) {
+        if (result.value) present = result.value->tracks;
+    });
+    reader.recordedDirectory(library.fixture.client().aliveToken(), 1, library.root.string(), true, [&](auto result) {
+        if (result.value) recorded = result.value->rows.tracks;
+    });
+    NT_VERIFY(nt::waitFor([&] { return present && recorded; }, 10000));
+    for (const auto &tracks : {*present, *recorded}) {
+        const auto row = std::ranges::find(tracks, second.string(), &Track::path);
+        NT_VERIFY(row != tracks.end());
+        NT_VERIFY(row->hasUserRating);
+        NT_COMPARE(row->effectiveRating0To100, 60);
+    }
+    bool stopped = false;
+    auto connection = reader.stopped.connectScoped([&] { stopped = true; });
+    reader.stop();
+    NT_VERIFY(nt::waitFor([&] { return stopped; }, 10000));
+    NT_VERIFY(library.fixture.shutdown());
 }
 
 // A store of Core schema 34 lists a moved song under both of its recordings.

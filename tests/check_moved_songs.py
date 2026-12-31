@@ -77,7 +77,7 @@ def main() -> None:
     parser.add_argument("runtime", type=Path)
     parser.add_argument("--large", action="store_true")
     options = parser.parse_args()
-    with tempfile.TemporaryDirectory() as temp:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
         root = Path(temp)
         music = root / "Music"
         folder = music / "Before"

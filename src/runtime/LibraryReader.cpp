@@ -972,6 +972,14 @@ struct DirectoryBudget {
     }
 };
 
+// A renamed file shows the rating of the song it was.
+void applyFileRating(const CoreStore &core, Track &track, const LocalDirectoryFile &file,
+    const std::function<bool()> &cancelled)
+{
+    if (file.recording.empty()) return;
+    applyLocalRating(core, track, requireRead(core.standingRecording(file.id, file.recording)), cancelled);
+}
+
 LibraryReader::DirectoryRows selectedDirectory(const CorePath &path, ReadStores &owned,
     const std::string &directory, const LibraryReader::ReadBudgets &budgets, const std::function<bool()> &cancelled)
 {
@@ -1011,7 +1019,7 @@ LibraryReader::DirectoryRows selectedDirectory(const CorePath &path, ReadStores 
         if (files.contains(display)) return;
         auto projected = projectLocalFile(file, display);
         auto &track = projected.first;
-        applyLocalRating(core, track, std::string(file.recording), cancelled);
+        applyFileRating(core, track, file, cancelled);
         budget.accept(sizeof(Track) + static_cast<std::ptrdiff_t>(display.size()) * sizeof(char16_t) * 3
             + std::max<std::int64_t>(file.archiveSize, 0));
         files.insert(display);
@@ -1116,7 +1124,7 @@ LibraryReader::DirectoryCatalogue selectedRecordedDirectory(const CorePath &path
                 }
                 if (!files.insert(display).second) return;
                 auto track = projectLocalFile(file, display).first;
-                applyLocalRating(core, track, std::string(file.recording), cancelled);
+                applyFileRating(core, track, file, cancelled);
                 budget.accept(static_cast<std::ptrdiff_t>(sizeof(Track) + display.size() * 3)
                     + static_cast<std::ptrdiff_t>(std::max<std::int64_t>(file.archiveSize, 0)));
                 rows.hasPendingFiles = rows.hasPendingFiles || file.pending;
