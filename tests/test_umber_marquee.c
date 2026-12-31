@@ -228,7 +228,7 @@ static void engaged(void) {
 
     mzt_sel_set_single(ui, 0);
     mzt_track *row = &state->queue_items[1];
-    strcpy(row->title, state->current_title);
+    row->title = mzt_text(state->text, state->current_title);
     build(61000);
     int col = 0;
     while (col < ui->active_col_count && ui->active_cols[col].col_kind != COL_KIND_TITLE) ++col;
@@ -241,7 +241,7 @@ static void engaged(void) {
     float origin = copies(id, row->title);
     build(63000);
     assert(copies(id, row->title) < origin);
-    strcpy(row->occurrence_id, "different-row");
+    row->occurrence_id = "different-row";
     build(63000);
     assert(copies(id, row->title) == origin);
     mzt_ui_cancel_interaction(ui, NULL);
@@ -258,13 +258,19 @@ static void engaged(void) {
     assert(!line(id, 1) && !mzt_ui_is_animating(ui));
 }
 
-static void clipped_label(mzt_view view, char *field, const char *tag) {
+/* A label lives either in a fixed `field` or behind a `row` pointer into the text pool. */
+static void clipped_label(mzt_view view, char *field, const char **row, const char *tag) {
+    char label[256];
     mzt_ui_cancel_interaction(ui, NULL);
     mzt_ui_set_view(ui, view);
     const size_t prefix = strlen(tag);
-    strcpy(field, tag);
-    memset(field + prefix, 'W', 120);
-    field[prefix + 120] = 0;
+    strcpy(label, tag);
+    memset(label + prefix, 'W', 120);
+    label[prefix + 120] = 0;
+    if (row)
+        *row = mzt_text(state->text, label);
+    else
+        strcpy(field, label);
     state->state_version++;
     build(200000);
     const umber_command *sample = NULL;
@@ -276,7 +282,7 @@ static void clipped_label(mzt_view view, char *field, const char *tag) {
         }
     }
     if (!sample) fprintf(stderr, "missing %s\n", tag);
-    assert(sample && sample->length < strlen(field));
+    assert(sample && sample->length < strlen(label));
     float origin = sample->x;
     hover(origin + 1, sample->y + 4);
     build(200000);
@@ -284,7 +290,7 @@ static void clipped_label(mzt_view view, char *field, const char *tag) {
     int full = 0;
     for (uint32_t i = 0; i < frame.count; ++i) {
         const umber_command *c = &frame.commands[i];
-        if (c->text && !strcmp(c->text, field)) {
+        if (c->text && !strcmp(c->text, label)) {
             assert(c->clip && (full ? c->x > origin : c->x < origin));
             ++full;
         }
@@ -297,11 +303,11 @@ static void workspaces(void) {
     mzt_ipc_load_bench_fixture(ipc);
     mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, false);
     ui->layout.ti_overflow_scroll = false;
-    clipped_label(MZT_VIEW_LIBRARY, state->lib_albums[0].title, "Sleeve");
-    clipped_label(MZT_VIEW_LIBRARY, state->lib_artists[0].name, "Facet");
-    clipped_label(MZT_VIEW_PLAYLISTS, state->playlists[0].name, "Rotation");
-    clipped_label(MZT_VIEW_SEARCH, state->search_hits[0].track.title, "Search result");
-    clipped_label(MZT_VIEW_EXTENSIONS, state->ext_items[0].title, "Shelf item");
+    clipped_label(MZT_VIEW_LIBRARY, state->lib_albums[0].title, NULL, "Sleeve");
+    clipped_label(MZT_VIEW_LIBRARY, state->lib_artists[0].name, NULL, "Facet");
+    clipped_label(MZT_VIEW_PLAYLISTS, state->playlists[0].name, NULL, "Rotation");
+    clipped_label(MZT_VIEW_SEARCH, NULL, &state->search_hits[0].track.title, "Search result");
+    clipped_label(MZT_VIEW_EXTENSIONS, state->ext_items[0].title, NULL, "Shelf item");
 }
 
 /* The sidebar count and subtitle share the name's element. */
@@ -333,8 +339,10 @@ static void playlist_keyboard(void) {
     mzt_track *track = &state->playlist_tracks[0].track;
     memset(pl->name, 'W', 100);
     pl->name[100] = 0;
-    memset(track->title, 'M', 100);
-    track->title[100] = 0;
+    char wide[101];
+    memset(wide, 'M', 100);
+    wide[100] = 0;
+    track->title = mzt_text(state->text, wide);
     strcpy(state->loaded_playlist_core_id, pl->core_id);
     state->state_version++;
     build(210000);

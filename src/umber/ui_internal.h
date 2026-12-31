@@ -2488,7 +2488,7 @@ void mzt_ui_set_notice_ex(mzt_ui *ui, const char *msg, bool is_error, bool is_wa
 bool mzt_ui_persist_workspace_runtime(mzt_ui *ui);
 void mzt_playlist_sync_marks(mzt_ui *ui, const mzt_ipc_state *st);
 const mzt_json *mzt_observed_record(const mzt_ui *ui, const mzt_ipc_state *st);
-void mzt_observed_track(const mzt_json *row, mzt_track *tr);
+void mzt_observed_track(mzt_ui *ui, const mzt_json *row, mzt_track *tr);
 const char *mzt_observed_extension_id(const mzt_ipc_state *st);
 bool mzt_observed_select(mzt_ui *ui, mzt_ipc *ipc, int row);
 bool mzt_observed_frame_current(const mzt_ui *ui, const mzt_ipc_state *st);

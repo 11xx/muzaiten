@@ -8315,7 +8315,7 @@ static void art_sync_prefetch_table_index(art_sync_set *set, mzt_ui *ui, mzt_ipc
                 /* Keep parsed track storage alive until mzt_ipc_artwork_sync finishes,
                  * because art_sync_set retains pointers into its string fields. */
                 mzt_track *saved_track = &(*obs_tracks)[(*obs_count)++];
-                mzt_observed_track(mzt_json_at(items, (size_t)gidx), saved_track);
+                mzt_observed_track(ui, mzt_json_at(items, (size_t)gidx), saved_track);
                 art_sync_add_mzt_track(set, st, saved_track, NULL, row_art_tier,
                                        MZT_ART_PRIO_PREFETCH, now_ms, ext_ready_changed, ui, ipc);
             }

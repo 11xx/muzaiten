@@ -988,6 +988,10 @@ add_test(NAME test_features_status
 add_test(NAME test_features_indexes
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_features_indexes.py $<TARGET_FILE:muzaiten>
 )
+add_executable(test_umber_text test_umber_text.c ${PROJECT_SOURCE_DIR}/src/umber/mzt_text.c)
+target_include_directories(test_umber_text PRIVATE ${PROJECT_SOURCE_DIR}/src/umber)
+target_compile_options(test_umber_text PRIVATE -Wall -Wextra)
+add_test(NAME test_umber_text COMMAND test_umber_text)
 add_test(NAME test_umber_scrobblers COMMAND muzaiten-umber --backend cpu --smoke-scrobblers)
 set_tests_properties(test_umber_scrobblers PROPERTIES ENVIRONMENT
     "SDL_VIDEO_DRIVER=offscreen;SDL_AUDIO_DRIVER=dummy;MUZAITEN_DEMO_SILENT_AUDIO=1")

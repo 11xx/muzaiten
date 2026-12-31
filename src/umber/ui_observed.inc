@@ -385,8 +385,9 @@ static bool obs_extract_ext_id_from_uri(const char *uri, char *out, size_t out_c
     return true;
 }
 
-void mzt_observed_track(const mzt_json *row, mzt_track *tr) {
-    *tr = (mzt_track){.effective_rating = -1};
+/* The row borrows its text from the reply and from this frame. */
+void mzt_observed_track(mzt_ui *ui, const mzt_json *row, mzt_track *tr) {
+    mzt_track_init(tr);
     if (row == NULL) return;
     const char *title = mzt_obs_text(row, "title");
     if (!*title) title = mzt_obs_text(row, "name");
@@ -394,31 +395,31 @@ void mzt_observed_track(const mzt_json *row, mzt_track *tr) {
     bool unavailable = (playable && playable->type == MZT_JSON_BOOL && !playable->u.b) ||
                        !strcmp(mzt_obs_text(row, "playable"), "unplayable") ||
                        !strcmp(mzt_obs_text(row, "playable"), "unavailable");
-    snprintf(tr->title, sizeof(tr->title), "%s%s", unavailable ? "[Unavailable] " : "", *title ? title : "Untitled");
-    cat_copy(tr->artist, sizeof(tr->artist), mzt_obs_text(row, "artist"));
+    tr->title = *title ? title : "Untitled";
+    if (unavailable) tr->title = mzt_arena_printf(ui, "[Unavailable] %s", tr->title);
+    tr->artist = mzt_obs_text(row, "artist");
     const char *album = mzt_obs_text(mzt_json_get(row, "release"), "title");
-    cat_copy(tr->album, sizeof(tr->album), *album ? album : mzt_obs_text(row, "album"));
-    cat_copy(tr->date, sizeof(tr->date), mzt_obs_text(row, "released"));
-    cat_copy(tr->occurrence_id, sizeof(tr->occurrence_id), mzt_obs_text(row, "occurrence_id"));
-    cat_copy(tr->path, sizeof(tr->path), mzt_obs_text(row, "path"));
-    cat_copy(tr->artwork_key, sizeof(tr->artwork_key), mzt_obs_text(row, "artwork_key"));
+    tr->album = *album ? album : mzt_obs_text(row, "album");
+    tr->date = mzt_obs_text(row, "released");
+    tr->occurrence_id = mzt_obs_text(row, "occurrence_id");
+    tr->path = mzt_obs_text(row, "path");
+    tr->artwork_key = mzt_obs_text(row, "artwork_key");
     const char *eid = mzt_obs_text(row, "extension_id");
     if (!*eid) eid = mzt_obs_text(row, "ext_id");
-    cat_copy(tr->ext_id, sizeof(tr->ext_id), eid);
+    tr->ext_id = eid;
     if (!tr->ext_id[0] && strncmp(tr->path, "muzaiten-ext:", 13U) == 0) {
-        (void)obs_extract_ext_id_from_uri(tr->path, tr->ext_id, sizeof(tr->ext_id));
+        char ext_id[96];
+        if (obs_extract_ext_id_from_uri(tr->path, ext_id, sizeof(ext_id))) tr->ext_id = mzt_arena_printf(ui, "%s", ext_id);
     }
-    cat_copy(tr->ext_connection_id, sizeof(tr->ext_connection_id),
-             mzt_obs_text(row, "extension_connection_id"));
+    tr->ext_connection_id = mzt_obs_text(row, "extension_connection_id");
     const char *ear = mzt_obs_text(row, "extension_artwork_ref");
     if (!*ear) ear = mzt_obs_text(row, "ext_artwork_ref");
-    cat_copy(tr->ext_artwork_ref, sizeof(tr->ext_artwork_ref), ear);
-    cat_copy(tr->ext_artwork_sha256, sizeof(tr->ext_artwork_sha256),
-             mzt_obs_text(row, "extension_artwork_sha256"));
-    cat_copy(tr->recording_id, sizeof(tr->recording_id), mzt_obs_text(row, "recording_id"));
-    cat_copy(tr->release_id, sizeof(tr->release_id), mzt_obs_text(row, "release_id"));
+    tr->ext_artwork_ref = ear;
+    tr->ext_artwork_sha256 = mzt_obs_text(row, "extension_artwork_sha256");
+    tr->recording_id = mzt_obs_text(row, "recording_id");
+    tr->release_id = mzt_obs_text(row, "release_id");
     const char *lid = mzt_obs_text(row, "listing_id");
     if (!*lid) lid = mzt_obs_text(row, "extension_listing_id");
-    cat_copy(tr->listing_id, sizeof(tr->listing_id), lid);
+    tr->listing_id = lid;
     tr->duration_sec = mzt_json_num(mzt_json_get(row, "duration_ms"), 0) / 1000.0;
 }

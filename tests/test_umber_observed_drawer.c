@@ -244,9 +244,10 @@ int main(void) {
         pt->item_id = (int64_t)(i + 1U);
         pt->added_source = (int)(31U - i);
         pt->added_rank = (int)(31U - i);
-        snprintf(pt->track.path, sizeof(pt->track.path), "/poison/pl_%zu.flac", i);
-        snprintf(pt->track.artwork_key, sizeof(pt->track.artwork_key), "poison_%zu", i);
-        snprintf(pt->track.title, sizeof(pt->track.title), "Poison %zu", i);
+        mzt_track_init(&pt->track);
+        pt->track.path = mzt_textf(state->text, "/poison/pl_%zu.flac", i);
+        pt->track.artwork_key = mzt_textf(state->text, "poison_%zu", i);
+        pt->track.title = mzt_textf(state->text, "Poison %zu", i);
     }
     char obs_items[20000];
     size_t pos = 0U;
@@ -345,10 +346,8 @@ int main(void) {
     for (size_t i = 0U; i < 32U; ++i) {
         state->playlist_tracks[i].added_source = (int)i;
         state->playlist_tracks[i].added_rank = (int)i;
-        snprintf(state->playlist_tracks[i].track.path, sizeof(state->playlist_tracks[i].track.path),
-                 "/pl/src_%zu.flac", i);
-        snprintf(state->playlist_tracks[i].track.artwork_key, sizeof(state->playlist_tracks[i].track.artwork_key),
-                 "plkey_%zu", i);
+        state->playlist_tracks[i].track.path = mzt_textf(state->text, "/pl/src_%zu.flac", i);
+        state->playlist_tracks[i].track.artwork_key = mzt_textf(state->text, "plkey_%zu", i);
     }
     ui->library_scroll_y = 0.0;
     draw();

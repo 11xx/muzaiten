@@ -120,7 +120,8 @@ static void check_source_navigation(const mzt_paths *paths) {
         mzt_playlist_track *item = &st->playlist_tracks[i];
         item->added_rank = item->added_source = i;
         item->item_id = i + 1;
-        snprintf(item->track.path, sizeof(item->track.path), "%s/%d.ogg", getenv("MUZAITEN_STATE_ROOT"), i);
+        mzt_track_init(&item->track);
+        item->track.path = mzt_textf(st->text, "%s/%d.ogg", getenv("MUZAITEN_STATE_ROOT"), i);
         write_file_text(item->track.path, "fixture");
     }
     mzt_ui *ui = create_ui(paths);
@@ -144,6 +145,7 @@ static void check_source_navigation(const mzt_paths *paths) {
     st->lib_track_total = 2;
     st->lib_track_count = st->lib_track_cap = 2;
     st->lib_tracks_loaded = true;
+    for (size_t i = 0; i < 2; ++i) mzt_track_init(&st->lib_tracks[i]);
     st->lib_tracks[0].missing = true;
     mzt_ui_set_view(ui, MZT_VIEW_LIBRARY);
     ui->lib_focus_panel = MZT_LP_TRACKS;
@@ -153,14 +155,15 @@ static void check_source_navigation(const mzt_paths *paths) {
     strcpy(ui->locate_source.album, "album");
     strcpy(ui->locate_source.file, "file");
     strcpy(ui->locate_source.version, "v1");
-    st->lib_tracks[1].navigation.source = ui->locate_source;
+    const mzt_track_navigation located = {.source = ui->locate_source};
+    mzt_track_set_navigation(&st->lib_tracks[1], st->text, &located);
     for (int pass = 0; pass < 3; ++pass) {
         mzt_sel_clear(ui);
         ui->locate_loading = true;
         st->lib_tracks[1].missing = pass == 1;
         if (pass == 2) {
             st->lib_tracks[0].missing = false;
-            st->lib_tracks[0].navigation.source = ui->locate_source;
+            mzt_track_set_navigation(&st->lib_tracks[0], st->text, &located);
         }
         mzt_sync_track_source(ui, st);
         assert(!ui->locate_loading && ui->selected_row == (pass == 0 ? 1 : -1));

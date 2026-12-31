@@ -11671,7 +11671,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 }
             } else if (ui->view == MZT_VIEW_PLAYLISTS) {
                 if (saved_view) {
-                    mzt_observed_track(mzt_json_at(saved_items, (size_t)gidx), &saved_track);
+                    mzt_observed_track(ui, mzt_json_at(saved_items, (size_t)gidx), &saved_track);
                     live_tr = &saved_track;
                 } else if (live_playlists) {
                     if (ui->selected_is_snapshot) {
@@ -12365,7 +12365,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
 
             if (mzt_ipc_has_active_track(ipc)) {
                 ui->rs_info_navigation = ipc->current_navigation;
-                if (ipc->current_path[0] == '/' && td != NULL && td->track.navigation.local_library)
+                if (ipc->current_path[0] == '/' && td != NULL && td->track.local_library)
                     ui->rs_info_navigation.local_library = true;
             }
             const mzt_track_navigation *nav = &ui->rs_info_navigation;

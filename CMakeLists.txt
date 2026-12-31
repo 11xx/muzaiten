@@ -1351,6 +1351,7 @@ add_executable(muzaiten-umber
     src/umber/desktop_control.c
     src/umber/json.c
     src/umber/mzt_paths.c
+    src/umber/mzt_text.c
     src/umber/mzt_columns.c
     src/umber/mzt_scroll.c
     src/umber/layout_config.c
