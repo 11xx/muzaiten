@@ -17,13 +17,16 @@ PROPS = "org.freedesktop.DBus.Properties"
 
 class Tray(dbus.service.Object):
     """A tray that is late with some answers, or never gives them (None)."""
+    registered = False
     showing = True
-    listing = True
+    refusing = False
 
     def start(self, host=0, register=0):
         self.delays = {"host": host, "register": register}
         self.items = []
-        self.showing = self.listing = True
+        self.owners = set()
+        self.registered = False
+        self.showing, self.refusing = True, False
 
     def late(self, kind, reply, *value):
         delay = self.delays[kind]
@@ -33,17 +36,20 @@ class Tray(dbus.service.Object):
     @dbus.service.method(PROPS, in_signature="ss", out_signature="v", async_callbacks=("reply", "error"))
     def Get(self, interface, name, reply, error):
         if name == "RegisteredStatusNotifierItems":
-            if self.listing:
-                self.late("host", reply, dbus.Array(self.items, signature="s"))
-            else:
-                error(dbus.DBusException("no such property"))
+            self.late("host", reply, dbus.Array(self.items, signature="s"))
         else:
             self.late("host", reply, dbus.Boolean(self.showing))
 
     @dbus.service.method(link.WATCHER, in_signature="s", async_callbacks=("reply", "error"), sender_keyword="sender")
     def RegisterStatusNotifierItem(self, item, reply, error, sender=None):
+        if self.refusing:
+            error(dbus.DBusException("refused"))
+            return
         self.items.append(item + "/StatusNotifierItem")
-        self.owners.add(link.owner(self.connection, sender))
+        self.owners.add(self.connection.call_blocking(
+            dbus.BUS_DAEMON_NAME, dbus.BUS_DAEMON_PATH, dbus.BUS_DAEMON_IFACE,
+            "GetConnectionUnixProcessID", "s", (sender,)))
+        self.registered = True
         self.late("register", reply)
 
 
@@ -76,15 +82,6 @@ def slow_register(s):
     stays_hidden(s, 1)
 
 
-def no_list(s):
-    s.watcher.start(host=0.4)
-    window = s.window()
-    s.ready(window)
-    s.watcher.listing = False
-    s.close_window()
-    assert window.poll() is None
-
-
 def exits(s, seconds):
     """Without an icon to come back by, Close ends the window and its player."""
     window = s.window()
@@ -106,6 +103,12 @@ def silent_tray(s):
 
 def refused_icon(s):
     s.watcher.start(host=0.4)
+    s.watcher.refusing = True
+    exits(s, 8)
+
+
+def hidden_icons(s):
+    s.watcher.start(host=0.4)
     s.watcher.showing = False
     exits(s, 8)
 
@@ -126,7 +129,7 @@ def main():
     threading.Thread(target=GLib.MainLoop().run, daemon=True).start()
     link.Watcher = Tray
     session, failed = link.Session(sys.argv[1]), 0
-    for case in (slow_host, slow_register, no_list, silent_tray, refused_icon, no_tray):
+    for case in (slow_host, slow_register, silent_tray, refused_icon, hidden_icons, no_tray):
         try:
             case(session)
             print("PASS", case.__name__, flush=True)

@@ -167,7 +167,6 @@ static bool ask_shown(void) {
     if (reply && sd_bus_message_enter_container(reply, 'v', "as") > 0 &&
         sd_bus_message_enter_container(reply, 'a', "s") > 0)
         while (!own && sd_bus_message_read(reply, "s", &item) > 0) own = is_own_item(bus, end, item);
-    else own = host && time_left(end); /* It answered, but keeps no list. */
     sd_bus_message_unref(reply);
     sd_bus_flush_close_unref(bus);
     return own;
