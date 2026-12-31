@@ -9370,15 +9370,20 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
     }
     int current_art_tier = mzt_artwork_canonical_tier(current_phys, true);
     const char *facet_key = ui->selected_facet;
-    if (facet_key[0] != '\0') {
-        for (size_t i = 0; i < st->lib_artist_count; ++i) {
-            if (strcmp(st->lib_artists[i].name, ui->selected_facet) == 0 &&
-                st->lib_artists[i].selection_key[0] != '\0') {
-                facet_key = st->lib_artists[i].selection_key;
-                break;
-            }
+    /* The lists hold names cut to their own label size, and the runtime needs the whole one. */
+    const size_t facet_len = strlen(facet_key);
+    const bool facet_cut = facet_len + 1U == sizeof(ui->catalog.facets->label);
+    const mzt_lib_artist *facet = NULL;
+    for (size_t i = 0; facet_len > 0U && i < st->lib_artist_count; ++i) {
+        const mzt_lib_artist *artist = &st->lib_artists[i];
+        if (artist->selection_key[0] == '\0' || strncmp(artist->name, ui->selected_facet, facet_len) != 0) continue;
+        if (artist->name[facet_len] == '\0') {
+            facet = artist;
+            break;
         }
+        if (facet_cut && facet == NULL) facet = artist;
     }
+    if (facet != NULL) facet_key = facet->selection_key;
     const char *album_key = ui->selected_album_key[0] != '\0' ? ui->selected_album_key : ui->selected_album;
     if (ui->selected_album_key[0] == '\0' && album_key[0] != '\0') {
         for (size_t i = 0; i < st->lib_album_count; ++i) {
