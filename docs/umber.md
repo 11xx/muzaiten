@@ -39,6 +39,11 @@ Right-click a folder and choose **Play folder**, **Play folder next** or
 Choose **Pin folder** to keep it handy. Browsing and playing files here
 leaves them in place and requires no library scan.
 
+**Import directory into library** in the same menu scans one folder. The
+folder must be in an enabled source directory, since the library shows no
+songs from elsewhere. Add another folder under **Library > Source
+directories...** first.
+
 The three buttons at the right of the toolbar change the view.
 
 - **Places** shows your library folders, home, pins and recent folders
