@@ -884,6 +884,9 @@ CheckpointInventory::CheckpointInventory(std::uint64_t budget, bool everyBody)
             body BLOB NOT NULL, raw BLOB NOT NULL);
         CREATE TABLE prev_track(id TEXT PRIMARY KEY) WITHOUT ROWID;
     )");
+    // A held record that equals the last point shares its body, which is withheld
+    // for most kinds. What a copy has to write is among the rest.
+    if (!everyBody) db.exec("CREATE INDEX fact_body ON fact(side,kind,key) WHERE blob_id<>0");
     stmtFindFact = std::make_unique<Query>(db,
         "SELECT blob_id,digest FROM fact WHERE side=?1 AND kind=?2 AND key=?3");
     stmtInsertFactBlob = std::make_unique<Query>(db,
@@ -1784,8 +1787,8 @@ void CheckpointInventory::capture(const PairedRead &read, const CheckpointLimits
             }
         }
         collectPortable(core, coreOrigin, check);
-        Query tracks(core, R"(SELECT DISTINCT i.public_id FROM ext_about a JOIN track t ON t.track_rid=a.target_rid
-            JOIN identity i ON i.rid=t.track_rid)");
+        Query tracks(core, R"(SELECT DISTINCT i.public_id FROM ext_about a CROSS JOIN track t ON t.track_rid=a.target_rid
+            CROSS JOIN identity i ON i.rid=t.track_rid)");
         while (tracks.next()) {
             check();
             write(db, "INSERT OR IGNORE INTO held_section_target VALUES(?1)", tracks.text(0));
@@ -2091,9 +2094,8 @@ void CheckpointInventory::pruneExtensions(const std::function<bool()> &cancelled
     ScanProgress progress(db, check);
     try {
         Transaction tx(db);
-        db.exec(R"(DELETE FROM fact WHERE side=0 AND EXISTS(
-            SELECT 1 FROM fact_section_subject s WHERE s.kind=fact.kind AND s.key=fact.key
-                AND NOT EXISTS(SELECT 1 FROM held_place p WHERE p.id=s.subject)
+        db.exec(R"(DELETE FROM fact WHERE side=0 AND (kind,key) IN (
+            SELECT s.kind,s.key FROM fact_section_subject s WHERE NOT EXISTS(SELECT 1 FROM held_place p WHERE p.id=s.subject)
                 AND NOT EXISTS(SELECT 1 FROM prev_place p WHERE p.id=s.subject)
                 AND NOT EXISTS(SELECT 1 FROM held_section_target t WHERE t.id=s.subject)
                 AND NOT EXISTS(SELECT 1 FROM prev_section_target t WHERE t.id=s.subject)
@@ -2599,6 +2601,17 @@ void CheckpointInventory::placeListenWitnesses(const std::function<bool()> &canc
     tx.commit();
 }
 
+namespace {
+
+// Selects the facts of a copy that its last point does not hold in the same form.
+std::string changedFact(bool everyBody)
+{
+    return std::string(everyBody ? "" : "cur.blob_id<>0 AND ") + R"(NOT EXISTS (SELECT 1 FROM fact old
+        WHERE old.side=1 AND old.kind=cur.kind AND old.key=cur.key AND old.digest=cur.digest))";
+}
+
+} // namespace
+
 bool CheckpointInventory::compareAdvance(const std::function<bool()> &cancelled)
 {
     // Missing rows must never be silently interpreted as deletion. Whole
@@ -2670,10 +2683,8 @@ bool CheckpointInventory::compareAdvance(const std::function<bool()> &cancelled)
         }
     }
 
-    return archiveChanged || Query(db, "SELECT 1 FROM changed LIMIT 1").next() || Query(db, R"(
-        SELECT 1 FROM fact cur WHERE cur.side=0 AND NOT EXISTS
-        (SELECT 1 FROM fact old WHERE old.side=1 AND old.kind=cur.kind AND old.key=cur.key AND old.digest=cur.digest)
-        LIMIT 1)").next();
+    return archiveChanged || Query(db, "SELECT 1 FROM changed LIMIT 1").next()
+        || Query(db, "SELECT 1 FROM fact cur WHERE cur.side=0 AND " + changedFact(everyBody) + " LIMIT 1").next();
 }
 
 Value checkpointFrontier(const CheckpointManifest &manifest)
@@ -2700,22 +2711,20 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
     // All shared ordering is by primary key or the partial extension index.
     // Section rows use their own current/former and revision coordinates.
     // A changed record without a body is an error, never a gap in the document.
-    constexpr auto sharedRows = R"(SELECT cur.kind,b.raw FROM fact cur
+    const RowId delta = base != nullptr;
+    const std::string wanted = delta ? " AND " + changedFact(everyBody) : std::string();
+    const auto sharedRows = R"(SELECT cur.kind,b.raw FROM fact cur
         LEFT JOIN fact_blob b ON b.blob_id=cur.blob_id
-        WHERE cur.side=?1 AND cur.kind<18 AND (NOT ?2 OR NOT EXISTS
-            (SELECT 1 FROM fact old WHERE old.side=1 AND old.kind=cur.kind AND old.key=cur.key AND old.digest=cur.digest))
-        ORDER BY cur.kind,cur.key)";
-    constexpr auto extensions = R"(SELECT kind,raw FROM (
+        WHERE cur.side=?1 AND cur.kind<18)" + wanted + " ORDER BY cur.kind,cur.key";
+    const auto extensions = R"(SELECT kind,raw FROM (
         SELECT cur.kind AS kind,cur.ext AS ext,b.raw AS raw FROM fact cur
             LEFT JOIN fact_blob b ON b.blob_id=cur.blob_id
-            WHERE cur.side=?1 AND cur.kind=18 AND (NOT ?2 OR NOT EXISTS
-                (SELECT 1 FROM fact old WHERE old.side=1 AND old.kind=cur.kind AND old.key=cur.key AND old.digest=cur.digest))
+            WHERE cur.side=?1 AND cur.kind=18)" + wanted + R"(
         UNION ALL
         SELECT 18 AS kind,ext,raw FROM emit_archive_ext
     ) ORDER BY ext,raw)";
-    constexpr auto sectionRows = R"(SELECT kind,raw FROM section cur WHERE side=?1
-        AND (NOT ?2 OR EXISTS (SELECT 1 FROM changed WHERE id=cur.id)) ORDER BY id,kind,seq,pos)";
-    const RowId delta = base != nullptr;
+    const std::string sectionRows = std::string("SELECT kind,raw FROM section cur WHERE side=?1")
+        + (delta ? " AND EXISTS (SELECT 1 FROM changed WHERE id=cur.id)" : "") + " ORDER BY id,kind,seq,pos";
     const auto &generation = manifest.segments.back().generation;
     const auto inventory = [&](std::string_view group, std::string_view id) {
         QueryResetGuard guard{*stmtInsertInventory};
@@ -3591,12 +3600,10 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
                 fail(CoreErrorCode::RecoveryRequired,
                     "Cannot compact checkpoint losslessly. An extension targets a section record absent from the checkpoint");
         }
-        constexpr auto inventoryRows = R"(SELECT cur.kind,b.raw FROM fact cur
+        const auto inventoryRows = R"(SELECT cur.kind,b.raw FROM fact cur
             LEFT JOIN fact_blob b ON b.blob_id=cur.blob_id
-            WHERE cur.side=?1 AND cur.kind IN (?3,?4,?5,?6) AND (NOT ?2 OR NOT EXISTS
-                (SELECT 1 FROM fact old WHERE old.side=1 AND old.kind=cur.kind AND old.key=cur.key AND old.digest=cur.digest))
-            ORDER BY cur.kind,cur.key)";
-        Query rows(db, inventoryRows, side, delta, rank(History), rank(Annotation), rank(Link), rank(Collection));
+            WHERE cur.side=?1 AND cur.kind IN (?2,?3,?4,?5))" + wanted + " ORDER BY cur.kind,cur.key";
+        Query rows(db, inventoryRows, side, rank(History), rank(Annotation), rank(Link), rank(Collection));
         while (rows.next()) {
             cancel(cancelled);
             if (rows.null(1)) fail(CoreErrorCode::Storage, "A changed checkpoint record has no body");
@@ -3658,8 +3665,8 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
     setMember(header, "inventory", std::move(lists));
     DocumentWriter writer(output, Carrier::Mlb);
     writer.add(Header, encodeNamed(Header, header));
-    for (const auto *sql : {sharedRows, extensions, sectionRows}) {
-        Query rows(db, sql, side, delta);
+    for (const auto &sql : {sharedRows, extensions, sectionRows}) {
+        Query rows(db, sql, side);
         while (rows.next()) {
             cancel(cancelled);
             if (rows.null(1)) fail(CoreErrorCode::Storage, "A changed checkpoint record has no body");
