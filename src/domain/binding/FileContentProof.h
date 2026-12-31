@@ -60,6 +60,8 @@ public:
     static std::optional<ContentMatch> readFlacStreamInfoMd5(int fd, std::uint64_t size);
     static bool isZeroMd5(std::string_view hex, std::uint64_t byteCount);
     static bool isSilentFlac(const ContentMatch &audio);
+    // Also true for long audio that has not been compared with silence.
+    static bool mayBeSilentFlac(const ContentMatch &audio, std::uint64_t fileSize);
     static bool isSilentWaveFile(std::string_view path);
     static std::optional<RootIdentity> observeRoot(std::string_view rootPath);
     static std::optional<RootIdentity> observeRoot(const PendingFileRead &file,

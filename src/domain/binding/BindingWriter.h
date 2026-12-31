@@ -14,6 +14,10 @@ void saveBindingContent(const Database &db, RowId file, RowId version, const Com
 // Keeps the verified moves of a file current after the scanner read it again and
 // kept its recording.
 void advanceBindingMoves(const Database &db, RowId file, std::string_view priorEvidence, std::string_view evidence);
+// Whether the stored content is still the one that the moves of the file were proven with.
+bool bindingMovesHold(const Database &db, RowId file, std::string_view evidence);
+// Ends the moves of a file whose content was replaced by some that has no digest.
+void dropBindingMoves(const Database &db, RowId file, std::string_view evidence);
 bool verifyAnchoredLocation(std::string_view rootPath, std::string_view relativePath,
     std::string_view rootDevice, std::string_view rootInode, const ScanReadWitness &witness,
     bool allowPersistedAnonymousRoot = false);
