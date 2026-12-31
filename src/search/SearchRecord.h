@@ -30,6 +30,7 @@ struct SearchRecord {
     std::string artistSort;
     std::string albumArtistSort;
     std::string albumSort;
+    std::string genres;      // separated by Fold::kSegmentSeparator
 
     // normalized for case-insensitive matching (folded)
     std::string normTitle;
@@ -38,6 +39,9 @@ struct SearchRecord {
     std::string normAlbum;
     std::string normFilename;
     std::string normPath;
+
+    // folded genres, each followed by its readings (Fold::kSegmentSeparator)
+    std::string normGenres;
 
     // numeric / short-string tokens
     std::int64_t durationMs = 0;
@@ -62,6 +66,9 @@ struct SearchRecord {
 SearchRecord recordFromTrack(const Track &track);
 Track trackFromRecord(const SearchRecord &record);
 
+// Folds a list of genres whose members and result share kSegmentSeparator.
+std::string foldGenres(std::string_view genres);
+
 inline void foldRecordFields(SearchRecord &rec)
 {
     const auto foldField = [](std::string_view text, std::string_view reading) {
@@ -81,10 +88,12 @@ inline void foldRecordFields(SearchRecord &rec)
     rec.normAlbum       = foldField(rec.albumTitle, rec.albumSort);
     rec.normFilename    = Fold::foldSegments(rec.filename);
     rec.normPath        = Fold::foldSegments(rec.path);
+    rec.normGenres      = foldGenres(rec.genres);
     rec.titleSort.clear();
     rec.artistSort.clear();
     rec.albumArtistSort.clear();
     rec.albumSort.clear();
+    rec.genres.clear();
 }
 
 // Note: std::string is not copy-on-write, so interning is a lightweight no-op

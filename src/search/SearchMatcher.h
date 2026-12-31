@@ -107,6 +107,7 @@ struct MappedRecordView {
     int sampleRateHz = 0;
     int bitrateKbps = 0;
     int channels = 0;
+    std::string_view normGenres = {}; // set only for a query with a genre term
 };
 
 int matchSearchRecordBound(const MappedRecordView &rec, const NormMasks &masks,

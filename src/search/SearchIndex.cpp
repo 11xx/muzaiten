@@ -540,6 +540,14 @@ std::vector<ScoredResult> SearchIndex::matchMapped(const SearchQuery &query, boo
         }
     }
 
+    // The snapshot names genres by number. Fold each name once, and only for a
+    // query that asks for one.
+    std::vector<std::string> genreNames;
+    if (std::ranges::any_of(query.terms, [](const Term &term) { return term.kind == TermKind::GenreText; })) {
+        genreNames.reserve(snap.genreTable().size());
+        for (const auto &name : snap.genreTable()) genreNames.push_back(Fold::foldSegments(snap.string(name)));
+    }
+
     std::atomic<RankKey> floor{0};
     struct alignas(64) Slice {
         std::vector<RankKey> heap;
@@ -571,12 +579,22 @@ std::vector<ScoredResult> SearchIndex::matchMapped(const SearchQuery &query, boo
             }
         };
 
+        std::string genres;
         for (int pos = lo; pos < hi; ++pos) {
             if ((pos & 2047) == 0 && cancelled && cancelled()) return;
             const int i = candidateIndices ? (*candidateIndices)[static_cast<std::size_t>(pos)] : pos;
             assert(i >= 0 && i < totalTracks);
             const std::size_t idx = static_cast<std::size_t>(i);
             const PackedTrack &tr = tracks[idx];
+
+            if (!genreNames.empty()) {
+                genres.clear();
+                for (const std::uint16_t genre : snap.trackGenreIds(static_cast<std::uint32_t>(i))) {
+                    if (genre >= genreNames.size()) continue;
+                    if (!genres.empty()) genres.push_back(Fold::kSegmentSeparator);
+                    genres += genreNames[genre];
+                }
+            }
 
             const std::string_view normTitle = snap.string(tr.normTitle);
             const std::string_view normArtist = snap.string(tr.normArtist);
@@ -610,6 +628,7 @@ std::vector<ScoredResult> SearchIndex::matchMapped(const SearchQuery &query, boo
                 tr.sampleRateHz,
                 tr.bitrateKbps,
                 tr.channels,
+                genres,
             };
             const NormMasks &masks = masksSpan[idx].masks;
 

@@ -200,6 +200,7 @@ std::vector<SearchRecord> SelectedSearchSource::read(const std::function<bool()>
                 record.channels = row.channels;
                 record.bitDepth = row.bitDepth;
                 record.codec = row.codec.empty() ? suffix : row.codec;
+                record.genres = row.genres;
                 fileRating = row.fileRating;
             } else {
                 ensureFallback();
@@ -217,6 +218,10 @@ std::vector<SearchRecord> SelectedSearchSource::read(const std::function<bool()>
                 record.channels = fallbackSummary.channels;
                 record.bitDepth = fallbackSummary.bitDepth;
                 record.codec = fallbackSummary.codec.empty() ? suffix : fallbackSummary.codec;
+                for (const std::string &genre : fallbackSummary.foldedGenres) {
+                    if (!record.genres.empty()) record.genres.push_back(Fold::kSegmentSeparator);
+                    record.genres += genre;
+                }
                 fileRating = fallbackSummary.rating0To100;
             }
 

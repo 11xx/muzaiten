@@ -236,6 +236,11 @@ Term parseSingleToken(std::string_view raw)
             term.text = foldFieldValue(value);
             return term;
         }
+        if (field == "genre" || field == "g") {
+            term.kind = TermKind::GenreText;
+            term.text = foldFieldValue(value);
+            return term;
+        }
         if (field == "year" || field == "y") {
             term.kind = TermKind::Year;
             if (!parseNumericToken(value, term.op, term.numericValue)) {
@@ -359,7 +364,7 @@ bool narrows(const SearchQuery &before, const SearchQuery &after)
             || oldTerm.op != newTerm.op || oldTerm.prefixAnchor != newTerm.prefixAnchor
             || oldTerm.forceExact != newTerm.forceExact
             || oldTerm.numericValue != newTerm.numericValue
-            || oldTerm.kind > TermKind::CodecText
+            || oldTerm.kind > TermKind::GenreText
             || !newTerm.text.starts_with(oldTerm.text)
             || (newTerm.text.find('/') != std::string::npos && oldTerm.text.find('/') == std::string::npos)) {
             return false;

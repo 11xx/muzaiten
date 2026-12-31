@@ -220,6 +220,15 @@ int scoreTextField(std::string_view norm, const Term &term, bool fuzzyMode, int 
     return best;
 }
 
+// Which genre holds the word says nothing about how well the song fits, so
+// every match counts the same. Anchors apply to each genre.
+bool genreMatches(std::string_view genres, const Term &term, int *score)
+{
+    if (scoreTextField(genres, term, /*fuzzyMode=*/false, 60) == INT_MIN) return false;
+    *score = 60;
+    return true;
+}
+
 bool documentFieldApplies(const MatchField &field, const Term &term)
 {
     switch (term.kind) {
@@ -237,6 +246,8 @@ bool documentFieldApplies(const MatchField &field, const Term &term)
         return field.role == MatchFieldRole::Filename || field.role == MatchFieldRole::Free;
     case TermKind::CodecText:
         return field.role == MatchFieldRole::Codec || field.role == MatchFieldRole::Free;
+    case TermKind::GenreText:
+        return field.role == MatchFieldRole::Free;
     case TermKind::Extension:
         return field.role == MatchFieldRole::Extension;
     case TermKind::FreeText:
@@ -390,6 +401,8 @@ bool termMatches(const SearchRecord &rec, const Term &term, bool fuzzyMode, int 
         if (m) *score = 60;
         return m;
     }
+    case TermKind::GenreText:
+        return genreMatches(rec.normGenres, term, score);
     default: {
         const int s = textTermScore(rec, term, fuzzyMode);
         if (s == INT_MIN) return false;
@@ -631,6 +644,8 @@ bool nonTextTermMatches(const MappedRecordView &rec, const Term &term, int *scor
         if (m) *score = 60;
         return m;
     }
+    case TermKind::GenreText:
+        return genreMatches(rec.normGenres, term, score);
     default:
         return false;
     }

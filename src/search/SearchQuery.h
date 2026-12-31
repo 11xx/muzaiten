@@ -19,6 +19,7 @@ enum class TermKind {
     PathText,
     FilenameText,
     CodecText,       // codec: free-text match
+    GenreText,       // genre: one of the song's genres
     // numeric tokens
     Year,
     Rating,          // 0 to 100

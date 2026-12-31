@@ -67,6 +67,20 @@ Track trackFromRecord(const SearchRecord &record)
     return track;
 }
 
+std::string foldGenres(std::string_view genres)
+{
+    std::string out;
+    for (std::size_t start = 0; start < genres.size();) {
+        const std::size_t end = std::min(genres.find(Fold::kSegmentSeparator, start), genres.size());
+        if (end > start) {
+            if (!out.empty()) out.push_back(Fold::kSegmentSeparator);
+            out += Fold::foldSegments(genres.substr(start, end - start));
+        }
+        start = end + 1;
+    }
+    return out;
+}
+
 void foldRecordBatch(std::vector<SearchRecord> &records, StringInternPool *pool)
 {
     constexpr std::size_t kClaim = 32;
