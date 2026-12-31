@@ -16,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -161,6 +162,7 @@ public:
     NT_SUITE(MprisServiceTest)
         NT_CASE(missingSessionBusFailsGracefully)
         NT_CASE(fullMpris2ContractOverSdBus)
+        NT_CASE(seekedFollowsEveryJump)
     NT_END_SUITE()
 
     void missingSessionBusFailsGracefully()
@@ -172,6 +174,96 @@ public:
         service.setPlaybackState(PlaybackBackend::State::Playing);
         service.unregisterService();
         NT_VERIFY(!service.isRegistered());
+    }
+
+    void seekedFollowsEveryJump()
+    {
+        MprisService service(true);
+        NT_VERIFY(service.isRegistered());
+        ScopedBus client;
+        NT_COMPARE(sd_bus_open_user(&client.bus), 0);
+        const std::string name = service.serviceName();
+        std::vector<int64_t> seeked;
+        sd_bus_slot *slot = nullptr;
+        const auto release = muzaiten::native::makeScopeGuard([&] { sd_bus_slot_unref(slot); });
+        NT_VERIFY(sd_bus_match_signal(
+                      client.bus, &slot, name.c_str(), kPath, kPlayerIface, "Seeked",
+                      [](sd_bus_message *m, void *userdata, sd_bus_error *) -> int {
+                          int64_t position = 0;
+                          if (sd_bus_message_read(m, "x", &position) >= 0)
+                              static_cast<std::vector<int64_t> *>(userdata)->push_back(position);
+                          return 0;
+                      },
+                      &seeked) >= 0);
+        auto &loop = muzaiten::native::EventLoop::requireCurrent();
+        const auto take = [&] {
+            for (int i = 0; i < 20; ++i) {
+                loop.runOnce(5);
+                while (sd_bus_process(client.bus, nullptr) > 0) {}
+            }
+            return std::exchange(seeked, {});
+        };
+        const std::vector<int64_t> none;
+        const auto track = [](const std::string &occurrence) {
+            Track song;
+            song.path = "/music/song.flac";
+            song.queueOccurrenceId = occurrence;
+            song.durationMs = 200000;
+            return song;
+        };
+
+        service.setTrack(track("first"));
+        service.setPositionMs(0);
+        service.setPlaybackState(PlaybackBackend::State::Playing);
+        service.setPositionMs(100);
+        service.setPositionMs(300);
+        NT_COMPARE(take(), none);
+
+        // A seek inside the application, forward, backward and while paused.
+        service.setPositionMs(60000);
+        NT_COMPARE(take(), std::vector<int64_t>{60000000});
+        service.setPositionMs(60100);
+        NT_COMPARE(take(), none);
+        service.setPositionMs(20000);
+        NT_COMPARE(take(), std::vector<int64_t>{20000000});
+        service.setPlaybackState(PlaybackBackend::State::Paused);
+        service.setPositionMs(30000);
+        NT_COMPARE(take(), std::vector<int64_t>{30000000});
+
+        // Repeat one starts the same track over. A new track needs no signal.
+        service.setPlaybackState(PlaybackBackend::State::Playing);
+        service.setTrack(track("first"));
+        service.setPositionMs(0);
+        NT_COMPARE(take(), std::vector<int64_t>{0});
+        service.setPositionMs(50000);
+        NT_COMPARE(take(), std::vector<int64_t>{50000000});
+        service.setTrack(track("second"));
+        service.setPositionMs(0);
+        NT_COMPARE(take(), none);
+
+        // The position stands still while the buffer fills.
+        service.setPositionMs(10000);
+        NT_COMPARE(take(), std::vector<int64_t>{10000000});
+        service.setPlaybackState(PlaybackBackend::State::Buffering);
+        NT_WAIT(1200);
+        service.setPositionMs(10000);
+        NT_COMPARE(take(), none);
+        service.setPlaybackState(PlaybackBackend::State::Playing);
+        service.setPositionMs(10000);
+        NT_COMPARE(take(), std::vector<int64_t>{10000000});
+
+        // A client seeks to the end, and the player moves on.
+        const auto connection = service.seekRequested.connect([&](std::int64_t) {
+            service.setTrack(track("third"));
+            service.setPositionMs(0);
+        });
+        const std::string current = service.currentTrackObjectPath();
+        NT_VERIFY(callWhilePumping([&] {
+            ScopedError err;
+            return sd_bus_call_method(client.bus, name.c_str(), kPath, kPlayerIface, "SetPosition",
+                                      &err.err, nullptr, "ox", current.c_str(), int64_t{200000000}) >= 0;
+        }));
+        NT_COMPARE(take(), none);
     }
 
     void fullMpris2ContractOverSdBus()
@@ -432,6 +524,9 @@ public:
         NT_COMPARE(volumeSpy.arg(0), 1.0);
 
         // 5. Transport methods, Seek, SetPosition, and Seeked signal.
+        // The position set above was a jump of its own.
+        drainClientSignals();
+        capture.seekedPositions.clear();
         nt::SignalSpy nextSpy(service.nextRequested);
         nt::SignalSpy prevSpy(service.previousRequested);
         nt::SignalSpy pauseSpy(service.pauseRequested);
