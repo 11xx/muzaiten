@@ -349,7 +349,8 @@ private:
     bool loadSettingsMirror(const std::string &path);
     bool ensureSearchRevision();
     bool rebuildTrackGenres(bool clearFirst, std::string *error);
-    std::int64_t upsertArtist(const std::string &name, const std::string &sortName = {});
+    std::int64_t upsertArtist(const std::string &name, const std::string &sortName = {},
+                              const std::string &musicBrainzId = {});
     std::int64_t upsertAlbum(const Track &track, std::int64_t albumArtistId);
     bool updateTrackSongIdentityKey(std::int64_t trackId, const std::string &artist, const std::string &title);
     bool updateTrackSongIdentityKey(muzaiten::native::SqliteStmt &prepared, std::int64_t trackId, const std::string &artist, const std::string &title);

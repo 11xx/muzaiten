@@ -1408,41 +1408,71 @@ void Database::endScanSession()
     m_albumIdCache.clear();
 }
 
-std::int64_t Database::upsertArtist(const std::string &name, const std::string &sortName)
+std::int64_t Database::upsertArtist(const std::string &name, const std::string &sortName,
+                                    const std::string &musicBrainzId)
 {
     MUZAITEN_ASSERT_NOT_GUI("Database::upsertArtist");
     const std::string trimmed = muzaiten::native::trimUnicode(name);
     const std::string safeName = trimmed.empty() ? std::string("[unknown]") : trimmed;
+    // Files that name no artist share a row that stands for nobody, so it takes no ID.
+    // The scanner writes "[unknown artist]" for them.
+    const std::string artistId = trimmed.empty() || trimmed == "[unknown artist]"
+        ? std::string() : muzaiten::native::toLowerAscii(muzaiten::native::trimUnicode(musicBrainzId));
+    const std::string cacheKey = safeName + '\x1f' + artistId;
     if (m_scanSession) {
-        const auto cached = m_artistIdCache.find(safeName);
+        const auto cached = m_artistIdCache.find(cacheKey);
         if (cached != m_artistIdCache.end()) {
             return cached->second;
         }
     }
+    // A row with the same MusicBrainz ID is the artist. Otherwise the row that
+    // has no ID yet takes it, so reading an existing library again keeps its
+    // rows and links. A file without an ID joins any artist of that name.
     std::int64_t id = 0;
+    bool adoptId = false;
     {
-        auto select = SqlUtil::prepare(m_db, "SELECT id FROM artists WHERE name = ? ORDER BY id LIMIT 1;", &m_lastError);
+        auto select = SqlUtil::prepare(
+            m_db,
+            artistId.empty()
+                ? std::string_view("SELECT id, 0 FROM artists WHERE name = ?1 "
+                                   "ORDER BY musicbrainz_artist_id IS NOT NULL, id LIMIT 1;")
+                : std::string_view("SELECT id, musicbrainz_artist_id IS NULL FROM artists "
+                                   "WHERE name = ?1 AND (musicbrainz_artist_id = ?2 OR musicbrainz_artist_id IS NULL) "
+                                   "ORDER BY musicbrainz_artist_id IS NULL, id LIMIT 1;"),
+            &m_lastError);
         if (!select) return 0;
         SqlUtil::bindText(*select, 1, safeName);
+        if (!artistId.empty()) SqlUtil::bindText(*select, 2, artistId);
         bool hadError = false;
         if (SqlUtil::stepChecked(*select, &hadError, &m_lastError)) {
             id = select->columnInt64(0);
+            adoptId = select->columnInt(1) != 0;
         } else if (hadError) {
             return 0;
         }
     }
+    if (adoptId) {
+        auto update = SqlUtil::prepare(m_db, "UPDATE artists SET musicbrainz_artist_id = ? WHERE id = ?;", &m_lastError);
+        if (!update) return 0;
+        SqlUtil::bindText(*update, 1, artistId);
+        update->bind(2, id);
+        if (!SqlUtil::execStmt(*update, &m_lastError)) {
+            return 0;
+        }
+    }
     if (id == 0) {
-        auto insert = SqlUtil::prepare(m_db, "INSERT INTO artists(name, sort_name, musicbrainz_artist_id) VALUES(?, ?, NULL);", &m_lastError);
+        auto insert = SqlUtil::prepare(m_db, "INSERT INTO artists(name, sort_name, musicbrainz_artist_id) VALUES(?, ?, ?);", &m_lastError);
         if (!insert) return 0;
         SqlUtil::bindText(*insert, 1, safeName);
         SqlUtil::bindNullableText(*insert, 2, sortName);
+        SqlUtil::bindNullableText(*insert, 3, artistId);
         if (!SqlUtil::execStmt(*insert, &m_lastError)) {
             return 0;
         }
         id = m_db.lastInsertRowId();
     }
     if (m_scanSession) {
-        m_artistIdCache[safeName] = id;
+        m_artistIdCache[cacheKey] = id;
     }
     return id;
 }
@@ -1539,7 +1569,12 @@ bool Database::updateTrackSongIdentityKey(SqliteStmt &stmt, std::int64_t trackId
 bool Database::upsertTrack(const Track &track)
 {
     MUZAITEN_ASSERT_NOT_GUI("Database::upsertTrack");
-    const std::int64_t artistId = upsertArtist(track.albumArtistName.empty() ? track.artistName : track.albumArtistName);
+    // The scanner copies the artist into an absent album artist, so equal names
+    // mean the track artist's ID identifies the album artist too.
+    const std::string &albumArtist = track.albumArtistName.empty() ? track.artistName : track.albumArtistName;
+    const std::string &albumArtistMbid = track.musicBrainz.albumArtistId.empty() && albumArtist == track.artistName
+        ? track.musicBrainz.artistId : track.musicBrainz.albumArtistId;
+    const std::int64_t artistId = upsertArtist(albumArtist, {}, albumArtistMbid);
     if (artistId == 0) {
         return false;
     }
