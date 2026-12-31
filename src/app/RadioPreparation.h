@@ -68,6 +68,9 @@ public:
     std::unordered_map<std::int64_t, std::vector<float>> embeddingsForSession(
         const std::vector<TrackScorer::Candidate> &pool,
         const std::vector<TrackScorer::Candidate> &anchors = {}) const;
+    // The older library keeps release groups with its albums, so a Track read
+    // from it has none. Fills it in, for the album key that candidates carry.
+    Track withReleaseGroup(Track track) const;
     TrackScorer::Candidate seedCandidate(const Track &seed, const std::vector<std::string> &seedGenresFolded,
                                          const std::unordered_map<std::string, std::string> &resolvedSongKeys) const;
     std::vector<TrackScorer::Candidate> candidatePool(const std::vector<std::string> &informativeGenres,

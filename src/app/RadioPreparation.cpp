@@ -1033,6 +1033,15 @@ std::unordered_map<std::int64_t, std::vector<float>> RadioSources::embeddingsFor
     return store->embeddingsForGroups(groupIds);
 }
 
+Track RadioSources::withReleaseGroup(Track track) const
+{
+    if (!m_selected && m_library != nullptr && track.musicBrainz.releaseGroupId.empty()) {
+        const auto rows = m_library->radioCandidatesForPaths({track.path});
+        if (!rows.empty()) track.musicBrainz.releaseGroupId = rows.front().releaseGroupId;
+    }
+    return track;
+}
+
 TrackScorer::Candidate RadioSources::seedCandidate(
     const Track &seed, const std::vector<std::string> &seedGenresFolded,
     const std::unordered_map<std::string, std::string> &resolvedSongKeys) const
@@ -1045,7 +1054,7 @@ TrackScorer::Candidate RadioSources::seedCandidate(
         seedCandidate.songKey = FoldKey::songKey(seed.musicBrainz.recordingId, seed.artistName, seed.title);
     }
     seedCandidate.artistFolded = FoldKey::fold(seed.artistName);
-    seedCandidate.albumKey = FoldKey::albumGroupKey(seed.musicBrainz.releaseGroupId,
+    seedCandidate.albumKey = FoldKey::albumGroupKey(withReleaseGroup(seed).musicBrainz.releaseGroupId,
                                                     seed.albumArtistName, seed.albumTitle);
     seedCandidate.genresFolded = seedGenresFolded;
     seedCandidate.year = trackYear(seed);
