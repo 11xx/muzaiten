@@ -993,10 +993,21 @@ void PlayerCoreTest::repeatOneReplaysCurrentTrack()
     m_core->resetQueue(makeTracks({"/a", "/b"}));
     m_core->setRepeatMode(RepeatMode::One);
     m_core->playAt(0);
-    // Repeat-one does not gaplessly preload anything.
-    NT_COMPARE(m_backend->preparedUrls.back(), std::string());
-
+    // The song is its own gapless successor, and each round is a new listen.
+    NT_COMPARE(m_backend->preparedUrls.back(), fileUrl("/a"));
+    nt::SignalSpy finished(m_core.get()->trackFinished);
+    nt::SignalSpy instances(m_core.get()->playInstanceFirstAudible);
     const int playsBefore = m_backend->playedUrls.size();
+    for (std::size_t round = 1; round <= 3; ++round) {
+        m_backend->preparedTrackStarted();
+        NT_COMPARE(m_core->queueIndex(), 0);
+        NT_COMPARE(m_backend->playedUrls.size(), playsBefore);
+        NT_COMPARE(m_backend->preparedUrls.back(), fileUrl("/a"));
+        NT_COMPARE(finished.count(), round);
+        NT_COMPARE(instances.count(), round);
+    }
+
+    // A round that could not be preloaded starts the song again.
     m_backend->finished();
     NT_COMPARE(m_core->queueIndex(), 0);
     NT_COMPARE(m_backend->playedUrls.size(), playsBefore + 1);
