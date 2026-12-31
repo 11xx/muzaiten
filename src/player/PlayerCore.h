@@ -548,6 +548,8 @@ private:
     bool isPlayInstanceActive() const;
     bool sourceUsable(const PlayableSource &source) const;
     void skipCurrentTrack(const std::string &excludePath = {});
+    // Passes over a local song that cannot be opened or decoded.
+    void skipBrokenSong(const std::string &code, const std::string &reason);
     void collapsePlayNextIfStale();
     void scheduleStopAfterDeadlineWakeup();
     void handleStopAfterDeadlineWakeup();
@@ -679,6 +681,12 @@ private:
     bool m_inOutputSwitch = false;
     bool m_startUserInitiated = true;
     std::ptrdiff_t m_resolutionFailures = 0;
+    // Local songs that failed without a sound since one was last heard.
+    static constexpr int kMaxBrokenSongsInARow = 5;
+    int m_brokenSongsInARow = 0;
+    // Whether the current source was asked to sound, as opposed to a silent load
+    // or a pause.
+    bool m_playRequested = false;
     PlaybackSourceBreaker m_sourceBreaker;
     std::string m_failureStreakAnchorOccurrenceId;
     std::optional<PlaybackSourceKey> m_pendingTrippedSourceKey;
