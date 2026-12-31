@@ -255,7 +255,8 @@
 - On the older storage, a finished listen that cannot be saved at once, because
   the disk is full or another program holds the history, is kept and tried again
   while the player runs and once more when it closes. It was missing from the
-  history and never scrobbled.
+  history and never scrobbled. **Clear backlog** and removing a scrobbler also
+  apply to a listen that still waits.
 - Radio goes on in a library with few artists or albums. It stopped after a
   handful of songs although others had not been played. When no song is left
   under its rules, it first takes more than two songs from an album and then
@@ -279,7 +280,8 @@
   the new ones in. The window says why a save was refused. It is also refused when
   another window changed the playlist meanwhile, so a song added there stays. On
   the older storage, songs that still wait for their file stay in the playlist
-  unless you choose to remove them.
+  unless you choose to remove them, and a playlist that cannot be read at that
+  moment is left as it is. Its songs could end up in it twice.
 - A stop after the album or at the end of the queue, asked for by a script or an
   extension, stays correct after a skip or a change of the queue. With shuffle
   it waits until every song was heard, and Repeat One waits until it is over.

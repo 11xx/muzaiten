@@ -47,6 +47,8 @@ public:
     // Items, always returned ordered by ordinal. addItem appends at the end and
     // returns the new item id; the playlist's updated_at is bumped on any change.
     std::vector<PlaylistItem> items(std::int64_t playlistId) const;
+    // Empty optional when the read failed, so that it cannot pass for an empty playlist.
+    std::optional<std::vector<PlaylistItem>> readItems(std::int64_t playlistId) const;
     std::unordered_map<std::int64_t, std::vector<PlaylistItem>> itemsForPlaylists(const std::vector<std::int64_t> &playlistIds) const;
     std::int64_t addItem(std::int64_t playlistId, const PlaylistItem &item);
     std::vector<std::int64_t> appendItems(std::int64_t playlistId, const std::vector<PlaylistItem> &items);

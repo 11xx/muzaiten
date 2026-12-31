@@ -37,6 +37,11 @@ public:
     Async::RequestId recordQueueRemoval(ListenHistoryStore::QueueRemovalEvent event, Completion done = {});
     Async::RequestId recordRadioPick(ListenHistoryStore::RadioPickEvent event, Completion done = {});
     Async::RequestId write(std::function<std::int64_t(ListenHistoryStore &)> batch, Completion done = {});
+    // Removes everything owed to a destination, also by listens that still wait.
+    Async::RequestId forgetDestination(std::string destination, Completion done = {});
+    // Runs `clear` between two writes of the worker. When it returns true, the
+    // listens recorded so far, saved or waiting, owe nothing to `destinations`.
+    bool clearOwed(const std::vector<std::string> &destinations, const std::function<bool()> &clear);
     void flush(muzaiten::native::AliveToken requester, std::function<void(bool)> done);
     void flush(std::function<void(bool)> done);
     void stop();
@@ -49,7 +54,8 @@ public:
 
 private:
     class Impl;
-    Async::RequestId enqueue(std::function<std::int64_t(ListenHistoryStore &)> batch, Completion done, bool keep);
+    Async::RequestId enqueue(std::function<std::int64_t(ListenHistoryStore &)> batch, Completion done, bool keep,
+                             std::string forgotten = {});
     muzaiten::native::AliveGuard m_alive;
     std::unique_ptr<Impl> m_impl;
 };
