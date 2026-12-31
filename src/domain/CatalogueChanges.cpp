@@ -1,6 +1,7 @@
 #include "domain/CatalogueChanges.h"
 
 #include "domain/CoreGraph.h"
+#include "domain/CoreSchema.h"
 #include "domain/CoreSql.h"
 #include "domain/CoreStore.h"
 #include "musicdata/ReaderRules.h"
@@ -196,7 +197,7 @@ CatalogueChangeLog::Files changedCatalogueFiles(const Database &db, const Catalo
 {
     const auto &scope = commit.invalidation;
     if (!commit.changedReleases || commit.changedFileRoot || scope.trust
-        || !Query(db, "SELECT 1 FROM sqlite_master WHERE name='ops_file_capture'").next()) return std::nullopt;
+        || pragma(db, "PRAGMA user_version") < captureSchemaVersion) return std::nullopt;
     ChangedFiles changed(db, cancelled);
     changed.files.insert(commit.changedLocalFiles.begin(), commit.changedLocalFiles.end());
     for (const auto &link : scope.links) {
