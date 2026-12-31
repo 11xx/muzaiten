@@ -163,6 +163,25 @@ std::string fileExtensionLower(std::string_view fileName)
     return toLowerAscii(fileName.substr(dot + 1));
 }
 
+// True for "back", "scans", "booklet 02" or "backcover". Longer words such as
+// "mobile" do not count, and neither do the words of the album's own name.
+bool namesOtherSleevePart(std::string name, std::string_view albumHint)
+{
+    if (!albumHint.empty()) {
+        const std::size_t at = (" " + name + " ").find(" " + std::string(albumHint) + " ");
+        if (at != std::string::npos) name.replace(at, albumHint.size(), " ");
+    }
+    std::istringstream words(name);
+    for (std::string word; words >> word;) {
+        for (const std::string_view part : {"back", "booklet", "obi", "insert", "scan"}) {
+            if (!word.starts_with(part)) continue;
+            const std::string_view rest = std::string_view(word).substr(part.size());
+            if (rest == "s" || rest == "cover" || rest.find_first_not_of("0123456789") == rest.npos) return true;
+        }
+    }
+    return false;
+}
+
 // Normalizes an art filename stem: strips bracketed tags, lowercases ASCII,
 // replaces non-alphanumeric separators with single spaces.
 std::string normalizedArtName(std::string_view fileName, bool stripExt = true)
@@ -224,11 +243,7 @@ int artCandidateScore(std::string_view fileName, std::string_view albumHint)
             || albumHint.find(name) != std::string::npos)) {
         score += 20;
     }
-    if (name.find("back") != std::string::npos
-        || name.find("booklet") != std::string::npos
-        || name.find("obi") != std::string::npos
-        || name.find("insert") != std::string::npos
-        || name.find("scan") != std::string::npos) {
+    if (namesOtherSleevePart(name, albumHint)) {
         score -= 25;
     }
     return std::max(1, score);
