@@ -30,7 +30,7 @@ typedef struct mzt_session_state {
     bool has_library_explorer;
     char explorer_expanded_album[128];
     char explorer_expanded_album_key[256];
-    char selected_facet[128];
+    char selected_facet[192];
     char selected_album[128];
     char selected_album_key[256];
     int selected_playlist;
