@@ -249,6 +249,21 @@ they are damaged or because you chose an earlier point, the page says how many.
 Tick **Restore without the last part of the copies** to agree to lose the changes
 in them.
 
+A point from an early version can lack the note whose library it is. The page can
+verify it, but only the command line can restore it:
+
+1. Run `muzaiten checkpoint discover` with the path of the **Muzaiten Recovery**
+   directory. It prints the `installation`, `core_origin` and `history_origin` of
+   the copies and the `generation` and `sha256` of each point.
+2. Run `muzaiten checkpoint preview DIRECTORY INSTALLATION CORE_ORIGIN
+   HISTORY_ORIGIN GENERATION SHA256 --ordinary` with these values. It changes
+   nothing. `local_listener` is the listener of the library that you use now. If
+   the point is from another library, take the listener with your ratings and
+   listens from `source_listeners`.
+3. Run `muzaiten checkpoint restore` with the same six values, a new directory
+   name under a private parent, a name for this restore such as `restore-1`, and
+   `--own-library --listener LISTENER_ID`.
+
 The restored copy has no files until you add your music folders and scan
 them. Ratings, likes, plays and playlist entries return to a file at the
 same path if its length and its title, or its MusicBrainz recording, are

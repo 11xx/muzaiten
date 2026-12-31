@@ -265,6 +265,9 @@
 - **Recovery & checkpoints...** restores a good earlier point although a later part
   of the copies is damaged. It says how many parts are left out and asks you to
   agree. The restore was refused without a way to agree to it.
+- **Recovery & checkpoints...** says when an older point does not name whose
+  library it is, and which command restores it. The restore failed with an
+  internal error.
 - Recovery copies go on after a recovery folder did not answer for a moment, and
   no sleep or change of the clock makes the wait for the next copy longer.
 - On the older storage, a finished listen that cannot be saved at once, because

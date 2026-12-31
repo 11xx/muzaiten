@@ -5298,6 +5298,7 @@ void RuntimeIpcV2::replyWithCheckpointsList(const std::string &folderOverride, I
                         {"digest", digestHex},
                         {"segment_count", static_cast<int>(point.manifest.segments.size())},
                         {"omitted_segments", static_cast<int>(point.unrecoveredSuffix.size())},
+                        {"listener_known", !point.manifest.localListener.empty()},
                         {"lineage", Json{
                             {"installation", installation},
                             {"core_origin", coreOrigin},
@@ -5415,6 +5416,11 @@ Json RuntimeIpcV2::handleCheckpointRestore(const Json &args)
                     sourceFs, matched->manifest.lineage, tip);
                 if (!inspected) {
                     out = makeError(inspected.error().detail, "corrupt");
+                } else if (!destination.empty() && inspected->manifest.localListener.empty()) {
+                    // Another listener would turn the ratings of the point into those of someone else.
+                    out = makeError("This older point does not say whose library it is. "
+                                    "Restore it with \"muzaiten checkpoint restore\" and its option --listener.",
+                                    "listener-unknown");
                 } else if (!destination.empty()) {
                     muzaiten::domain::RestoreCheckpoint cmd;
                     cmd.source = sourceFs;
@@ -5422,9 +5428,7 @@ Json RuntimeIpcV2::handleCheckpointRestore(const Json &args)
                     cmd.lineage = inspected->manifest.lineage;
                     cmd.point = tip;
                     cmd.operation = muzaiten::musicdata::TypeId::mint("op").format();
-                    cmd.listener = !inspected->manifest.localListener.empty()
-                        ? inspected->manifest.localListener
-                        : muzaiten::musicdata::TypeId::mint("lis").format();
+                    cmd.listener = inspected->manifest.localListener;
                     cmd.acceptPrefix = acceptPrefix;
                     const auto restored = muzaiten::domain::restoreCheckpoint(cmd);
                     if (!restored) {

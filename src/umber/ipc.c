@@ -8014,6 +8014,7 @@ static void apply_checkpoints_reply(mzt_ipc *c, const mzt_json *msg) {
             copy_str(ce->history_origin, sizeof(ce->history_origin), mzt_json_str(mzt_json_get(lineage, "history_origin"), ""));
             ce->segment_count = (int)mzt_json_i64(mzt_json_get(co, "segment_count"), 0);
             ce->omitted_segments = (int)mzt_json_i64(mzt_json_get(co, "omitted_segments"), 0);
+            ce->no_listener = !mzt_json_bool(mzt_json_get(co, "listener_known"), true);
             ce->partial = ce->omitted_segments > 0 || strcmp(ce->kind, "prefix") == 0;
             ce->created_at = mzt_json_i64(mzt_json_get(co, "created_at"), 0);
             ce->track_count = (int)mzt_json_i64(mzt_json_get(co, "track_count"),

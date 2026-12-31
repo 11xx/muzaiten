@@ -798,8 +798,13 @@ static uint32_t dlg_emit_ckpt_points_card(mzt_ui *ui, const mzt_ipc_state *ipc, 
             : (ce->timestamp[0] != '\0' ? ce->timestamp : ce->id);
     }
 
-    bool is_partial = ce != NULL && ce->partial;
-    float p_card_h = 38.0f + (has_points ? 98.0f : 38.0f) + (is_partial ? 34.0f : 0.0f);
+    bool no_listener = ce != NULL && ce->no_listener;
+    bool is_partial = ce != NULL && ce->partial && !no_listener;
+    const char *by_command = "This older point does not say whose library it is. To restore it, run "
+        "muzaiten checkpoint restore with --listener. The guide \"Your files, backups and recovery\" has the steps.";
+    float command_h = no_listener
+        ? 14.0f + dlg_paragraph(ui, NULL, 0.0f, 0.0f, bw - 24.0f, by_command, STYLE_SMALL, 0U, bclip) : 0.0f;
+    float p_card_h = command_h + 38.0f + (has_points ? 98.0f : 38.0f) + (is_partial ? 34.0f : 0.0f);
     gishur_box pcard = dlg_ed_box(bx, *io_y, bw, p_card_h);
     dlg_ed_card(ui, elem++, &pcard, th->border_subtle, bclip);
     float ry = *io_y;
@@ -842,6 +847,11 @@ static uint32_t dlg_emit_ckpt_points_card(mzt_ui *ui, const mzt_ipc_state *ipc, 
         ry += 65.0f;
     }
 
+    if (no_listener) {
+        mzt_emit_fill_xywh(ui, elem, bx + 1.0f, ry, bw - 2.0f, command_h, 0.0f, dlg_ed_warning_bg(th), bclip);
+        mzt_emit_fill_xywh(ui, elem++, bx + 1.0f, ry, bw - 2.0f, 1.0f, 0.0f, th->border_subtle, bclip);
+        (void)dlg_paragraph(ui, &elem, bx + 12.0f, ry + 7.0f, bw - 24.0f, by_command, STYLE_SMALL, th->text_primary, bclip);
+    }
     if (is_partial) {
         const char *consent = ce->omitted_segments > 1
             ? mzt_arena_printf(ui, "Restore without the last %d parts of the copies", ce->omitted_segments)

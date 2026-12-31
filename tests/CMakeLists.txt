@@ -1539,10 +1539,11 @@ foreach(part NewLibrary NewOrdinaryLibrary Refusals OrdinaryRefusals Interrupted
 endforeach()
 add_library(test_no_watches MODULE no_watches.c)
 foreach(part a_search_that_finds_damage_withdraws_the_claim
-        an_earlier_point_is_restored_without_a_damaged_later_part)
+        an_earlier_point_is_restored_without_a_damaged_later_part
+        a_point_without_a_listener_names_the_command_that_restores_it)
     add_test(NAME test_recovery_page_${part}
         COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/test_recovery_page.py"
-            "$<TARGET_FILE:muzaiten>" "${MUZAITEN_RUNTIME_SYMLINK}"
+            "$<TARGET_FILE:muzaiten>" "${MUZAITEN_RUNTIME_SYMLINK}" "$<TARGET_FILE:test_domain_checkpoint_caller>"
             "$<TARGET_FILE:test_no_watches>" RecoveryPage.test_${part})
     set_tests_properties(test_recovery_page_${part} PROPERTIES TIMEOUT 120 LABELS publication
         ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1")

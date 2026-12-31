@@ -658,6 +658,7 @@ typedef struct mzt_checkpoint_entry {
     int segment_count;
     int omitted_segments; /* Later parts of the copies that this point leaves out. */
     bool partial;         /* A restore needs the consent of the listener. */
+    bool no_listener;     /* It does not say whose library it is, so only the command can restore it. */
     int64_t created_at;
     int track_count;
     int playlist_count;

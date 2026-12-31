@@ -9269,9 +9269,10 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         bool has_ck = (ipc != NULL && ipc->checkpoint_count > 0U);
         bool has_dest = p6_text_input_text(&d->inputs[1])[0] != '\0';
         bool partial = has_ck && ipc->checkpoints[d->ckpt_selected_idx].partial;
+        bool restorable = has_ck && !ipc->checkpoints[d->ckpt_selected_idx].no_listener;
         dlg_footer_item left[2] = {
             {has_dest ? "Restore selected" : "Verify selected", 132.0f, DLG_BTN_PRIMARY, false,
-             has_ck && (!has_dest || !partial || d->ckpt_accept_prefix), DACT_CKPT_RESTORE, d->ckpt_selected_idx, 0},
+             has_ck && (!has_dest || (restorable && (!partial || d->ckpt_accept_prefix))), DACT_CKPT_RESTORE, d->ckpt_selected_idx, 0},
         };
         size_t lcount = 1U;
         if (has_dest) {
@@ -12039,7 +12040,7 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
             const mzt_checkpoint_entry *point = &st->checkpoints[h->index];
             if (strcmp(point->id, d->ckpt_drawn_id) != 0) return true;
             const char *destination = h->action_id == DACT_CKPT_VERIFY ? "" : p6_text_input_text(&d->inputs[1]);
-            if (destination[0] == '\0' || !point->partial || d->ckpt_accept_prefix) {
+            if (destination[0] == '\0' || (!point->no_listener && (!point->partial || d->ckpt_accept_prefix))) {
                 (void)mzt_ipc_checkpoint_restore(ipc, point->id, point->path, destination,
                                                  point->partial && d->ckpt_accept_prefix);
             }

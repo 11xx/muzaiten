@@ -579,7 +579,9 @@ static void test_checkpoint_restore_without_later_parts(void) {
     reply_id(drain_command("checkpoints-list", NULL, 0U),
              "\"recovery_folder\":\"/tests/recovery\",\"checkpoints\":["
              "{\"id\":\"pt-1\",\"label\":\"Kept point\",\"path\":\"/tests/recovery\",\"kind\":\"retained\","
-             "\"segment_count\":2,\"omitted_segments\":1}]");
+             "\"segment_count\":2,\"omitted_segments\":1},"
+             "{\"id\":\"pt-2\",\"label\":\"Older point\",\"path\":\"/tests/recovery\",\"kind\":\"current\","
+             "\"segment_count\":1,\"omitted_segments\":0,\"listener_known\":false}]");
     CHECK(p6_text_input_set_text(&ui->dlg.inputs[1], "/tests/out"));
     build_and_check(1280, 800, &frame, true);
     CHECK(frame_has_text(&frame, "Restore without the last part of the copies"));
@@ -590,6 +592,18 @@ static void test_checkpoint_restore_without_later_parts(void) {
     click_hit(MZT_DHIT_BTN, "Restore selected");
     CHECK(drain_command("checkpoint-restore", wire, sizeof(wire)) != 0U);
     CHECK(strstr(wire, "\"accept_prefix\":true") != NULL);
+
+    /* The page can verify a point that does not name its listener, and names
+     * the command that restores it. */
+    CHECK(!frame_has_text(&frame, "muzaiten checkpoint restore"));
+    ui->dlg.ckpt_selected_idx = 1;
+    build_and_check(1280, 800, &frame, true);
+    CHECK(frame_has_text(&frame, "muzaiten checkpoint restore") && frame_has_text(&frame, "--listener"));
+    CHECK(!button_enabled("Restore selected") && button_enabled("Verify only"));
+    build_and_check(640, 520, &frame, true);
+    CHECK(p6_text_input_set_text(&ui->dlg.inputs[1], ""));
+    build_and_check(1280, 800, &frame, true);
+    CHECK(button_enabled("Verify selected"));
     mzt_dialogs_close(ui, NULL);
 }
 

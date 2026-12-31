@@ -10,7 +10,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parent / "bridge"))
 import check_playable_at_once as base
 
-NO_WATCHES = Path(sys.argv.pop(1)).resolve()
+CALLER, NO_WATCHES = (Path(sys.argv.pop(1)).resolve() for _ in range(2))
 until = base.until
 
 
@@ -57,6 +57,9 @@ class RecoveryPage(unittest.TestCase):
             saved.append(self.cli("checkpoint", "advance", self.archive))
         return saved
 
+    def lineage(self, saved):
+        return saved["installation"], saved["core_origin"], saved["history_origin"]
+
     def test_a_search_that_finds_damage_withdraws_the_claim(self):
         with self.runtime(LD_PRELOAD=str(NO_WATCHES)) as page:
             page.ask("recovery-folder-set", path=str(self.archive))
@@ -89,6 +92,34 @@ class RecoveryPage(unittest.TestCase):
             self.assertFalse((self.vault / "copy").exists())
             self.assertTrue(page.ask("checkpoint-restore", accept_prefix=True, **choice)["restored"])
             self.assertTrue((self.vault / "copy/data/generations/selected.cbor").is_file())
+
+    def test_a_point_without_a_listener_names_the_command_that_restores_it(self):
+        saved, = self.copies(1)
+        older = self.trial / "older"
+        older.mkdir(mode=0o700)
+        namespace, = (path for path in self.archive.iterdir() if path.is_dir())
+        subprocess.run([CALLER, "strip-listener", namespace, older / namespace.name], env=self.env, check=True,
+                       capture_output=True, timeout=30)
+        with self.runtime() as page:
+            known, = page.ask("checkpoints-list", path=str(self.archive))["checkpoints"]
+            point, = page.ask("checkpoints-list", path=str(older))["checkpoints"]
+            self.assertEqual((known.get("listener_known"), point.get("listener_known")), (True, False))
+            choice = dict(id=point["id"], path=point["path"])
+            self.assertTrue(page.ask("checkpoint-restore", **choice)["verified"])
+            refused = page.ask("checkpoint-restore", ok=False, destination=str(self.vault / "copy"), **choice)
+            self.assertFalse(refused["ok"])
+            self.assertIn("muzaiten checkpoint restore", refused["error"])
+            self.assertIn("--listener", refused["error"])
+            self.assertFalse((self.vault / "copy").exists())
+        # The steps of the guide.
+        named = (older, *self.lineage(saved), point["generation"], point["digest"])
+        seen = self.cli("checkpoint", "preview", *named, self.root)
+        self.assertFalse(seen["source_listener_known"])
+        self.assertIsInstance(seen["source_listeners"], list)
+        listener = seen["local_listener"]
+        restored = self.cli("checkpoint", "restore", *named, self.vault / "copy", "by-hand", "--own-library",
+                            "--listener", listener)
+        self.assertEqual(restored["local_listener"], listener)
 
 
 if __name__ == "__main__":
