@@ -2997,7 +2997,9 @@ bool QueueSession::restoreSnapshot(const Json &snapshot, const std::string &snap
                      sourcePlaylistId,
                      nj::getString(snapshot, "sourceName"));
     const int index = std::clamp(playIndex, 0, static_cast<int>(tracks.size()) - 1);
-    m_player.resetQueue(std::vector<Track>(tracks.begin(), tracks.end()), index);
+    const int boundary = index == nj::getInt(snapshot, "index", -1)
+        ? nj::getInt(snapshot, "playNextInsertIndex", index + 1) : index + 1;
+    m_player.resetQueue(std::vector<Track>(tracks.begin(), tracks.end()), index, boundary);
     if (m_extensionQueueRestored) m_extensionQueueRestored();
     setBasePlaylistTracks({});
     m_player.playAt(index);

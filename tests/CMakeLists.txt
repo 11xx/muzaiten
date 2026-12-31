@@ -1717,6 +1717,14 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_saved_queue_position
+    SOURCES test_saved_queue_position.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 60
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+muzaiten_add_native_test(
     TARGET test_startup_stall_regression
     SOURCES test_startup_stall_regression.cpp
     LIBS testlib::runtime testlib::ipc testlib::playback testlib::domain
