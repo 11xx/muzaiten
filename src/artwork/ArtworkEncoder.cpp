@@ -842,12 +842,18 @@ RawImage decodeTiff(std::span<const std::uint8_t> data)
     out.height = static_cast<int>(h);
     out.format = PixelFormat::Rgba8888;
     out.pixels.resize(pixelCount * 4U);
+    // libtiff multiplies colors by alpha. RawImage holds them unmultiplied.
+    const auto straight = [](std::uint32_t color, std::uint32_t alpha) {
+        if (alpha == 0U || alpha == 255U) return static_cast<std::uint8_t>(color);
+        return static_cast<std::uint8_t>(std::min(255U, (color * 255U + alpha / 2U) / alpha));
+    };
     for (std::size_t i = 0; i < pixelCount; ++i) {
         const uint32_t px = raster[i];
-        out.pixels[i * 4U + 0U] = static_cast<std::uint8_t>(TIFFGetR(px));
-        out.pixels[i * 4U + 1U] = static_cast<std::uint8_t>(TIFFGetG(px));
-        out.pixels[i * 4U + 2U] = static_cast<std::uint8_t>(TIFFGetB(px));
-        out.pixels[i * 4U + 3U] = static_cast<std::uint8_t>(TIFFGetA(px));
+        const uint32_t alpha = TIFFGetA(px);
+        out.pixels[i * 4U + 0U] = straight(TIFFGetR(px), alpha);
+        out.pixels[i * 4U + 1U] = straight(TIFFGetG(px), alpha);
+        out.pixels[i * 4U + 2U] = straight(TIFFGetB(px), alpha);
+        out.pixels[i * 4U + 3U] = static_cast<std::uint8_t>(alpha);
     }
     return out;
 }
