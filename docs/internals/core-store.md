@@ -331,6 +331,11 @@ File assignments and prior observations stay resolvable. An accepted
 replacement source carries the specific recording or edition binding
 and is published with its current capture and content proof.
 
+A FLAC file that the session did not read completely is matched by the
+audio checksum in its header. The accepted source stores that checksum, and
+readers compare it with the one of the current capture. Writing a rating
+into the file replaces it with the SHA-256 of the new complete file.
+
 ## Personal and catalogue views
 
 `groupedAnnotations` reads both independent alias axes and keeps each head's
