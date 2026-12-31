@@ -1,5 +1,6 @@
 #include "domain/FileCapturesSql.h"
 
+#include "core/MetadataBlob.h"
 #include "core/ScanReadWitness.h"
 #include "domain/CoreViewsInternal.h"
 #include "domain/FilePlacementsSql.h"
@@ -755,6 +756,28 @@ bool differentStreams(const Value &first, const Value &second)
     return false;
 }
 
+std::optional<MetadataBlob::CapturedSummary> archivedTags(ByteView archive, std::int64_t size)
+{
+    const auto metadata = MetadataBlob::decodeChecked(archive, size, 256 * 1024);
+    if (!metadata) return {};
+    return MetadataBlob::summarizeCaptured(*metadata, {});
+}
+
+// Whether two captures name the same place on the same release. Missing fields
+// name no place.
+bool samePlace(const MetadataBlob::CapturedSummary &old, const MetadataBlob::CapturedSummary &now)
+{
+    return !old.artistName.empty() && old.artistName == now.artistName
+        && !old.albumTitle.empty() && old.albumTitle == now.albumTitle
+        && old.trackNumber > 0 && old.trackNumber == now.trackNumber && old.discNumber == now.discNumber
+        && !old.title.empty() && !now.title.empty();
+}
+
+// Another copy of a song can take its path, for example a better rip. The
+// MusicBrainz ID alone can be wrong, so the title, the place on the release and
+// the length must agree with it.
+constexpr std::uint64_t otherCopyToleranceMs = 2000;
+
 bool replacement(const Database &db, RowId file, const Query &old, const CompleteFileCapture &command,
     const Value &recording, const Value &comparison, const Value &stream, bool sameArchive)
 {
@@ -767,6 +790,19 @@ bool replacement(const Database &db, RowId file, const Query &old, const Complet
     const bool samePcm = comparePcm && proof.text(1) == command.content->pcm()->sha256
         && proof.integer(2) == command.content->pcm()->sampleRate
         && static_cast<std::uint64_t>(proof.integer(3)) == command.content->pcm()->frames;
+    const auto prior = capturedFields(db, decodeRecord(old.bytes(8)), old.text(1), command.target.handle.file);
+    const auto oldMbid = recordingMbid(prior), newMbid = recordingMbid(recording);
+    const auto *duration = get<std::uint64_t>(member(comparison, "duration"));
+    const auto measured = static_cast<std::uint64_t>(command.tags.duration);
+    const auto lengthDifference = duration && *duration && measured
+        ? std::optional(std::max(*duration, measured) - std::min(*duration, measured)) : std::nullopt;
+    const bool retired = retiredScannerBinding(db, command.target.handle.file);
+    const auto oldTags = sameArchive ? std::nullopt : archivedTags(old.bytes(4), old.integer(5));
+    const auto newTags = sameArchive ? std::nullopt : archivedTags(bytes(command.tags.archive), command.tags.archiveSize);
+    const bool place = oldTags && newTags && samePlace(*oldTags, *newTags);
+    if (!retired && place && oldTags->title == newTags->title && oldMbid && oldMbid == newMbid
+        && lengthDifference && *lengthDifference <= otherCopyToleranceMs)
+        return false;
     if (comparePcm && !samePcm) return true;
     bool sameAudioProof = false;
     if (command.content && command.content->audio()
@@ -787,10 +823,7 @@ bool replacement(const Database &db, RowId file, const Query &old, const Complet
     }
     const bool sameAudio = samePcm || sameAudioProof;
 
-    const auto *duration = get<std::uint64_t>(member(comparison, "duration"));
-    const auto measured = static_cast<std::uint64_t>(command.tags.duration);
-    if (duration && *duration && measured && std::max(*duration, measured) - std::min(*duration, measured) > 50)
-        return true;
+    if (lengthDifference && *lengthDifference > 50) return true;
     if (const auto *prior = member(comparison, "stream")) {
         if (differentStreams(*prior, stream)) return true;
     } else {
@@ -803,13 +836,10 @@ bool replacement(const Database &db, RowId file, const Query &old, const Complet
         }
     }
 
-    const bool retired = retiredScannerBinding(db, command.target.handle.file);
     if (sameArchive) {
         const bool described = !textMember(recording, "title").empty() || recordingMbid(recording).has_value();
         return retired && !hasWhole && !(sameAudio && described);
     }
-    const auto prior = capturedFields(db, decodeRecord(old.bytes(8)), old.text(1), command.target.handle.file);
-    const auto oldMbid = recordingMbid(prior), newMbid = recordingMbid(recording);
     if (oldMbid && newMbid && oldMbid != newMbid) return true;
     const auto oldTitle = textMember(prior, "title"), newTitle = textMember(recording, "title");
     const bool sameMbid = oldMbid && oldMbid == newMbid;
@@ -818,7 +848,11 @@ bool replacement(const Database &db, RowId file, const Query &old, const Complet
     const bool replacedInode = hasPriorProof && !proof.null(4) && !proof.null(5)
         && (!muzaiten::fs_identity::deviceStringsMatchPersisted(proof.text(4), std::to_string(command.witness.device))
             || proof.text(5) != std::to_string(command.witness.inode));
-    return replacedInode && !hasWhole && !sameAudio && !sameMbid
+    // Files without an audio checksum cannot prove a corrected title. The same
+    // place, length and stream format leave no room for another song.
+    const bool audioProof = command.content && (command.content->audio() || command.content->pcm());
+    const bool retitled = place && !audioProof && oldMbid == newMbid && lengthDifference;
+    return replacedInode && !hasWhole && !sameAudio && !sameMbid && !retitled
         && (oldTitle != newTitle || (oldMbid && !newMbid));
 }
 

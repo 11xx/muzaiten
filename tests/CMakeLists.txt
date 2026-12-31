@@ -1260,6 +1260,13 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_core_upgraded_song
+    SOURCES test_core_upgraded_song.cpp
+    LIBS testlib::runtime testlib::domain PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET}
+    TIMEOUT 120
+)
+
+muzaiten_add_native_test(
     TARGET test_queue_autoplay
     SOURCES test_queue_autoplay.cpp
     LIBS testlib::runtime
