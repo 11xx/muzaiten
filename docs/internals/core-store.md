@@ -560,6 +560,8 @@ rating writes the same act to the release of every song that the display
 album holds, in one command. It claims no shared release. The newest act
 among those releases is the rating of the album, so it stays with the songs
 when their tags or the grouping change. MPD, the legacy library and the separate Library Explorer keep their own read routes.
+when their tags or the grouping change. A moved file has a release of its
+own, and takes the act of its former release along. MPD, the legacy library and the separate Library Explorer keep their own read routes.
 
 ## Completed file tag observations
 
