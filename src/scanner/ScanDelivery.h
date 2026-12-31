@@ -30,9 +30,10 @@ public:
     void release();
     void close(bool failed = false);
     State state() const;
+    int window = 1;
 
 private:
-    bool waitForSlot(std::unique_lock<std::mutex> &lock, const std::atomic_bool &cancel);
+    bool waitForSlot(std::unique_lock<std::mutex> &lock, const std::atomic_bool &cancel, int limit);
 
     mutable std::mutex m_mutex;
     std::condition_variable m_changed;

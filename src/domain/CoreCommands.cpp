@@ -4424,6 +4424,19 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         commit.changedLocalFiles = std::move(written.changedLocalFiles);
     } else if (capture) {
         auto admitted = admitFileCapture(db, *capture, cancelled, commit);
+        for (const auto &more : capture->rest) {
+            CatalogueCommit next{};
+            admitFileCapture(db, *more, cancelled, next);
+            commit.frontier = next.frontier;
+            commit.changed |= next.changed;
+            const auto join = [](auto &to, auto &from) { std::ranges::move(from, std::back_inserter(to)); };
+            join(commit.invalidation.links, next.invalidation.links);
+            join(commit.invalidation.annotations, next.invalidation.annotations);
+            join(commit.invalidation.aliases, next.invalidation.aliases);
+            join(commit.invalidation.holdings, next.invalidation.holdings);
+            join(commit.changedListingInstances, next.changedListingInstances);
+            join(commit.changedLocalFiles, next.changedLocalFiles);
+        }
         outcome = {commit.frontier, true, false, {}};
         outcome.fileCapture = std::move(admitted);
     } else if (defer) {

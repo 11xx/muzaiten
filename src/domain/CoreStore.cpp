@@ -78,6 +78,8 @@ Database::Database(const std::filesystem::path &file, DatabaseAccess access,
     handle.reset(connection);
     check(status);
     check(sqlite3_busy_timeout(get(), 1500));
+    reuse = writable;
+    if (writable) check(sqlite3_db_config(get(), SQLITE_DBCONFIG_ENABLE_QPSG, 1, nullptr));
     const auto effective = profile.value_or(writable ? CacheProfile::WritableOwner : CacheProfile::TransientReader);
     const char *cachePragma = "PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA cache_size=-2048";
     const char *mmapPragma = "PRAGMA mmap_size=0";

@@ -5,6 +5,7 @@
 #include "app/StorePathChecks.h"
 #include "musicdata/CodecError.h"
 
+#include <map>
 #include <sqlite3.h>
 #include <sys/types.h>
 #include <type_traits>
@@ -89,10 +90,35 @@ public:
     sqlite3 *get() const { return handle.get(); }
     void configureWal(bool persistent) const;
     void shrinkMemory() const { if (handle) sqlite3_db_release_memory(handle.get()); }
-    void close() { handle.reset(); }
+    void close() { statements.clear(); handle.reset(); }
+
+    using Statement = std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)>;
+    // Prepared statements of the writer, ready to run again. Only the thread
+    // that owns the connection may use them.
+    Statement take(std::string_view sql) const
+    {
+        if (const auto held = statements.find(sql); held != statements.end() && held->second)
+            return std::move(held->second);
+        sqlite3_stmt *prepared = nullptr;
+        const int status = sqlite3_prepare_v3(handle.get(), sql.data(), static_cast<int>(sql.size()),
+            reuse ? SQLITE_PREPARE_PERSISTENT : 0, &prepared, nullptr);
+        Statement result{prepared, sqlite3_finalize};
+        check(status);
+        return result;
+    }
+    void keep(std::string_view sql, Statement statement) const
+    {
+        if (!reuse || !statement) return;
+        sqlite3_reset(statement.get());
+        sqlite3_clear_bindings(statement.get());
+        if (const auto held = statements.find(sql); held != statements.end()) held->second = std::move(statement);
+        else if (statements.size() < 512) statements.emplace(sql, std::move(statement));
+    }
+    bool reuse = false;
 
 private:
     std::unique_ptr<sqlite3, decltype(&sqlite3_close_v2)> handle{nullptr, sqlite3_close_v2};
+    mutable std::map<std::string, Statement, std::less<>> statements;
 };
 
 struct VerifiedSchemaKey {
@@ -120,15 +146,14 @@ void verifyCoreSchemaObjects(const Database &db, RowId version);
 class Query {
 public:
     template<class... Args>
-    Query(const Database &owner, std::string_view sql, const Args &...args) : db(owner)
+    Query(const Database &owner, std::string_view sql, const Args &...args) : db(owner), text_(sql), statement(owner.take(sql))
     {
-        sqlite3_stmt *prepared = nullptr;
-        const int status = sqlite3_prepare_v2(db.get(), sql.data(), static_cast<int>(sql.size()), &prepared, nullptr);
-        statement.reset(prepared);
-        db.check(status);
         [[maybe_unused]] int index = 0;
         (bind(++index, args), ...);
     }
+
+    ~Query() { if (statement) db.keep(text_, std::move(statement)); }
+    Query(Query &&) = default;
 
     void bindText(int index, std::string_view value) { bind(index, value); }
     void bindInteger(int index, RowId value) { bind(index, value); }
@@ -181,7 +206,8 @@ private:
     }
 
     const Database &db;
-    std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> statement{nullptr, sqlite3_finalize};
+    std::string text_;
+    Database::Statement statement;
 };
 
 template<class... Args>

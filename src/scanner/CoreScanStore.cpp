@@ -15,6 +15,7 @@
 #include <charconv>
 #include <fcntl.h>
 #include <mutex>
+#include <cstdio>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
@@ -284,6 +285,7 @@ void CoreScanStore::configurePipeline(ScanPipeline *pipeline, const Run &run,
     auto &previous = run.kind == Kind::Directory ? m_previousScan : m_previousFill;
     m_counts.erase(std::exchange(previous, run.id));
     m_counts[run.id] = CaptureCounts{};
+    if (run.kind != Kind::Directory) delivery->window = 32;
     if (enabled("local-move/1") || enabled("restored-binding/1")
         || enabled("local-content-match/1"))
         pipeline->selectContentBudget(m_contentBudget);
@@ -561,31 +563,33 @@ void CoreScanStore::admit(std::uint64_t run, const std::shared_ptr<ScanDelivery>
 {
     if (delivery->state().closed) { delivery->release(); return; }
     if (!witness) { defer(run, delivery, std::move(file.target)); return; }
-    CoreCommand command{commandId(), CompleteFileCapture{file.target, *witness,
-        muzaiten::scanner::fileTagCaptureFromTrack(*track), std::move(content), rootIdentity}, {}};
-    send(run, std::move(command),
-        [this, run, delivery, file = std::move(file), track = std::move(track)](auto outcome) {
-            if (outcome) {
-                ++m_counts[run].committed;
-                if (m_pendingCountKnown && m_pendingCount > 0) --m_pendingCount;
-                auto &batch = m_bufferedTracks[run];
-                batch.push_back(*track);
-                if (batch.size() >= 32) {
-                    flushCommittedTracks(run);
-                } else {
-                    scheduleTracksFlush();
-                }
-                delivery->release();
-                return;
-            }
-            if (outcome.error().code == CoreErrorCode::StaleRevision
-                || outcome.error().code == CoreErrorCode::ResourceRefused
-                || outcome.error().code == CoreErrorCode::Rejected) {
-                defer(run, delivery, std::move(file.target));
-                return;
-            }
-            refuse(run, delivery, errorText(outcome.error()));
-        });
+    m_captures.push_back({std::make_shared<CompleteFileCapture>(CompleteFileCapture{file.target, *witness,
+        muzaiten::scanner::fileTagCaptureFromTrack(*track), std::move(content), rootIdentity}), std::move(track), delivery});
+    if (!m_capturing) sendCaptures(run);
+}
+
+void CoreScanStore::sendCaptures(std::uint64_t run)
+{
+    if (m_captures.empty()) return;
+    m_capturing = true;
+    auto group = std::exchange(m_captures, {});
+    CompleteFileCapture body = *group.front().body;
+    for (std::size_t i = 1; i < group.size(); ++i) body.rest.push_back(group[i].body);
+    send(run, {commandId(), std::move(body), {}}, [this, run, group = std::move(group)](auto outcome) {
+        m_capturing = false;
+        if (!outcome) std::fprintf(stderr, "proto: group of %zu failed: %s\n", group.size(), outcome.error().detail.c_str());
+        for (const auto &item : group) {
+            if (!outcome) { refuse(run, item.delivery, errorText(outcome.error())); continue; }
+            ++m_counts[run].committed;
+            if (m_pendingCountKnown && m_pendingCount > 0) --m_pendingCount;
+            auto &batch = m_bufferedTracks[run];
+            batch.push_back(*item.track);
+            if (batch.size() >= 32) flushCommittedTracks(run);
+            else scheduleTracksFlush();
+            item.delivery->release();
+        }
+        sendCaptures(run);
+    });
 }
 
 void CoreScanStore::defer(std::uint64_t run, const std::shared_ptr<ScanDelivery> &delivery, FileCaptureTarget target)

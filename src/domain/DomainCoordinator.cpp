@@ -28,8 +28,8 @@
 namespace muzaiten::domain {
 namespace {
 
-constexpr unsigned maxPending = 16;
-constexpr unsigned maxPendingScans = 2;
+constexpr unsigned maxPending = 64;
+constexpr unsigned maxPendingScans = 4;
 constexpr std::size_t maxPendingScanBytes =
     CatalogueBatch::maxBytes + CatalogueBatch::maxRecords * sizeof(CatalogueItem) + 1;
 

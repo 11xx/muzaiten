@@ -87,6 +87,14 @@ private:
     std::unordered_map<std::string, std::optional<ScanFileChange>> m_revalidatedChanges;
     bool m_rootChanged = false;
     bool m_rootChangeUnavailable = false;
+    struct Capture {
+        std::shared_ptr<muzaiten::domain::CompleteFileCapture> body;
+        std::shared_ptr<const Track> track;
+        std::shared_ptr<ScanDelivery> delivery;
+    };
+    std::vector<Capture> m_captures;
+    bool m_capturing = false;
+    void sendCaptures(std::uint64_t run);
     std::uint64_t m_nextRequestToken = 0;
     std::unordered_map<std::uint64_t, std::unordered_map<std::uint64_t, Request>> m_inFlight;
     std::unordered_map<std::uint64_t, std::vector<Track>> m_bufferedTracks;

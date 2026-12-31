@@ -117,6 +117,7 @@ struct CompleteFileCapture {
     FileTagCapture tags;
     std::shared_ptr<const binding::FileContentProof> content = {};
     std::optional<binding::RootIdentity> rootIdentity = {};
+    std::vector<std::shared_ptr<const CompleteFileCapture>> rest = {};
 };
 
 struct AdmitAdHocLocalFile {
