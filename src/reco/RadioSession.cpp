@@ -1169,7 +1169,7 @@ std::vector<Track> RadioSession::nextTracks(int count, const std::unordered_set<
                     newRating = candidate.hasUserRating ? base * m_weights.userRatingBoost : base;
                 }
                 const TrackScorer::Affinity affinity = lookupAffinity(m_affinities, candidate.path);
-                const int totalPlays = affinity.playEvents + affinity.listenCount + affinity.baselineMax;
+                const int totalPlays = TrackScorer::timesPlayed(affinity);
                 const double noveltyRatio = std::max(0.0, 1.0 - totalPlays / m_weights.noveltyZeroAt);
                 const double newNovelty = noveltyRatio > 0.0
                     ? newNoveltyWeight * noveltyRatio * explorationScale : 0.0;

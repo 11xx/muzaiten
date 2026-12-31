@@ -453,7 +453,7 @@ Scored score(const Candidate &candidate, const Affinity &affinity, const SeedCon
     }
 
     // history: how much this track has been heard, saturating.
-    const int heard = affinity.listenCount + affinity.baselineMax + affinity.finished;
+    const int heard = timesHeard(affinity);
     if (heard > 0) {
         const double ratio = std::min(1.0, std::log1p(heard) / std::log1p(effectiveWeights.historySaturation));
         pushIfNonZero(scored, "history", effectiveWeights.historyWeight * ratio);
@@ -461,7 +461,7 @@ Scored score(const Candidate &candidate, const Affinity &affinity, const SeedCon
 
     // novelty: reward the unheard, decaying to nothing by kNoveltyZeroAt total
     // plays, and scaled up with exploration.
-    const int totalPlays = affinity.playEvents + affinity.listenCount + affinity.baselineMax;
+    const int totalPlays = timesPlayed(affinity);
     const double noveltyRatio = std::max(0.0, 1.0 - totalPlays / effectiveWeights.noveltyZeroAt);
     if (noveltyRatio > 0.0) {
         const double explorationScale = 0.5 + exploration / 100.0;
