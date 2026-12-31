@@ -237,6 +237,11 @@ int runUpgrade(const std::vector<std::string> &arguments, bool json)
         out << nj::dumpJson(outcome.json()) << '\n';
     } else {
         out << outcome.detail << '\n';
+        if (const auto &root = options.profile.root; !root.empty() && (outcome.status == Upgraded || outcome.status == AlreadyOnCore)) {
+            std::string quoted;
+            for (const char c : root) quoted += c == '\'' ? std::string("'\\''") : std::string(1, c);
+            out << "Open it with: MUZAITEN_STORE_GENERATION=selected muzaiten --state-root '" << quoted << "' gui\n";
+        }
         if (outcome.spaceNeeded && options.checkOnly)
             out << "Free space: needs " << ((outcome.spaceNeeded + (1U << 20) - 1) >> 20) << " MB, finds "
                 << (outcome.spaceAvailable >> 20) << " MB\n";

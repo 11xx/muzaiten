@@ -15,7 +15,8 @@
   without changing the profile. The old databases stay as they are, and an
   interrupted upgrade continues or starts again with the next one. A damaged
   database or library selection is refused by name, and a newer library that may
-  hold your changes always stays in place.
+  hold your changes always stays in place. After an upgrade with `--state-root`
+  it prints the command that opens the new library.
 - Moving to the new storage keeps the playback, radio, search ranking and
   recovery folder settings and the saved radio weight profiles.
 - Search finds Japanese names written in kanji by how they are read, without a

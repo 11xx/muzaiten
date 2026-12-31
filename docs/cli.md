@@ -288,8 +288,16 @@ when started with `--xdg-state`. Name that folder in the command:
 muzaiten --state-root ~/.local/share/11xx/muzaiten legacy-bridge upgrade
 ```
 
-The new library stays in that folder. Start the player with the same
-`--state-root` to open it.
+The new library stays in that folder. With `--state-root` the player opens the
+old library unless you ask for the new one, so start it with the whole command:
+
+```sh
+MUZAITEN_STORE_GENERATION=selected muzaiten --state-root ~/.local/share/11xx/muzaiten gui
+```
+
+The upgrade prints this command for your folder. Put the same setting before
+other `muzaiten` commands for that library. An upgraded library in the usual
+place needs neither.
 
 ## Diagnostics
 

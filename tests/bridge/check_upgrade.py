@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -183,6 +184,37 @@ class Upgrade(unittest.TestCase):
                                 capture_output=True, text=True, timeout=60)
         self.assertEqual(json.loads(result.stdout)["status"], "upgraded", result)
         content(self.root)
+
+    def test_named_command_opens_the_new_library(self):
+        self.root = self.trial / "listener's profile"
+        self.selected = self.root / "data/generations/selected.cbor"
+        self.seed(RELEASES["2026.05.25"])
+        env = {key: value for key, value in os.environ.items() if not key.startswith("MUZAITEN_")}
+        for _ in range(2):  # A repeated request names it too.
+            said = subprocess.run([CTL, "--state-root", self.root, "legacy-bridge", "upgrade"], env=env,
+                                  capture_output=True, text=True, timeout=60)
+            self.assertEqual(said.returncode, 0, said)
+            (command,) = re.findall(r"^Open it with: (.* muzaiten .* gui)$", said.stdout, re.M)
+        guide = (Path(__file__).resolve().parents[2] / "docs/cli.md").read_text()
+        self.assertIn(command.split(" --state-root")[0] + " --state-root ~/.local/share/11xx/muzaiten gui\n", guide)
+
+        def shell(arguments):
+            line = command.replace(" muzaiten ", f" {CTL} ").removesuffix("gui") + arguments
+            result = subprocess.run(["bash", "-c", line], env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, (line, result))
+            return result.stdout
+
+        # The desktop starts the same runtime for this profile.
+        shell("runtime start")
+        try:
+            shell("volume 37")
+            self.assertEqual(shell("queue").count("\n"), 3)
+        finally:
+            shell("runtime stop")
+        (pair,) = pairs(self.root)
+        with connect(pair / "bridge-runtime/state/state.sqlite") as db:
+            self.assertEqual(db.execute("SELECT value FROM settings WHERE key='volume'").fetchall(), [("37",)])
+        self.assertEqual({name: digest for name, digest in originals(self.root).items() if name in self.before}, self.before)
 
     def test_profile_without_a_library(self):
         self.before = {}
