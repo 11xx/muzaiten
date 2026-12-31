@@ -158,9 +158,9 @@ bool PlaylistDatabase::open(const std::string &path)
     m_db = std::move(*opened);
     if (!SqlUtil::exec(m_db,
             "PRAGMA foreign_keys = ON;"
-            "PRAGMA synchronous = NORMAL;"
-            "PRAGMA journal_mode = WAL;",
-            &m_lastError)) {
+            "PRAGMA synchronous = NORMAL;",
+            &m_lastError)
+        || !SqlUtil::enableWal(m_db, &m_lastError)) {
         return false;
     }
 
@@ -282,40 +282,48 @@ bool PlaylistDatabase::migrate()
 {
     MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::migrate");
     bool hasMigrationsTable = false;
-    if (auto current = m_db.prepare("SELECT MAX(version), COUNT(*) FROM schema_migrations WHERE version > 0;")) {
+    bool schemaCurrent = false;
+    const auto readSchema = [&]() -> bool {
+        hasMigrationsTable = schemaCurrent = false;
+        auto current = m_db.prepare("SELECT MAX(version), COUNT(*) FROM schema_migrations WHERE version > 0;");
+        if (!current) {
+            return SqlUtil::validateSchemaVersion(m_db, "schema_migrations", {}, currentSchemaVersion, &m_lastError);
+        }
         hasMigrationsTable = true;
         auto row = current->step();
         if (!row) {
             m_lastError = row.error();
             return false;
         }
-        if (*row && !current->columnIsNull(0)) {
-            std::int64_t version = 0;
-            if (!parseStrictNonNegativeInt64(current->columnTextView(0), version)) {
-                m_lastError = "Invalid schema version metadata";
-                return false;
-            }
-            if (version > currentSchemaVersion) {
-                m_lastError = "Unsupported schema version " + std::to_string(version)
-                    + " (maximum supported: " + std::to_string(currentSchemaVersion) + ")";
-                return false;
-            }
-            if (version == currentSchemaVersion && current->columnInt(1) == currentSchemaVersion) {
-                current->reset();
-                if (m_db.exec("SELECT id, name, comment, created_at, updated_at FROM playlists LIMIT 0;")
-                    && m_db.exec("SELECT scan_missing FROM playlist_items LIMIT 0;")) {
-                    // Opening a current store writes nothing, and the WAL is removed
-                    // when the last connection closes: without a frame here, the
-                    // session's first playlist edit would pay the fresh WAL's syncs.
-                    return SqlUtil::writeWalFrame(m_db, &m_lastError);
-                }
-            }
-        }
-    } else {
-        if (!SqlUtil::validateSchemaVersion(m_db, "schema_migrations", {}, currentSchemaVersion, &m_lastError)) {
+        if (!*row || current->columnIsNull(0)) return true;
+        std::int64_t version = 0;
+        if (!parseStrictNonNegativeInt64(current->columnTextView(0), version)) {
+            m_lastError = "Invalid schema version metadata";
             return false;
         }
+        if (version > currentSchemaVersion) {
+            m_lastError = "Unsupported schema version " + std::to_string(version)
+                + " (maximum supported: " + std::to_string(currentSchemaVersion) + ")";
+            return false;
+        }
+        schemaCurrent = version == currentSchemaVersion && current->columnInt(1) == currentSchemaVersion
+            && m_db.exec("SELECT id, name, comment, created_at, updated_at FROM playlists LIMIT 0;")
+            && m_db.exec("SELECT scan_missing FROM playlist_items LIMIT 0;");
+        return true;
+    };
+    if (!readSchema()) return false;
+    if (schemaCurrent) {
+        // Opening a current store writes nothing, and the WAL is removed
+        // when the last connection closes: without a frame here, the
+        // session's first playlist edit would pay the fresh WAL's syncs.
+        return SqlUtil::writeWalFrame(m_db, &m_lastError);
     }
+
+    // One connection changes the schema while the others wait here. They then
+    // read it again under the write lock and find it finished.
+    SqlUtil::Savepoint upgrade(m_db, &m_lastError, SqlUtil::Savepoint::Lock::Immediate);
+    if (!upgrade.active() || !readSchema()) return false;
+    if (schemaCurrent) return upgrade.commit();
 
     if (!hasMigrationsTable) {
         int existingTables = -1;
@@ -370,7 +378,7 @@ bool PlaylistDatabase::migrate()
                 return false;
             }
             // Committing the fresh schema writes WAL frames directly.
-            return migration.commit();
+            return migration.commit() && upgrade.commit();
         }
     }
 
@@ -464,7 +472,7 @@ bool PlaylistDatabase::migrate()
     // the last connection closes: without a frame here, the session's first
     // playlist edit would pay the fresh WAL's syncs.
     if (!SqlUtil::writeWalFrame(m_db, &m_lastError)) return false;
-    return migration.commit();
+    return migration.commit() && upgrade.commit();
 }
 
 bool PlaylistDatabase::touchPlaylist(std::int64_t playlistId)

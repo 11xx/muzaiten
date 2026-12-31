@@ -104,6 +104,11 @@ private:
     bool m_outerTransaction = false;
 };
 
+// Puts the store in WAL mode. SQLite reports a busy store at once when two
+// connections switch a new file together, without consulting the busy handler,
+// so this retries for as long as the handler would wait.
+bool enableWal(muzaiten::native::SqliteDb &database, std::string *error);
+
 bool validateSchemaVersion(muzaiten::native::SqliteDb &database, std::string_view table,
                            std::string_view key, int supported, std::string *error);
 

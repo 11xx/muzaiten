@@ -487,17 +487,16 @@ bool Database::open(const std::string &path, bool ensureWalFrame)
     m_db = std::move(*opened);
     registerExclusionSqlFunction();
 
-    // Configure connection pragmas in one round-trip, setting synchronous=NORMAL
-    // before switching a new database into WAL mode. Keep temp B-trees/sorts in
-    // RAM and cap mmap and page cache to bounded interactive budgets.
+    // Configure the connection, setting synchronous=NORMAL before switching a
+    // new database into WAL mode. Keep temp B-trees/sorts in RAM and cap mmap
+    // and page cache to bounded interactive budgets.
     const std::string initPragmas =
         "PRAGMA foreign_keys = ON;"
         "PRAGMA synchronous = NORMAL;"
-        "PRAGMA journal_mode = WAL;"
         "PRAGMA temp_store = MEMORY;"
         "PRAGMA mmap_size = 67108864;"
         "PRAGMA cache_size = -" + std::to_string(kInteractiveCacheKiB) + ";";
-    if (!execSql(m_db, initPragmas, &m_lastError)) {
+    if (!execSql(m_db, initPragmas, &m_lastError) || !SqlUtil::enableWal(m_db, &m_lastError)) {
         return false;
     }
 
@@ -711,6 +710,11 @@ bool Database::migrate()
         }
     }
 
+    // One connection changes the schema while the others wait here. What they
+    // read below is under the write lock, so they find the finished schema.
+    SqlUtil::Savepoint upgrade(m_db, &m_lastError, SqlUtil::Savepoint::Lock::Immediate);
+    if (!upgrade.active()) return false;
+
     bool hasMigrationsTable = false;
     bool latest = false;
     if (auto current = m_db.prepare("SELECT MAX(version), COUNT(*) FROM schema_migrations WHERE version > 0;")) {
@@ -743,7 +747,7 @@ bool Database::migrate()
         if (auto kv = m_db.prepare("SELECT key_version FROM track_song_identity_meta WHERE slot=1;")) {
             if (auto row = kv->step(); row && *row && kv->columnInt(0) == kTrackSongIdentityKeyVersion) {
                 kv->reset();
-                return ensureSearchRevision();
+                return ensureSearchRevision() && upgrade.commit();
             }
         }
     }
@@ -849,7 +853,7 @@ bool Database::migrate()
                 return false;
             }
             if (!ensureSearchRevision()) return false;
-            if (!migration.commit()) return false;
+            if (!migration.commit() || !upgrade.commit()) return false;
             m_walFrameWrittenOnOpen = true;
             m_hasMissingPathIndexOnOpen = true;
             return true;
@@ -1295,7 +1299,7 @@ bool Database::migrate()
             return false;
     }
 
-    if (!migration.commit()) return false;
+    if (!migration.commit() || !upgrade.commit()) return false;
     m_walFrameWrittenOnOpen = true;
     return true;
 }
