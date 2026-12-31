@@ -178,6 +178,35 @@ bool writeToneWav(const std::string &path, double frequencyHz, int durationMs)
     return nt::writeFile(path, buf);
 }
 
+// Stereo DSD64 in the DSF container, filled with the DSD idle pattern.
+bool writeSilentDsf(const std::string &path, int seconds)
+{
+    constexpr std::uint64_t rate = 2822400;
+    constexpr std::uint64_t block = 4096;
+    constexpr std::uint64_t channels = 2;
+    const std::uint64_t samples = rate * static_cast<std::uint64_t>(seconds);
+    const std::uint64_t audio = (samples / 8 + block - 1) / block * block * channels;
+    std::string dsf;
+    const auto put = [&dsf](std::uint64_t value, int width) {
+        for (int i = 0; i < width; ++i) dsf.push_back(static_cast<char>((value >> (8 * i)) & 0xFFu));
+    };
+    dsf += "DSD ";
+    put(28, 8);
+    put(28 + 52 + 12 + audio, 8);
+    put(0, 8);
+    dsf += "fmt ";
+    put(52, 8);
+    for (const std::uint64_t field : {std::uint64_t{1}, std::uint64_t{0}, std::uint64_t{2}, channels, rate,
+                                      std::uint64_t{1}}) put(field, 4);
+    put(samples, 8);
+    put(block, 4);
+    put(0, 4);
+    dsf += "data";
+    put(12 + audio, 8);
+    dsf.append(audio, '\x69');
+    return nt::writeFile(path, dsf);
+}
+
 // The initial response delivers 1.5 seconds of PCM. A flushing seek must
 // request a new byte range before it can preroll at the requested position.
 class RangeAudioServer final {
@@ -323,6 +352,7 @@ public:
         NT_CASE(immediatePauseOnAboutToNeedNextDoesNotDeadlock)
         NT_CASE(nonServiceGaplessBoundaryNeverEmitsSpuriousSeek)
         NT_CASE(profileFlagsControlSoftVolumeAndReplayGain)
+        NT_CASE(dsdSongKeepsItsPlaceWhileTheDeviceIsMissing)
         NT_CASE(localRestoreSeekRoutesThroughIssueSeekAndCoalescesScrubs)
         NT_CASE(gstreamerInitUsesPrivateAudioPluginRegistry)
     NT_END_SUITE()
@@ -2862,6 +2892,50 @@ public:
         backend.setProfile(bitPerfect);
         NT_VERIFY(!backend.playbinSoftVolumeEnabled());
         NT_VERIFY(!backend.playbinReplayGainActive());
+    }
+
+    // A song is restored at its saved position before the card is switched on.
+    void dsdSongKeepsItsPlaceWhileTheDeviceIsMissing()
+    {
+        nt::TempDir dir;
+        const auto path = dir.filePathString("tone.dsf");
+        NT_VERIFY(writeSilentDsf(path, 10));
+        ::unsetenv("MUZAITEN_DEMO_SILENT_AUDIO");
+        const auto restore = muzaiten::native::makeScopeGuard([] {
+            ::setenv("MUZAITEN_DEMO_SILENT_AUDIO", "1", 1);
+        });
+        GStreamerPlaybackBackend backend;
+        if (!backend.dsdSupport().nativePassthrough) NT_SKIP("no native DSD plugins");
+        PlaybackProfile profile;
+        profile.mode = "bit-perfect";
+        profile.device = "null";
+        backend.setProfile(profile);
+        bool present = false;
+        backend.setDirectDeviceCheck([&present](const std::string &, const std::string &) {
+            return PlaybackBackend::DirectDevice{present, "null", "Test card"};
+        });
+        backend.setOutputMode(PlaybackBackend::OutputMode::NativeDsd, "null");
+        backend.loadPaused(fileUrlStd(path));
+        backend.seek(4'000);
+        NT_COMPARE(backend.resumePosition(), std::int64_t{4'000});
+
+        // Play while it is still missing, then the card appears.
+        backend.resume();
+        NT_COMPARE(backend.state(), PlaybackBackend::State::Buffering);
+        NT_COMPARE(backend.resumePosition(), std::int64_t{4'000});
+        std::vector<std::int64_t> positions;
+        backend.positionChanged.connect([&positions](std::int64_t position) { positions.push_back(position); });
+        nt::SignalSpy finished(backend.finished);
+        nt::SignalSpy errors(backend.errorOccurred);
+        present = true;
+        backend.retryDirectDevice();
+        NT_VERIFY(backend.m_dsdActive);
+        NT_COMPARE(backend.resumePosition(), std::int64_t{4'000});
+        NT_TRY_COMPARE(finished.count(), std::size_t{1});
+        NT_COMPARE(errors.count(), std::size_t{0});
+        NT_VERIFY(!positions.empty());
+        for (const auto position : positions) NT_VERIFY(position == 0 || position >= 4'000);
+        backend.stop();
     }
 
     void localRestoreSeekRoutesThroughIssueSeekAndCoalescesScrubs()
