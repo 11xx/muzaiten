@@ -143,10 +143,18 @@ void ListenTracker::trackStarted(const Track &track)
 
 void ListenTracker::resumeTrack(const Track &track, std::int64_t elapsedMs, bool playing)
 {
-    resumeTrack(track, elapsedMs, playing, ResumeState{});
+    // Without a saved state, a position past the threshold is the only sign
+    // that the prior session recorded the listen.
+    resumePlay(track, elapsedMs, playing, ResumeState{}, false);
 }
 
 void ListenTracker::resumeTrack(const Track &track, std::int64_t elapsedMs, bool playing, const ResumeState &state)
+{
+    resumePlay(track, elapsedMs, playing, state, true);
+}
+
+void ListenTracker::resumePlay(const Track &track, std::int64_t elapsedMs, bool playing, const ResumeState &state,
+                               bool stateKnown)
 {
     const bool sameActivePlay = isTrackingTrack(track);
     const bool wasReached = state.alreadyReached || (sameActivePlay && m_listenReached);
@@ -156,17 +164,27 @@ void ListenTracker::resumeTrack(const Track &track, std::int64_t elapsedMs, bool
         m_activePolicy = m_policy;
     }
 
+    const std::int64_t heardMs = sameActivePlay ? playedMs() : std::max<std::int64_t>(0, elapsedMs);
     m_currentTrack = track;
     m_hasCurrentTrack = true;
     m_playing = playing;
     m_requiredMs = requiredListenMs(track, m_activePolicy);
-    m_accumulatedMs = std::max<std::int64_t>(0, elapsedMs);
-    // Anchor the timestamp to when the track originally began so the listen
-    // reports the real start time.
-    m_startedAtSecs = currentWallSecs() - m_accumulatedMs / 1000;
-    // If we already passed the threshold or the prior session recorded the
-    // listen under its frozen policy, do not emit a duplicate listen.
-    m_listenReached = wasReached || (m_accumulatedMs >= m_requiredMs);
+    m_accumulatedMs = heardMs;
+    m_listenReached = wasReached;
+    if (!sameActivePlay) {
+        if (!wasReached && m_accumulatedMs >= m_requiredMs) {
+            if (stateKnown) {
+                // The listener jumped here: the position is not time heard, so
+                // the play has to earn its listen from now on.
+                m_accumulatedMs = 0;
+            } else {
+                m_listenReached = true;
+            }
+        }
+        // Anchor the timestamp to when the track originally began so the listen
+        // reports the real start time.
+        m_startedAtSecs = currentWallSecs() - m_accumulatedMs / 1000;
+    }
     m_segmentTimer.restart();
 
     if (m_playing && !m_listenReached) {

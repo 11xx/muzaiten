@@ -15,14 +15,20 @@
 namespace {
 
 constexpr int maxScrobblesPerBatch = 50;
+constexpr int retryIntervalMs = 60 * 1000;
+constexpr int dailyLimitRetryIntervalMs = 60 * 60 * 1000;
+// Listens dropped one after another before the drain waits for the next retry.
+constexpr int maxDroppedInARow = 3;
+// The longest wait between two tries to save an accepted delivery locally.
+constexpr int maxAckRetryDelayMs = 60000;
 constexpr int authPollIntervalMs = 3000;
 constexpr int maxAuthPollAttempts = 60;
-// Minimum seconds between "now playing" resubmissions on play/resume, to
+// Minimum milliseconds between "now playing" resubmissions on play/resume, to
 // prevent play-pause spam from flooding Last.fm with update requests.
-constexpr std::int64_t kNowPlayingResubmitMinSecs = 30;
-// Minimum seconds between eager "now playing" updates for new track starts.
+constexpr std::int64_t kNowPlayingResubmitMinMs = 30 * 1000;
+// Minimum milliseconds between eager "now playing" updates for new track starts.
 // Rapid skips are coalesced so only the latest selected track is submitted.
-constexpr std::int64_t kTrackStartNowPlayingMinSecs = 10;
+constexpr std::int64_t kTrackStartNowPlayingMinMs = 10 * 1000;
 constexpr int errorTokenNotAuthorized = 14;
 constexpr int errorTokenExpired = 15;
 constexpr std::string_view authRootUrl = "https://www.last.fm/api/auth/";
@@ -54,32 +60,41 @@ std::string responseErrorText(const LastFmApi::Response &response, const std::st
 
 // Partitions submitted IDs into service-accepted and service-ignored groups so
 // partial local settlement retries preserve exact accepted vs. skipped counts.
-void classifyScrobbleDispositions(const std::vector<std::string> &submittedIds, const LastFmApi::Response &response,
+// Listens refused only by the daily limit belong to neither group. Returns
+// whether the limit was reached.
+bool classifyScrobbleDispositions(const std::vector<std::string> &submittedIds, const LastFmApi::Response &response,
                                   std::vector<std::string> &acceptedIds, std::vector<std::string> &skippedIds)
 {
     acceptedIds.clear();
     skippedIds.clear();
     const std::size_t count = submittedIds.size();
     if (count == 0) {
-        return;
+        return false;
     }
+    const bool dailyLimitReached = std::ranges::contains(response.ignoredCodes, LastFmApi::ignoredDailyLimit);
     if (response.ignoredCodes.size() == count) {
         for (std::size_t i = 0; i < count; ++i) {
+            if (response.ignoredCodes[i] == LastFmApi::ignoredDailyLimit) {
+                continue;
+            }
             if (response.ignoredCodes[i] != 0) {
                 skippedIds.push_back(submittedIds[i]);
             } else {
                 acceptedIds.push_back(submittedIds[i]);
             }
         }
-        return;
+        return dailyLimitReached;
+    }
+    if (response.accepted == 0 && dailyLimitReached) {
+        return true;
     }
     if (response.ignored == 0) {
         acceptedIds = submittedIds;
-        return;
+        return dailyLimitReached;
     }
     if (response.accepted == 0 && response.ignored > 0) {
         skippedIds = submittedIds;
-        return;
+        return dailyLimitReached;
     }
     if (response.ignored > 0) {
         const std::size_t targetSkipped = static_cast<std::size_t>(
@@ -88,6 +103,10 @@ void classifyScrobbleDispositions(const std::vector<std::string> &submittedIds, 
         std::vector<std::string> unassigned;
         const std::size_t known = std::min(response.ignoredCodes.size(), count);
         for (std::size_t i = 0; i < known; ++i) {
+            if (response.ignoredCodes[i] == LastFmApi::ignoredDailyLimit) {
+                ++skippedSoFar;
+                continue;
+            }
             if (response.ignoredCodes[i] != 0) {
                 skippedIds.push_back(submittedIds[i]);
                 ++skippedSoFar;
@@ -108,22 +127,20 @@ void classifyScrobbleDispositions(const std::vector<std::string> &submittedIds, 
                 skippedIds.push_back(unassigned[i]);
             }
         }
-        return;
+        return dailyLimitReached;
     }
     for (std::size_t i = 0; i < count; ++i) {
-        if (i < response.ignoredCodes.size() && response.ignoredCodes[i] != 0) {
+        const int code = i < response.ignoredCodes.size() ? response.ignoredCodes[i] : 0;
+        if (code == LastFmApi::ignoredDailyLimit) {
+            continue;
+        }
+        if (code != 0) {
             skippedIds.push_back(submittedIds[i]);
         } else {
             acceptedIds.push_back(submittedIds[i]);
         }
     }
-}
-
-std::int64_t currentWallSecs() noexcept
-{
-    return std::chrono::duration_cast<std::chrono::seconds>(
-               std::chrono::system_clock::now().time_since_epoch())
-        .count();
+    return dailyLimitReached;
 }
 
 } // namespace
@@ -134,9 +151,10 @@ LastFmScrobbler::LastFmScrobbler(muzaiten::native::EventLoop *loop)
     , m_pendingAckRetryTimer(*m_loop)
     , m_authPollTimer(*m_loop)
     , m_trackStartNowPlayingTimer(*m_loop)
+    , m_batchLimit(maxScrobblesPerBatch)
 {
-    m_retryTimer.setInterval(60000);
-    m_pendingAckRetryTimer.setInterval(50);
+    m_retryTimer.setInterval(retryIntervalMs);
+    m_pendingAckRetryTimer.setSingleShot(true);
     m_authPollTimer.setInterval(authPollIntervalMs);
     m_trackStartNowPlayingTimer.setSingleShot(true);
     m_retryTimer.onTimeout([this]() { uploadBacklog(); });
@@ -267,9 +285,25 @@ void LastFmScrobbler::retainUnpersistedAck(const std::shared_ptr<InFlightScrobbl
         return;
     }
     inFlight->ackPersisted = false;
-    if (!m_pendingAckRetryTimer.isActive()) {
-        m_pendingAckRetryTimer.start();
+    scheduleAckRetry(*inFlight);
+    reportAckFailure(*inFlight);
+}
+
+void LastFmScrobbler::scheduleAckRetry(InFlightScrobble &inFlight)
+{
+    if (m_pendingAckRetryTimer.isActive()) {
+        return;
     }
+    m_pendingAckRetryTimer.start(inFlight.ackRetryDelayMs);
+    inFlight.ackRetryDelayMs = std::min(inFlight.ackRetryDelayMs * 2, maxAckRetryDelayMs);
+}
+
+void LastFmScrobbler::reportAckFailure(InFlightScrobble &inFlight)
+{
+    if (inFlight.ackFailureReported) {
+        return;
+    }
+    inFlight.ackFailureReported = true;
     submissionFailed("Could not save scrobble delivery");
 }
 
@@ -295,6 +329,8 @@ void LastFmScrobbler::retryPendingAckPersistence()
     } else if (saved == PendingAckWriteResult::StaleEpoch) {
         m_pendingAckRetryTimer.stop();
         m_inFlightScrobble.reset();
+    } else {
+        scheduleAckRetry(*m_inFlightScrobble);
     }
 }
 
@@ -372,9 +408,8 @@ bool LastFmScrobbler::settlePersistedAck()
                 retained->completed = std::move(partial);
                 retained->ackPersisted = false;
                 m_inFlightScrobble = std::move(retained);
-                if (!m_pendingAckRetryTimer.isActive()) {
-                    m_pendingAckRetryTimer.start();
-                }
+                scheduleAckRetry(*m_inFlightScrobble);
+                m_inFlightScrobble->ackFailureReported = true;
             }
             submissionFailed("Could not save scrobble delivery");
             return false;
@@ -567,8 +602,7 @@ void LastFmScrobbler::resendNowPlaying()
     }
     // Rate-limit to avoid flooding Last.fm when the user rapidly toggles
     // play/pause or the offline switch.
-    const std::int64_t now = currentWallSecs();
-    if (now - m_lastNowPlayingSecs >= kNowPlayingResubmitMinSecs) {
+    if (!m_lastNowPlaying.isValid() || m_lastNowPlaying.elapsedMs() >= kNowPlayingResubmitMinMs) {
         submitNowPlaying(m_currentTrack);
     }
 }
@@ -629,7 +663,14 @@ void LastFmScrobbler::pollAuthSession()
 
 void LastFmScrobbler::uploadBacklog()
 {
-    if (!canUpload() || m_scrobbleSubmissionInFlight
+    if (!canUpload()) {
+        return;
+    }
+    // Runs until a read shows that nothing waits, so an idle player sleeps.
+    if (!m_retryTimer.isActive()) {
+        m_retryTimer.start();
+    }
+    if (m_scrobbleSubmissionInFlight
         || (m_inFlightScrobble && m_inFlightScrobble->requestId != 0)) {
         return;
     }
@@ -654,8 +695,12 @@ void LastFmScrobbler::uploadBacklog()
         if (!canUpload()) {
             return;
         }
-        const auto batchRead = m_history.readUnsentBatch(ListenHistoryStore::LastFm, maxScrobblesPerBatch);
-        if (!batchRead || batchRead->rows.empty() || !canUpload()) {
+        const auto batchRead = m_history.readUnsentBatch(ListenHistoryStore::LastFm, m_batchLimit);
+        if (!batchRead || !canUpload()) {
+            return;
+        }
+        if (batchRead->rows.empty()) {
+            m_retryTimer.stop();
             return;
         }
         submittedEpoch = batchRead->epoch;
@@ -742,15 +787,14 @@ void LastFmScrobbler::submitNowPlaying(const Track &track)
     LastFmApi::addParam(params, "sk", m_sessionKey);
     addCommonTrackParams(params, LastFmApi::scrobbleFromTrack(track, 0));
     if (postParams(std::move(params), RequestKind::NowPlaying)) {
-        m_lastNowPlayingSecs = currentWallSecs();
+        m_lastNowPlaying.start();
         m_announcedNowPlayingPath = track.path;
     }
 }
 
 void LastFmScrobbler::submitNowPlayingForTrackStart(const Track &track)
 {
-    const std::int64_t now = currentWallSecs();
-    if (m_lastNowPlayingSecs == 0 || now - m_lastNowPlayingSecs >= kTrackStartNowPlayingMinSecs) {
+    if (!m_lastNowPlaying.isValid() || m_lastNowPlaying.elapsedMs() >= kTrackStartNowPlayingMinMs) {
         m_hasPendingTrackStartNowPlaying = false;
         m_trackStartNowPlayingTimer.stop();
         submitNowPlaying(track);
@@ -760,7 +804,7 @@ void LastFmScrobbler::submitNowPlayingForTrackStart(const Track &track)
     m_pendingTrackStartNowPlaying = track;
     m_hasPendingTrackStartNowPlaying = true;
     const std::int64_t delayMs = std::max<std::int64_t>(
-        1, (kTrackStartNowPlayingMinSecs - (now - m_lastNowPlayingSecs)) * 1000);
+        1, kTrackStartNowPlayingMinMs - m_lastNowPlaying.elapsedMs());
     m_trackStartNowPlayingTimer.start(static_cast<int>(delayMs));
 }
 
@@ -836,8 +880,9 @@ bool LastFmScrobbler::postParams(LastFmApi::Params params, RequestKind kind,
                             outcome.networkError = networkError;
                             outcome.transportMessage = transportMessage;
                             if (response.parsed && response.ok) {
-                                classifyScrobbleDispositions(inFlight->submittedIds, response,
-                                                             outcome.remainingAcceptedIds, outcome.remainingSkippedIds);
+                                outcome.dailyLimitReached = classifyScrobbleDispositions(
+                                    inFlight->submittedIds, response,
+                                    outcome.remainingAcceptedIds, outcome.remainingSkippedIds);
                             }
                             inFlight->completed = std::move(outcome);
                             if (canUpload() && scrobbleCurrent(inFlight->permit) && currentRoute() == inFlight->route) {
@@ -1013,6 +1058,9 @@ void LastFmScrobbler::settleCompletedScrobble()
     }
     auto &outcome = *inFlight->completed;
     if (outcome.response.parsed && outcome.response.ok) {
+        const int submitted = static_cast<int>(outcome.submittedIds.size());
+        m_batchLimit = std::min(std::max(m_batchLimit, submitted * 2), maxScrobblesPerBatch);
+        m_droppedInARow = 0;
         const bool hasWork = !outcome.remainingAcceptedIds.empty()
             || !outcome.remainingSkippedIds.empty()
             || outcome.settledAcceptedCount > 0
@@ -1033,10 +1081,10 @@ void LastFmScrobbler::settleCompletedScrobble()
                         return false;
                     }
                     inFlight->ackPersisted = (saved == PendingAckWriteResult::Saved);
-                    if (!inFlight->ackPersisted && !m_pendingAckRetryTimer.isActive()) {
-                        m_pendingAckRetryTimer.start();
+                    if (!inFlight->ackPersisted) {
+                        scheduleAckRetry(*inFlight);
                     }
-                    submissionFailed("Could not save scrobble delivery");
+                    reportAckFailure(*inFlight);
                     return false;
                 }
                 const DeliverySettlement settled = m_history.settleDelivered(
@@ -1055,10 +1103,10 @@ void LastFmScrobbler::settleCompletedScrobble()
                         return false;
                     }
                     inFlight->ackPersisted = (saved == PendingAckWriteResult::Saved);
-                    if (!inFlight->ackPersisted && !m_pendingAckRetryTimer.isActive()) {
-                        m_pendingAckRetryTimer.start();
+                    if (!inFlight->ackPersisted) {
+                        scheduleAckRetry(*inFlight);
                     }
-                    submissionFailed("Could not save scrobble delivery");
+                    reportAckFailure(*inFlight);
                     return false;
                 }
                 settledTotal += settledNow;
@@ -1100,6 +1148,13 @@ void LastFmScrobbler::settleCompletedScrobble()
                 m_inFlightScrobble.reset();
             }
         }
+        if (outcome.dailyLimitReached) {
+            waitForDailyLimit();
+            return;
+        }
+        if (canUpload() && m_retryTimer.interval() != retryIntervalMs) {
+            m_retryTimer.start(retryIntervalMs);
+        }
         // Keep draining until the backlog is empty.
         uploadBacklog();
         return;
@@ -1110,11 +1165,20 @@ void LastFmScrobbler::settleCompletedScrobble()
     muzaiten::native::logWarn("muzaiten.lastfm", message);
 
     if (action == LastFmApi::FailureAction::DropSubmitted) {
+        if (outcome.submittedIds.size() > 1) {
+            m_batchLimit = static_cast<int>(outcome.submittedIds.size() / 2);
+            if (m_inFlightScrobble == inFlight) {
+                m_inFlightScrobble.reset();
+            }
+            uploadBacklog();
+            return;
+        }
+        int droppedCount = 0;
         if (!outcome.submittedIds.empty()) {
             std::vector<std::string> remainingIds = outcome.submittedIds;
             const DeliverySettlement dropped = m_history.ensureOpen()
                 ? m_history.settleDelivered(ListenHistoryStore::LastFm, outcome.submittedIds,
-                                            nullptr, &remainingIds, inFlight->queueEpoch)
+                                            &droppedCount, &remainingIds, inFlight->queueEpoch)
                 : DeliverySettlement::Failed;
             if (dropped == DeliverySettlement::Failed) {
                 outcome.submittedIds = std::move(remainingIds);
@@ -1126,7 +1190,15 @@ void LastFmScrobbler::settleCompletedScrobble()
         if (m_inFlightScrobble == inFlight) {
             m_inFlightScrobble.reset();
         }
+        if (droppedCount > 0) {
+            backlogProcessed(0, droppedCount, m_history.pendingCount(ListenHistoryStore::LastFm));
+        }
         submissionFailed(message);
+        // If Last.fm refuses everything, the backlog must not vanish at the
+        // speed of the connection.
+        if (++m_droppedInARow < maxDroppedInARow) {
+            uploadBacklog();
+        }
         return;
     }
 
@@ -1159,7 +1231,8 @@ void LastFmScrobbler::handleScrobbleResponse(const LastFmApi::Response &response
         if (m_history.ensureOpen()) {
             std::vector<std::string> acceptedIds;
             std::vector<std::string> skippedIds;
-            classifyScrobbleDispositions(submittedIds, response, acceptedIds, skippedIds);
+            const bool dailyLimitReached =
+                classifyScrobbleDispositions(submittedIds, response, acceptedIds, skippedIds);
             int acceptedSettled = 0;
             int skippedSettled = 0;
             if ((!acceptedIds.empty()
@@ -1174,6 +1247,10 @@ void LastFmScrobbler::handleScrobbleResponse(const LastFmApi::Response &response
             if (acceptedSettled > 0 || skippedSettled > 0) {
                 backlogProcessed(acceptedSettled, skippedSettled,
                                  m_history.pendingCount(ListenHistoryStore::LastFm));
+            }
+            if (dailyLimitReached) {
+                waitForDailyLimit();
+                return;
             }
         }
         // Keep draining until the backlog is empty.
@@ -1205,6 +1282,14 @@ void LastFmScrobbler::handleScrobbleResponse(const LastFmApi::Response &response
     case LastFmApi::FailureAction::Ignore:
         return;
     }
+}
+
+void LastFmScrobbler::waitForDailyLimit()
+{
+    if (canUpload()) {
+        m_retryTimer.start(dailyLimitRetryIntervalMs);
+    }
+    submissionFailed("Last.fm's daily scrobble limit is reached. The remaining scrobbles stay pending.");
 }
 
 void LastFmScrobbler::disableScrobbling(const std::string &message)

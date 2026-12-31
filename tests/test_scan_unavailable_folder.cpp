@@ -1,0 +1,79 @@
+#include "test_runtime_ipc_v2_common.h"
+
+#include <taglib/tpropertymap.h>
+#include <taglib/wavfile.h>
+
+using namespace ipc_v2_test;
+
+// Scanning several source folders while one of them is not mounted.
+class ScanUnavailableFolderTest final {
+public:
+    NT_SUITE(ScanUnavailableFolderTest)
+        NT_CASE(otherFoldersStillReadTheirTags)
+    NT_END_SUITE()
+
+private:
+    static bool writeTagged(const std::string &path, const std::string &title)
+    {
+        if (!mkpath(std::filesystem::path(path).parent_path().string()) || !writeSilentWav(path)) return false;
+        TagLib::RIFF::WAV::File file(path.c_str(), false);
+        TagLib::PropertyMap tags;
+        tags.insert("TITLE", TagLib::String(title, TagLib::String::UTF8));
+        file.setProperties(tags);
+        return file.save();
+    }
+
+    static std::string title(const RuntimeFixture &fx, const std::string &path)
+    {
+        Database library("scan-unavailable-folder");
+        return library.open(joinPath(fx.dataDir, "library.sqlite")) ? library.trackForPath(path).title : std::string{};
+    }
+
+    static bool scan(JsonIpcClient &client)
+    {
+        if (!jBool(client.request("library-scan-start"), "started")) return false;
+        return nt::waitFor([&] { return jBool(client.request("library-scan-status"), "idle"); }, 20000);
+    }
+
+    void otherFoldersStillReadTheirTags()
+    {
+        RuntimeFixture fx;
+        NT_VERIFY(fx.seed());
+        const std::string drive = joinPath(fx.tempDir.pathString(), "drive");
+        const std::string added = joinPath(fx.mediaDir, "New/01-file-name.wav");
+        const std::string waiting = joinPath(drive, "Album/02-file-name.wav");
+        NT_VERIFY(writeTagged(added, "Paper Lantern"));
+        NT_VERIFY(writeTagged(waiting, "Harbor Light"));
+        {
+            // The drive holds a song whose tags were never read.
+            Database library("scan-unavailable-folder-seed");
+            NT_VERIFY(library.open(joinPath(fx.dataDir, "library.sqlite")));
+            ScanRoot root;
+            root.name = "Drive";
+            root.path = drive;
+            NT_VERIFY(library.saveScanRoot(root));
+            Track track;
+            track.path = waiting;
+            track.parentDir = joinPath(drive, "Album");
+            track.filename = "02-file-name.wav";
+            track.title = "02-file-name";
+            track.fileSize = fileSize64(waiting);
+            track.fileMtime = fileMtimeSecs(waiting);
+            NT_VERIFY(library.insertEnumeratedPlaceholders({track}));
+        }
+        const std::string unmounted = drive + "-unmounted";
+        std::filesystem::rename(drive, unmounted);
+        NT_VERIFY(fx.start());
+        JsonIpcClient client;
+        NT_VERIFY(client.connectTo(fx.socketPath));
+
+        NT_VERIFY(scan(client));
+        NT_COMPARE(title(fx, added), "Paper Lantern");
+
+        std::filesystem::rename(unmounted, drive);
+        NT_VERIFY(scan(client));
+        NT_COMPARE(title(fx, waiting), "Harbor Light");
+    }
+};
+
+NT_MAIN(ScanUnavailableFolderTest)

@@ -8,9 +8,9 @@
 #include "native/Deadline.h"
 #include "native/EventLoop.h"
 #include "native/Signal.h"
-#include "native/ThreadPool.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -150,7 +150,8 @@ private:
     void resumeWaitingStart();
     bool waitForRetirement(const std::string &url, State target, bool native);
     bool canOpenAfterRetirement(bool native) const;
-    void retirementFinished(bool exclusive);
+    void retirementFinished(std::uint64_t id);
+    void handleRetirementTimeout();
     struct WaitingStart {
         std::string url;
         State target;
@@ -158,9 +159,17 @@ private:
         std::int64_t seekMs = -1;
     };
     std::optional<WaitingStart> m_waitingStart;
-    muzaiten::native::ThreadPool m_retirements{2, "mzt-gst-retire"};
-    int m_closingGraphs = 0;
-    int m_closingExclusive = 0;
+    // Old graphs close on threads of their own. GStreamer can hang there, so
+    // neither the next song nor the end of the program waits without a limit.
+    struct Retirements;
+    std::shared_ptr<Retirements> m_retirements;
+    struct ClosingGraph {
+        std::uint64_t id;
+        bool exclusive;
+        std::chrono::steady_clock::time_point since;
+    };
+    std::vector<ClosingGraph> m_closingGraphs;
+    std::uint64_t m_nextRetirement = 0;
     bool m_graphActivated = false;
     bool m_graphExclusive = false;
     struct ServiceHandoff;
@@ -427,6 +436,7 @@ private:
     OutputStatus m_publishedStatus;
     double m_volume = 1.0;
     muzaiten::native::NativeTimer m_transitionTimer;
+    muzaiten::native::NativeTimer m_retirementTimer;
     muzaiten::native::ElapsedTimer m_serviceProgress;
     std::atomic<std::uint64_t> m_sinkBuffers{0};
     std::uint64_t m_observedSinkBuffers = 0;
@@ -436,6 +446,8 @@ private:
     // Soft-pause: the pipeline is driven to READY (releasing the audio device)
     // while we remember the position for a seamless seek on resume.
     bool m_softPaused = false;
+    // The open pipeline has announced its first preroll.
+    bool m_prerollReported = false;
     std::int64_t m_resumePositionMs = 0;
     // Pending seek to apply once the pipeline prerolls after a soft-pause resume.
     std::int64_t m_pendingSeekMs = -1;
@@ -479,6 +491,8 @@ private:
     // Purely in-RAM streaming Chromaprint accumulator for live extension streams.
     enum class PcmSampleFormat { Unsupported, S16LE, S24LE, S24_32LE, S32LE, F32LE, F64LE };
     void disarmFingerprintCapture();
+    // A start over would add the opening a second time to what was captured.
+    bool fingerprintHasAudio();
     void handleSinkCapsForFingerprint(GstEvent *capsEvent);
     void handleSinkBufferForFingerprint(GstBuffer *buffer);
     void handleSinkEosForFingerprint();

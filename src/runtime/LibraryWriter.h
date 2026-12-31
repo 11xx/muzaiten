@@ -13,9 +13,10 @@
 class LibraryWriter final {
 public:
     using Paths = LibraryReader::Paths;
-    // The stores a batch writes. Declare every store the batch touches: only a
-    // declared store opens a write transaction, so an undeclared write is not
-    // atomic while an over-declared one queues behind that store's writers.
+    // The stores a batch uses. Declare every store the batch touches: only a
+    // declared store opens a write transaction. An undeclared one is closed to the
+    // batch, reads included, and using it fails the batch. An over-declared one
+    // queues behind that store's writers.
     enum class Store : std::uint8_t {
         Library = 0x1,
         Playlists = 0x2,

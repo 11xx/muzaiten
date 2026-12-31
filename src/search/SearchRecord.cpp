@@ -103,4 +103,14 @@ void foldRecordBatch(std::vector<SearchRecord> &records, StringInternPool *pool)
     }
 }
 
+std::optional<int> storedRating(const StoredRatings &ratings, std::string_view recording,
+                                std::string_view observedRecording)
+{
+    for (const std::string_view subject : {recording, observedRecording}) {
+        if (subject.empty()) continue;
+        if (const auto it = ratings.find(subject); it != ratings.end()) return it->second;
+    }
+    return std::nullopt;
+}
+
 } // namespace Search

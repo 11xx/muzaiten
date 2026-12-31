@@ -12,7 +12,8 @@ import tempfile
 import zlib
 
 
-FORMATS = {"flac": "flac", "mp3": "libmp3lame", "opus": "libopus"}
+FORMATS = {"flac": "flac", "mp3": "libmp3lame", "opus": "libopus", "ogg": "libvorbis"}
+OGG_FORMATS = ("opus", "ogg")
 TAG_KEYS = {"RATING", "FMPS_RATING"}
 
 
@@ -39,7 +40,7 @@ def media(path, rating=None, fmps=None, cover=None, duration=0.2, frequency=431)
     source = f"aevalsrc=0.6*sin(2*PI*{frequency}*t)|0.2*cos(2*PI*713*t):s=48000:d={duration}:c=stereo"
     args = ["-f", "lavfi", "-i", source, "-map", "0:a:0", "-threads", "1",
             "-c:a", FORMATS.get(fmt, "pcm_s16le")]
-    if cover and fmt == "opus":
+    if cover and fmt in OGG_FORMATS:
         image = cover.read_bytes()
         picture = struct.pack("!II", 3, 9) + b"image/png" + struct.pack("!5I", 0, 0, 0, 24, 0)
         picture += struct.pack("!I", len(image)) + image
@@ -143,6 +144,32 @@ def chapter_offsets(root, caller):
         shifted.write_bytes(raw[:6] + syncsafe(tag_end - 10 + 32) + raw[10:tag_end] + bytes(32) + raw[tag_end:])
         assert chapter in shifted.read_bytes() and packet(shifted) == position + 32
         assert call("verify", source, shifted) == "preservation-mismatch"
+
+
+def frames_without_offsets(root, caller):
+    """Rate MP3 files without padding whose extra frame holds no file position."""
+    fixtures = {
+        b"UFID": b"http://identifier.invalid\0" + b"7" * 36,
+        b"RVA2": b"track\0\x01\xfe\x00\x10\x40\x00",
+        b"MCDI": bytes(range(40)),
+        b"PCNT": b"\0\0\0\x07",
+        b"IPLS": b"\0producer\0Juniper Vale\0",
+        b"MVNM": b"\0Second movement",
+    }
+    source, dest = root / "frame.mp3", root / "frame-stage.mp3"
+    media(source, "85")
+    raw = source.read_bytes()
+    end, frames_end = 10 + unsyncsafe(raw[6:10]), 10
+    while frames_end < end and raw[frames_end]:
+        frames_end += 10 + unsyncsafe(raw[frames_end + 4:frames_end + 8])
+    for name, payload in fixtures.items():
+        frame = name + syncsafe(len(payload)) + b"\0\0" + payload
+        tags = raw[10:frames_end] + frame
+        source.write_bytes(raw[:6] + syncsafe(len(tags)) + tags + raw[end:])
+        result = json.loads(output(caller, "prepare", source, "100", dest))
+        assert result["status"] == "staged", (name, result)
+        assert frame in dest.read_bytes() and dest.read_bytes().endswith(raw[end:])
+        dest.unlink()
 
 
 def id3_prefixed_flac(root, caller):
@@ -254,6 +281,95 @@ def id3_prefixed_flac(root, caller):
     assert res["status"] == "unsupported" and not stage.exists(), res
 
 
+def ogg_crc(page):
+    crc = 0
+    for octet in page:
+        crc ^= octet << 24
+        for _ in range(8):
+            crc = (crc << 1 ^ (0x04c11db7 if crc & 0x80000000 else 0)) & 0xffffffff
+    return crc
+
+
+def ogg_pages(data):
+    """Split a stream into (granule, number, lacing, start of page, end of page)."""
+    pages, at = [], 0
+    while at < len(data):
+        assert data[at:at + 5] == b"OggS\0"
+        granule, _, number, crc, count = struct.unpack_from("<qIIIB", data, at + 6)
+        lacing = data[at + 27:at + 27 + count]
+        end = at + 27 + count + sum(lacing)
+        assert ogg_crc(data[at:at + 22] + bytes(4) + data[at + 26:end]) == crc
+        pages.append((granule, number, lacing, at, end))
+        at = end
+    return pages
+
+
+def vorbis_header_pages(root, caller):
+    """Rate Vorbis files whose comment and setup headers are laid out in different ways."""
+    def prepare(source, edit, dest):
+        return json.loads(output(caller, "prepare", source, edit, dest))["status"]
+
+    def headers(data):
+        """Return the comment and setup packets and the offset of the first audio page."""
+        packets, packet = [], b""
+        for _, _, lacing, start, end in ogg_pages(data):
+            at = start + 27 + len(lacing)
+            for size in lacing:
+                packet += data[at:at + size]
+                at += size
+                if size < 255:
+                    packets.append(packet)
+                    packet = b""
+            if len(packets) >= 3:
+                assert len(packets) == 3 and not packet
+                return packets[1], packets[2], end
+        raise AssertionError("No Vorbis headers")
+
+    def relayed(data, counts, granule):
+        """Lay the comment and setup packets out over pages with the given segment counts."""
+        comment, setup, audio = headers(data)
+        first = ogg_pages(data)[0][4]
+        lacing = b"".join(b"\xff" * (len(p) // 255) + bytes([len(p) % 255]) for p in (comment, setup))
+        assert sum(counts) < len(lacing) <= sum(counts) + 255
+        body, result, continued = comment + setup, data[:first], 0
+        for number, count in enumerate([*counts, len(lacing)], 1):
+            laced, lacing = lacing[:count], lacing[count:]
+            size = sum(laced)
+            page = (b"OggS\0" + bytes([continued]) + struct.pack("<q", 0 if min(laced) < 255 else granule)
+                    + data[14:18] + struct.pack("<II", number, 0) + bytes([len(laced)]) + laced + body[:size])
+            result += page[:22] + struct.pack("<I", ogg_crc(page)) + page[26:]
+            body, continued = body[size:], int(laced[-1] == 255)
+        offset = len(counts) + 1
+        for page_granule, number, laced, start, end in ogg_pages(data):
+            if start < audio:
+                shift = offset - number
+                continue
+            page = data[start:start + 18] + struct.pack("<II", number + shift, 0) + data[start + 26:end]
+            result += page[:22] + struct.pack("<I", ogg_crc(page)) + page[26:]
+        return result
+
+    plain = root / "vorbis-plain.ogg"
+    media(plain, "85", "0.85")
+    data = plain.read_bytes()
+    comment, setup, audio = headers(data)
+    pcm = ffmpeg("-i", plain, "-map", "0:a:0", "-f", "hash", "-hash", "sha256", "-")
+    assert comment[-1] == 1
+    for name, counts, granule in [("one-page", [], -1), ("split-comment", [1], -1), ("zero-granule", [1], 0),
+                                  ("many-pages", [1, 1, 2, 1], -1)]:
+        source = root / f"vorbis-{name}.ogg"
+        source.write_bytes(relayed(data, counts, granule))
+        for edit, rating in [("87", b"RATING=87"), ("clear", None)]:
+            stage = root / f"vorbis-{name}-{edit}.ogg"
+            assert prepare(source, edit, stage) == "staged", (name, edit)
+            edited = stage.read_bytes()
+            new_comment, new_setup, new_audio = headers(edited)
+            assert new_setup == setup and new_comment[-1] == 1
+            assert (rating is None or rating in new_comment) and b"RATING=85" not in new_comment
+            assert edited[new_audio:] == source.read_bytes()[headers(source.read_bytes())[2]:]
+            assert [page[1] for page in ogg_pages(edited)] == list(range(len(ogg_pages(source.read_bytes()))))
+            assert ffmpeg("-i", stage, "-map", "0:a:0", "-f", "hash", "-hash", "sha256", "-") == pcm
+
+
 def sha(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -305,13 +421,15 @@ def check(root, caller, core):
         return result
 
     chapter_offsets(stage_root, caller)
+    vorbis_header_pages(stage_root, caller)
+    frames_without_offsets(stage_root, caller)
     id3_prefixed_flac(stage_root, caller)
 
     # The caller sees exact values on restart without writing a tag or an annotation.
     expected_core = {}
     for fmt in FORMATS:
         source = media_root / f"base.{fmt}"
-        media(source, "85", "0.85", big_cover if fmt == "opus" else cover)
+        media(source, "85", "0.85", big_cover if fmt in OGG_FORMATS else cover)
         if fmt == "mp3":
             id3 = mp3_unusual(source)
         expected_core[source.name] = dict(exact=85, **rating_fields("85", "0.85"))
@@ -454,9 +572,42 @@ def check(root, caller, core):
     symlink.symlink_to(source)
     prepare(source, 87, symlink, "stage-unavailable")
     assert symlink.is_symlink() and originals == {path: sha(path) for path in media_root.iterdir()}
+    large_artwork(stage_root, caller)
     print("Exact staging, audio and image preservation, and mismatched output checks passed")
     if core is not None:
         print("Isolated Core read, restart, and no-annotation checks passed")
+
+
+def large_artwork(root, caller):
+    """Read songs whose embedded pictures take more than the usual read limit."""
+    picture = png(random.Random(7).randbytes(2000 * 1700 * 3), (2000, 1700))
+    song = root / "large-artwork.flac"
+    media(song, "85", "0.85")
+    raw = song.read_bytes()
+    first = 8 + int.from_bytes(raw[5:8], "big")
+    blocks = b""
+    for kind in (3, 4, 5):
+        body = struct.pack("!II", kind, 9) + b"image/png" + struct.pack("!5I", 0, 2000, 1700, 24, 0)
+        body += struct.pack("!I", len(picture)) + picture
+        blocks += b"\x06" + len(body).to_bytes(3, "big") + body
+    song.write_bytes(raw[:first] + blocks + raw[first:])
+    assert song.stat().st_size > 28 << 20
+    result = json.loads(output(caller, "observe", song))
+    assert result["legacy"] == 90, result
+    song.unlink()
+
+    song = root / "large-artwork.mp3"
+    media(song, "85")
+    raw = song.read_bytes()
+    size = unsyncsafe(raw[6:10])
+    frames = b""
+    for kind in (b"\x03", b"\x04", b"\x05"):
+        body = b"\0image/png\0" + kind + b"\0" + picture
+        frames += b"APIC" + syncsafe(len(body)) + b"\0\0" + body
+    song.write_bytes(raw[:6] + syncsafe(size + len(frames)) + frames + raw[10:])
+    result = json.loads(output(caller, "observe", song))
+    assert result["legacy"] == 90, result
+    song.unlink()
 
 
 def measure(root, caller):

@@ -1223,9 +1223,11 @@ static void apply_window_mode(SDL_Window *window, const mzt_window_state *state)
 static void capture_window_state(SDL_Window *window, mzt_window_state *state) {
     if (window == NULL) return;
     SDL_WindowFlags flags = SDL_GetWindowFlags(window);
+    /* A window that is away reports neither, and comes back as it was. */
+    if ((flags & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN)) != 0U) return;
     state->fullscreen = (flags & SDL_WINDOW_FULLSCREEN) != 0U;
     if (!state->fullscreen) state->maximized = (flags & SDL_WINDOW_MAXIMIZED) != 0U;
-    if (state->fullscreen || state->maximized || (flags & SDL_WINDOW_MINIMIZED) != 0U) return;
+    if (state->fullscreen || state->maximized) return;
 
     int w, h, x, y;
     if (SDL_GetWindowSize(window, &w, &h) && w > 0 && h > 0) {
@@ -1267,8 +1269,8 @@ static bool show_main_window(mzt_renderer *rnd, SDL_Window *win) {
 }
 
 static bool hide_to_tray(mzt_renderer *rnd, SDL_Window *win, mzt_ui *ui,
-                         mzt_window_state *state, bool persist_session, const mzt_tray *tray) {
-    if (!ush_tray_is_available(tray->item)) return false;
+                         mzt_window_state *state, bool persist_session, mzt_tray *tray) {
+    if (!mzt_tray_shown(tray)) return false;
     if (persist_session) {
         capture_window_state(win, state);
         mzt_ui_update_session(ui, state, mzt_now_ms(), true);
@@ -1296,7 +1298,8 @@ static const char *link_notice(mzt_link_state link, bool may_start) {
 }
 
 /* The CLI owns detached startup and profile selection. An explicitly started
- * service survives desktop exit, unlike a child owned by the desktop. */
+ * service survives desktop exit, unlike a child owned by the desktop. A first
+ * start can be slow, so only a request to quit ends the wait. */
 static bool start_standalone_runtime(const mzt_paths_cli *profile) {
     char cli[PATH_MAX];
     const char *base = SDL_GetBasePath();
@@ -1313,14 +1316,17 @@ static bool start_standalone_runtime(const mzt_paths_cli *profile) {
     }
     if (profile->dev_state) args[n++] = "--dev-state";
     args[n] = NULL;
-    SDL_Process *process = SDL_CreateProcess(args, true);
+    SDL_PropertiesID props = SDL_CreateProperties();
+    SDL_SetPointerProperty(props, SDL_PROP_PROCESS_CREATE_ARGS_POINTER, (void *)args);
+    SDL_SetNumberProperty(props, SDL_PROP_PROCESS_CREATE_STDOUT_NUMBER, SDL_PROCESS_STDIO_NULL);
+    SDL_Process *process = SDL_CreateProcessWithProperties(props);
+    SDL_DestroyProperties(props);
     if (!process) return false;
     int code = -1;
-    size_t size = 0;
-    char *reply = SDL_ReadProcess(process, &size, &code);
+    bool ended = false;
+    while (!g_sig_quit && !(ended = SDL_WaitProcess(process, false, &code))) SDL_Delay(20);
     SDL_DestroyProcess(process);
-    SDL_free(reply);
-    return code == 0;
+    return ended && code == 0;
 }
 
 /* Distinguish synthetic motion from real, pen and touch pointer traffic. */
@@ -2030,7 +2036,7 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
             if (ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
                 win != NULL && ev.window.windowID == main_win_id) {
                 if (link == MZT_LINK_UP && persist_session && window_visible &&
-                    !window_state.tray_explained && ush_tray_is_available(tray.item)) {
+                    !window_state.tray_explained && mzt_tray_shown(&tray)) {
                     mzt_ui_cancel_interaction(ui, win);
                     ui->tray_prompt_until = SDL_GetTicks() + 8000;
                     ui->tray_quit_selected = false;
@@ -2248,7 +2254,7 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
             if (action != MZT_DESKTOP_IDLE) dirty = true;
         }
 
-        if (ui->tray_prompt_until && (link != MZT_LINK_UP || !ush_tray_is_available(tray.item))) {
+        if (ui->tray_prompt_until && (link != MZT_LINK_UP || !mzt_tray_shown(&tray))) {
             ui->tray_prompt_until = 0;
             dirty = true;
         } else if (ui->tray_prompt_until && SDL_GetTicks() >= ui->tray_prompt_until &&
@@ -2265,12 +2271,7 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
                 if (tact == MZT_TRAY_ACT_NONE) {
                     tact = mzt_tray_poll(&tray, &vol_delta);
                 }
-                if (vol_delta != 0) {
-                    double nv = st->volume_percent + (double)vol_delta;
-                    if (nv < 0.0) nv = 0.0;
-                    if (nv > 100.0) nv = 100.0;
-                    (void)mzt_ipc_volume(ipc, nv);
-                }
+                mzt_tray_scroll(&tray, ipc, vol_delta, mzt_now_ms());
                 if (tact == MZT_TRAY_ACT_NONE) {
                     break;
                 }
@@ -2315,7 +2316,7 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
                 }
             }
             /* Registration loss may arrive without a user action. */
-            if (running && !window_visible && !ush_tray_is_available(tray.item)) {
+            if (running && !window_visible && !mzt_tray_shown(&tray)) {
                 window_visible = show_main_window(rnd, win);
                 dirty = true;
                 if (!window_visible) {
@@ -2336,7 +2337,41 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
 
         ush_geometry_snapshot snap;
         bool drawable = mzt_renderer_begin_frame(rnd, &snap) && window_visible;
-        if (mzt_renderer_service_host(rnd) || snap.geometry_gen != cur_geom.geometry_gen) dirty = true;
+        if (mzt_renderer_service_host(rnd)) dirty = true;
+        if (mzt_renderer_lost(rnd)) {
+            /* A lost device draws nothing more. Go on in a new window at the same place. */
+            mzt_ui_cancel_interaction(ui, win);
+            ush_drop_batch_cancel(&ui->drop);
+            mzt_access_host_withdraw(&access_host);
+            capture_window_state(win, &window_state);
+            mzt_renderer_set_studio_hooks(rnd, ui, NULL);
+            mzt_studio_bridge_destroy(studio);
+            const bool recovered = mzt_renderer_recover(rnd, window_state.w, window_state.h);
+            studio = recovered ? mzt_studio_bridge_create(mzt_renderer_measure_core(rnd), &paths,
+                                                          opts.pins_path, false) : NULL;
+            if (!studio) {
+                win = NULL;
+                access_ok = false;
+                break;
+            }
+            mzt_renderer_set_studio_hooks(rnd, ui, studio);
+            ui->measure_core = mzt_renderer_measure_core(rnd);
+            host = mzt_renderer_host(rnd);
+            win = mzt_renderer_window(rnd);
+            main_win_id = win != NULL ? SDL_GetWindowID(win) : 0U;
+            ui->drop.window_id = main_win_id;
+            access_host.window = win;
+            if (wake_ctx.event_type != 0U && wake_ctx.event_type != (Uint32)-1)
+                mzt_renderer_set_wake_callback(rnd, handle_renderer_wake, &wake_ctx);
+            (void)mzt_tray_create(win, false, false);
+            apply_window_mode(win, &window_state);
+            if (!window_visible) (void)SDL_HideWindow(win);
+            mzt_renderer_set_hidden(rnd, !window_visible);
+            last_uf = (umber_frame){0};
+            dirty = true;
+            drawable = mzt_renderer_begin_frame(rnd, &snap) && window_visible;
+        }
+        if (snap.geometry_gen != cur_geom.geometry_gen) dirty = true;
         if (ush_host_take_cancel_interaction(host) || (!drawable && prev_drawable)) {
             mzt_ui_cancel_interaction(ui, win);
             mzt_studio_bridge_cancel_interaction(studio);
@@ -2617,7 +2652,7 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
             } else if (ui->art_sync_dirty ||
                        (!ui->icon_bank.ready_event && mzt_icon_bank_has_pending(&ui->icon_bank))) {
                 idle_wait_ms = 8;
-            } else if (opts.backend == MZT_BACKEND_AUTO && !mzt_renderer_is_vulkan_active(rnd)) {
+            } else if (mzt_renderer_handoff_pending(rnd)) {
                 idle_wait_ms = 16;
             } else {
                 if (st->conn == MZT_CONN_CONNECTED && st->is_playing) {

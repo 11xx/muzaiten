@@ -67,9 +67,11 @@ inside it as a state root.
 ### Artwork cache
 
 Use **View > Artwork cache...** to set a disk budget and **View > Retry
-missing artwork** to try again. The cache includes `artwork-v2.sqlite` and
-`artwork-v2/`. Clearing cached artwork can cost time or network traffic
-when you next browse. Deleting the model cache requires another download.
+missing artwork** to try again. The cache leaves disk space free for other
+programs, so on a nearly full disk it keeps only the most recent covers. It
+includes `artwork-v2.sqlite` and `artwork-v2/`. Clearing cached artwork can
+cost time or network traffic when you next browse. Deleting the model cache
+requires another download.
 
 ## Back up the whole profile
 
@@ -158,11 +160,17 @@ library stays in use.
 
 ## Recovery points
 
+Muzaiten can copy library records and history to a recovery folder by itself. A
+copy starts shortly after a change. With a large library, each copy is followed
+by a pause of up to 10 minutes, so new changes can take that long to be covered.
+
 For automatic copies of library records and history, open **Settings >
 Recovery & checkpoints...**. Enter an existing folder you own outside the
 profile, preferably on another drive. **Save folder** creates a private
 **Muzaiten Recovery** directory inside it. **Current work protected**
 means the last verified point covers the current library and history.
+After a full disk or a drive error the next copy starts by itself, first
+after a minute and later every 30 minutes until one succeeds.
 
 Select a point and leave **Destination directory** blank to **Verify
 selected**. To restore, enter a new directory name under a private parent
@@ -170,8 +178,16 @@ outside the archive and active profile. **Verify only** checks the choice.
 **Restore selected** creates a separate copy. If only part of the archive
 is usable, check which later changes you'll lose before accepting.
 
+The restored copy has no files until you add your music folders and scan
+them. Ratings, likes, plays and playlist entries return to a file at the
+same path if its length and its title, or its MusicBrainz recording, are
+unchanged. A file without a title also needs its former size. A file in
+another folder or with another title counts as a new song. Its old rating
+stays in the library without a file.
+
 Keep the entire recovery directory. Later points can depend on earlier
-files. Recovery doesn't copy the audio, analysis, sign-ins or complete
+files. A copy on another computer works if only you can write to it.
+Recovery doesn't copy the audio, analysis, sign-ins or complete
 settings. An extra copy of some display settings can fail independently
 and isn't restored by these controls. Keep your own configuration backup.
 For an unavailable player or a damaged database see

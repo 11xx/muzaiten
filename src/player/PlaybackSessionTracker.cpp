@@ -7,6 +7,13 @@
 #include <chrono>
 
 namespace {
+// A position report can reach the tracker this far ahead of its clock.
+constexpr std::int64_t kReportToleranceMs = 50;
+// Playing time that one late report leaves for the reports after it.
+constexpr std::int64_t kMaxUnclaimedMs = 2000;
+// How long a report from the outgoing track can trail a gapless change.
+constexpr std::int64_t kGaplessTrailMs = 1500;
+
 std::string kindName(PlaybackSessionEvent::Kind kind)
 {
     using Kind = PlaybackSessionEvent::Kind;
@@ -108,6 +115,7 @@ std::int64_t PlaybackSessionTracker::wallNowMs() const
 
 void PlaybackSessionTracker::startMonotonicClock()
 {
+    m_unclaimedMs = 0;
     if (m_monotonicClock) {
         m_monotonicStartMs = m_monotonicClock();
         m_monotonicValid = true;
@@ -402,10 +410,12 @@ void PlaybackSessionTracker::sample(std::int64_t positionMs)
     if (m_awaitingGaplessBaseline) {
         // Ignore a trailing position poll left over from the outgoing track at
         // the gapless boundary, and accept the successor's initial position
-        // without emitting a spurious seek.
-        if (const auto gaplessElapsed = gaplessElapsedMs();
-            gaplessElapsed.has_value() && *gaplessElapsed < 1500
-            && m_gaplessPrevPositionMs > 2000 && positionMs >= m_gaplessPrevPositionMs - 1500) {
+        // without emitting a spurious seek. A trailing poll sits near the end
+        // of the outgoing track and ahead of what the successor can have played.
+        const std::int64_t sinceBoundary = gaplessElapsedMs().value_or(elapsed);
+        const std::int64_t trailStart = std::max(m_gaplessPrevPositionMs - kGaplessTrailMs, m_gaplessPrevPositionMs / 2);
+        if (sinceBoundary < kGaplessTrailMs && m_gaplessPrevPositionMs > 0 && positionMs >= trailStart
+            && positionMs > sinceBoundary + kReportToleranceMs) {
             return;
         }
         // Keep the baseline window open across a synthetic 0 ms timeline reset
@@ -417,10 +427,12 @@ void PlaybackSessionTracker::sample(std::int64_t positionMs)
             return;
         }
         m_awaitingGaplessBaseline = false;
+        m_unclaimedMs = std::clamp<std::int64_t>(sinceBoundary - positionMs, 0, kMaxUnclaimedMs);
         m_lastPosition = positionMs;
         m_event.positionMs = positionMs;
-        if (m_state == PlaybackBackend::State::Playing && positionMs > 0 && positionMs <= 1500) {
-            m_event.audibleMs += std::min(positionMs, std::max<std::int64_t>(0, elapsed + 50));
+        if (m_state == PlaybackBackend::State::Playing && positionMs > 0
+            && positionMs <= sinceBoundary + kGaplessTrailMs) {
+            m_event.audibleMs += std::min(positionMs, sinceBoundary + kReportToleranceMs);
             if (m_event.audibleMs - m_lastProgress >= 15000) {
                 m_lastProgress = m_event.audibleMs;
                 emitEvent(PlaybackSessionEvent::Kind::Progress);
@@ -434,16 +446,21 @@ void PlaybackSessionTracker::sample(std::int64_t positionMs)
     m_event.positionMs = positionMs;
     if (m_pendingSeek) { m_pendingSeek = false; return; }
     if (m_state != PlaybackBackend::State::Playing || previous < 0) return;
-    if (delta < 0 || delta > elapsed + 50) {
+    // A late report leaves playing time unclaimed. The next one can arrive on
+    // time and then covers more of the track than the clock since the late one.
+    const std::int64_t playedMs = elapsed + m_unclaimedMs;
+    if (delta < 0 || delta > playedMs + kReportToleranceMs) {
+        m_unclaimedMs = 0;
         if (m_started) {
             m_event.seekFromMs = previous;
             emitEvent(PlaybackSessionEvent::Kind::Seeked);
         }
         return;
     }
+    m_unclaimedMs = std::clamp<std::int64_t>(playedMs - delta, 0, kMaxUnclaimedMs);
     if (delta == 0) return;
     begin();
-    m_event.audibleMs += std::min(delta, std::max<std::int64_t>(0, elapsed + 50));
+    m_event.audibleMs += delta;
     if (m_event.audibleMs - m_lastProgress >= 15000) {
         m_lastProgress = m_event.audibleMs;
         emitEvent(PlaybackSessionEvent::Kind::Progress);

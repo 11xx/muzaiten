@@ -6,6 +6,7 @@
 #include "native/Deadline.h"
 #include "native/EventLoop.h"
 #include "native/Signal.h"
+#include "playback/PlaybackBackend.h"
 #include "player/MediaResolver.h"
 #include "player/PlaybackSessionEvent.h"
 #include "player/PlaybackSourceBreaker.h"
@@ -24,7 +25,6 @@
 #include <utility>
 #include <vector>
 
-class PlaybackBackend;
 class PlaybackSessionTracker;
 
 // Window-free playback/queue state machine: owns the playback backend, the
@@ -210,6 +210,10 @@ public:
     void armStopAfterMinutes(int minutes);
     void armStopAfterDuration(std::chrono::milliseconds duration);
     void armStopAfterCompletions(int count);
+    // Stop after the last song of the current album, or of the queue. The songs
+    // that remain are counted again whenever the queue or the position changes.
+    void armStopAfterAlbum();
+    void armStopAfterQueueEnd();
     void cancelStopAfter();
     void setVolume(double volume0To1);
     // Completes the one outstanding native-DSD takeover request. Stale UI timer
@@ -429,6 +433,7 @@ private:
         bool radioPick = false;
         bool userInitiated = false;
         bool recordHistory = true;
+        bool startPaused = false;
         std::uint64_t providerRevision = 0;
         std::uint64_t startGeneration = 0;
         std::uint64_t queueRevision = 0;
@@ -455,17 +460,14 @@ private:
                                   bool recordHistory, const PlaybackStartPlan &plan, std::uint64_t timingAttempt = 0);
     bool applyAutoNext(const AutoNext &next, bool userInitiated,
                        ResolvePurpose purpose = ResolvePurpose::Play,
-                       bool endSessionAsSkipped = false, std::uint64_t timingAttempt = 0);
+                       bool endSessionAsSkipped = false, std::uint64_t timingAttempt = 0,
+                       bool startPaused = false);
     void markVisited(int index);
     void pushHistory(int index);
     // Records a forward auto-advance from `fromIndex` to `toIndex`: pushes the
     // departing row onto the back history and consumes the matching entry from
     // the forward trail (a remembered Next), or drops the trail on a fresh pick.
     void recordForwardStep(int fromIndex, int toIndex);
-    // Navigates to `index` as an internal shuffle jump (Previous retrace / Next
-    // replay): always collapses the play-next region so the rows skipped over
-    // aren't badged, but keeps the shuffle forward trail intact.
-    void playShuffleJump(int index, std::uint64_t timingAttempt);
     // A user-selected track starts a fresh no-repeat shuffle bucket from that
     // row, but keeps back navigation meaningful by preserving history and
     // adding the row we left as the immediate Previous target.
@@ -482,7 +484,14 @@ private:
         std::int64_t restoredPositionMs = -1;
         bool preservePlayInstance = false;
     };
+    // Navigates to `index` as an internal shuffle jump (Previous retrace / Next
+    // replay): always collapses the play-next region so the rows skipped over
+    // aren't badged, but keeps the shuffle forward trail intact.
+    void playShuffleJump(int index, ServiceStart start);
     void startAt(int index, ServiceStart start, bool explicitJump, bool userInitiated, ResolvePurpose purpose);
+    // A song is on its way to the backend but has not reached it yet.
+    bool startIsPending() const;
+    bool pendingStartIsPaused() const;
     void consumePendingStagedStart();
     void playCurrent(ServiceStart start, ResolvePurpose purpose = ResolvePurpose::Play);
     void resumeActiveSource();
@@ -548,13 +557,28 @@ private:
                                      const std::string &errorMessage = {});
     void publishTimebaseSnapshot(std::int64_t positionMs, double rate);
     bool isPlayInstanceActive() const;
+    void settleTakeoverResume(PlaybackBackend::State state);
     bool sourceUsable(const PlayableSource &source) const;
+    // Whether a row has a file or a source that is not switched off for now.
+    bool rowCanStart(int index) const;
     void skipCurrentTrack(const std::string &excludePath = {});
+    // Passes over a local song that cannot be opened or decoded.
+    void skipBrokenSong(const std::string &code, const std::string &reason);
     void collapsePlayNextIfStale();
+    // Rows the listener asked to play next wait right after the current row.
+    bool playNextAhead() const;
+    // Whether stepping to index follows the queue order or the play-next rows.
+    bool isLinearConsume(int index) const;
     void scheduleStopAfterDeadlineWakeup();
     void handleStopAfterDeadlineWakeup();
     bool consumeNaturalCompletion();
     void disarmStopAfter(bool restoreGaplessPreparation);
+    enum class StopAfterScope { Count, Album, QueueEnd };
+    void armStopAfterScope(StopAfterScope scope, std::vector<std::string> album);
+    // Songs to play until the scope ends, with the current one. Zero when the
+    // listener has left the album.
+    int stopAfterScopeRemaining() const;
+    void recountStopAfter();
     void stageExistingAutoNext(const AutoNext &next);
     struct PreResolvedAutoNext {
         AutoNext target;
@@ -681,6 +705,12 @@ private:
     bool m_inOutputSwitch = false;
     bool m_startUserInitiated = true;
     std::ptrdiff_t m_resolutionFailures = 0;
+    // Local songs that failed without a sound since one was last heard.
+    static constexpr int kMaxBrokenSongsInARow = 5;
+    int m_brokenSongsInARow = 0;
+    // Whether the current source was asked to sound, as opposed to a silent load
+    // or a pause.
+    bool m_playRequested = false;
     PlaybackSourceBreaker m_sourceBreaker;
     std::string m_failureStreakAnchorOccurrenceId;
     std::optional<PlaybackSourceKey> m_pendingTrippedSourceKey;
@@ -706,7 +736,6 @@ private:
     struct RouteWait {
         enum class Kind { PlayAt, PlayCurrent, AutoNext, StagedAutoNext, PreviousLinear, PreviousShuffle, NextLinear };
         std::string occurrenceId;
-        int rowIndex = -1;
         ServiceStart start;
         ResolvePurpose purpose;
         bool explicitJump;
@@ -718,7 +747,9 @@ private:
                            bool explicitJump = false, bool userInitiated = false,
                            RouteWait::Kind kind = RouteWait::Kind::PlayAt,
                            bool endSessionAsSkipped = false);
-    void cancelRouteWaitIfRowMovedOrRemoved();
+    // The wait belongs to an occurrence. It survives edits that keep that row
+    // in the queue, wherever the row lands, and ends when the row is gone.
+    void followRouteWaitRow();
     std::optional<ServiceStart> m_pendingServiceStart;
     std::optional<RouteWait> m_routeWait;
     std::string m_activeResolveExtensionId;
@@ -739,6 +770,8 @@ private:
     muzaiten::native::NativeTimer m_stopAfterTimer;
     StopAfterMode m_stopAfterMode = StopAfterMode::None;
     int m_stopAfterRemainingCompletions = 0;
+    StopAfterScope m_stopAfterScope = StopAfterScope::Count;
+    std::vector<std::string> m_stopAfterAlbum; // Occurrence IDs of its songs.
     bool m_preservePreparedNextForStopAfter = false;
     PathResolver m_resolvePath;
     TrackGuard m_trackGuard;
@@ -813,6 +846,14 @@ private:
         std::uint64_t timingAttempt = 0;
     };
     PendingDsdTakeover m_pendingDsdTakeover;
+    // The saved position of an accepted takeover, applied once the device has
+    // opened and the song is playing or paused there.
+    struct TakeoverResume {
+        std::string occurrenceId;
+        std::int64_t positionMs = 0;
+        std::uint64_t transportRequests = 0;
+    };
+    std::optional<TakeoverResume> m_takeoverResume;
     std::optional<PendingInjectedServiceStart> m_pendingInjectedServiceStart;
     bool m_waitingInjectedStart = false;
     // Unqueued tracks rejected during the current skip cascade, excluded from

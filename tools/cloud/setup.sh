@@ -28,7 +28,7 @@ packages=(
     libsdl3-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev libvulkan-dev libatspi2.0-dev
     # Programs and plugins that the checks run
     bubblewrap dbus-daemon xvfb xauth at-spi2-core gnome-keyring gpg gpg-agent gpgv strace xdotool openssl
-    ffmpeg flac gstreamer1.0-tools gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
+    ffmpeg flac gstreamer1.0-tools gstreamer1.0-alsa gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
     gstreamer1.0-libav pipewire pipewire-pulse wireplumber pulseaudio-utils
     mesa-vulkan-drivers python3-dbus python3-gi python3-numpy python3-xlib
     fonts-dejavu-core fonts-noto-core fonts-noto-mono fonts-noto-cjk fonts-noto-color-emoji
@@ -115,6 +115,9 @@ if [[ -f $root/stamp && $(< "$root/stamp") == "$stamp" ]]; then
     echo "The toolchain in $root is current."
     exit 0
 fi
+# The finished tree replaces $root, so a directory chosen by mistake is left alone.
+[[ ! -e $root || -f $root/stamp || ( -d $root && -z $(ls -A "$root") ) ]] \
+    || fail "$root holds other files and is not a toolchain. Set MUZAITEN_TOOLCHAIN to a new directory"
 (( $(df -Pk "$parent" | awk 'END {print $4}') > 4000000 )) || fail "$parent needs 4 GB of free space"
 
 chmod -R u+w "$new" 2> /dev/null || true

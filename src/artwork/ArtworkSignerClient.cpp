@@ -395,6 +395,7 @@ ArtworkSignResult ArtworkSignerClient::exchangeOnceLocked(std::span<const std::u
         }
         out.error.assign(reinterpret_cast<const char *>(body.data() + 3), errLen);
         if (out.error.empty()) out.error = "sign-failed";
+        out.refused = true;
         return out;
     }
 

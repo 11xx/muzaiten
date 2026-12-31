@@ -280,13 +280,15 @@ bool rejectExisting(std::string *error)
 }
 
 // The errors link(2) reports on filesystems without hard links: vfat and
-// exFAT, and many FUSE and SMB mounts.
+// exFAT, and many FUSE and SMB mounts. A FUSE filesystem that does not
+// implement link reports ENOSYS on kernels that pass its answer through.
 bool lacksHardLinks(int code)
 {
     switch (code) {
     case EPERM:
     case EOPNOTSUPP:
     case EXDEV:
+    case ENOSYS:
         return true;
     default:
         return code == ENOTSUP;
@@ -579,7 +581,18 @@ bool read(const std::string &path, TasteProfile *profile, std::string *error)
 bool write(const std::string &path, std::string_view preview, bool replace, std::string *error)
 {
     TasteProfile validated;
-    return parse(preview, &validated, error) && atomicWrite(path, preview, replace, error);
+    if (!parse(preview, &validated, error)) {
+        return false;
+    }
+    // Renaming over a link would leave a file in its place and the linked file
+    // unchanged, so replacement is limited to a regular file.
+    std::error_code ec;
+    const auto st = std::filesystem::symlink_status(std::filesystem::path(path), ec);
+    const bool occupied = !ec && std::filesystem::exists(st);
+    if (replace && occupied && !std::filesystem::is_regular_file(st)) {
+        return reject(error, "Export needs a regular file destination. Links are not replaced.");
+    }
+    return atomicWrite(path, preview, replace, error);
 }
 
 bool aggregate(const std::vector<TrackScorer::Candidate> &tracks, bool optIn, bool includeDecades,
@@ -667,6 +680,10 @@ TasteProfile withAliases(const TasteProfile &profile,
         for (auto &[k, share] : canonical.genres) {
             share /= retained;
         }
+    }
+    // Adding hundredths can end one rounding step above a whole share.
+    for (auto &[k, share] : canonical.genres) {
+        share = std::min(share, 1.0);
     }
     return canonical;
 }

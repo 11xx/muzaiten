@@ -591,8 +591,9 @@ static inline void cat_rebuild_ex(mzt_catalog *cat, const mzt_ipc_state *ipc,
     cat->album_count = 0;
     cat->filtered_count = 0;
 
-    /* Live IPC v2 path: populate directly from server library queries without synthetic metadata. */
-    if (ipc != NULL && ipc->conn == MZT_CONN_CONNECTED && ipc->protocol_version >= 2) {
+    /* A real library is shown as it was last read, also while the player is away.
+     * Made-up details are for the demo only. */
+    if (ipc != NULL && ipc->conn != MZT_CONN_DEMO) {
         size_t nf = ipc->lib_artist_count;
         if (nf > 0U && cat_ensure_facets(cat, (int)nf)) {
             for (size_t i = 0U; i < nf; ++i) {
@@ -715,10 +716,7 @@ static inline void cat_rebuild_ex(mzt_catalog *cat, const mzt_ipc_state *ipc,
                 cat_copy(dt->release_id, sizeof(dt->release_id), st->release_id);
                 cat_copy(dt->preference, sizeof(dt->preference), st->preference);
                 dt->duration_sec = st->duration_sec;
-                int base_r = st->effective_rating >= 0 ? st->effective_rating : 0;
-                dt->rating = (ipc->conn == MZT_CONN_CONNECTED)
-                    ? st->effective_rating
-                    : cat_lookup_rating(cat, dt->title, base_r);
+                dt->rating = st->effective_rating;
                 cat->filtered_indices[cat->filtered_count++] = idx;
             }
             free(qh);

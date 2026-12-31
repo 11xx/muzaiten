@@ -212,13 +212,19 @@ std::expected<void, std::string> atomicWriteFile(
 
     std::filesystem::path tmpPath;
     int fd = -1;
+    std::string stem = "." + path.filename().string();
     for (int attempt = 0; attempt < 32; ++attempt) {
-        tmpPath = parentDir / ("." + path.filename().string() + "." + randomHex(8) + ".tmp");
+        tmpPath = parentDir / (stem + "." + randomHex(8) + ".tmp");
         fd = ::open(tmpPath.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode);
         if (fd >= 0) {
             break;
         }
         if (errno == EEXIST) {
+            continue;
+        }
+        if (errno == ENAMETOOLONG && !stem.empty()) {
+            // The destination's name is valid but leaves no room for a suffix.
+            stem.clear();
             continue;
         }
         return std::unexpected(errnoMessage("open temp file", tmpPath, errno));
@@ -635,6 +641,23 @@ std::string lockRecord(std::string_view role)
         + "\n" + currentMachineId() + "\n" + currentBootId() + "\n" + (role.empty() ? "" : std::string(role) + "\n");
 }
 
+// Locks a lock file this process has just created. A rival that found the file
+// may hold it for the moment it takes to read the owner record, so a busy file
+// is retried for up to a second before giving up.
+bool flockCreatedFile(int fd) noexcept
+{
+    for (int attempt = 0; attempt < 1000; ++attempt) {
+        if (::flock(fd, LOCK_EX | LOCK_NB) == 0) {
+            return true;
+        }
+        if (errno != EWOULDBLOCK && errno != EINTR) {
+            return false;
+        }
+        ::usleep(1000);
+    }
+    return false;
+}
+
 bool sameFileNode(const std::filesystem::path &path, const struct stat &expected) noexcept
 {
     struct stat current{};
@@ -789,6 +812,15 @@ LockFile &LockFile::operator=(LockFile &&other) noexcept
     return *this;
 }
 
+// An empty or partial record names no owner, so it cannot protect one on another
+// computer. A starter writes its record right after creating the file, so one
+// that is still unfinished later was left by a program that was killed.
+bool LockFile::unfinishedRecordExpired(const struct stat &st) const noexcept
+{
+    const int limitMs = staleLockTimeMs_ > 0 ? staleLockTimeMs_ : kUnfinishedRecordMs;
+    return std::difftime(std::time(nullptr), st.st_mtime) * 1000.0 > static_cast<double>(limitMs);
+}
+
 bool LockFile::tryRemoveStaleLock()
 {
     const int fd = ::open(path_.c_str(), O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
@@ -824,17 +856,11 @@ bool LockFile::tryRemoveStaleLock()
                             stale = true;
                         }
                     }
-                } else if (staleLockTimeMs_ > 0) {
-                    const double ageSec = std::difftime(std::time(nullptr), st.st_mtime);
-                    if (ageSec * 1000.0 > static_cast<double>(staleLockTimeMs_)) {
-                        stale = true;
-                    }
+                } else {
+                    stale = unfinishedRecordExpired(st);
                 }
-            } else if (n == 0 && staleLockTimeMs_ > 0) {
-                const double ageSec = std::difftime(std::time(nullptr), st.st_mtime);
-                if (ageSec * 1000.0 > static_cast<double>(staleLockTimeMs_)) {
-                    stale = true;
-                }
+            } else if (n == 0) {
+                stale = unfinishedRecordExpired(st);
             }
             if (stale && sameFileNode(path_, st) && ::unlink(path_.c_str()) == 0) {
                 removed = true;
@@ -867,14 +893,9 @@ bool LockFile::tryLock(std::string_view role)
             ::close(fd);
             return false;
         }
-        // Another starter can hold the new file first. One that only inspects
-        // it lets go at once. One that keeps it owns the lock and the file.
-        bool held = ::flock(fd, LOCK_EX | LOCK_NB) == 0;
-        for (int wait = 0; !held && errno == EWOULDBLOCK && wait < 50; ++wait) {
-            ::usleep(1000);
-            held = ::flock(fd, LOCK_EX | LOCK_NB) == 0;
-        }
-        if (!held) {
+        // One starter that only inspects the new file lets go at once. One that
+        // keeps it owns the lock and the file, which then stays.
+        if (!flockCreatedFile(fd)) {
             ::close(fd);
             return false;
         }

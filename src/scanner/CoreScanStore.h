@@ -6,6 +6,8 @@
 
 #include <atomic>
 #include <cstdint>
+#include <deque>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -50,11 +52,24 @@ public:
 
 private:
     struct EnumeratedRoot;
+    struct UnreadFiles;
     using Request = muzaiten::domain::DomainRequest;
     using Token = muzaiten::domain::FileScanToken;
     using Reply = muzaiten::domain::DomainCoordinator::CoreReply;
 
+    // A command the writer has no room for yet, or a commit barrier behind one.
+    struct Held {
+        std::uint64_t run = 0;
+        muzaiten::domain::CoreCommand command;
+        Reply reply;
+        std::function<void()> barrier;
+    };
+
     void send(std::uint64_t run, muzaiten::domain::CoreCommand command, Reply reply);
+    bool admitted(Held &held);
+    void retryHeld();
+    void dropHeld(std::optional<std::uint64_t> onlyRun = std::nullopt);
+    void flushOwner(std::function<void()> done);
     void commitPlacements(std::uint64_t run, const std::shared_ptr<std::optional<Token>> &token,
         const std::shared_ptr<EnumeratedRoot> &walkedRoot,
         std::string root, const std::shared_ptr<ScanDelivery> &delivery,
@@ -69,6 +84,7 @@ private:
     void settleBindingsAtCut(std::uint64_t run, int remainingRetries, std::function<void()> done);
     void finishBindingPass(bool emitNotices, bool hadError, std::string errorMsg, bool changeLimited, bool pending,
                            std::function<void()> done);
+    void clearPendingPage(std::uint64_t discard, std::function<void(bool ok, std::string error)> done);
     void scheduleTracksFlush();
     void flushCommittedTracks(std::optional<std::uint64_t> onlyRun = std::nullopt);
     bool enabled(std::string_view rule) const;
@@ -83,17 +99,22 @@ private:
     muzaiten::native::AliveToken m_ownerAlive;
     std::shared_ptr<std::optional<Token>> m_activeRoot;
     std::shared_ptr<EnumeratedRoot> m_enumeratedRoot;
+    std::shared_ptr<UnreadFiles> m_unread;
     std::optional<muzaiten::domain::binding::PlacementWalk> m_walk;
     std::unordered_map<std::string, std::optional<ScanFileChange>> m_revalidatedChanges;
     bool m_rootChanged = false;
     bool m_rootChangeUnavailable = false;
     std::uint64_t m_nextRequestToken = 0;
     std::unordered_map<std::uint64_t, std::unordered_map<std::uint64_t, Request>> m_inFlight;
+    std::deque<Held> m_held;
     std::unordered_map<std::uint64_t, std::vector<Track>> m_bufferedTracks;
     muzaiten::native::EventLoop *m_loop = nullptr;
     muzaiten::native::NativeTimer m_tracksFlushTimer;
+    muzaiten::native::NativeTimer m_heldTimer;
     mutable int m_pendingCount = 0;
     mutable bool m_pendingCountKnown = false;
+    // The current discard. A new directory scan ends it, because it asks for reads.
+    std::uint64_t m_discard = 0;
     bool m_bindingInFlight = false;
     bool m_bindingPending = false;
     std::uint64_t m_pendingBindingRun = 0;

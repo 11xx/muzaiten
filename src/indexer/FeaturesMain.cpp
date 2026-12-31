@@ -8,7 +8,9 @@
 #include "native/Utf8.h"
 #include "app/StoreGeneration.h"
 #include "core/AllocatorTuning.h"
+#include "db/Database.h"
 #include "db/SqlUtil.h"
+#include "domain/CoreStore.h"
 #include "features/AnalysisSource.h"
 #include "features/AudioFingerprint.h"
 #include "features/FeatureStoreIndexes.h"
@@ -21,6 +23,7 @@
 #include "native/Json.h"
 #include "native/Process.h"
 #include "native/SqliteDb.h"
+#include "musicdata/ReaderRules.h"
 #include "projections/FeaturesProjection.h"
 #include "fs/MediaProbe.h"
 #include "indexer/DecodeGate.h"
@@ -28,6 +31,8 @@
 #include "indexer/FeaturesPack.h"
 #include "indexer/PcmBuffer.h"
 #include "indexer/StagingBuffer.h"
+#include "runtime/LocalCatalogue.h"
+#include "scanner/LibraryScanner.h"
 #include "core/Version.h"
 
 #include "native/BinaryStream.h"
@@ -78,6 +83,15 @@ namespace {
 
 constexpr int kSchemaVersion = 5;
 constexpr int kProcessTimeoutMs = 10 * 60 * 1000;
+
+int decodeTimeoutMs()
+{
+    // Tests shorten the wait for a decoder that never finishes.
+    const char *text = std::getenv("MUZAITEN_TEST_DECODE_TIMEOUT_MS");
+    const int milliseconds = text != nullptr ? std::atoi(text) : 0;
+    return milliseconds > 0 ? milliseconds : kProcessTimeoutMs;
+}
+
 // Reader threads that stage compressed bytes ahead of the decode slots. A few
 // concurrent sequential reads saturate a network link; the byte budget, not
 // this count, bounds how far they run ahead.
@@ -104,6 +118,9 @@ constexpr const char *kSemanticModel = "laion-clap-music-audioset";
 constexpr const char *kSemanticCheckpoint = "music_audioset_epoch_15_esc_90.14.pt";
 constexpr const char *kSemanticCheckpointSha256 = "fae3e9c087f2909c28a09dc31c8dfcdacbc42ba44c70e972b58c1bd1caf6dedd";
 constexpr const char *kSemanticFeatureRevision = "clap-htsat-base-audio-window-v1";
+// Outcome of a file that could not be read. It is counted and never stored, so
+// the results of an earlier analysis stay and the next run tries again.
+constexpr const char *kUnavailable = "unavailable";
 std::atomic_bool g_stopRequested = false;
 bool g_progressJsonl = false;
 std::string g_progressRequestId;
@@ -123,6 +140,9 @@ enum class Power {
 
 struct RefreshOptions {
     StoreFile libraryPath;
+    // Set when the selected generation supplies the songs. The library file
+    // then holds only the source folders and the scan settings.
+    std::shared_ptr<const muzaiten::domain::CorePath> corePath;
     std::string featuresPath;
     StoreFile statePath;
     std::string providerPath;
@@ -141,6 +161,8 @@ struct RefreshOptions {
     bool json = false;
     bool progress = false;
     bool verbose = false;
+    // Measures every listed song again, stored results and failures included.
+    bool force = false;
     std::optional<bool> semantic;
 };
 
@@ -916,6 +938,19 @@ std::vector<std::string> createStoreIndexes(SqliteDb &database)
     return missing;
 }
 
+// Older schemas are upgraded in place. A newer one belongs to a newer build,
+// whose tables this one would reshape and stamp with its own version.
+void refuseNewerSchema(const SqliteDb &database, const std::string &path)
+{
+    if (!database.hasTable("meta")) return;
+    auto version = prepareOrFail(database, "SELECT value FROM meta WHERE key = 'schema_version';");
+    int recorded = 0;
+    if (stepOrFail(version) && parseIntStrict(colQString(version, 0), recorded) && recorded > kSchemaVersion) {
+        failWithCode(4, std::format("feature store unsupported: {} has schema version {}, newer than this build's {}",
+                                    path, recorded, kSchemaVersion));
+    }
+}
+
 void initSchema(SqliteDb &database)
 {
     execSql(database, "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);");
@@ -1079,8 +1114,67 @@ std::vector<Candidate> loadCandidates(const StoreFile &library, int limit)
     return candidates;
 }
 
+// Songs of the selected generation: files the scanner placed in enabled source
+// folders, then files carried over from the older library that no scan has
+// placed yet. Both record the size and modification time that the older
+// library records, so results from before the change of storage still match.
+std::vector<Candidate> loadCoreCandidates(const muzaiten::domain::CorePath &corePath, const StoreFile &library, int limit)
+{
+    using namespace muzaiten::domain;
+    namespace musicdata = muzaiten::musicdata;
+    const auto require = [](const auto &result) {
+        if (!result) fail(std::format("reading the selected library: {}", result.error().detail));
+    };
+
+    EventLoop loop;
+    const muzaiten::native::EventLoopScope loopScope(&loop);
+    Database profile("features-songs");
+    if (!profile.openReadOnly(library.path()))
+        fail(std::format("opening library {}: {}", library.path(), profile.lastError()));
+    const auto roots = LocalCatalogue::configuredLocalRoots(profile, {});
+    const auto excluded = profile.effectiveExcludedDirectories();
+
+    const auto core = CoreStore::open(corePath);
+    require(core);
+
+    std::map<std::string, Candidate> songs;
+    require(core->visitLocalFileSummaries(roots, [&](const CoreStore::LocalFileSummaryRow &row) {
+        const std::string path = LocalCatalogue::representablePath(row.path);
+        if (path.empty() || !LibraryScanner::isSupportedAudioFile(path)) return;
+        Candidate song{path, row.signature.mtimeSeconds, row.signature.size};
+        song.durationMs = std::max<std::int64_t>(0, row.durationMs);
+        songs.insert_or_assign(path, std::move(song));
+    }, {}, &excluded));
+    const auto inRoots = [&roots](const std::string &path) {
+        return !roots || std::ranges::any_of(*roots, [&path](const std::string &root) {
+            return path.starts_with(root == "/" ? root : root + '/');
+        });
+    };
+    require(core->visitBridgedLocalFiles([&](std::string_view, std::string_view locator, std::string_view,
+                                             const musicdata::Value &columns) {
+        const auto path = muzaiten::native::localPathFromFileUrl(locator);
+        const auto number = [&columns](std::string_view key) {
+            const auto *value = musicdata::get<std::uint64_t>(musicdata::member(columns, key));
+            return value && std::in_range<std::int64_t>(*value) ? static_cast<std::int64_t>(*value) : std::int64_t{0};
+        };
+        if (!path || songs.contains(*path) || *path != musicdata::textMember(columns, "path")
+            || !musicdata::textMember(columns, "scan_error").empty() || number("missing") != 0
+            || !LibraryScanner::isSupportedAudioFile(*path) || !inRoots(*path)) return;
+        Candidate song{*path, number("file_mtime"), number("file_size")};
+        song.durationMs = number("duration_ms");
+        songs.emplace(*path, std::move(song));
+    }));
+
+    std::vector<Candidate> candidates;
+    for (auto &[path, song] : songs) {
+        if (limit > 0 && candidates.size() == static_cast<std::size_t>(limit)) break;
+        candidates.push_back(std::move(song));
+    }
+    return candidates;
+}
+
 std::pair<std::vector<Candidate>, int> splitPending(const SqliteDb &database,
-                                                    const std::vector<Candidate> &candidates)
+                                                    const std::vector<Candidate> &candidates, bool force)
 {
     struct KnownFile {
         std::int64_t mtime = 0;
@@ -1108,7 +1202,7 @@ std::pair<std::vector<Candidate>, int> splitPending(const SqliteDb &database,
     int skipped = 0;
     for (const Candidate &candidate : candidates) {
         const auto it = known.find(candidate.path);
-        if (it != known.cend() && it->second.mtime == candidate.mtime && it->second.size == candidate.size) {
+        if (!force && it != known.cend() && it->second.mtime == candidate.mtime && it->second.size == candidate.size) {
             const auto current = AnalysisSource::observe(toStdString(candidate.path));
             if (!it->second.ok || (current && AnalysisSource::versionMatchesPersisted(toStdString(it->second.version), AnalysisSource::version(*current)))) {
                 ++skipped;
@@ -1155,6 +1249,11 @@ struct DecodeLimits {
     std::int64_t budgetBytes = kDefaultDecodeBudgetBytes;
     // Canonical PCM one track may decode; a longer stream is oversized.
     std::int64_t ceilingBytes = kDefaultDecodeCeilingBytes;
+};
+
+// The decoder ran out of time. Unlike a decoder error, this can end well later.
+class DecodeTimedOut final : public std::runtime_error {
+    using std::runtime_error::runtime_error;
 };
 
 // A decode stopped by its memory admission or a stop request rather than by
@@ -1275,6 +1374,21 @@ private:
     bool m_fingerprint;
 };
 
+// A decoder that cannot run would fail every song, and a recorded failure is
+// final for that file. So the run stops before the first song instead.
+void requireDecoder()
+{
+    muzaiten::native::ProcessSpec spec;
+    spec.executable = "ffmpeg";
+    spec.args = {"-hide_banner", "-version"};
+    const auto result = muzaiten::native::runSync(spec, std::chrono::seconds{30}, {}, 64 * 1024, stopRequested);
+    if (result.ok() || result.cancelled) {
+        return;
+    }
+    const std::string detail = result.error.empty() ? compactProcessErrorText(result.stderrData) : result.error;
+    fail(std::format("ffmpeg is needed to analyze songs and could not be run{}{}", detail.empty() ? "" : ": ", detail));
+}
+
 // Decodes `path` to the canonical stream and drains ffmpeg's stdout as it
 // arrives, straight into one sample buffer. With hashPcm the same bytes feed
 // the decode_hash on the way in, so no second full-length copy of the stream
@@ -1370,7 +1484,7 @@ DecodedAudio decodeCanonical(const std::string &path, bool hashPcm, DecodeAllowa
         proc->closeStdin();
     }
 
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kProcessTimeoutMs);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(decodeTimeoutMs());
     const EventLoop::TimerId watchTimer = loop.scheduleEvery(
         std::chrono::milliseconds{100},
         [&]() {
@@ -1398,7 +1512,7 @@ DecodedAudio decodeCanonical(const std::string &path, bool hashPcm, DecodeAllowa
         std::rethrow_exception(interrupted);
     }
     if (timedOut) {
-        fail(std::format("ffmpeg timed out for {}", path));
+        throw DecodeTimedOut(std::format("ffmpeg timed out for {}", path));
     }
     if (childTermSignal != 0 || childExitCode != 0) {
         const std::string detail = compactProcessErrorText(stderrBuf);
@@ -1609,12 +1723,32 @@ void stageCandidates(const std::vector<Candidate> &pending, std::atomic_size_t &
     }
 }
 
+// Whether the file can be opened and read right now. A file on an unmounted
+// drive or behind a missing permission says nothing about its audio, unlike a
+// readable file that does not decode.
+bool isReadable(const std::string &path)
+{
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return false;
+    char byte = 0;
+    ssize_t count = 0;
+    do {
+        count = ::read(fd, &byte, 1);
+    } while (count < 0 && errno == EINTR);
+    ::close(fd);
+    return count >= 0;
+}
+
 // Decodes, hashes, analyzes and fingerprints one admitted candidate. A
 // DecodeInterrupted reason propagates to the admission loop; any other
 // failure is the file's status.
 void analyzeAdmitted(FileAnalysis &analysis, DecodeAllowance &allowance, Staging *staging, StagedInput *staged)
 {
     const Candidate &candidate = analysis.candidate;
+    if ((staged == nullptr || staged->bytes.empty()) && !isReadable(candidate.path)) {
+        analysis.status = kUnavailable;
+        return;
+    }
     try {
         const auto decodeStarted = std::chrono::steady_clock::now();
         auto source = AnalysisSource::observe(toStdString(candidate.path));
@@ -1625,6 +1759,9 @@ void analyzeAdmitted(FileAnalysis &analysis, DecodeAllowance &allowance, Staging
                 source = staged->source;
                 analysis.decodeInput = "pipe";
             } catch (const DecodeInterrupted &) {
+                throw;
+            } catch (const DecodeTimedOut &) {
+                staging->consume(*staged);
                 throw;
             } catch (const std::exception &) {
                 staging->consume(*staged);
@@ -1666,8 +1803,12 @@ void analyzeAdmitted(FileAnalysis &analysis, DecodeAllowance &allowance, Staging
         }
     } catch (const DecodeInterrupted &) {
         throw;
+    } catch (const DecodeTimedOut &) {
+        // A drive that stopped answering says nothing about the audio.
+        analysis.status = kUnavailable;
     } catch (const std::exception &) {
-        analysis.status = "decode_failed";
+        // The drive can also go away while the file is being decoded.
+        analysis.status = isReadable(candidate.path) ? "decode_failed" : kUnavailable;
     }
 }
 
@@ -1706,6 +1847,20 @@ FileAnalysis analyzeCandidate(const Candidate &candidate, DecodeGate &gate, cons
     return analysis;
 }
 
+// Asks workers that still run to stop, so that their threads can be joined
+// while an exception unwinds. Does nothing once every worker is done.
+void stopRunningWorkers(std::mutex &mutex, const std::size_t &running, std::condition_variable &ready)
+{
+    {
+        std::lock_guard lock(mutex);
+        if (running == 0) {
+            return;
+        }
+        g_stopRequested.store(true, std::memory_order_relaxed);
+    }
+    ready.notify_all();
+}
+
 // staging, when given, runs a reader pool ahead of the decode workers; each
 // worker then waits for its candidate's bytes and feeds them to ffmpeg.
 void analyzePending(const std::vector<Candidate> &pending, int jobs, DecodeGate &gate, const DecodeLimits &limits,
@@ -1714,6 +1869,7 @@ void analyzePending(const std::vector<Candidate> &pending, int jobs, DecodeGate 
     if (pending.empty()) {
         return;
     }
+    requireDecoder();
     std::string chromaprintErr;
     if (!muzaiten::features::AudioFingerprint::preload(&chromaprintErr)) {
         fail(chromaprintErr);
@@ -1797,6 +1953,23 @@ void analyzePending(const std::vector<Candidate> &pending, int jobs, DecodeGate 
         });
     }
 
+    // Runs on every way out. A completion that throws, for example on a full
+    // disk, ends the scan: the workers stop first and the error then propagates.
+    const auto finish = muzaiten::native::makeScopeGuard([&] {
+        stopRunningWorkers(mutex, runningWorkers, ready);
+        for (std::thread &worker : workers) {
+            worker.join();
+        }
+        if (staging != nullptr) {
+            // After a stop, a reader blocked on the budget has no decode slot
+            // left to release it; closing the buffer is what wakes it.
+            staging->buffer.close();
+            for (std::thread &reader : readers) {
+                reader.join();
+            }
+        }
+    });
+
     int analyzed = 0;
     while (true) {
         std::unique_lock lock(mutex);
@@ -1817,18 +1990,6 @@ void analyzePending(const std::vector<Candidate> &pending, int jobs, DecodeGate 
             break;
         }
     }
-
-    for (std::thread &worker : workers) {
-        worker.join();
-    }
-    if (staging != nullptr) {
-        // After a stop, a reader blocked on the budget has no decode slot
-        // left to release it; closing the buffer is what wakes it.
-        staging->buffer.close();
-        for (std::thread &reader : readers) {
-            reader.join();
-        }
-    }
 }
 
 void upsertFile(SqliteDb &database, const FileAnalysis &analysis)
@@ -1844,7 +2005,10 @@ void upsertFile(SqliteDb &database, const FileAnalysis &analysis)
         "duration_ms = excluded.duration_ms,"
         "decode_hash = excluded.decode_hash,"
         "chromaprint_fp = excluded.chromaprint_fp,"
-        "content_group_id = NULL,"
+        // The group stands for the sound. A new tag leaves the sound as it was,
+        // and the group id is what embeddings and pinned copies refer to.
+        "content_group_id = CASE WHEN excluded.status = 'ok' AND files.status = 'ok' "
+        "  AND excluded.decode_hash = files.decode_hash THEN files.content_group_id END,"
         "analyzed_at = excluded.analyzed_at,"
         "status = excluded.status;");
     bindQText(query, 1, analysis.candidate.path);
@@ -2579,6 +2743,7 @@ void analyzeFeatureRepresentatives(const std::vector<StaleRep> &representatives,
     if (representatives.empty()) {
         return;
     }
+    requireDecoder();
 
     const std::size_t workerCount = static_cast<std::size_t>(std::max(1, jobs));
     const std::size_t maxCompleted = workerCount;
@@ -2639,6 +2804,13 @@ void analyzeFeatureRepresentatives(const std::vector<StaleRep> &representatives,
         });
     }
 
+    const auto finish = muzaiten::native::makeScopeGuard([&] {
+        stopRunningWorkers(mutex, runningWorkers, ready);
+        for (std::thread &worker : workers) {
+            worker.join();
+        }
+    });
+
     int processed = 0;
     while (true) {
         std::unique_lock lock(mutex);
@@ -2659,10 +2831,6 @@ void analyzeFeatureRepresentatives(const std::vector<StaleRep> &representatives,
         if (runningWorkers == 0) {
             break;
         }
-    }
-
-    for (std::thread &worker : workers) {
-        worker.join();
     }
 }
 
@@ -2804,6 +2972,27 @@ MaterializedStaleReps materializeStaleReps(const SqliteDb &database)
     return stale;
 }
 
+// The representative is the first path of its group, and rows of songs that
+// moved or left the library stay in the store. A group whose representative
+// cannot be read is measured from its next readable copy instead.
+void replaceUnreadableRepresentatives(const SqliteDb &database, std::vector<StaleRep> &representatives)
+{
+    auto members = prepareOrFail(
+        database, "SELECT path FROM files WHERE content_group_id = ? AND status = 'ok' ORDER BY path;");
+    for (StaleRep &representative : representatives) {
+        if (::access(representative.path.c_str(), R_OK) == 0) continue;
+        members.resetAndClear();
+        members.bind(1, representative.groupId);
+        while (stepOrFail(members)) {
+            const std::string path = colQString(members, 0);
+            if (::access(path.c_str(), R_OK) == 0) {
+                representative.path = path;
+                break;
+            }
+        }
+    }
+}
+
 // Fills each decode representative's duration from its files row, so its
 // decode reserves its memory up front instead of growing into it.
 void loadRepresentativeDurations(const SqliteDb &database, std::vector<StaleRep> &representatives)
@@ -2823,6 +3012,7 @@ FeatureFillResult ensureFeatureRows(SqliteDb &database,
 {
     FeatureFillResult result;
     MaterializedStaleReps stale = materializeStaleReps(database);
+    replaceUnreadableRepresentatives(database, stale.decodes);
     loadRepresentativeDurations(database, stale.decodes);
     result.total = static_cast<int>(stale.copies.size() + stale.decodes.size());
 
@@ -3365,6 +3555,21 @@ void checkpointFeaturesWalFile(const std::string &featuresPath, bool nonBlocking
     }
 }
 
+// A recorded decode failure is final for that size and modification time.
+// Stores without this mark can also hold failures of files that were only
+// unavailable, so their failures are tried once more.
+void retryUnverifiedFailures(SqliteDb &database)
+{
+    {
+        auto mark = prepareOrFail(database, "SELECT 1 FROM meta WHERE key = 'decode_failures_verified';");
+        if (stepOrFail(mark)) return;
+    }
+    SqlTransaction transaction(database, "failure retry");
+    execSql(database, "DELETE FROM files WHERE status = 'decode_failed';");
+    execSql(database, "INSERT INTO meta(key, value) VALUES('decode_failures_verified', '1');");
+    transaction.commit();
+}
+
 Json runNativeRefresh(const RefreshOptions &options)
 {
     g_stopRequested.store(false, std::memory_order_relaxed);
@@ -3391,7 +3596,9 @@ Json runNativeRefresh(const RefreshOptions &options)
 
     const auto scanStarted = std::chrono::steady_clock::now();
     SqliteDb database = openFeaturesDatabase(options.featuresPath);
+    refuseNewerSchema(database, options.featuresPath);
     initSchema(database);
+    retryUnverifiedFailures(database);
 
     if (options.stage == Stage::Features) {
         if (options.progress) {
@@ -3427,8 +3634,10 @@ Json runNativeRefresh(const RefreshOptions &options)
         return payload;
     }
 
-    const std::vector<Candidate> candidates = loadCandidates(options.libraryPath, options.limit);
-    const auto [pending, skipped] = splitPending(database, candidates);
+    const std::vector<Candidate> candidates = options.corePath
+        ? loadCoreCandidates(*options.corePath, options.libraryPath, options.limit)
+        : loadCandidates(options.libraryPath, options.limit);
+    const auto [pending, skipped] = splitPending(database, candidates, options.force);
     // Ungrouped successful rows that predate this process (for example after
     // canceling between file analysis and grouping) have lost their previous
     // group-id context. Preserve exact split semantics by taking the full
@@ -3487,6 +3696,10 @@ Json runNativeRefresh(const RefreshOptions &options)
 
     auto fileFeaturesUpsert = prepareFileFeaturesUpsert(database);
     auto fileFeaturesDelete = prepareOrFail(database, "DELETE FROM file_features WHERE path = ?;");
+    // A current group row counts as known, so a forced measurement removes it
+    // and the feature phase writes it again.
+    auto groupFeaturesDelete = prepareOrFail(
+        database, "DELETE FROM features WHERE content_group_id = (SELECT content_group_id FROM files WHERE path = ?);");
     beginTransaction(database);
     int uncommitted = 0;
     auto lastCommit = std::chrono::steady_clock::now();
@@ -3526,11 +3739,20 @@ Json runNativeRefresh(const RefreshOptions &options)
             ++oversized;
         }
         timings.add(analysis.timings);
+        if (analysis.status == kUnavailable) {
+            ++scanned;
+            return;
+        }
         recordScalarExtraction(extracted, analysis);
         upsertFile(database, analysis);
         if (analysis.status == "ok") {
             upsertFileFeatures(fileFeaturesUpsert, analysis.candidate.path, analysis.scalars);
             writeAnalysisSource(database, analysis);
+            if (options.force) {
+                groupFeaturesDelete.resetAndClear();
+                bindQText(groupFeaturesDelete, 1, analysis.candidate.path);
+                execPrepared(groupFeaturesDelete);
+            }
         } else {
             fileFeaturesDelete.resetAndClear();
             bindQText(fileFeaturesDelete, 1, analysis.candidate.path);
@@ -3650,6 +3872,20 @@ int providerFailureCode(const FeatureProvider::Invocation &invocation)
     return 4;
 }
 
+// Embeddings of the active generation with no completed neighbor graph: a
+// rebuild was interrupted, or a regroup removed part of the graph. One
+// embedding has no neighbors, and a store without the table predates the mark.
+bool neighborGraphMissing(const std::string &featuresPath)
+{
+    const SqliteDb database = openFeaturesDatabase(featuresPath);
+    if (!database.hasTable("analysis_neighbor_graph")) return false;
+    return countScalar(database,
+        "SELECT COUNT(*) FROM semantic_generations g"
+        " WHERE g.id = (SELECT id FROM semantic_generations WHERE active <> 0 ORDER BY id DESC LIMIT 1)"
+        " AND (SELECT COUNT(*) FROM embeddings e WHERE e.generation_id = g.id) > 1"
+        " AND NOT EXISTS (SELECT 1 FROM analysis_neighbor_graph n WHERE n.generation_id = g.id);") > 0;
+}
+
 int runRefresh(const RefreshOptions &options)
 {
     g_progressJsonl = options.progress;
@@ -3717,8 +3953,9 @@ int runRefresh(const RefreshOptions &options)
     if (options.semanticDecodeWorkers.has_value()) {
         scanParameters["decode_workers"] = *options.semanticDecodeWorkers;
     }
-    constexpr int kSemanticScanTimeoutMs = 4 * 60 * 60 * 1000;
-    constexpr int kSemanticNeighborTimeoutMs = 30 * 60 * 1000;
+    // Neither step has a total limit: how long one takes depends on the library
+    // and the processor. A provider that stops reporting progress is ended.
+    constexpr int kNoTotalLimit = 0;
     constexpr int kSemanticIdleTimeoutMs = 15 * 60 * 1000;
     const FeatureProvider::Invocation scan = FeatureProvider::invoke(
         provider->path,
@@ -3726,7 +3963,7 @@ int runRefresh(const RefreshOptions &options)
         scanParameters,
         options.progress,
         stopRequested,
-        kSemanticScanTimeoutMs,
+        kNoTotalLimit,
         kSemanticIdleTimeoutMs);
     const Json &scanResultJson = scan.result;
     if (providerFailureCode(scan) == 130 || stopRequested()) {
@@ -3757,14 +3994,14 @@ int runRefresh(const RefreshOptions &options)
         {"capabilities", provider->capabilities},
         {"scan", scanResultJson},
     };
-    if (muzaiten::native::getInt64(scanResultJson, "embedded", 0) > 0) {
+    if (muzaiten::native::getInt64(scanResultJson, "embedded", 0) > 0 || neighborGraphMissing(options.featuresPath)) {
         const FeatureProvider::Invocation neighbor = FeatureProvider::invoke(
             provider->path,
             "neighbors",
             Json{{"features", featuresPathStd}},
             options.progress,
             stopRequested,
-            kSemanticNeighborTimeoutMs,
+            kNoTotalLimit,
             kSemanticIdleTimeoutMs);
         if (providerFailureCode(neighbor) == 130 || stopRequested()) {
             result["canceled"] = true;
@@ -4085,7 +4322,10 @@ ProviderOptions parseProviderOptions(std::vector<std::string> arguments, bool qu
     std::string statePath;
     for (std::size_t index = 0; index < arguments.size(); ++index) {
         const std::string word = arguments.at(index);
-        if (word == "--features" || word == "--state"
+        if (queryCommand && word.starts_with("--text=") && options.text.empty()) {
+            // The search text as typed, which can itself look like an option.
+            options.text = word.substr(std::string_view("--text=").size());
+        } else if (word == "--features" || word == "--state"
             || word == "--provider" || word == "--device"
             || word == "--components") {
             if (index + 1 >= arguments.size()) {
@@ -4128,8 +4368,7 @@ ProviderOptions parseProviderOptions(std::vector<std::string> arguments, bool qu
     if (queryCommand && muzaiten::native::trimUnicode(options.text).empty()) {
         failWithCode(2, "query needs non-empty text");
     }
-    const auto domain = queryCommand ? StoreGeneration::DomainSelection::Enabled : StoreGeneration::DomainSelection::Unavailable;
-    const auto generation = StoreGeneration::process({toStdString(options.featuresPath), toStdString(statePath)}, domain);
+    const auto generation = StoreGeneration::process({toStdString(options.featuresPath), toStdString(statePath)});
     if (options.featuresPath.empty()) options.featuresPath = generation.features(false);
     options.statePath = statePath.empty() ? generation.settings() : generation.inputFile(toStdString(statePath));
     return options;
@@ -4249,7 +4488,7 @@ void printUsage()
         "       muzaiten features --version\n"
         "\n"
         "refresh [--library PATH] [--features PATH] [--state PATH] [--semantic|--no-semantic] [--provider PATH]\n"
-        "        [--stage identity|features|all]\n"
+        "        [--stage identity|features|all] [--force]\n"
         "        [--limit N] [--jobs N] [--staging-bytes N] [--semantic-decode-workers N] [--power background|balanced|turbo]\n"
         "        [--decode-budget N] [--decode-ceiling N]\n"
         "        [--json|--progress=jsonl] [--verbose]\n"
@@ -4261,6 +4500,7 @@ void printUsage()
         "  Local scalar features only. Taste/history absent; content hashes identify recordings.\n"
         "model download [--components full|audio] [--state PATH] [--provider PATH] [--json|--progress=jsonl]\n"
         "query TEXT [--state PATH] [--provider PATH] [--device auto|cuda|cpu] [--json]\n"
+        "query --text=TEXT [options] (for a text that starts with --)\n"
         "neighbors --force [--features PATH] [--state PATH] [--provider PATH] [--json|--progress=jsonl]\n",
         stderr);
 }
@@ -4397,6 +4637,8 @@ RefreshOptions parseRefresh(std::vector<std::string> arguments)
             options.semantic = false;
         } else if (word == "--verbose") {
             options.verbose = true;
+        } else if (word == "--force") {
+            options.force = true;
         } else {
             failWithCode(2, std::format("unknown refresh option \"{}\"", word));
         }
@@ -4404,11 +4646,15 @@ RefreshOptions parseRefresh(std::vector<std::string> arguments)
     if (options.json && options.progress) {
         failWithCode(2, "refresh accepts only one of --json and --progress=jsonl");
     }
+    if (options.force && options.stage == Stage::Features) {
+        failWithCode(2, "refresh --force measures songs again, which --stage features never does");
+    }
     const auto generation = StoreGeneration::process(
-        {toStdString(options.featuresPath), toStdString(libraryPath), toStdString(statePath)},
-        StoreGeneration::DomainSelection::Unavailable);
+        {toStdString(options.featuresPath), toStdString(libraryPath), toStdString(statePath)});
     if (options.featuresPath.empty()) options.featuresPath = generation.features();
     options.libraryPath = libraryPath.empty() ? generation.library() : generation.inputFile(toStdString(libraryPath));
+    // An isolated profile can still name another library file to analyze.
+    if (options.libraryPath.path() == generation.library(false).path()) options.corePath = generation.selectedCore();
     options.statePath = statePath.empty() ? generation.settings() : generation.inputFile(toStdString(statePath));
     return options;
 }
@@ -4449,8 +4695,7 @@ StatusOptions parseStatus(std::vector<std::string> arguments, bool semanticOnlyA
     }
     // Diagnostics only read, so resolving their defaults creates no directory.
     const auto generation = StoreGeneration::process(
-        {toStdString(options.featuresPath), toStdString(statePath)},
-        StoreGeneration::DomainSelection::Unavailable);
+        {toStdString(options.featuresPath), toStdString(statePath)});
     if (options.featuresPath.empty() && !options.semanticOnly) {
         options.featuresPath = generation.features(false);
     }

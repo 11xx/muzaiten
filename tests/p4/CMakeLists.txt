@@ -65,8 +65,21 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_output_release_timer
+    SOURCES test_output_release_timer.cpp
+    LIBS muzaiten_p4_harness
+)
+
+muzaiten_add_native_test(
     TARGET test_playback_output_errors
     SOURCES test_playback_output_errors.cpp
+    LIBS muzaiten_p4_harness PkgConfig::GSTREAMER
+    ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+
+muzaiten_add_native_test(
+    TARGET test_output_settings
+    SOURCES test_output_settings.cpp
     LIBS muzaiten_p4_harness PkgConfig::GSTREAMER
     ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1"
 )

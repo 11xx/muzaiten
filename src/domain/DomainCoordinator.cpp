@@ -16,11 +16,13 @@
 #include "domain/PortableExport.h"
 #include "domain/SourceIndexWriter.h"
 
+#include <algorithm>
 #include <cassert>
 #include <condition_variable>
 #include <cstdlib>
 #include <exception>
 #include <future>
+#include <limits>
 #include <mutex>
 #include <pthread.h>
 #include <thread>
@@ -338,6 +340,13 @@ std::size_t boundedBytes(const CoreCommand &command)
         if (radio->values.empty() || radio->values.size() > CatalogueBatch::maxRecords)
             detail::fail(CoreErrorCode::ResourceRefused, "Invalid radio annotation count");
         for (const auto &[subject, value] : radio->values) boundedCoordinate(subject);
+        return 0;
+    }
+    if (const auto *album = std::get_if<RateReleases>(&command.body)) {
+        boundedCoordinate(album->listener);
+        if (album->releases.empty() || album->releases.size() > CatalogueBatch::maxRecords)
+            detail::fail(CoreErrorCode::ResourceRefused, "Invalid release count for an album rating");
+        for (const auto &release : album->releases) boundedCoordinate(release);
         return 0;
     }
     if (const auto *edit = std::get_if<EditAnnotation>(&command.body)) {
@@ -704,11 +713,37 @@ private:
 
 }
 
+struct DomainCoordinator::RuntimeEvents {
+    struct Entry {
+        std::uint64_t serial;
+        HistoryRuntimeRecord event;
+        std::shared_ptr<std::atomic_bool> cancelled;
+        muzaiten::native::AliveToken interest;
+        Ready reply;
+        CoreResult<void> result = {};
+    };
+
+    std::vector<Entry> take(std::uint64_t through)
+    {
+        const std::scoped_lock lock(mutex);
+        const auto end = std::ranges::find_if(waiting, [&](const Entry &entry) { return entry.serial > through; });
+        std::vector<Entry> taken(std::make_move_iterator(waiting.begin()), std::make_move_iterator(end));
+        waiting.erase(waiting.begin(), end);
+        return taken;
+    }
+
+    std::mutex mutex;
+    std::deque<Entry> waiting;
+    std::uint64_t serial = 0; // frontend only
+    std::size_t bytes = 0; // frontend only
+};
+
 struct DomainCoordinator::Lanes {
     explicit Lanes(muzaiten::native::EventLoop &ownerLoop)
         : core(ownerLoop, "mzt-core-lane")
         , history(ownerLoop, "mzt-hist-lane")
         , reader(ownerLoop, "mzt-read-lane")
+        , stage(ownerLoop, "mzt-stage-lane")
     {}
 
     ~Lanes()
@@ -716,9 +751,11 @@ struct DomainCoordinator::Lanes {
         core.stop();
         history.stop();
         reader.stop();
+        stage.stop();
         core.join();
         history.join();
         reader.join();
+        stage.join();
     }
 
     void pair(std::function<void(CoreStore *, const PairProtocol::HistoryCall &)> work,
@@ -741,6 +778,9 @@ struct DomainCoordinator::Lanes {
     NativeStoreLane<CoreLane> core;
     NativeStoreLane<HistoryLane> history;
     NativeStoreLane<ReaderLane> reader;
+    // Import files are staged apart from paired reads, which hold both writers
+    // until the reader lane has pinned its snapshots.
+    NativeStoreLane<ReaderLane> stage;
 };
 
 DomainCoordinator::DomainCoordinator(HistoryPath path, DomainOpen mode, Ready ready,
@@ -748,6 +788,7 @@ DomainCoordinator::DomainCoordinator(HistoryPath path, DomainOpen mode, Ready re
     : m_loop(loop != nullptr ? loop : &muzaiten::native::EventLoop::requireCurrent())
     , m_frontendThread(std::this_thread::get_id())
     , lanes(std::make_unique<Lanes>(*m_loop))
+    , runtimeEvents(std::make_shared<RuntimeEvents>())
     , selected(path)
     , publishedSources(std::make_shared<detail::PublishedSources>())
     , opened(std::move(ready))
@@ -768,7 +809,7 @@ void DomainCoordinator::markHistoryActive()
 void DomainCoordinator::scheduleHistoryIdleClose()
 {
     if (phase != Phase::Ready || historyIdleCloseMs <= 0
-        || pendingHistory > 0 || propagationQueued || reading || importing) {
+        || pendingHistory > 0 || pendingEvents > 0 || propagationQueued || reading || importing) {
         return;
     }
     historyIdleTimer.start(historyIdleCloseMs);
@@ -776,7 +817,8 @@ void DomainCoordinator::scheduleHistoryIdleClose()
 
 void DomainCoordinator::closeIdleHistory()
 {
-    if (phase != Phase::Ready || pendingHistory > 0 || propagationQueued || reading || importing) return;
+    if (phase != Phase::Ready || pendingHistory > 0 || pendingEvents > 0 || propagationQueued || reading || importing)
+        return;
     const auto expectedEpoch = historyActivityEpoch->load(std::memory_order_relaxed);
     lanes->history.submit([epoch = historyActivityEpoch, expectedEpoch](HistoryLane &lane) {
         if (epoch->load(std::memory_order_relaxed) != expectedEpoch) return;
@@ -916,8 +958,9 @@ void DomainCoordinator::start(HistoryPath path, DomainOpen mode)
                                partner = core->value().installation]() -> CoreResult<HistoryStore> {
                     auto locked = weakOwner.lock();
                     if (!locked) return std::unexpected(CoreError{CoreErrorCode::Unopened, "Generation lease is unavailable"});
-                    return HistoryStore::open(path, HistoryOpen::WriteExisting, std::move(locked), &partner);
+                    return HistoryStore::open(path, HistoryOpen::ResumeWriter, std::move(locked), &partner);
                 };
+                HistoryStore::keepWriterResumable(path, owner);
             } else {
                 if (result.error().operation == StoreOperation::None)
                     result.error().operation = StoreOperation::OpenHistory;
@@ -1138,6 +1181,7 @@ CoreResult<DomainRequest> DomainCoordinator::submit(muzaiten::native::AliveToken
         || std::holds_alternative<AdmitArtworkObservations>(command.body)
         || std::holds_alternative<AdmitListingChromaprint>(command.body);
     const bool affectsRatings = std::holds_alternative<EditLocalRating>(command.body)
+        || std::holds_alternative<RateReleases>(command.body)
         || (observationEdit && std::holds_alternative<RatingEdit>(observationEdit->value))
         || (std::holds_alternative<EditAnnotation>(command.body)
             && std::holds_alternative<RatingEdit>(std::get<EditAnnotation>(command.body).value));
@@ -1355,13 +1399,43 @@ CoreResult<DomainRequest> DomainCoordinator::submit(muzaiten::native::AliveToken
 CoreResult<DomainRequest> DomainCoordinator::submit(muzaiten::native::AliveToken requester, HistoryRuntimeRecord event, Ready reply)
 {
     assertFrontend();
-    if (phase != Phase::Ready || pendingHistory >= maxPending)
-        return std::unexpected(admissionError(phase == Phase::Ready, pendingHistory >= maxPending));
+    if (phase != Phase::Ready) return std::unexpected(admissionError(false, false));
     if (event.id.size() > 128 || event.kind.size() > 128 || std::size_t(event.body.size()) > CatalogueBatch::maxRecordBytes)
         return std::unexpected(CoreError{CoreErrorCode::ResourceRefused, "History event exceeds the byte limit"});
-    return dispatch<void>(lanes->history, std::move(requester),
-        [event = std::move(event)](HistoryStore &store, const auto &stop) { return store.appendRuntime(event, stop); },
-        std::move(reply), pendingHistory);
+    // One queue edit records an event per song before any completion can run,
+    // so events are bounded by size instead of by command slots.
+    const auto bytes = sizeof(RuntimeEvents::Entry) + event.id.size() + event.kind.size() + event.body.size();
+    if (bytes > CatalogueBatch::maxBytes - runtimeEvents->bytes) return std::unexpected(admissionError(true, true));
+    runtimeEvents->bytes += bytes;
+    const auto serial = ++runtimeEvents->serial;
+    auto cancelled = std::make_shared<std::atomic_bool>(false);
+    {
+        const std::scoped_lock lock(runtimeEvents->mutex);
+        runtimeEvents->waiting.push_back({serial, std::move(event), cancelled, resolveInterest(requester), std::move(reply)});
+    }
+    // The first task to run writes every waiting event in one transaction. The
+    // others keep their place in the queue, so close still drains them all.
+    const auto batch = std::make_shared<std::vector<RuntimeEvents::Entry>>();
+    dispatch<void>(lanes->history, m_alive.token(),
+        [events = runtimeEvents, batch](HistoryStore &store, const auto &) -> CoreResult<void> {
+            *batch = events->take(std::numeric_limits<std::uint64_t>::max());
+            if (batch->empty()) return {};
+            std::vector<HistoryStore::RuntimeWrite> writes;
+            writes.reserve(batch->size());
+            for (auto &entry : *batch)
+                writes.push_back({entry.event, [&entry] { return entry.cancelled->load(); }, entry.result});
+            return store.appendRuntime(writes);
+        }, [life = m_alive.token(), events = runtimeEvents, batch, serial](CoreResult<void> result) {
+            // A lane that could not open its store has taken nothing.
+            if (!result && batch->empty()) *batch = events->take(serial);
+            for (auto &entry : *batch) {
+                events->bytes -= sizeof(entry) + entry.event.id.size() + entry.event.kind.size() + entry.event.body.size();
+                if (!entry.interest.alive() || !entry.reply) continue;
+                entry.reply(result ? std::move(entry.result) : result);
+                if (!life.alive()) return;
+            }
+        }, pendingEvents);
+    return DomainRequest(cancelled);
 }
 
 CoreResult<DomainRequest> DomainCoordinator::appendHistoryObservations(muzaiten::native::AliveToken requester, std::vector<CatalogueItem> records,
@@ -1480,12 +1554,15 @@ CoreResult<DomainRequest> DomainCoordinator::submit(muzaiten::native::AliveToken
             }
         }
         if (interest.alive() && reply) reply(std::move(result));
-        if (life.alive()) propagate();
+        if (!life.alive()) return;
+        // Recovery returns a store that a reader kept in rollback mode to WAL.
+        propagationNeeded = true;
+        propagate();
     };
 
     using Stage = std::unique_ptr<detail::PortableStage>;
     const auto prepared = std::make_shared<CoreResult<Stage>>();
-    lanes->reader.submit([prepared, command = std::move(command), stop](ReaderLane &) {
+    lanes->stage.submit([prepared, command = std::move(command), stop](ReaderLane &) {
         *prepared = detail::storeResult([&] { return std::make_unique<detail::PortableStage>(command, stop); });
     }, [this, life = m_alive.token(), prepared, stop, finish]
         (std::optional<CoreError> error) {
@@ -1755,7 +1832,7 @@ void DomainCoordinator::releaseIdleMemory()
         if (lane.store) lane.store->shrinkMemory();
         AllocatorTuning::reclaimUnusedMemory();
     });
-    const bool historyIdle = pendingHistory == 0 && !propagationQueued && !reading && !importing;
+    const bool historyIdle = pendingHistory == 0 && pendingEvents == 0 && !propagationQueued && !reading && !importing;
     const auto expectedEpoch = historyActivityEpoch->load(std::memory_order_relaxed);
     lanes->history.forEachLane([epoch = historyActivityEpoch, expectedEpoch, historyIdle](HistoryLane &lane) {
         if (historyIdle && epoch->load(std::memory_order_relaxed) == expectedEpoch) {
@@ -1799,11 +1876,12 @@ void DomainCoordinator::stop(CoreError reason)
         entry.cancelled->store(true);
     }
     openingError = std::move(reason);
-    stoppingLanes = 3;
+    stoppingLanes = 4;
     const auto stopped = [this, life = m_alive.token()] { if (life.alive()) laneStopped(); };
     lanes->core.stop(stopped);
     lanes->history.stop(stopped);
     lanes->reader.stop(stopped);
+    lanes->stage.stop(stopped);
     if (!destroying) {
         const auto life = m_alive.token();
         for (auto &entry : queued) {

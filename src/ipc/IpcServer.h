@@ -38,6 +38,7 @@ public:
     using Handler = std::function<muzaiten::native::Json(const std::string &command, const muzaiten::native::Json &args)>;
     using Reply = std::function<void(muzaiten::native::Json payload)>;
     using DisconnectHandler = std::function<void()>;
+    using ReplyEnding = std::function<muzaiten::native::Json(muzaiten::native::Json payload)>;
 
     struct ClientLimits {
         std::size_t maxRequestBytes = 64 * 1024;
@@ -46,6 +47,10 @@ public:
         int maxPendingDeferredReplies = 32;
         int maxPendingArtworkDeferredReplies = 0; // 0 = auto cap reserving interactive slots
         int maxDeltaBacklog = 64;
+        // Connections beyond this get one "too-many-clients" line and are closed,
+        // so a program that leaks connections cannot use up the file descriptors
+        // that playback and the library need.
+        int maxClients = 256;
     };
 
     enum class DeferCategory {
@@ -139,6 +144,11 @@ public:
     // verified https://www.last.fm/api/auth/ launch URL in top-level "url".
     Reply deferAuthUrlReply(DisconnectHandler onDisconnect = {});
     bool isCurrentCallDeferralRefused() const;
+    // Called by the handler before it defers: `ending` completes the payload of
+    // the deferred reply. It runs once, on the first call of the Reply, also when
+    // the client has gone by then. It is destroyed with the last copy of a Reply
+    // that is never called.
+    void setCurrentReplyEnding(ReplyEnding ending);
     std::uint64_t requester() const;
     const RequestContext *currentRequest() const;
     std::uint64_t currentIpcClientId() const;
@@ -236,9 +246,13 @@ private:
         bool hasFifoSeq = false;
         bool deferred = false;
         bool deferralRefused = false;
+        ReplyEnding ending;
         RequestContext context;
     };
 
+    void watchListener();
+    void pauseListener();
+    static Reply endWith(ReplyEnding ending, muzaiten::native::AliveToken serverAlive, Reply deliver);
     void onNewConnection();
     void onReadyRead(ClientConnection *socket);
     void onWriteReady(ClientConnection *socket);
@@ -250,6 +264,7 @@ private:
                             bool preserveLastFmAuthUrl = false) const;
     std::string encodeEvent(muzaiten::native::Json payload) const;
     std::string replyFor(ClientConnection *socket, std::string_view line);
+    bool awaitsReplies(ClientConnection *socket) const;
     bool writeOutboundChunk(ClientConnection *socket, std::string_view chunk);
     void answer(ClientConnection *socket, std::uint64_t request, std::uint64_t fifoSeq, std::string_view reply);
     void answerMultiplexed(ClientConnection *socket, std::uint64_t request, std::string_view reply);

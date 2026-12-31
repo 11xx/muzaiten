@@ -4,6 +4,7 @@
 
 #include "core/Track.h"
 #include "native/BackgroundHttpClient.h"
+#include "native/Deadline.h"
 #include "native/EventLoop.h"
 #include "native/JsonFwd.h"
 #include "native/Signal.h"
@@ -14,6 +15,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 // Uploads the shared local listen history (ListenHistoryStore) to one
@@ -71,7 +73,8 @@ public:
     // playing. Used when uploads are re-enabled (leaving offline mode) so the
     // service reflects what is playing now without waiting for the next track.
     void resendNowPlaying();
-    // Drain unsent history listens in batches, respecting service limits.
+    // Drain unsent history listens in batches, respecting service limits. Listens
+    // the server refused are tried again only when nothing else is waiting.
     void uploadBacklog();
     // Check a token against a server's validate-token endpoint and report the
     // username. Destination, URL, and token are all explicit so a single
@@ -89,6 +92,8 @@ public:
 
 private:
     void submitPendingTrackStartPlayingNow();
+    void drainBacklog(bool retryRefused);
+    void handleRefusedListens(const std::vector<std::string> &submittedIds, int status);
     enum class SubmissionKind {
         PlayingNow,
         Listen,
@@ -124,6 +129,8 @@ private:
         std::vector<std::string> submittedIds;
         std::optional<CompletedListenOutcome> completed;
         bool ackPersisted = false;
+        int ackRetryDelayMs = 50;
+        bool ackFailureReported = false;
     };
 
     ScrobblePermit m_sessionPermit;
@@ -142,6 +149,10 @@ private:
     PendingAckWriteResult persistPendingAck(const RouteKey &route, const ScrobbleQueueEpoch &queueEpoch,
                                             const CompletedListenOutcome &outcome);
     void retainUnpersistedAck(const std::shared_ptr<InFlightListen> &inFlight);
+    // Tries a failed local write again, less often the longer it fails, and
+    // reports it once.
+    void scheduleAckRetry(InFlightListen &inFlight);
+    void reportAckFailure(InFlightListen &inFlight);
     void retryPendingAckPersistence();
     bool clearDurablePendingAck();
     bool settlePersistedAck();
@@ -161,6 +172,8 @@ private:
     // is an outcome of its own rather than a verdict on the token.
     static ScrobbleTestResult testResult(int status, const std::string &errorString,
                                          const muzaiten::native::Json &body);
+    // Sends nothing more until the time the server asked for is over.
+    void waitForRateLimit(std::optional<std::int64_t> resetInSecs);
     void disableScrobbling(const std::string &message);
 
     muzaiten::native::EventLoop *m_loop = nullptr;
@@ -181,11 +194,19 @@ private:
     bool m_hasCurrentTrack = false;
     bool m_playing = false;
     bool m_listenSubmissionInFlight = false;
-    std::int64_t m_lastPlayingNowSecs = 0;
+    // Runs since the last announcement, on a clock that corrections do not move.
+    muzaiten::native::ElapsedTimer m_lastPlayingNow;
     // Path of the track this destination last announced as playing now, so an
     // announcement is made once per track rather than once per settings save.
     std::string m_announcedPlayingNowPath;
     Track m_pendingTrackStartPlayingNow;
     bool m_hasPendingTrackStartPlayingNow = false;
     int m_consecutiveFailures = 0;
+    muzaiten::native::Deadline m_rateLimit{0};
+    // A server refuses a whole submission because of one listen in it. Smaller
+    // batches find that listen, which then stays pending without holding up the
+    // others.
+    int m_batchLimit = 0;
+    int m_refusedInARow = 0;
+    std::unordered_set<std::string> m_refusedIds;
 };

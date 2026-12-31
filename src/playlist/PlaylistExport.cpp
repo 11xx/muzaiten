@@ -1,8 +1,9 @@
 #include "playlist/PlaylistExport.h"
 
-#include "native/Fs.h"
+#include "fs/FilePublish.h"
 
-#include <filesystem>
+#include <cstdint>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -73,7 +74,8 @@ std::string write(const std::string &path, const std::vector<PlaylistItem> &item
                 || item.trackPath.find('\r') != std::string::npos) {
                 continue;
             }
-            std::string display = item.artistSnapshot + " - " + item.titleSnapshot;
+            std::string display = item.artistSnapshot.empty()
+                ? item.titleSnapshot : item.artistSnapshot + " - " + item.titleSnapshot;
             for (char &ch : display) {
                 if (ch == '\n' || ch == '\r') {
                     ch = ' ';
@@ -88,10 +90,16 @@ std::string write(const std::string &path, const std::vector<PlaylistItem> &item
             out.push_back('\n');
         }
     }
-    const std::filesystem::path fsPath(path);
-    const auto written = muzaiten::native::atomicWriteFile(fsPath, out);
-    if (!written) {
-        return written.error();
+    // An export never replaces a file. A mistyped path can name a song.
+    const auto outcome = FilePublish::publish(
+        path,
+        std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t *>(out.data()), out.size()),
+        /*replace=*/false);
+    if (outcome == FilePublish::Outcome::Exists) {
+        return "A file already exists at " + path + ". Choose a new name.";
+    }
+    if (outcome == FilePublish::Outcome::Failed) {
+        return "Could not write " + path + ". Check that the folder exists and has free space.";
     }
     return {};
 }

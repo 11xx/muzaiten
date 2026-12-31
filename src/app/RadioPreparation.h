@@ -3,6 +3,7 @@
 #include "app/StoreFile.h"
 
 #include "core/Track.h"
+#include "reco/RadioMix.h"
 #include "reco/TasteProfile.h"
 #include "reco/SelectedRadioLibrary.h"
 #include "reco/TrackScorer.h"
@@ -14,6 +15,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -24,6 +26,11 @@ class FeatureStore;
 class ListenHistoryStore;
 class RadioSession;
 namespace muzaiten::domain { class HistoryPath; class HistoryStore; }
+
+// Whether artist and title say which song a file holds. The scanner fills in
+// "[unknown artist]" and the file name for a file without tags, and every
+// album has a "01".
+bool textIdentifiesSong(std::string_view artist);
 
 // The library, analysis and listening-history reads that turn a radio request
 // into a session's inputs. Borrows its stores, so every call runs on the thread
@@ -49,6 +56,8 @@ public:
     Track trackForPath(const std::string &path) const;
     std::vector<Track> randomTracks(int count, const std::unordered_set<std::string> &excludePaths) const;
     std::vector<Track> tracksForArtist(const std::string &artist) const;
+    // Whether tracksForArtist(artist) finds this track.
+    bool isByArtist(const Track &track, const std::string &artist) const;
     std::vector<std::pair<std::string, int>> genreCountsForArtist(const std::string &artist) const;
     std::unordered_set<std::string> flaggedPaths(Database::TrackFlag flag) const;
     bool trackFlag(const std::string &path, Database::TrackFlag flag) const;
@@ -68,6 +77,9 @@ public:
     std::unordered_map<std::int64_t, std::vector<float>> embeddingsForSession(
         const std::vector<TrackScorer::Candidate> &pool,
         const std::vector<TrackScorer::Candidate> &anchors = {}) const;
+    // The older library keeps release groups with its albums, so a Track read
+    // from it has none. Fills it in, for the album key that candidates carry.
+    Track withReleaseGroup(Track track) const;
     TrackScorer::Candidate seedCandidate(const Track &seed, const std::vector<std::string> &seedGenresFolded,
                                          const std::unordered_map<std::string, std::string> &resolvedSongKeys) const;
     std::vector<TrackScorer::Candidate> candidatePool(const std::vector<std::string> &informativeGenres,
@@ -79,6 +91,13 @@ public:
                                                      const std::unordered_map<std::string, std::string> &genreAliases,
                                                      const std::unordered_set<std::string> &ignoredRadioGenres,
                                                      const std::unordered_map<std::string, std::string> &resolvedSongKeys) const;
+    // The candidates of a mix, chosen from the whole library. A large result
+    // is a random selection of at most `limit`.
+    std::vector<TrackScorer::Candidate> mixPool(RadioMix::Mode mode, int limit, std::int64_t nowSecs,
+                                                const std::unordered_map<std::string, TrackScorer::Affinity> &affinities,
+                                                const std::unordered_map<std::string, std::string> &genreAliases,
+                                                const std::unordered_set<std::string> &ignoredRadioGenres,
+                                                const std::unordered_map<std::string, std::string> &resolvedSongKeys) const;
     std::unordered_map<std::string, double> genreIdf(const std::unordered_map<std::string, std::string> &genreAliases,
                                                      const std::unordered_set<std::string> &ignoredRadioGenres) const;
     std::unordered_map<std::string, TrackScorer::Affinity> affinities(
@@ -88,6 +107,10 @@ public:
 
 private:
     struct Selected;
+    struct Exclusions;
+    // Artists and albums the listener keeps out of Radio, by name.
+    bool isExcluded(std::string_view artist, std::string_view album) const;
+    Track bestCopy(const Track &track, const std::unordered_set<std::string> &blockedPaths) const;
     bool ensureCatalogueSnapshot(bool allowCompile) const;
     const SelectedRadioLibrary::Files &localFiles() const;
     const SelectedRadioLibrary::File *localFile(const std::string &path) const;
@@ -100,6 +123,8 @@ private:
         const std::unordered_map<std::string, std::string> &keys,
         const std::unordered_set<std::string> &noLearn) const;
     std::shared_ptr<Selected> m_selected;
+    // Read once: each use of these sources is one draw or one preparation.
+    mutable std::shared_ptr<const Exclusions> m_exclusions;
     const Database *m_library = nullptr;
     const FeatureStore *m_features = nullptr;
     const ListenHistoryStore *m_history = nullptr;

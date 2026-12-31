@@ -399,6 +399,34 @@ class LastFmBuildInputsTest(unittest.TestCase):
         self.assertNotIn("MUZAITEN_LASTFM_API_KEY", cache_text)
         self.assertNotIn("MUZAITEN_LASTFM_SHARED_SECRET", cache_text)
 
+    def test_makefile_reads_a_quoted_dotenv_like_the_release_script(self):
+        key, secret = make_sentinel("QUOTED_KEY"), make_sentinel("QUOTED_SEC")
+        view = self.make_isolated_source_view(
+            f'MUZAITEN_LASTFM_API_KEY="{key}"\nMUZAITEN_LASTFM_SHARED_SECRET=\'{secret}\'\n'
+        )
+        received = self.root / "received.json"
+        configure = self.root / "configure"
+        configure.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os\n"
+            f"with open({str(received)!r}, 'w', encoding='utf-8') as fh:\n"
+            "    json.dump([os.environ[name] for name in\n"
+            "               ('MUZAITEN_LASTFM_API_KEY', 'MUZAITEN_LASTFM_SHARED_SECRET')], fh)\n",
+            encoding="utf-8",
+        )
+        os.chmod(configure, 0o700)
+        result = subprocess.run(
+            ["make", "configure", f"BUILD_DIR={self.root / 'build-quoted'}", "COMPILER_CACHE=", f"CMAKE={configure}"],
+            cwd=view,
+            env=self.clean_env(),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(json.loads(received.read_text(encoding="utf-8")) == [key, secret],
+                        "the quotes around the values reached the configure step")
+
     def test_makefile_and_release_script_keep_credentials_out_of_argv_cache_and_build_env(self):
         s_key = make_sentinel("DOTENV_KEY")
         s_sec = make_sentinel("DOTENV_SEC")

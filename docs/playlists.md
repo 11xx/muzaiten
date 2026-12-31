@@ -17,20 +17,26 @@ To keep the current queue, use **Playlists > Play playlist next** or
 **Playlists > Add playlist to queue** instead.
 
 While the queue is linked to a playlist, you can try a different order.
-By default those edits wait for you to choose **Review Diff...**.
+By default those edits wait for you to choose **Review Diff...**. If you
+play something else first, the edited queue is kept under **Queue >
+Restore saved queue...**.
 
 - Tick individual changes and choose **Apply selected changes** to keep
   them or **Revert selected changes** to undo them in the queue.
 - With nothing ticked, **Update Playlist from Queue** applies the changes
   together. **Reset Queue to Playlist** restores the saved order.
+- **Fork as New Playlist...** saves the queue as a new playlist and leaves
+  the linked one alone.
 - Temporary additions and recommendations stay out of the comparison by
   default. Turn on **Live Mirror** only if you want eligible queue edits
   to change the local playlist as you go.
 
 To edit the playlist directly, return to its saved order before dragging
 tracks. Press **Ctrl+Z** to undo and **Ctrl+Shift+Z** to redo. **Ctrl+U**
-removes duplicates. [Keyboard shortcuts](umber.md#keyboard-shortcuts)
-cover both panes.
+removes duplicates. A song goes only when the same recording, file or
+service track is already in the list. Songs that merely share a title or a
+file name stay, and so do approximate matches.
+[Keyboard shortcuts](umber.md#keyboard-shortcuts) cover both panes.
 
 ## Import a track list
 
@@ -62,8 +68,11 @@ its earlier files in order, starting with the first one.
 | A library bundle (.mlb) | **Export library bundle (.mlb)...** |
 
 For a playlist, choose **Portable .mzt** in the format selector.
-Enter the absolute path of a new file. An MZT can refer to songs outside your library. These
+Enter the absolute path of a new file. An export never replaces a file that
+is already there. An MZT can refer to songs outside your library. These
 files carry records and references. Keep a separate copy of the audio.
+A USB drive or network share works too. On a drive formatted as exFAT or
+FAT, anyone who can open the drive can read the file.
 Read [what a sharing copy includes](data-safety.md#sharing) before sending one.
 
 Imported queues appear as saved queues. A competing playlist order can

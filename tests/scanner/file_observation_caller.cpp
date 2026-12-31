@@ -428,12 +428,15 @@ void scan(const std::filesystem::path &music, const std::filesystem::path &out, 
     fill.run();
     require(completed.size() == paths && legacy.enumeratedOnlyPaths().empty(), "Lazy fill missed audio files");
 
+    // The library keeps an ID for the album artist only. The performer's ID
+    // reaches the observation from the tags alone.
     auto artistCodes = legacy.sqliteDb().prepare(
-        "SELECT count(*) FROM artists WHERE musicbrainz_artist_id IN ("
+        "SELECT group_concat(name || ' ' || musicbrainz_artist_id) FROM artists WHERE musicbrainz_artist_id IN ("
         "'00000000-0000-4000-8000-000000000021','00000000-0000-4000-8000-000000000022')");
     require(artistCodes.has_value(), "H0 legacy artist ID query prepare failed");
     auto artistRow = artistCodes->step();
-    require(artistRow.has_value() && *artistRow && artistCodes->columnInt(0) == 0,
+    require(artistRow.has_value() && *artistRow
+                && artistCodes->columnTextView(0) == "Fixture Album Artist 00000000-0000-4000-8000-000000000022",
             "H0 legacy artist ID premise changed");
 
     std::size_t remapped = 0;

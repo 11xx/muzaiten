@@ -11,6 +11,9 @@ void indexBindingCapture(const Database &db, RowId file);
 void wakeBindingRoot(const Database &db, RowId root);
 void queueBindingFile(const Database &db, std::string_view file);
 void saveBindingContent(const Database &db, RowId file, RowId version, const CompleteFileCapture &command);
+// Keeps the verified moves of a file current after the scanner read it again and
+// kept its recording.
+void advanceBindingMoves(const Database &db, RowId file, std::string_view priorEvidence, std::string_view evidence);
 bool verifyAnchoredLocation(std::string_view rootPath, std::string_view relativePath,
     std::string_view rootDevice, std::string_view rootInode, const ScanReadWitness &witness,
     bool allowPersistedAnonymousRoot = false);

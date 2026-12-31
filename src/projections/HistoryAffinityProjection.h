@@ -228,9 +228,13 @@ struct HistoryAffinityCompileResult {
     std::shared_ptr<const HistoryAffinitySnapshot> snapshot;
     // Fallback in-memory resolution tables when mmap is unavailable/disabled.
     struct FallbackData {
+        struct Scoped {
+            TrackScorer::Affinity affinity;
+            std::string canonicalRecording;
+        };
         std::unordered_map<std::string, TrackScorer::Affinity> byRecording;
-        std::unordered_map<std::string, TrackScorer::Affinity> byFile;
-        std::unordered_map<std::string, TrackScorer::Affinity> byPath;
+        std::unordered_map<std::string, Scoped> byFile;
+        std::unordered_map<std::string, Scoped> byPath;
     };
     std::shared_ptr<FallbackData> fallback;
 };

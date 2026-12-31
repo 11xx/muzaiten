@@ -3,6 +3,7 @@
 #include "core/Track.h"
 #include "native/JsonFwd.h"
 #include "native/SqliteDb.h"
+#include "scrobble/ListenTracker.h"
 
 #include <cstdint>
 #include <expected>
@@ -326,8 +327,10 @@ public:
     int importedListenCount(const std::string &source) const;
 
     // Per-track affinity across play events, listen tuples and aggregate
-    // counts. Equal listen tuples contribute one signal per path.
-    std::unordered_map<std::string, TrackAffinityRow> trackAffinities() const;
+    // counts. Equal listen tuples contribute one signal per path. A skip counts
+    // only before the play reached the given listening threshold.
+    std::unordered_map<std::string, TrackAffinityRow> trackAffinities(
+        ListenTracker::Policy threshold = ListenTracker::Policy{}) const;
 
     // Backfill cursor and durable delivery-metadata persistence, stored in the
     // existing `meta` table (see the constructor). Empty string when the key is absent.

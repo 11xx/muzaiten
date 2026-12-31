@@ -3439,9 +3439,15 @@ void RuntimeIpcV2Test::secondaryWorkflowsCore()
         return jArr(request(std::string("playlist-tracks"), {{std::string("core_id"), coreId}}), std::string("items")).size() == 2;
     }, 5000));
 
-    const auto forkBasis = request(std::string("queue-playlist-diff"), {{std::string("include_ephemeral"), true}});
-    NT_VERIFY(ok(request(std::string("queue-playlist-edit-diff"), {{std::string("action"), std::string("fork")},
-        {std::string("diff_token"), jVal(forkBasis, std::string("diff_token"))}, {std::string("include_ephemeral"), true}, {std::string("name"), std::string("Queue fork")}})));
+    // The applied change can reach the page of tracks before it moves the playlist's
+    // revision. A token from in between is refused, and the next one is good.
+    NT_VERIFY(nt::waitFor([&] {
+        const auto forkBasis = request(std::string("queue-playlist-diff"), {{std::string("include_ephemeral"), true}});
+        const auto fork = request(std::string("queue-playlist-edit-diff"), {{std::string("action"), std::string("fork")},
+            {std::string("diff_token"), jVal(forkBasis, std::string("diff_token"))}, {std::string("include_ephemeral"), true}, {std::string("name"), std::string("Queue fork")}});
+        NT_VERIFY2(ok(fork) || jStr(fork, std::string("code")) == "stale-precondition", std::string(jDump(fork)).c_str());
+        return ok(fork);
+    }, 5000));
     NT_VERIFY(nt::waitFor([&] {
         for (const auto &entry : jArr(request(std::string("playlists-list")), std::string("playlists"))) {
             const auto playlist = asObj(entry);
@@ -3468,6 +3474,14 @@ void RuntimeIpcV2Test::secondaryWorkflowsCore()
     NT_COMPARE(jInt(merged, std::string("added")), 2);
     NT_VERIFY(!ok(request(std::string("queue-snapshot-merge"), {{std::string("key"), std::string("missing")}})));
     NT_COMPARE(jInt(request(std::string("queue-snapshots-remove"), {{std::string("keys"), Json::array({key})}}), std::string("removed")), 1);
+    // Removal answers before the store has committed it.
+    NT_VERIFY(nt::waitFor([&] {
+        const auto listed = request(std::string("queue-snapshots-list"));
+        const auto saved = jArr(listed, std::string("saved"));
+        return ok(listed) && std::ranges::none_of(saved, [&](const auto &snapshot) {
+            return jStr(asObj(snapshot), std::string("key")) == key;
+        });
+    }, 5000));
     NT_VERIFY(!ok(request(std::string("queue-snapshot-merge"), {{std::string("key"), key}})));
 }
 

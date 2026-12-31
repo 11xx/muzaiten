@@ -33,7 +33,7 @@ constexpr auto inertExtKind = checkpointInertExtensionKind;
 constexpr auto occurrenceKind = "org.muzaiten.recovery-listen-occurrence/1";
 constexpr auto passageKind = "org.muzaiten.recovery-portable-passage/1";
 constexpr auto proposalKind = "org.muzaiten.recovery-portable-order-proposal/1";
-constexpr auto queueHintsKind = "org.muzaiten.recovery-queue-hints/1";
+constexpr auto queueHintsKind = checkpointQueueHintsKind;
 constexpr auto queueKey = "org.muzaiten.recovery-queue.v1";
 constexpr std::string_view eventPrefix = "org.muzaiten.recovery-event-";
 
@@ -155,7 +155,9 @@ void restoreQueues(const Database &db, const PortableStop &stop)
     }
 }
 
-void restoreQueueHints(const Database &db, const Value &ext)
+// Each segment that holds hints for a queue holds the whole set, which may be
+// split over several records.
+void restoreQueueHints(const Database &db, const Value &ext, RowId segment, std::map<std::string, RowId> &restored)
 {
     if (textMember(ext, "class") != "private")
         fail(CoreErrorCode::Rejected, "Invalid recovery queue hints class");
@@ -166,8 +168,12 @@ void restoreQueueHints(const Database &db, const Value &ext)
         fail(CoreErrorCode::Rejected, "Recovery queue hints have no held queue");
     const auto playlistRow = section.integer(0);
     const auto &payload = mapMember(ext, "value");
-    write(db, R"(DELETE FROM ops_queue_occurrence_hint WHERE occurrence_rid IN
-        (SELECT occurrence_rid FROM occurrence WHERE playlist_rid=?1))", playlistRow);
+    const auto [previous, first] = restored.try_emplace(std::string(playlistId), segment);
+    if (first || previous->second != segment) {
+        previous->second = segment;
+        write(db, R"(DELETE FROM ops_queue_occurrence_hint WHERE occurrence_rid IN
+            (SELECT occurrence_rid FROM occurrence WHERE playlist_rid=?1))", playlistRow);
+    }
     for (const auto &[rawKey, rawValue] : *get<Value::Map>(&payload)) {
         const auto *occId = get<std::string>(&rawKey);
         const auto *rawHints = get<Bytes>(&rawValue);
@@ -3615,6 +3621,7 @@ void restoreCheckpointRecords(const Database &db, const PortableStage &stage, co
     restoreQueues(db, stop);
     std::map<std::pair<Bytes, std::string>, RestoredHistoricalSection> restoredHistoricalSections;
     std::map<std::pair<Bytes, RowId>, std::string> historicalRowOwner;
+    std::map<std::string, RowId> restoredHints;
     auto rows = extensions(stage);
     while (rows.next()) {
         checkCancelled(stop);
@@ -3638,7 +3645,7 @@ void restoreCheckpointRecords(const Database &db, const PortableStage &stage, co
                 fail(CoreErrorCode::Rejected, "Invalid recovery inert extension class");
             restoreInertExtension(db, mapMember(ext, "value"));
         } else if (kind == queueHintsKind) {
-            restoreQueueHints(db, ext);
+            restoreQueueHints(db, ext, rows.integer(1), restoredHints);
         } else if (kind.starts_with(eventPrefix)) {
             restoreEvent(db, ext, mapMember(ext, "value"));
             changedHistory = true;
@@ -3743,6 +3750,18 @@ void mergePriorGeneration(const Database &db, const OwnCheckpoint &choice,
             const auto nextSeq = pragma(db, "SELECT COALESCE(max(sequence),0)+1 FROM history_runtime");
             write(db, "INSERT INTO history_runtime VALUES(?1,?2,?3,?4)", nextSeq, eventId, eventKind, events.bytes(2));
             historyChanged = true;
+        }
+    }
+
+    // Admission lists every merged listen as imported. The installation that stays
+    // in use still recorded these itself and holds their track snapshots.
+    if (hasTable(priorHistory, "history_timeline")) {
+        Query own(priorHistory, "SELECT public_id FROM history_timeline WHERE locally_recorded=1 ORDER BY rid");
+        while (own.next()) {
+            checkCancelled(stop);
+            write(db, R"(UPDATE history_timeline SET locally_recorded=1
+                WHERE locally_recorded=0 AND rid=(SELECT rid FROM history_identity WHERE public_id=?1))", own.text(0));
+            if (sqlite3_changes(db.get())) historyChanged = true;
         }
     }
 

@@ -154,13 +154,13 @@ fs::path checkDatabaseFile(std::string_view path, const fs::path &root, bool noA
     const auto target = contained(path, root);
     if (noAliases && absolute(path) != target)
         throw Refusal(std::string(path), "Store path uses an alias");
-    std::error_code error;
-    const auto status = fs::status(target, error);
-    if (error == std::errc::no_such_file_or_directory) return target;
-    if (!error && fs::is_regular_file(status)) {
-        const auto links = fs::hard_link_count(target, error);
-        if (!error && links == 1) return target;
-        if (noAliases && error == std::errc::no_such_file_or_directory) return target;
+    // One look at the file, because another program can remove it between two.
+    // A file that is just being removed has no name left.
+    struct stat info {};
+    if (::stat(target.c_str(), &info) != 0) {
+        if (errno == ENOENT) return target;
+    } else if (S_ISREG(info.st_mode) && info.st_nlink <= 1) {
+        return target;
     }
     throw Refusal(std::string(path), "Cannot verify an isolated store file");
 }
@@ -175,6 +175,7 @@ std::optional<struct stat> privateFile(const fs::path &path)
         if (errno == ENOENT) return std::nullopt;
         throw Refusal(name, "Cannot verify domain store file");
     }
+    if (info.st_nlink == 0) return std::nullopt;
     if (!S_ISREG(info.st_mode) || info.st_uid != geteuid()
         || (info.st_mode & (S_IWGRP | S_IWOTH)) || info.st_nlink != 1)
         throw Refusal(name, "Unsafe domain store file");

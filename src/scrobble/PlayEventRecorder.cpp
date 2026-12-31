@@ -21,13 +21,19 @@ PlayEventRecorder::PlayEventRecorder()
                    std::chrono::system_clock::now().time_since_epoch())
             .count();
     })
+    , m_playingMsecsNow([] {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    })
 {
 }
 
-void PlayEventRecorder::setClock(std::function<std::int64_t()> clock)
+void PlayEventRecorder::setClock(std::function<std::int64_t()> wall, std::function<std::int64_t()> playing)
 {
-    if (clock) {
-        m_msecsNow = std::move(clock);
+    if (wall) {
+        m_playingMsecsNow = playing ? std::move(playing) : wall;
+        m_msecsNow = std::move(wall);
     }
 }
 
@@ -61,7 +67,7 @@ void PlayEventRecorder::trackStarted(const Track &track, bool userInitiated, con
     m_eventShuffleMode = m_shuffleMode;
     m_startedAtMs = now;
     m_accumulatedMs = 0;
-    m_segmentStartMs = now;
+    m_segmentStartMs = m_playingMsecsNow();
     m_playing = true;
     m_previousTrackPath = previous;
     m_previousRecording = previous.empty() ? std::string() : m_lastFinalizedRecording;
@@ -94,7 +100,7 @@ void PlayEventRecorder::resumeTrack(const Track &track, std::int64_t elapsedMs, 
     // the real listen, not the restore moment.
     m_startedAtMs = now - seed;
     m_accumulatedMs = seed;
-    m_segmentStartMs = now;
+    m_segmentStartMs = m_playingMsecsNow();
     m_playing = playing;
     m_previousTrackPath = previous;
     m_previousRecording = previous.empty() ? std::string() : m_lastFinalizedRecording;
@@ -117,9 +123,9 @@ void PlayEventRecorder::playbackStateChanged(bool playing)
         return;
     }
     if (!playing) {
-        m_accumulatedMs += std::max<std::int64_t>(0, now - m_segmentStartMs);
+        m_accumulatedMs += std::max<std::int64_t>(0, m_playingMsecsNow() - m_segmentStartMs);
     } else {
-        m_segmentStartMs = now;
+        m_segmentStartMs = m_playingMsecsNow();
     }
     m_playing = playing;
 }
@@ -139,9 +145,9 @@ void PlayEventRecorder::setShuffleMode(const std::string &mode)
     m_shuffleMode = mode;
 }
 
-std::int64_t PlayEventRecorder::playedMs(std::int64_t now) const
+std::int64_t PlayEventRecorder::playedMs() const
 {
-    return m_accumulatedMs + (m_playing ? std::max<std::int64_t>(0, now - m_segmentStartMs) : 0);
+    return m_accumulatedMs + (m_playing ? std::max<std::int64_t>(0, m_playingMsecsNow() - m_segmentStartMs) : 0);
 }
 
 void PlayEventRecorder::finalizeOpenEvent(const std::string &outcome)
@@ -150,7 +156,7 @@ void PlayEventRecorder::finalizeOpenEvent(const std::string &outcome)
         return;
     }
     const std::int64_t now = m_msecsNow();
-    const std::int64_t played = playedMs(now);
+    const std::int64_t played = playedMs();
 
     const auto display = m_track.persistedDisplayFields(Track::Destination::Private);
     ListenHistoryStore::PlayEvent event;

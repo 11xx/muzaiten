@@ -21,6 +21,7 @@
 #include <iostream>
 #include <mutex>
 #include <string>
+#include <sys/resource.h>
 #include <thread>
 #include <unistd.h>
 #include <utime.h>
@@ -148,6 +149,20 @@ void writeFlacWithPicture(const fs::path &p, const std::vector<std::uint8_t> &im
     auto *pic = new TagLib::FLAC::Picture();
     pic->setType(TagLib::FLAC::Picture::FrontCover);
     pic->setMimeType(mime);
+    pic->setData(TagLib::ByteVector(reinterpret_cast<const char *>(imgBytes.data()),
+                                    static_cast<unsigned int>(imgBytes.size())));
+    flac.addPicture(pic);
+    const bool saved = flac.save();
+    assert(saved);
+    (void)saved;
+}
+
+void addFlacPicture(const fs::path &p, const std::vector<std::uint8_t> &imgBytes, TagLib::FLAC::Picture::Type type)
+{
+    TagLib::FLAC::File flac(p.c_str());
+    auto *pic = new TagLib::FLAC::Picture();
+    pic->setType(type);
+    pic->setMimeType("image/png");
     pic->setData(TagLib::ByteVector(reinterpret_cast<const char *>(imgBytes.data()),
                                     static_cast<unsigned int>(imgBytes.size())));
     flac.addPicture(pic);
@@ -299,6 +314,48 @@ void testSourceByteSha256Dedup()
     std::cout << "PASS testSourceByteSha256Dedup\n";
 }
 
+// A hand-written TIFF: one uncompressed strip of RGBA pixels with unassociated alpha.
+void testTiffAlphaKeepsColors()
+{
+    if (!isSupportedImageExtension("tiff")) {
+        std::cout << "SKIP testTiffAlphaKeepsColors: built without TIFF\n";
+        return;
+    }
+    constexpr std::uint32_t kSide = 16;
+    constexpr std::uint32_t kPixels = 8;
+    constexpr std::uint32_t kDepths = kPixels + kSide * kSide * 4;
+    constexpr std::uint32_t kDirectory = kDepths + 8;
+    std::vector<std::uint8_t> tiff{'I', 'I', 42, 0};
+    const auto put = [&](std::uint32_t value, int bytes) {
+        for (int i = 0; i < bytes; ++i) tiff.push_back(static_cast<std::uint8_t>(value >> (8 * i)));
+    };
+    put(kDirectory, 4);
+    for (std::uint32_t i = 0; i < kSide * kSide; ++i) tiff.insert(tiff.end(), {200, 100, 50, 128});
+    for (int i = 0; i < 4; ++i) put(8, 2);
+    struct Entry { std::uint32_t tag, type, count, value; };
+    constexpr Entry kEntries[] = {
+        {256, 4, 1, kSide}, {257, 4, 1, kSide}, {258, 3, 4, kDepths}, {259, 3, 1, 1}, {262, 3, 1, 2},
+        {273, 4, 1, kPixels}, {277, 3, 1, 4}, {278, 4, 1, kSide}, {279, 4, 1, kSide * kSide * 4},
+        {284, 3, 1, 1}, {338, 3, 1, 2},
+    };
+    put(static_cast<std::uint32_t>(std::size(kEntries)), 2);
+    for (const auto &e : kEntries) {
+        put(e.tag, 2);
+        put(e.type, 2);
+        put(e.count, 4);
+        put(e.value, 4);
+    }
+    put(0, 4);
+
+    const RawImage image = decodeSourceBytes(tiff);
+    CHECK(image.valid() && image.format == PixelFormat::Rgba8888);
+    CHECK(image.pixels[3] == 128);
+    CHECK(std::abs(image.pixels[0] - 200) <= 1);
+    CHECK(std::abs(image.pixels[1] - 100) <= 1);
+    CHECK(std::abs(image.pixels[2] - 50) <= 1);
+    std::cout << "PASS testTiffAlphaKeepsColors\n";
+}
+
 // 3. Multi-tier emission + JPEG q90 4:4:4@64/128 & 4:2:0@256 + real alpha PNG + avg_rgb.
 void testMultiTierAndCodecInvariants()
 {
@@ -403,6 +460,63 @@ void testMultiTierAndCodecInvariants()
     std::cout << "PASS testMultiTierAndCodecInvariants\n";
 }
 
+// A camera stores the picture as the sensor saw it and records which way is up.
+void testJpegOrientationIsApplied()
+{
+    // Quadrants: red, green over blue, white. Wide enough to tell a swap of the sides.
+    constexpr int kW = 96;
+    constexpr int kH = 64;
+    RawImage stored;
+    stored.width = kW;
+    stored.height = kH;
+    stored.format = PixelFormat::Rgb888;
+    for (int y = 0; y < kH; ++y) {
+        for (int x = 0; x < kW; ++x) {
+            const bool right = x >= kW / 2;
+            const bool bottom = y >= kH / 2;
+            stored.pixels.push_back(right == bottom ? 255 : 0);
+            stored.pixels.push_back(right ? 255 : 0);
+            stored.pixels.push_back(bottom ? 255 : 0);
+        }
+    }
+    const auto plain = encodeJpeg(stored, 128, 95);
+    const auto withOrientation = [&](std::uint8_t value, bool little) {
+        std::vector<std::uint8_t> exif{0xFF, 0xE1, 0, 34, 'E', 'x', 'i', 'f', 0, 0};
+        const std::vector<std::uint8_t> le{'I', 'I', 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0, value, 0, 0, 0,
+                                           0, 0, 0, 0};
+        const std::vector<std::uint8_t> be{'M', 'M', 0, 42, 0, 0, 0, 8, 0, 1, 0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, value, 0, 0,
+                                           0, 0, 0, 0};
+        const auto &tiff = little ? le : be;
+        exif.insert(exif.end(), tiff.begin(), tiff.end());
+        auto jpeg = plain;
+        jpeg.insert(jpeg.begin() + 2, exif.begin(), exif.end());
+        return jpeg;
+    };
+    // Corners of the shown picture: top left, top right, bottom left, bottom right.
+    const auto corners = [](const RawImage &image) {
+        std::string out;
+        for (const int y : {4, image.height - 5}) {
+            for (const int x : {4, image.width - 5}) {
+                const std::uint8_t *p = image.pixels.data() + (y * image.width + x) * 3;
+                out.push_back(p[0] > 128 ? (p[1] > 128 ? 'W' : 'R') : (p[1] > 128 ? 'G' : 'B'));
+            }
+        }
+        return out;
+    };
+    static constexpr const char *kShown[9] = {"", "RGBW", "GRWB", "WBGR", "BWRG", "RBGW", "BRWG", "WGBR", "GWRB"};
+    for (std::uint8_t value = 1; value <= 8; ++value) {
+        for (const bool little : {true, false}) {
+            const RawImage image = decodeSourceBytes(withOrientation(value, little));
+            CHECK(image.valid());
+            CHECK(image.width == (value >= 5 ? kH : kW));
+            CHECK(corners(image) == kShown[value]);
+        }
+    }
+    CHECK(corners(decodeSourceBytes(withOrientation(9, true))) == "RGBW");
+    CHECK(corners(decodeSourceBytes(plain)) == "RGBW");
+    std::cout << "PASS testJpegOrientationIsApplied\n";
+}
+
 void testLocalSourceRevalidation()
 {
     TempDir tmp;
@@ -456,6 +570,35 @@ void testLocalSourceRevalidation()
     CHECK(store.clear() > 0);
     CHECK(!store.probeLocal(dir, "", 256).hit);
     std::cout << "PASS testLocalSourceRevalidation\n";
+}
+
+// A cover that cannot be stored right now is worth asking for again.
+void testFailedWriteIsNotAMissingCover()
+{
+    TempDir tmp;
+    StoreConfig cfg;
+    cfg.cacheDir = (tmp.path / "cache").string();
+    cfg.workerThreads = 1;
+    const auto cover = makeSolidPngBytes(300, 300, 200, 30, 30);
+    const fs::path album = tmp.path / "album";
+    writeFileBytes(album / "cover.png", cover);
+    ArtworkStore store(cfg);
+    store.waitForIdle();
+
+    // A file in place of the shard directory refuses the write, as a full disk does.
+    const fs::path shard = tmp.path / "cache/artwork-v2" / sha256Hex(cover).substr(0, 2);
+    writeFileBytes(shard, {1});
+    CHECK(resolveLocalSync(store, album.string(), "", 256).status == ResolveStatus::TransientMissing);
+    CHECK(!store.localMissCurrent(album.string(), ""));
+
+    CHECK(fs::remove(shard));
+    CHECK(resolveLocalSync(store, album.string(), "", 256).status == ResolveStatus::Ready);
+
+    // An image that cannot be decoded stays a definitive miss.
+    const fs::path broken = tmp.path / "broken";
+    writeFileBytes(broken / "cover.png", {1, 2, 3, 4});
+    CHECK(resolveLocalSync(store, broken.string(), "", 256).status == ResolveStatus::DefinitiveMissing);
+    std::cout << "PASS testFailedWriteIsNotAMissingCover\n";
 }
 
 void testLocalEmbeddedSelectionAcrossRestart()
@@ -516,6 +659,45 @@ void testLocalEmbeddedSelectionAcrossRestart()
     CHECK(!restarted.probeLocal("", a, 128).hit);
     CHECK(resolveLocalSync(restarted, "", a, 128).contentId == sha256Hex(red));
     std::cout << "PASS testLocalEmbeddedSelectionAcrossRestart\n";
+}
+
+// A file can hold an icon, a back cover and the front cover in any order.
+void testEmbeddedFrontCoverIsPreferred()
+{
+    using Picture = TagLib::FLAC::Picture;
+    TempDir tmp;
+    StoreConfig cfg;
+    cfg.cacheDir = (tmp.path / "cache").string();
+    cfg.workerThreads = 1;
+    ArtworkStore store(cfg);
+    const auto icon = makeSolidPngBytes(32, 32, 20, 210, 40);
+    const auto back = makeSolidPngBytes(300, 300, 20, 40, 230);
+    const auto front = makeSolidPngBytes(300, 300, 220, 20, 20);
+    static constexpr std::uint8_t kFlac[42] = {'f', 'L', 'a', 'C', 0x80, 0, 0, 0x22, 0x10, 0, 0x10, 0,
+                                               0, 0, 0, 0, 0, 0, 0x0A, 0xC4, 0x42, 0xF0};
+    const std::vector<std::uint8_t> empty(std::begin(kFlac), std::end(kFlac));
+
+    const fs::path all = tmp.path / "all" / "a.flac";
+    writeFileBytes(all, empty);
+    addFlacPicture(all, icon, Picture::FileIcon);
+    addFlacPicture(all, back, Picture::BackCover);
+    addFlacPicture(all, front, Picture::FrontCover);
+    CHECK(resolveLocalSync(store, "", all.string(), 256).contentId == sha256Hex(front));
+    std::uint32_t position = 99;
+    CHECK(ArtworkStore::readLocalArtworkSourceBytes(LocalArtSourceKind::Embedded, all.string(), &position) == front);
+    CHECK(position == 2);
+
+    const fs::path noFront = tmp.path / "no-front" / "a.flac";
+    writeFileBytes(noFront, empty);
+    addFlacPicture(noFront, icon, Picture::FileIcon);
+    addFlacPicture(noFront, back, Picture::BackCover);
+    CHECK(resolveLocalSync(store, "", noFront.string(), 256).contentId == sha256Hex(back));
+
+    const fs::path onlyIcon = tmp.path / "only-icon" / "a.flac";
+    writeFileBytes(onlyIcon, empty);
+    addFlacPicture(onlyIcon, icon, Picture::FileIcon);
+    CHECK(resolveLocalSync(store, "", onlyIcon.string(), 256).contentId == sha256Hex(icon));
+    std::cout << "PASS testEmbeddedFrontCoverIsPreferred\n";
 }
 
 // 4. Folder-probe negative/positive caching & invalidation (dir mtime, file overwrite, subdir mtime).
@@ -595,6 +777,42 @@ void testFolderProbeCacheAndInvalidation()
     std::cout << "PASS testFolderProbeCacheAndInvalidation\n";
 }
 
+// An interrupted download can leave an empty or damaged cover.jpg.
+void testDamagedCoverFallsBackToAnotherImage()
+{
+    TempDir tmp;
+    StoreConfig cfg;
+    cfg.cacheDir = (tmp.path / "cache").string();
+    cfg.workerThreads = 1;
+    ArtworkStore store(cfg);
+    const auto front = makeSolidPngBytes(300, 300, 220, 20, 20);
+    const auto other = makeSolidPngBytes(300, 300, 20, 210, 40);
+    const auto embedded = makeSolidPngBytes(300, 300, 20, 40, 230);
+
+    const fs::path empty = tmp.path / "empty";
+    writeFileBytes(empty / "cover.jpg", {});
+    writeFileBytes(empty / "front.png", front);
+    writeFileBytes(empty / "page 2.png", other);
+    CHECK(resolveLocalSync(store, empty.string(), "", 256).contentId == sha256Hex(front));
+
+    // A song's own picture still comes before the remaining images.
+    const fs::path damaged = tmp.path / "damaged";
+    writeFileBytes(damaged / "cover.jpg", {0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3});
+    writeFileBytes(damaged / "page 2.png", other);
+    writeFlacWithPicture(damaged / "a.flac", embedded, "image/png");
+    CHECK(resolveLocalSync(store, "", (damaged / "a.flac").string(), 256).contentId == sha256Hex(embedded));
+
+    // Repairing the file restores it.
+    writeFileBytes(empty / "cover.jpg", other);
+    CHECK(resolveLocalSync(store, empty.string(), "", 256).contentId == sha256Hex(other));
+
+    const fs::path none = tmp.path / "none";
+    writeFileBytes(none / "cover.jpg", {});
+    writeFileBytes(none / "front.png", {1, 2, 3});
+    CHECK(resolveLocalSync(store, none.string(), "", 256).status == ResolveStatus::DefinitiveMissing);
+    std::cout << "PASS testDamagedCoverFallsBackToAnotherImage\n";
+}
+
 // 5. Extension ref alias lookup (without sha256) + survival across extension upgrade / reconnect.
 void testExtensionAliasAndReconnectSurvival()
 {
@@ -641,6 +859,36 @@ void testExtensionAliasAndReconnectSurvival()
     CHECK(lookupExtSync(store, "org.test.ytm", "", "other", expectedSha, 256).contentId == expectedSha);
     CHECK(!store.probeExtension("org.test.ytm", "", "other", "", 256).hit);
     std::cout << "PASS testExtensionAliasAndReconnectSurvival\n";
+}
+
+// Copying an album from macOS can leave "._Album cover.png" beside the image.
+void testAppleDoubleFilesAreNotCovers()
+{
+    TempDir tmp;
+    StoreConfig cfg;
+    cfg.cacheDir = (tmp.path / "cache").string();
+    cfg.workerThreads = 1;
+    const fs::path album = tmp.path / "album";
+    const auto cover = makeSolidPngBytes(300, 300, 220, 20, 20);
+    writeFileBytes(album / "Album cover.png", cover);
+    writeFileBytes(album / "._Album cover.png", {0x00, 0x05, 0x16, 0x07, 0x00, 0x02, 0x00, 0x00});
+    {
+        ArtworkStore store(cfg);
+        const auto result = resolveLocalSync(store, album.string(), "", 256);
+        CHECK(result.status == ResolveStatus::Ready);
+        CHECK(result.contentId == sha256Hex(cover));
+        store.waitForIdle();
+    }
+
+    // A remembered folder choice is held to the same rule.
+    sqlite3 *db = nullptr;
+    CHECK(sqlite3_open((tmp.path / "cache/artwork-v2.sqlite").c_str(), &db) == SQLITE_OK);
+    const std::string sql = "UPDATE folder_probe SET resolved_path='" + (album / "._Album cover.png").string() + "'";
+    CHECK(sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+    sqlite3_close(db);
+    ArtworkStore store(cfg);
+    CHECK(resolveLocalSync(store, album.string(), "", 256).status == ResolveStatus::Ready);
+    std::cout << "PASS testAppleDoubleFilesAreNotCovers\n";
 }
 
 // 6. One-dial auto + fixed budget LRU eviction down to 90% + disk unlink + startup orphan sweep.
@@ -739,6 +987,59 @@ void testOneDialBudgetLruAndOrphanSweep()
     std::cout << "PASS testOneDialBudgetLruAndOrphanSweep\n";
 }
 
+// 6a. A damaged index is rebuilt instead of leaving the listener without covers.
+void testDamagedIndexIsRebuilt()
+{
+    TempDir tmp;
+    StoreConfig cfg;
+    cfg.cacheDir = (tmp.path / "cache").string();
+    cfg.workerThreads = 1;
+    const fs::path index = tmp.path / "cache/artwork-v2.sqlite";
+    const fs::path album = tmp.path / "album";
+    writeFileBytes(album / "cover.png", makeSolidPngBytes(300, 300, 200, 30, 30));
+
+    // The header is not SQLite's.
+    writeFileBytes(index, std::vector<std::uint8_t>(8192, 'x'));
+    {
+        ArtworkStore store(cfg);
+        CHECK(store.status().persistent);
+        CHECK(resolveLocalSync(store, album.string(), "", 256).status == ResolveStatus::Ready);
+        store.waitForIdle();
+    }
+
+    // The header and schema are intact and the rendition table's root page is not.
+    int rootPage = 0;
+    int pageSize = 0;
+    {
+        sqlite3 *db = nullptr;
+        CHECK(sqlite3_open(index.c_str(), &db) == SQLITE_OK);
+        CHECK(sqlite3_exec(db, "PRAGMA wal_checkpoint(TRUNCATE)", nullptr, nullptr, nullptr) == SQLITE_OK);
+        const auto readInt = [](void *out, int, char **values, char **) {
+            *static_cast<int *>(out) = std::atoi(values[0]);
+            return 0;
+        };
+        sqlite3_exec(db, "SELECT rootpage FROM sqlite_schema WHERE name='renditions'", readInt, &rootPage, nullptr);
+        sqlite3_exec(db, "PRAGMA page_size", readInt, &pageSize, nullptr);
+        sqlite3_close(db);
+    }
+    CHECK(rootPage > 1 && pageSize > 0);
+    {
+        std::fstream file(index, std::ios::binary | std::ios::in | std::ios::out);
+        file.seekp(static_cast<std::streamoff>(rootPage - 1) * pageSize);
+        const std::vector<char> garbage(static_cast<std::size_t>(pageSize), '\x7f');
+        file.write(garbage.data(), pageSize);
+    }
+    {
+        ArtworkStore store(cfg);
+        CHECK(store.status().persistent);
+        const auto result = resolveLocalSync(store, album.string(), "", 256);
+        CHECK(result.status == ResolveStatus::Ready);
+        CHECK(fs::exists(result.path));
+        CHECK(store.status().entryCount == 3);
+    }
+    std::cout << "PASS testDamagedIndexIsRebuilt\n";
+}
+
 // 7. Disposable legacy migration: unlinks legacy artwork.sqlite* and artwork-files/ asynchronously.
 void testLegacyMigrationCleanup()
 {
@@ -764,6 +1065,41 @@ void testLegacyMigrationCleanup()
     CHECK(fs::exists(cacheDir / "artwork-v2.sqlite"));
     CHECK(fs::is_directory(cacheDir / "artwork-v2"));
     std::cout << "PASS testLegacyMigrationCleanup\n";
+}
+
+// The free-space reserve is a share of the volume. Falling below it on a large
+// disk must not evict every cover but the newest.
+void testNearlyFullDiskKeepsVisibleCovers()
+{
+    TempDir tmp;
+    StoreConfig cfg;
+    cfg.cacheDir = (tmp.path / "cache").string();
+    cfg.workerThreads = 1;
+    std::atomic<std::int64_t> freeBytes{30LL * 1024 * ArtworkSizing::kMiB};
+    cfg.volumeSpaceProvider = [&](const std::string &) {
+        return VolumeSpace{freeBytes.load(), 4096LL * 1024 * ArtworkSizing::kMiB}; // 4 TiB volume
+    };
+    ArtworkStore store(cfg);
+    store.waitForIdle();
+    std::vector<std::string> paths;
+    for (int i = 0; i < 6; ++i) {
+        const fs::path d = tmp.path / ("album_" + std::to_string(i));
+        writeFileBytes(d / "cover.jpg", makeNoisyJpegBytes(256, 256, static_cast<std::uint32_t>(300 + i * 17)));
+        const auto r = resolveLocalSync(store, d.string(), "", 256);
+        CHECK(r.status == ResolveStatus::Ready);
+        paths.push_back(r.path);
+    }
+    for (const auto &path : paths) CHECK(fs::exists(path));
+    CHECK(store.stats().evictionCount == 0);
+    CHECK(store.status().limitedByFreeSpace);
+
+    // With no room left the pool still gives most of its space back.
+    const auto used = store.status().usedBytes;
+    freeBytes = 0;
+    store.setLibraryMetrics(1, 256);
+    store.waitForIdle();
+    CHECK(store.status().usedBytes <= used / 4);
+    std::cout << "PASS testNearlyFullDiskKeepsVisibleCovers\n";
 }
 
 // 8. Priority ordering (Critical preempts Prefetch) & cancellation of not-yet-started jobs.
@@ -846,6 +1182,34 @@ void testPriorityOrderingAndCancellation()
     }
     CHECK(posCrit < posPref);
     std::cout << "PASS testPriorityOrderingAndCancellation\n";
+}
+
+// A song that cannot be opened for a moment keeps its embedded cover.
+void testBusyFileIsNotAMissingCover()
+{
+    TempDir tmp;
+    StoreConfig cfg;
+    cfg.cacheDir = (tmp.path / "cache").string();
+    cfg.workerThreads = 1;
+    const fs::path song = tmp.path / "album" / "a.flac";
+    const auto cover = makeSolidPngBytes(300, 300, 220, 20, 20);
+    writeFlacWithPicture(song, cover, "image/png");
+    ArtworkStore store(cfg);
+    store.waitForIdle();
+
+    rlimit usual{};
+    CHECK(::getrlimit(RLIMIT_NOFILE, &usual) == 0);
+    rlimit none = usual;
+    none.rlim_cur = 0;
+    CHECK(::setrlimit(RLIMIT_NOFILE, &none) == 0);
+    const auto busy = resolveLocalSync(store, "", song.string(), 256);
+    CHECK(::setrlimit(RLIMIT_NOFILE, &usual) == 0);
+    CHECK(busy.status == ResolveStatus::TransientMissing);
+
+    const auto later = resolveLocalSync(store, "", song.string(), 256);
+    CHECK(later.status == ResolveStatus::Ready);
+    CHECK(later.contentId == sha256Hex(cover));
+    std::cout << "PASS testBusyFileIsNotAMissingCover\n";
 }
 
 // 9. Warm-only probes (probeLocal / probeExtension), batched touchRenditions, and reconcileDesiredKeys.
@@ -1003,6 +1367,36 @@ void testWarmProbesBatchedTouchAndReconcile()
     // Dropped cover recDirs[2] was never materialized on disk!
     CHECK(!store.probeLocal(recDirs[2].string(), "", 256).hit);
     std::cout << "PASS testWarmProbesBatchedTouchAndReconcile\n";
+}
+
+// An image named after its album is the cover, also when that name contains "back" or "obi".
+void testAlbumNameIsNotAnotherSleevePart()
+{
+    TempDir tmp;
+    StoreConfig cfg;
+    cfg.cacheDir = (tmp.path / "cache").string();
+    cfg.workerThreads = 1;
+    ArtworkStore store(cfg);
+    const auto wanted = makeSolidPngBytes(300, 300, 220, 20, 20);
+    const auto other = makeSolidPngBytes(300, 300, 20, 40, 230);
+    const auto shown = [&](const std::string &album, const std::string &wantedName, const std::string &otherName) {
+        const fs::path dir = tmp.path / album;
+        writeFileBytes(dir / wantedName, wanted);
+        writeFileBytes(dir / otherName, other);
+        return resolveLocalSync(store, dir.string(), "", 256).contentId == sha256Hex(wanted);
+    };
+    for (const std::string album : {"Back to the Harbor", "Mobile Lanterns", "Scandium", "Inserted Coins"}) {
+        CHECK(shown(album, album + ".png", "artist.png"));
+        CHECK(shown(album + " (Deluxe)", album + ".png", "artist.png"));
+    }
+    // Other parts of the sleeve still come last.
+    int number = 0;
+    for (const std::string part : {"back", "Back1", "scan 01", "Scans", "booklet-02", "obi", "insert"}) {
+        CHECK(shown("Album " + std::to_string(++number), "photo.png", part + ".png"));
+    }
+    CHECK(shown("Back to the Porch", "photo.png", "back.png"));
+    CHECK(shown("Back to the Garden", "photo.png", "back 2.png"));
+    std::cout << "PASS testAlbumNameIsNotAnotherSleevePart\n";
 }
 
 void testExtensionOwnershipAndSelection()
@@ -1193,6 +1587,50 @@ void testIndexMaintenance()
     std::cout << "PASS testIndexMaintenance\n";
 }
 
+// Closing leaves the rest of a startup sweep for the next launch.
+void testShutdownAbandonsStartupSweep()
+{
+    constexpr int kShards = 256;
+    constexpr int kFilesPerShard = 80;
+    TempDir tmp;
+    StoreConfig cfg;
+    cfg.cacheDir = (tmp.path / "cache").string();
+    cfg.workerThreads = 1;
+    const auto orphan = [&](int shard, int file) {
+        char prefix[3];
+        char suffix[7];
+        std::snprintf(prefix, sizeof(prefix), "%02x", static_cast<unsigned>(shard) & 0xFFU);
+        std::snprintf(suffix, sizeof(suffix), "%06x", static_cast<unsigned>(file) & 0xFFFFFFU);
+        return tmp.path / "cache/artwork-v2" / prefix / (prefix + std::string(56, 'a') + suffix + "-64.jpg");
+    };
+    for (int s = 0; s < kShards; ++s) {
+        for (int f = 0; f < kFilesPerShard; ++f) writeFileBytes(orphan(s, f), {1});
+    }
+    {
+        ArtworkStore store(cfg);
+        const auto started = [&] {
+            for (int s = 0; s < kShards; ++s) {
+                if (!fs::exists(orphan(s, 0))) return true;
+            }
+            return false;
+        };
+        while (!started()) std::this_thread::yield();
+        store.shutdown();
+        CHECK(!store.stats().startupSweepDone);
+    }
+    int left = 0;
+    for (int s = 0; s < kShards; ++s) {
+        for (int f = 0; f < kFilesPerShard; ++f) left += fs::exists(orphan(s, f)) ? 1 : 0;
+    }
+    CHECK(left > 0);
+
+    ArtworkStore store(cfg);
+    store.waitForIdle();
+    CHECK(store.stats().startupSweepDone);
+    CHECK(store.stats().orphanFilesRemoved == static_cast<std::uint64_t>(left));
+    std::cout << "PASS testShutdownAbandonsStartupSweep\n";
+}
+
 // 10. Extension multi-size ingest never downgrades a higher-tier ext_ref_alias,
 //     and higher-tier ingest upgrades a lower-tier alias cleanly.
 void testExtensionMultiSizeAliasNoDowngrade()
@@ -1246,6 +1684,37 @@ void testExtensionMultiSizeAliasNoDowngrade()
     CHECK(upgraded512.hit && upgraded512.contentId == sha512 && upgraded512.tier == 512);
 
     std::cout << "PASS testExtensionMultiSizeAliasNoDowngrade\n";
+}
+
+// Giving a cover its read permission back is enough to show it.
+void testUnreadableCoverIsNotAMissingCover()
+{
+    if (::geteuid() == 0) {
+        std::cout << "SKIP testUnreadableCoverIsNotAMissingCover: root reads every file\n";
+        return;
+    }
+    TempDir tmp;
+    StoreConfig cfg;
+    cfg.cacheDir = (tmp.path / "cache").string();
+    cfg.workerThreads = 1;
+    const fs::path album = tmp.path / "album";
+    const fs::path image = album / "cover.png";
+    const auto cover = makeSolidPngBytes(300, 300, 220, 20, 20);
+    writeFileBytes(image, cover);
+    fs::permissions(image, fs::perms::none);
+    {
+        ArtworkStore store(cfg);
+        CHECK(resolveLocalSync(store, album.string(), "", 256).status == ResolveStatus::TransientMissing);
+        fs::permissions(image, fs::perms::owner_read);
+        CHECK(resolveLocalSync(store, album.string(), "", 256).contentId == sha256Hex(cover));
+    }
+    // An album without any image is still settled at once.
+    const fs::path bare = tmp.path / "bare";
+    fs::create_directories(bare);
+    ArtworkStore store(cfg);
+    CHECK(resolveLocalSync(store, bare.string(), "", 256).status == ResolveStatus::DefinitiveMissing);
+    CHECK(resolveLocalSync(store, bare.string(), "", 256).status == ResolveStatus::DefinitiveMissing);
+    std::cout << "PASS testUnreadableCoverIsNotAMissingCover\n";
 }
 
 // 11. probeByContentId exact tier miss vs allowLowerTierFallback returning largest live lower tier.
@@ -1674,18 +2143,30 @@ int main()
 {
     testCanonicalTiers();
     testSourceByteSha256Dedup();
+    testTiffAlphaKeepsColors();
     testMultiTierAndCodecInvariants();
+    testJpegOrientationIsApplied();
     testLocalSourceRevalidation();
+    testFailedWriteIsNotAMissingCover();
     testLocalEmbeddedSelectionAcrossRestart();
+    testEmbeddedFrontCoverIsPreferred();
     testFolderProbeCacheAndInvalidation();
+    testDamagedCoverFallsBackToAnotherImage();
     testExtensionAliasAndReconnectSurvival();
+    testAppleDoubleFilesAreNotCovers();
     testOneDialBudgetLruAndOrphanSweep();
+    testDamagedIndexIsRebuilt();
     testLegacyMigrationCleanup();
+    testNearlyFullDiskKeepsVisibleCovers();
     testPriorityOrderingAndCancellation();
+    testBusyFileIsNotAMissingCover();
     testWarmProbesBatchedTouchAndReconcile();
+    testAlbumNameIsNotAnotherSleevePart();
     testExtensionOwnershipAndSelection();
     testIndexMaintenance();
+    testShutdownAbandonsStartupSweep();
     testExtensionMultiSizeAliasNoDowngrade();
+    testUnreadableCoverIsNotAMissingCover();
     testProbeByContentIdLowerTierFallback();
     testExtensionSubjectAliasPrivacyAndReplacement();
     testAdditiveSubjectAliasMigration();

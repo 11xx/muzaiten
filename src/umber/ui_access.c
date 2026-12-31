@@ -790,6 +790,39 @@ static void files_explorer(mzt_access *a, const char *parent) {
     }
 }
 
+/* The floating message covers whatever lies under it, so it is the frontmost node.
+ * Only a dialog is drawn over it. OVER is that dialog's box. */
+static void notice(mzt_access *a, const char *root, gishur_box over) {
+    const mzt_ui *u = a->ui;
+    if (u->active_sheet != MZT_SHEET_NONE || u->drop.collecting) return;
+    gishur_box shared = intersect(popup(u->popup_toast_rect), over);
+    if (shared.width > 0 && shared.height > 0) return;
+    if (*u->status_notice)
+        node(a, root, popup(u->popup_toast_rect), "frame/notice", "label", u->status_notice, "", ENABLED, 0);
+    else if (u->link_notice)
+        button(a, root, popup(u->popup_toast_rect), "frame/link-notice", u->link_notice);
+}
+
+/* Each strip is read before the buttons drawn over it. */
+static void strips(mzt_access *a, const char *root) {
+    const mzt_ui *u = a->ui;
+    const mzt_ipc_state *s = a->st;
+    if (u->dsd_drawn_id)
+        node(a, root, box(a, ID_S3D_DSD), "frame/take-over", "label",
+             format(a, "Take over %s", s->dsd_device), "", ENABLED, 0);
+    if (u->output_warning_box.width > 0) {
+        node(a, root, u->output_warning_box, "frame/output-warning", "label", s->output_warning, "", ENABLED, 0);
+        button(a, root, u->output_warning_box, "frame/audio-output", "Audio Output");
+    }
+    if (*s->stall_message)
+        node(a, root, box(a, ID_S3D_STALL), "frame/stalled", "label",
+             format(a, "Playback stalled: %s", s->stall_message), "", ENABLED, 0);
+    for (unsigned i = 1; i < MZT_READ_SCOPE_COUNT; ++i)
+        if (u->read_retry_boxes[i].width > 0)
+            node(a, root, box(a, ID_S3D_READ_BASE + i), format(a, "frame/read-failure[%u]", i), "label",
+                 s->read_failures[i].message, "", ENABLED, 0);
+}
+
 static void workspace(mzt_access *a, const char *root) {
     mzt_ui *u = a->ui;
     const char *menu = node(a, root, box(a, ID_MENU_STRIP), "frame/menubar", "menu", "Main menu", "", ENABLED, 0);
@@ -888,12 +921,15 @@ static void workspace(mzt_access *a, const char *root) {
         for (int i = 0; i < 6; ++i) if (u->rs_info_link_valid[i])
             node(a, p, u->rs_info_link_boxes[i], format(a, "frame/info[%d]", i), "link", info[i], "", ENABLED, ACT);
     }
+    strips(a, root);
     for (int i = 0; i < MZT_READ_SCOPE_COUNT; ++i) {
         button(a, root, u->read_retry_boxes[i], format(a, "frame/retry[%d]", i), "Retry");
         button(a, root, u->read_dismiss_boxes[i], format(a, "frame/dismiss[%d]", i), "Dismiss");
     }
-    button(a, root, u->dsd_accept_box, "frame/accept", "Accept");
-    button(a, root, u->dsd_decline_box, "frame/decline", "Decline");
+    if (u->dsd_drawn_id) {
+        button(a, root, u->dsd_accept_box, "frame/accept", "Take Over");
+        button(a, root, u->dsd_decline_box, "frame/decline", "Decline");
+    }
     button(a, root, u->report_warning_box, "frame/manage-reports", "Manage undelivered reports");
 }
 
@@ -1618,7 +1654,13 @@ const ush_access_tree *mzt_access_build(mzt_access *a, mzt_ui *ui, const mzt_ipc
     uint64_t owner = mzt_visible_overlay(ui);
     if (owner) overlay(a, root, owner);
     else workspace(a, root);
-    if (a->failed || (owner && a->tree.count < 2) || !finish(a)) {
+    const bool drawn = a->tree.count > 1;
+    gishur_box over = {0};
+    if (ui->dlg.active != MZT_DLG_NONE && drawn)
+        over = (gishur_box){.x = (float)a->nodes[1].x, .y = (float)a->nodes[1].y,
+                            .width = (float)a->nodes[1].width, .height = (float)a->nodes[1].height};
+    notice(a, root, over);
+    if (a->failed || (owner && !drawn) || !finish(a)) {
         a->tree.count = 0;
         return NULL;
     }

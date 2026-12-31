@@ -104,10 +104,11 @@ std::vector<std::string> AppCore::pathsForSongKeyOfTrack(const std::string &trac
                 continue;
             }
             const auto git = contentGroups.find(path);
+            const bool known = textIdentifiesSong(artist);
             const SongIdentity::TrackIdentity identity{
                 path,
-                artist,
-                title,
+                known ? artist : std::string{},
+                known ? title : std::string{},
                 recordingMbid,
                 git == contentGroups.end() ? -1 : git->second,
             };
@@ -115,7 +116,7 @@ std::vector<std::string> AppCore::pathsForSongKeyOfTrack(const std::string &trac
 
             if (!recordingMbid.empty()) {
                 schedule(recordingMbid, pendingMbids, scheduledMbids);
-            } else {
+            } else if (known) {
                 schedule(FoldKey::songKey({}, artist, title), pendingFallbacks, scheduledFallbacks);
             }
             if (identity.contentGroupId >= 0 && !expandedGroups.contains(identity.contentGroupId)) {
@@ -486,8 +487,7 @@ void AppCore::prepareRestoredRadioSession(const RestoredRadioRequest &request, s
                 const Track liveRep = prepared.result.representativePath.empty()
                     ? Track{}
                     : sources.trackForPath(prepared.result.representativePath);
-                const bool repValid = !liveRep.path.empty()
-                    && liveRep.albumArtistName == prepared.result.artistName;
+                const bool repValid = sources.isByArtist(liveRep, prepared.result.artistName);
                 if (!repValid && artistRevalidations < kRadioArtistRestoreRevalidations) {
                     prepareRestoredRadioSession(request, requestId, attempt, artistRevalidations + 1);
                     return;
@@ -517,8 +517,7 @@ void AppCore::finishRestoredRadioSession(const RestoredRadioRequest &request, Re
                 witnesses.insert(witnesses.begin(), restored.representativePath);
             }
             for (const std::string &path : witnesses) {
-                const Track live = sources.trackForPath(path);
-                if (!live.path.empty() && live.albumArtistName == restored.artistName) {
+                if (sources.isByArtist(sources.trackForPath(path), restored.artistName)) {
                     artistPresent = true;
                     break;
                 }
@@ -609,7 +608,9 @@ std::vector<Track> AppCore::proposeRadioPicks(int count, const std::unordered_se
         : sources.flaggedPaths(Database::TrackFlag::NeverRadio);
     blockedPaths.insert(excludePaths.begin(), excludePaths.end());
     auto proposed = std::make_unique<RadioSession>(*m_radioSession);
-    auto picks = proposed->nextTracks(count, excludePaths, [&sources, &blockedPaths](const std::string &path) {
+    // The session's candidates predate a song marked while it runs, so the
+    // draw leaves blocked songs out instead of spending a pick on them.
+    auto picks = proposed->nextTracks(count, blockedPaths, [&sources, &blockedPaths](const std::string &path) {
         return sources.resolvePick(path, blockedPaths);
     });
     if (!picks.empty()) {
@@ -1058,11 +1059,12 @@ bool AppCore::startArtistRadio(const std::string &artistName, RadioStartHooks ho
             // The representative opens the queue, so it must still be in the
             // library; the pool may keep tracks removed after the snapshot, as
             // resolveRadioPick drops them at pick time.
+            const auto sources = radioSources();
             if (!inputs.representative.path.empty()) {
-                inputs.representative = radioSources().trackForPath(inputs.representative.path);
+                inputs.representative = sources.trackForPath(inputs.representative.path);
             }
             return !inputs.representative.path.empty()
-                && (!m_selectedHistory || inputs.representative.albumArtistName == trimmedArtistStd);
+                && (!m_selectedHistory || sources.isByArtist(inputs.representative, trimmedArtistStd));
         },
         [this, trimmedArtist](ArtistRadioInputs inputs) { finishArtistRadioStart(trimmedArtist, std::move(inputs)); },
         std::move(hooks));
@@ -1373,6 +1375,51 @@ void AppCore::editGenreSettings(muzaiten::domain::GenreSettingsEdit edit, muzait
     if (!submitted) reply(std::unexpected(submitted.error()));
 }
 
+namespace {
+
+// The edit that prefers one copy of a content group, or none for an empty
+// path. Reads the whole library and the analysis store: worker threads only.
+muzaiten::domain::CoreResult<muzaiten::domain::EditRadioAnnotations> contentPinEdit(
+    const RadioStorePaths &paths, std::int64_t groupId, const std::string &path, std::int64_t at)
+{
+    using namespace muzaiten::domain;
+    const RadioWorkerStores stores(paths);
+    if (!stores.isOpen()) return std::unexpected(CoreError{CoreErrorCode::Unopened, stores.error()});
+    const auto sources = stores.sources();
+    FeatureStore features(paths.features);
+    if (!features.isOpen()) {
+        return std::unexpected(CoreError{CoreErrorCode::Unopened, "Analysis features are unavailable"});
+    }
+    const auto corePath = paths.selected->corePath();
+    const auto core = CoreStore::open(corePath);
+    if (!core) return std::unexpected(core.error());
+    const auto files = SelectedRadioLibrary::read(*core, *sources.library(), &corePath);
+    if (!files) return std::unexpected(files.error());
+    const auto analysis = SelectedRadioLibrary::analysis(features, *files);
+    if (!analysis || !analysis->isOpen()) {
+        return std::unexpected(CoreError{CoreErrorCode::Storage, "Selected analysis view is unavailable"});
+    }
+    EditRadioAnnotations edit{RadioAnnotation::ContentPin, at, {}};
+    std::unordered_set<std::string> seenFiles;
+    bool matched = path.empty();
+    for (const auto &member : analysis->pathsInGroup(groupId)) {
+        const auto file = files->find(member);
+        if (file == files->end() || !file->second.track.localFile) continue;
+        const std::string &fileId = file->second.track.localFile->id;
+        if (fileId.empty() || seenFiles.contains(fileId)) continue;
+        seenFiles.insert(fileId);
+        const bool chosen = member == path;
+        matched |= chosen;
+        edit.values.emplace_back(fileId, chosen);
+    }
+    if (!matched) {
+        return std::unexpected(CoreError{CoreErrorCode::Rejected, "The selected copy is not a current Core file in this content group"});
+    }
+    return edit;
+}
+
+} // namespace
+
 void AppCore::editContentGroupPin(std::int64_t groupId, const std::string &path, muzaiten::native::AliveToken requester,
     std::function<void(muzaiten::domain::CoreResult<void>)> reply)
 {
@@ -1385,58 +1432,42 @@ void AppCore::editContentGroupPin(std::int64_t groupId, const std::string &path,
         reply(std::unexpected(CoreError{CoreErrorCode::Rejected, "Content group id must be non-negative"}));
         return;
     }
-    FeatureStore features(featuresPath());
-    if (!features.isOpen()) {
-        reply(std::unexpected(CoreError{CoreErrorCode::Unopened, "Analysis features are unavailable"}));
-        return;
-    }
-    const auto corePath = m_selectedHistory->corePath();
-    const auto core = CoreStore::open(corePath);
-    if (!core) {
-        reply(std::unexpected(core.error()));
-        return;
-    }
-    const auto files = SelectedRadioLibrary::read(*core, *m_database, &corePath);
-    if (!files) {
-        reply(std::unexpected(files.error()));
-        return;
-    }
-    const auto analysis = SelectedRadioLibrary::analysis(features, *files);
-    if (!analysis || !analysis->isOpen()) {
-        reply(std::unexpected(CoreError{CoreErrorCode::Storage, "Selected analysis view is unavailable"}));
-        return;
-    }
-    EditRadioAnnotations edit{RadioAnnotation::ContentPin, nowEpochMs(), {}};
-    std::unordered_set<std::string> seenFiles;
-    const std::string pathStd = path;
-    bool matched = pathStd.empty();
-    for (const auto &member : analysis->pathsInGroup(groupId)) {
-        const auto file = files->find(member);
-        if (file == files->end() || !file->second.track.localFile) continue;
-        const std::string &fileId = file->second.track.localFile->id;
-        if (fileId.empty() || seenFiles.contains(fileId)) continue;
-        seenFiles.insert(fileId);
-        const bool chosen = member == pathStd;
-        matched |= chosen;
-        edit.values.emplace_back(fileId, chosen);
-    }
-    if (!matched) {
-        reply(std::unexpected(CoreError{CoreErrorCode::Rejected, "The selected copy is not a current Core file in this content group"}));
-        return;
-    }
-    if (edit.values.empty()) {
-        reply({});
-        return;
-    }
-    const auto commandId = muzaiten::native::randomUuidV4();
-    const auto submitted = m_catalogueOwner->submit(std::move(requester),
-        muzaiten::domain::CoreCommand{commandId, std::move(edit), {}},
-        [reply](CoreResult<CoreCommandOutcome> saved) {
-            if (!reply) return;
-            if (!saved) reply(std::unexpected(saved.error()));
-            else reply({});
-        });
-    if (!submitted && reply) reply(std::unexpected(submitted.error()));
+    m_contentPinEdits.push_back({groupId, path, std::move(requester), std::move(reply)});
+    if (m_contentPinEdits.size() == 1) startNextContentPinEdit();
+}
+
+void AppCore::startNextContentPinEdit()
+{
+    using namespace muzaiten::domain;
+    if (m_contentPinEdits.empty() || m_shutdownStarted) return;
+    const auto &next = m_contentPinEdits.front();
+    auto prepared = std::make_shared<std::optional<CoreResult<EditRadioAnnotations>>>();
+    startRadioWork([paths = radioStorePaths(), prepared, groupId = next.groupId, path = next.path, at = nowEpochMs()] {
+        *prepared = contentPinEdit(paths, groupId, path, at);
+    }, [this, prepared] {
+        const auto finished = std::move(m_contentPinEdits.front());
+        m_contentPinEdits.pop_front();
+        // The owner commits in submission order, so the next edit can be read
+        // as soon as this one is on its way.
+        const auto advance = muzaiten::native::makeScopeGuard([this] { startNextContentPinEdit(); });
+        const auto answer = [&finished](CoreResult<void> result) {
+            if (finished.requester.alive() && finished.reply) finished.reply(std::move(result));
+        };
+        if (!prepared->has_value()) {
+            return answer(std::unexpected(CoreError{CoreErrorCode::Storage, "The copies could not be read"}));
+        }
+        auto &edit = **prepared;
+        if (!edit) return answer(std::unexpected(edit.error()));
+        if (edit->values.empty()) return answer({});
+        const auto submitted = m_catalogueOwner->submit(finished.requester,
+            muzaiten::domain::CoreCommand{muzaiten::native::randomUuidV4(), std::move(*edit), {}},
+            [reply = finished.reply](CoreResult<CoreCommandOutcome> saved) {
+                if (!reply) return;
+                if (!saved) reply(std::unexpected(saved.error()));
+                else reply({});
+            });
+        if (!submitted) answer(std::unexpected(submitted.error()));
+    });
 }
 
 std::optional<muzaiten::domain::CorePath> AppCore::selectedCorePath() const
@@ -1787,99 +1818,137 @@ void AppCore::pumpFlagBatches()
         results.reserve(batch.edits.size());
         for (const auto &edit : batch.edits) results.push_back({edit.path, false, {}});
 
-        const std::optional<Database::TrackFlag> parsed = trackFlagFromName(batch.flag);
-        if (!m_catalogueOwner || !m_database || !parsed.has_value()) {
+        if (!m_catalogueOwner || !m_database || !trackFlagFromName(batch.flag).has_value()) {
             if (batch.reply) batch.reply(std::move(results));
             continue;
         }
-
-        const auto key = *parsed == Database::TrackFlag::NeverRadio
-            ? RadioAnnotation::NeverRadio : RadioAnnotation::NoLearn;
-        const auto sources = radioSources();
-        std::vector<std::pair<std::string, bool>> values;
-        std::unordered_map<std::string, std::size_t> subjectIndex;
-        std::vector<std::ptrdiff_t> validIndices;
-        std::vector<std::vector<std::string>> validChangedPaths;
-        validIndices.reserve(batch.edits.size());
-        validChangedPaths.reserve(batch.edits.size());
-
-        for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(batch.edits.size()); ++i) {
-            const auto &edit = batch.edits.at(i);
-            const std::vector<std::string> paths = pathsForSongKeyOfTrack(edit.path);
-            if (paths.empty()) {
-                const bool isServiceEdit = isExtensionMedia(edit.path)
-                    || edit.ownerKey.has_value()
-                    || !edit.extensionListingId.empty()
-                    || !edit.recordingId.empty();
-                if (isServiceEdit && m_selectedHistory) {
-                    if (const auto core = CoreStore::open(m_selectedHistory->corePath())) {
-                        const auto routing = serviceRouting();
-                        std::string recordingId = resolveExtensionFlagRecording(*core, *routing, edit);
-                        if (!recordingId.empty()) {
-                            const std::string recId = recordingId;
-                            const auto existing = subjectIndex.find(recId);
-                            if (existing != subjectIndex.cend()) {
-                                values[existing->second].second = edit.on;
-                            } else {
-                                subjectIndex.insert_or_assign(recId, values.size());
-                                values.emplace_back(std::move(recordingId), edit.on);
-                            }
-                            validIndices.push_back(i);
-                            validChangedPaths.push_back({edit.path});
-                        }
-                    }
-                }
-                continue;
-            }
-            std::vector<std::string> recordings;
-            recordings.reserve(static_cast<std::size_t>(paths.size()));
-            bool resolvedAll = true;
-            for (const auto &path : paths) {
-                const auto track = sources.trackForPath(path);
-                if (!track.localCatalogue || track.localCatalogue->observedRecording.empty()) {
-                    resolvedAll = false;
-                    break;
-                }
-                recordings.push_back(track.localCatalogue->observedRecording);
-            }
-            if (!resolvedAll) continue;
-            for (const auto &recording : recordings) {
-                const std::string recQ = recording;
-                const auto existing = subjectIndex.find(recQ);
-                if (existing != subjectIndex.cend()) {
-                    values[existing->second].second = edit.on;
-                } else {
-                    subjectIndex.insert_or_assign(recQ, values.size());
-                    values.emplace_back(recording, edit.on);
-                }
-            }
-            validIndices.push_back(i);
-            validChangedPaths.push_back(paths);
-        }
-
-        if (values.empty()) {
-            if (batch.reply) batch.reply(std::move(results));
-            continue;
-        }
-
-        auto run = std::make_shared<FlagBatchRun>();
-        run->flag = batch.flag;
-        run->key = key;
-        run->values = std::move(values);
-        run->results = std::move(results);
-        run->validIndices = std::move(validIndices);
-        run->validChangedPaths = std::move(validChangedPaths);
-        run->reply = std::move(batch.reply);
-
-        m_inFlightFlagKinds.insert(run->flag);
+        m_inFlightFlagKinds.insert(batch.flag);
         ++m_activeFlagSubmits;
-        submitFlagBatchChunk(std::move(run));
+        readFlagBatch(std::move(batch));
     }
 
     if (m_activeFlagSubmits == 0 && m_queuedFlagBatches.empty() && m_flagWritesDrained) {
         auto done = std::exchange(m_flagWritesDrained, {});
         done();
     }
+}
+
+void AppCore::readFlagBatch(QueuedFlagBatch batch)
+{
+    // Every copy of a song shares its flags. Finding the copies reads the whole
+    // library, so it happens once per batch and on a worker. Shutdown waits for
+    // the edit like for any other, so this is no startRadioWork.
+    const bool local = std::ranges::any_of(batch.edits, [](const TrackFlagEdit &edit) {
+        return !isExtensionMedia(edit.path);
+    });
+    auto copies = std::make_shared<std::vector<std::vector<std::string>>>(batch.edits.size());
+    if (!local) {
+        submitFlagBatch(std::move(batch), *copies);
+        return;
+    }
+    const std::uint64_t readerId = ++m_nextFlagReaderId;
+    std::vector<std::string> wanted;
+    wanted.reserve(batch.edits.size());
+    for (const auto &edit : batch.edits) wanted.push_back(edit.path);
+    m_flagReaders.emplace(readerId, std::jthread([this, readerId, copies, wanted = std::move(wanted), paths = radioStorePaths(),
+                                                  loop = m_loop, alive = m_alive.token(), batch = std::move(batch)]() mutable {
+        try {
+            const RadioWorkerStores stores(paths);
+            if (stores.isOpen()) {
+                const auto keys = stores.sources().resolvedSongKeys();
+                std::unordered_map<std::string, std::vector<std::string>> pathsByKey;
+                for (const auto &path : wanted) {
+                    if (const auto key = keys.find(path); key != keys.end()) pathsByKey.try_emplace(key->second);
+                }
+                for (const auto &[path, key] : keys) {
+                    if (const auto song = pathsByKey.find(key); song != pathsByKey.end()) song->second.push_back(path);
+                }
+                for (auto &[_, songPaths] : pathsByKey) std::ranges::sort(songPaths);
+                for (std::size_t i = 0; i < wanted.size(); ++i) {
+                    if (const auto key = keys.find(wanted[i]); key != keys.end()) (*copies)[i] = pathsByKey.at(key->second);
+                }
+            }
+        } catch (...) { /* The edits without copies are reported as failed. */ }
+        muzaiten::native::postGuarded(*loop, alive, [this, readerId, copies, batch = std::move(batch)]() mutable {
+            m_flagReaders.erase(readerId);
+            submitFlagBatch(std::move(batch), *copies);
+        });
+    }));
+}
+
+void AppCore::submitFlagBatch(QueuedFlagBatch batch, const std::vector<std::vector<std::string>> &copies)
+{
+    using namespace muzaiten::domain;
+    auto run = std::make_shared<FlagBatchRun>();
+    run->flag = batch.flag;
+    run->key = trackFlagFromName(batch.flag) == Database::TrackFlag::NeverRadio
+        ? RadioAnnotation::NeverRadio : RadioAnnotation::NoLearn;
+    run->reply = std::move(batch.reply);
+    run->results.reserve(batch.edits.size());
+    for (const auto &edit : batch.edits) run->results.push_back({edit.path, false, {}});
+
+    const auto sources = radioSources();
+    auto &values = run->values;
+    std::unordered_map<std::string, std::size_t> subjectIndex;
+    run->validIndices.reserve(batch.edits.size());
+    run->validChangedPaths.reserve(batch.edits.size());
+
+    for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(batch.edits.size()); ++i) {
+        const auto &edit = batch.edits.at(i);
+        const std::vector<std::string> &paths = copies.at(i);
+        if (paths.empty()) {
+            const bool isServiceEdit = isExtensionMedia(edit.path)
+                || edit.ownerKey.has_value()
+                || !edit.extensionListingId.empty()
+                || !edit.recordingId.empty();
+            if (isServiceEdit && m_selectedHistory) {
+                if (const auto core = CoreStore::open(m_selectedHistory->corePath())) {
+                    const auto routing = serviceRouting();
+                    std::string recordingId = resolveExtensionFlagRecording(*core, *routing, edit);
+                    if (!recordingId.empty()) {
+                        const std::string recId = recordingId;
+                        const auto existing = subjectIndex.find(recId);
+                        if (existing != subjectIndex.cend()) {
+                            values[existing->second].second = edit.on;
+                        } else {
+                            subjectIndex.insert_or_assign(recId, values.size());
+                            values.emplace_back(std::move(recordingId), edit.on);
+                        }
+                        run->validIndices.push_back(i);
+                        run->validChangedPaths.push_back({edit.path});
+                    }
+                }
+            }
+            continue;
+        }
+        std::vector<std::string> recordings;
+        recordings.reserve(static_cast<std::size_t>(paths.size()));
+        bool resolvedAll = true;
+        for (const auto &path : paths) {
+            const auto track = sources.trackForPath(path);
+            if (!track.localCatalogue || track.localCatalogue->observedRecording.empty()) {
+                resolvedAll = false;
+                break;
+            }
+            recordings.push_back(track.localCatalogue->observedRecording);
+        }
+        if (!resolvedAll) continue;
+        for (const auto &recording : recordings) {
+            const std::string recQ = recording;
+            const auto existing = subjectIndex.find(recQ);
+            if (existing != subjectIndex.cend()) {
+                values[existing->second].second = edit.on;
+            } else {
+                subjectIndex.insert_or_assign(recQ, values.size());
+                values.emplace_back(recording, edit.on);
+            }
+        }
+        run->validIndices.push_back(i);
+        run->validChangedPaths.push_back(paths);
+    }
+
+    if (values.empty()) finishFlagBatchRun(run, false);
+    else submitFlagBatchChunk(std::move(run));
 }
 
 void AppCore::finishFlagBatchRun(const std::shared_ptr<FlagBatchRun> &run, bool ok)
@@ -2070,6 +2139,10 @@ void AppCore::appendRadioBatch(int count, bool automatic)
     for (const Track &track : queue) {
         exclude.insert(track.path);
     }
+    if (!m_selectedHistory) {
+        // The session's candidates predate a song marked while it runs.
+        exclude.merge(radioSources().flaggedPaths(Database::TrackFlag::NeverRadio));
+    }
     const std::uint64_t requestId = m_radioRequestId;
     const std::uint64_t sessionRevision = m_radioSessionRevision;
     const std::uint64_t queueRevision = m_radioQueueRevision;
@@ -2258,9 +2331,10 @@ std::vector<Track> AppCore::portableTracks(const std::string &kind, const std::s
     if (kind == "file" || kind == "recording") {
         for (const auto &[_, file] : *files) {
             const auto &track = file.track;
-            if (!isRegularFile(track.path)) continue;
-            if (kind == "file" ? (track.localFile && track.localFile->id == idStd) : recordingMatch(track, idStd))
-                return {track};
+            const bool matches = kind == "file" ? track.localFile && track.localFile->id == idStd
+                                                : recordingMatch(track, idStd);
+            // The disk is asked last, since it may be slow or asleep.
+            if (matches && isRegularFile(track.path)) return {track};
         }
         return {};
     }

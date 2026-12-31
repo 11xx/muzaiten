@@ -8,7 +8,9 @@
 #include "playback/PlaybackBackend.h"
 #include "player/PlayerCore.h"
 
+#include <chrono>
 #include <cstdint>
+#include <functional>
 #include <initializer_list>
 #include <memory>
 #include <string>
@@ -81,6 +83,10 @@ private:
 
     void emitPropertiesChanged(const char *interfaceName, std::initializer_list<const char *> names);
     void emitSeeked(std::int64_t positionUsec);
+    // The position that clients work out from the last one they were told.
+    std::int64_t clientPositionMs() const;
+    void rebaseClientPosition(std::int64_t positionMs);
+    void runSeekRequest(const std::function<void()> &request, std::int64_t targetUsec);
     muzaiten::native::Json buildMetadata(const Track &track) const;
 
     std::string trackObjectPath(const Track &track) const;
@@ -99,6 +105,10 @@ private:
     MetadataBlob::FullMetadata m_currentMeta;  // decoded blob for m_track (rich tags)
     PlaybackBackend::State m_state = PlaybackBackend::State::Stopped;
     std::int64_t m_positionMs = 0;
+    std::int64_t m_clientPositionMs = 0;
+    std::chrono::steady_clock::time_point m_clientPositionAt = std::chrono::steady_clock::now();
+    std::uint64_t m_trackRevision = 0;
+    bool m_seekRequestActive = false;
     std::int64_t m_durationMs = 0;
     double m_volume = 1.0;
     bool m_canGoPrevious = false;

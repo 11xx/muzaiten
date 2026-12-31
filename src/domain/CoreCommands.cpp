@@ -10,6 +10,7 @@
 #include "domain/binding/BindingWriter.h"
 #include "domain/binding/FileContentProof.h"
 #include "domain/binding/LocalBindingRestore.h"
+#include "domain/binding/LocalFileBinding.h"
 #include "domain/FilePlacementsSql.h"
 #include "domain/PairProtocol.h"
 #include "domain/PublicListingIdentity.h"
@@ -290,6 +291,95 @@ CoreCommandOutcome mintEdit(const Database &db, std::string_view id, const EditA
     return {commit.frontier, commit.changed, false, std::move(ids)};
 }
 
+CoreCommandOutcome rateReleases(const Database &db, const RateReleases &command,
+    const std::function<bool()> &cancelled, CatalogueCommit &commit)
+{
+    if (command.listener != readInstallation(db).listener)
+        fail(CoreErrorCode::Rejected, "Invalid album rating listener");
+    GraphBudget budget(cancelled);
+    EditHeads keys;
+    for (const auto &release : command.releases) {
+        checkCancelled(cancelled);
+        checkIdentity(release, "release");
+        if (!identityRow(db, release)) fail(CoreErrorCode::Unheld, "Rated release is not held");
+        const auto group = editGroup(db, {command.listener, release, command.at, command.rating}, budget);
+        auto held = originalHeads(db, group, "rating/1", budget);
+        if (held.empty()) held.try_emplace({command.listener, release, "rating/1"});
+        keys.merge(held);
+    }
+    if (keys.size() > CatalogueBatch::maxRecords)
+        fail(CoreErrorCode::ResourceRefused, "Album rating exceeds the record limit");
+
+    auto act = annotationAct({command.listener, {}, command.at, command.rating}, readInstallation(db).writerOrigin);
+    if (const auto category = registeredValueClass(Annotation, "rating/1", ValueProfile::Muzaiten); !category.empty())
+        setMember(act, "class", stringValue(category));
+    const auto shared = encodeRecord(act);
+    std::vector<std::string> ids;
+    std::vector<Bytes> bodies;
+    std::vector<CatalogueRecord> records;
+    bodies.reserve(keys.size());
+    for (const auto &[key, parents] : keys) {
+        auto body = decodeRecord(shared);
+        ids.push_back(TypeId::mint("annotation").format());
+        setMember(body, "id", stringValue(ids.back()));
+        setMember(body, "listener", stringValue(key.listener));
+        setMember(body, "subject", stringValue(key.subject));
+        setMember(body, "supersedes", idArray(parents));
+        bodies.push_back(encodeRecord(body));
+        records.push_back({Annotation, bodies.back()});
+    }
+    commit = acceptCatalogue(db, {{Carrier::Mhm, {}, {}, {}}, records}, cancelled);
+    return {commit.frontier, commit.changed, false, std::move(ids)};
+}
+
+// The release that a file states for its album, from its current capture.
+std::string capturedRelease(const Database &db, RowId file)
+{
+    Query capture(db, "SELECT subject_evidence FROM ops_file_capture WHERE file_rid=?1", file);
+    if (!capture.next()) return {};
+    const auto references = decodeRecord(capture.bytes(0));
+    if (const auto *map = get<Value::Map>(&references)) {
+        for (const auto &[subject, evidence] : *map) {
+            if (prefix(asText(subject)) == "release") return std::string(asText(subject));
+        }
+    }
+    return {};
+}
+
+// A moved song is a new file with a release of its own. The album rating that
+// its former file held goes with it, unless the new release has one already.
+void carryAlbumRatings(const Database &db, std::string_view command, const std::function<bool()> &cancelled,
+    CatalogueCommit &commit, CoreCommandOutcome &outcome)
+{
+    const auto listener = readInstallation(db).listener;
+    std::map<std::pair<std::uint64_t, std::optional<unsigned>>, std::set<std::string>> carried;
+    {
+        CoreView view(db, {.cancelled = cancelled});
+        Query moves(db, "SELECT file_rid,former_rid FROM ops_binding_source WHERE command=?1 AND rule=?2",
+            command, binding::localMoveRule);
+        while (moves.next()) {
+            const auto former = capturedRelease(db, moves.integer(1)), release = capturedRelease(db, moves.integer(0));
+            if (former.empty() || release.empty() || former == release) continue;
+            const auto rating = view.activeRating(listener, former, {});
+            if ((rating.state != PersonalState::Set && rating.state != PersonalState::Cleared)
+                || view.activeRating(listener, release, {}).state != PersonalState::Unobserved)
+                continue;
+            carried[{rating.at, rating.score}].insert(release);
+        }
+    }
+    for (const auto &[act, releases] : carried) {
+        CatalogueCommit ratings;
+        rateReleases(db, {listener, {releases.begin(), releases.end()}, static_cast<std::int64_t>(act.first), {act.second}},
+            cancelled, ratings);
+        commit.frontier = ratings.frontier;
+        commit.changed |= ratings.changed;
+        std::ranges::move(ratings.invalidation.annotations, std::back_inserter(commit.invalidation.annotations));
+        std::ranges::move(ratings.invalidation.holdings, std::back_inserter(commit.invalidation.holdings));
+        outcome.acceptedFrontier = commit.frontier;
+        outcome.changed = true;
+    }
+}
+
 CatalogueCommit writeRadioAnnotations(const Database &db, const EditRadioAnnotations &edit,
     const std::function<bool()> &cancelled)
 {
@@ -369,7 +459,8 @@ enum class HashedAct : std::uint8_t { Observation = 1, FileScan = 2, FilePlaceme
     FileRootCapture = 20, RootFilePlacements = 21, RootRereadPlacements = 22, ReconcileLegacyIdentities = 23, AdHocFile = 24,
     FileChromaprint = 25, AudioMatch = 26, ResolveAudioMatch = 27, AuthorityResolution = 28, AcoustIdCandidates = 29,
     ArtworkObservation = 30, ListingChromaprint = 31, ObservationAnnotation = 32, ClearPendingCaptures = 33,
-    ArtworkObservations = 34, ConvertExtensionObservations = 35, CarryLegacyFiles = 36 };
+    ArtworkObservations = 34, ConvertExtensionObservations = 35, CarryLegacyFiles = 36,
+    AlbumRating = 37 };
 
 std::int64_t nowEpochMilliseconds()
 {
@@ -2758,19 +2849,20 @@ CoreCommandOutcome admitAudioMatch(const Database &db, const AdmitAudioMatch &co
             disposition = "already-unified";
         } else {
             const LinkKey key{fromRec, "same-as", EntityTarget{toRec}};
-            bool blocked = false;
+            // Joining two recordings joins their groups, so a decision against any
+            // pair of their members stands.
+            bool blocked = sameAsPairBlockedByStandingState(db, fromRec, toRec, budget, /*rejectCandidate=*/false);
             bool hasCandidate = false;
             std::vector<std::string> candidateParents;
             if (const auto keyRow = exactLinkKey(db, key)) {
                 for (const auto &head : storedHeads(db, {Link, *keyRow}, budget)) {
-                    if (head.state == "rejected" || head.state == "retracted" || head.state == "disputed") {
+                    // An accepted pair that is not unified waits on another decision.
+                    if (head.state != "candidate") {
                         blocked = true;
                         break;
                     }
-                    if (head.state == "candidate") {
-                        hasCandidate = true;
-                        candidateParents.push_back(head.id);
-                    }
+                    hasCandidate = true;
+                    candidateParents.push_back(head.id);
                 }
             }
             if (blocked) {
@@ -2978,7 +3070,9 @@ CoreCommandOutcome admitAuthorityResolution(const Database &db, const AdmitAutho
     std::set<std::string> emittedEntities;
 
     const auto ensureRecordingEntity = [&](const std::string &entityId, const AuthorityRecordingMetadata *meta) {
-        if (identityRow(db, entityId) || !emittedEntities.insert(entityId).second) return;
+        // A link can name the authority recording before any record holds it.
+        if (Query(db, "SELECT 1 FROM identity i JOIN entity e USING(rid) WHERE i.public_id=?1", entityId).next()
+            || !emittedEntities.insert(entityId).second) return;
         auto rec = object();
         setMember(rec, "id", stringValue(entityId));
         if (meta) {
@@ -3839,6 +3933,33 @@ void verifyAdHocDiskWitness(const std::string &nativePath, const ScanReadWitness
         fail(CoreErrorCode::StaleRevision, "Ad-hoc file witness changed before commit");
 }
 
+void retractFileBindings(const Database &db, AdmitCatalogue &batch, std::string_view origin, std::int64_t at,
+    RowId fileRid, std::string_view file)
+{
+    GraphBudget budget;
+    Query links(db, R"(SELECT k.k,k.to_term FROM link_key k
+        WHERE k.from_rid=?1 AND k.relation='file-of' AND k.state=3)", fileRid);
+    while (links.next()) {
+        const auto heads = storedHeads(db, {Link, links.integer(0)}, budget);
+        if (heads.empty()) continue;
+        Value::Array parents;
+        parents.reserve(heads.size());
+        for (const auto &head : heads) parents.push_back(stringValue(head.id));
+        auto link = object();
+        setMember(link, "id", stringValue(mintUnused(db, "link")));
+        setMember(link, "origin", stringValue(origin));
+        setMember(link, "from", stringValue(file));
+        setMember(link, "relation", stringValue("file-of"));
+        setMember(link, "to", stringValue(links.text(1)));
+        setMember(link, "state", stringValue("retracted"));
+        setMember(link, "at", signedInteger(at));
+        setMember(link, "supersedes", Value{std::move(parents)});
+        checkRecordShape(Link, link, batch.carrier, batch.profile);
+        checkSemanticRecord(Link, link);
+        batch.records.push_back({Link, encodeRecord(link)});
+    }
+}
+
 std::optional<RetiredAdHocFile> retireAdHocFileAtPath(const Database &db, AdmitCatalogue &batch,
     std::string_view origin, std::int64_t at, std::string_view nativePath, std::vector<std::string> &changedLocalFiles)
 {
@@ -3880,28 +4001,7 @@ std::optional<RetiredAdHocFile> retireAdHocFileAtPath(const Database &db, AdmitC
             }
         }
     }
-    GraphBudget budget;
-    Query links(db, R"(SELECT k.k,k.to_term FROM link_key k
-        WHERE k.from_rid=?1 AND k.relation='file-of' AND k.state=3)", fileRid);
-    while (links.next()) {
-        const auto heads = storedHeads(db, {Link, links.integer(0)}, budget);
-        if (heads.empty()) continue;
-        Value::Array parents;
-        parents.reserve(heads.size());
-        for (const auto &head : heads) parents.push_back(stringValue(head.id));
-        auto link = object();
-        setMember(link, "id", stringValue(mintUnused(db, "link")));
-        setMember(link, "origin", stringValue(origin));
-        setMember(link, "from", stringValue(retired.fileId));
-        setMember(link, "relation", stringValue("file-of"));
-        setMember(link, "to", stringValue(links.text(1)));
-        setMember(link, "state", stringValue("retracted"));
-        setMember(link, "at", signedInteger(at));
-        setMember(link, "supersedes", Value{std::move(parents)});
-        checkRecordShape(Link, link, batch.carrier, batch.profile);
-        checkSemanticRecord(Link, link);
-        batch.records.push_back({Link, encodeRecord(link)});
-    }
+    retractFileBindings(db, batch, origin, at, fileRid, retired.fileId);
     if (Query(db, "SELECT 1 FROM sqlite_master WHERE name='ops_adhoc_content'").next())
         write(db, "DELETE FROM ops_adhoc_content WHERE file_rid=?1", fileRid);
     write(db, "DELETE FROM ops_adhoc_file WHERE file_rid=?1", fileRid);
@@ -4006,6 +4106,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         fail(CoreErrorCode::Rejected, "Invalid Core command ID");
     checkCancelled(cancelled);
     const auto *radio = std::get_if<EditRadioAnnotations>(&command.body);
+    const auto *album = std::get_if<RateReleases>(&command.body);
     const auto *queue = std::get_if<QueueCommand>(&command.body);
     const auto *playlist = std::get_if<PlaylistCommand>(&command.body);
     const auto *local = std::get_if<EditLocalRating>(&command.body);
@@ -4058,6 +4159,17 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
             hash.add(value);
         }
         body = hash.result(HashedAct::RadioAnnotation);
+    } else if (album) {
+        if (album->releases.empty() || album->releases.size() > CatalogueBatch::maxRecords
+            || album->rating.score.value_or(0) > 100)
+            fail(CoreErrorCode::Rejected, "Invalid album rating");
+        CommandFingerprint hash;
+        hash.add(std::string_view(album->listener));
+        hash.add(album->at);
+        hash.add(album->rating.score.has_value());
+        hash.add(album->rating.score.value_or(0));
+        for (const auto &release : album->releases) hash.add(std::string_view(release));
+        body = hash.result(HashedAct::AlbumRating);
     } else if (playlist || queue) {
         const auto input = queue ? queueFingerprint(*queue, command.expectedFrontier)
                                  : playlistFingerprint(*playlist, command.expectedFrontier);
@@ -4368,6 +4480,8 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
     if (radio) {
         commit = writeRadioAnnotations(db, *radio, cancelled);
         outcome = {commit.frontier, commit.changed, false, {}};
+    } else if (album) {
+        outcome = rateReleases(db, *album, cancelled, commit);
     } else if (queue) {
         outcome = writeQueue(db, *queue, cancelled);
     } else if (playlist) {
@@ -4441,13 +4555,14 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         commit.changedLocalFiles.push_back(defer->target.handle.file);
         outcome = {readInstallation(db).frontier, true, false, {}};
     } else if (clearPending) {
-        const bool changed = clearPendingFileCaptures(db, cancelled);
+        const bool changed = clearPendingFileCaptures(db, commit.changedLocalFiles, cancelled);
         outcome = {readInstallation(db).frontier, changed, false, {}};
     } else if (finish) {
         commit.changedFileRoot = finishFileScan(db, *finish);
         outcome = {readInstallation(db).frontier, true, false, {}};
     } else if (bindings) {
         outcome = applyFileBindings(db, command.id, *bindings, cancelled, commit);
+        carryAlbumRatings(db, command.id, cancelled, commit, outcome);
     } else if (restore) {
         outcome = stageBindingRestore(db, *restore);
     } else if (proposeLink) {

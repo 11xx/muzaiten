@@ -3,8 +3,10 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import threading
 import sqlite3
+import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -226,6 +228,7 @@ def test_scan_upgrades_schema_and_skips_existing_embeddings(features_path: Path)
         "groups": 3,
         "embedded": 3,
         "skipped": 0,
+        "failed": 0,
         "timings": {
             "decode_ms": {
                 "count": 0,
@@ -313,6 +316,59 @@ def test_scan_rejects_non_positive_batch_size(features_path: Path) -> None:
         scan(features_path, fake, batch_size=0)
 
 
+@pytest.mark.parametrize(
+    ("analyzed_device", "live_device", "reused"),
+    [
+        (55, 55, True),
+        (55, 77, True),
+        (os.makedev(8, 1), os.makedev(8, 1), True),
+        (os.makedev(8, 1), os.makedev(8, 17), False),
+        (55, os.makedev(8, 1), False),
+    ],
+)
+def test_scan_reuses_embeddings_when_an_anonymous_device_is_renumbered(
+    features_path: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    analyzed_device: int,
+    live_device: int,
+    reused: bool,
+) -> None:
+    song = tmp_path / "song.wav"
+    song.write_bytes(b"fixture")
+    info = song.lstat()
+    device = analyzed_device
+
+    class Observed:
+        def __getattr__(self, name: str) -> object:
+            return device if name == "st_dev" else getattr(info, name)
+
+    monkeypatch.setattr(Path, "lstat", lambda _self: Observed())
+    mtime = divmod(info.st_mtime_ns, 1_000_000_000)
+    ctime = divmod(info.st_ctime_ns, 1_000_000_000)
+    version = ":".join(map(str, (info.st_size, *mtime, analyzed_device, info.st_ino, *ctime)))
+    with sqlite3.connect(features_path) as conn:
+        conn.executescript(
+            "CREATE TABLE analysis_file_sources(path TEXT PRIMARY KEY, file_version TEXT NOT NULL,"
+            " content_key TEXT, scalar_version TEXT); DELETE FROM files;"
+        )
+        conn.execute(
+            "INSERT INTO files(path, mtime, size, content_group_id, analyzed_at) VALUES(?, 1, 2, 10, 1)",
+            (str(song),),
+        )
+        conn.execute(
+            "INSERT INTO analysis_file_sources VALUES(?, ?, NULL, NULL)", (str(song), version)
+        )
+    fake = FakeEmbedder({song: (1.0, 0.0)})
+    assert scan(features_path, fake).embedded == 1
+
+    device = live_device
+    assert scan(features_path, fake).embedded == (0 if reused else 1)
+    with db.connect(features_path) as conn:
+        recorded = conn.execute("SELECT COUNT(*) FROM analysis_embedding_sources").fetchone()[0]
+    assert recorded == int(reused)
+
+
 def test_scan_commits_each_completed_batch(features_path: Path) -> None:
     fake = FailingSecondBatchEmbedder(
         {
@@ -331,6 +387,73 @@ def test_scan_commits_each_completed_batch(features_path: Path) -> None:
             "SELECT content_group_id FROM embeddings ORDER BY content_group_id"
         ).fetchall()
     assert [int(row["content_group_id"]) for row in group_ids] == [10, 11]
+
+
+def _write_tone(path: Path, frequency: int) -> None:
+    subprocess.run(
+        ["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", f"sine={frequency}:d=1", str(path)],
+        check=True,
+    )
+
+
+@dataclass
+class DecodingEmbedder:
+    """Decodes real files and returns a fixed vector for each one."""
+
+    split: bool
+    model: str = "fake-clap"
+    version: str = "fixture"
+    dimension: int = 2
+
+    def embed_audio_paths(self, paths, durations_ms=None):
+        decoded = [model.decode_audio_ffmpeg(path) for path in paths]
+        return [(1.0, 0.0) for _ in decoded]
+
+    def __getattr__(self, name: str):
+        if name == "decode_audio_paths" and self.split:
+            return lambda paths, durations: [model.decode_audio_ffmpeg(path) for path in paths]
+        if name == "embed_audio_data" and self.split:
+            return lambda waveforms: [(1.0, 0.0) for _ in waveforms]
+        raise AttributeError(name)
+
+
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("batch_size", [1, 8])
+def test_scan_continues_past_songs_that_cannot_be_decoded(
+    features_path: Path, tmp_path: Path, split: bool, batch_size: int
+) -> None:
+    songs = [tmp_path / name for name in ("a-gone.wav", "b.wav", "c-damaged.wav", "d.wav")]
+    _write_tone(songs[1], 300)
+    songs[2].write_bytes(b"not audio")
+    _write_tone(songs[3], 400)
+    with sqlite3.connect(features_path) as conn:
+        conn.execute("DELETE FROM files")
+        conn.executemany(
+            "INSERT INTO files(path, mtime, size, content_group_id, analyzed_at) VALUES(?, 1, 2, ?, 1)",
+            [(str(path), group) for group, path in zip((10, 11, 12, 13), songs, strict=True)],
+        )
+    progress: list[tuple[int, int]] = []
+
+    result = scan(
+        features_path,
+        DecodingEmbedder(split),
+        batch_size=batch_size,
+        progress=lambda completed, total: progress.append((completed, total)),
+    )
+
+    assert (result.groups, result.embedded, result.skipped, result.failed) == (4, 2, 0, 2)
+    assert progress[-1] == (4, 4)
+    with db.connect(features_path) as conn:
+        rows = conn.execute("SELECT content_group_id FROM embeddings ORDER BY 1").fetchall()
+        assert [row[0] for row in rows] == [11, 13]
+
+
+def test_scan_still_stops_when_ffmpeg_is_missing(
+    features_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PATH", "")
+    with pytest.raises(RuntimeError, match="ffmpeg is required"):
+        scan(features_path, DecodingEmbedder(split=True))
 
 
 def test_split_api_lookahead_matches_sequential_vectors_and_resume(
@@ -1161,6 +1284,63 @@ def test_download_artifacts_installs_verified_hosted_bundle(
     )
     assert again.downloaded is False
     assert calls == []
+
+
+def test_download_removes_what_a_killed_download_left_behind(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache = tmp_path / "cache"
+    monkeypatch.setattr(model, "model_cache_dir", lambda: cache)
+    payloads, _manifest = _hosted_bundle(tmp_path)
+    script = (
+        "import os, sys, pathlib\n"
+        "from muzaiten_features_clap import model\n"
+        "model.model_cache_dir = lambda: pathlib.Path(sys.argv[1])\n"
+        "source = pathlib.Path(sys.argv[2])\n"
+        "def opener(url, timeout):\n"
+        "    name = url.rsplit('/', 1)[-1]\n"
+        "    return (source / name).open('rb')\n"
+        "def progress(completed, total):\n"
+        "    if completed:\n"
+        "        if sys.argv[3] == 'die':\n"
+        "            os.kill(os.getpid(), 9)\n"
+        "        print('ready', flush=True)\n"
+        "        sys.stdin.read()\n"
+        "model.download_artifacts('https://example.invalid', progress=progress, opener=opener)\n"
+    )
+    source = tmp_path / "source"
+    source.mkdir()
+    for name, payload in payloads.items():
+        (source / name).write_bytes(payload)
+
+    def start(mode: str) -> subprocess.Popen[str]:
+        return subprocess.Popen(
+            [sys.executable, "-c", script, str(cache), str(source), mode],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+
+    killed = start("die")
+    killed.communicate()
+    leftovers = [path for path in cache.iterdir() if path.name.startswith(".")]
+    assert len(leftovers) == 1
+
+    running = start("wait")
+    assert running.stdout is not None
+    assert running.stdout.readline() == "ready\n"
+    active = [path for path in cache.iterdir() if path.name.startswith(".")]
+    assert len(active) == 1
+    assert active != leftovers
+
+    # A download in another process keeps its own directory.
+    model.download_artifacts("https://example.invalid", opener=_bundle_opener(payloads, []))
+    assert [path for path in cache.iterdir() if path.name.startswith(".")] == active
+    running.communicate("")
+    assert running.returncode == 0
+    assert [path.name for path in cache.iterdir()] == [model.ARTIFACT_DIRNAME]
+    assert artifact_status().valid is True
 
 
 def test_download_artifacts_audio_only_then_upgrade_to_full(

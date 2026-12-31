@@ -13,12 +13,14 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 from urllib.parse import urlsplit
 
 automatic = "--automatic" in sys.argv
-channels = automatic or "--channels" in sys.argv
+slow_download = "--slow-download" in sys.argv
+channels = automatic or slow_download or "--channels" in sys.argv
 shipping = "--shipping" in sys.argv
-sys.argv = [arg for arg in sys.argv if arg not in ("--channels", "--shipping", "--automatic")]
+sys.argv = [arg for arg in sys.argv if arg not in ("--channels", "--shipping", "--automatic", "--slow-download")]
 sys.path.insert(0, str(Path.cwd() / "tests"))
 from check_desktop_control import (
     LegacyCutover,
@@ -92,6 +94,16 @@ def server(assets):
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Set-Cookie", "private=fixture")
             self.end_headers()
+            if slow_download and target.suffix == ".tar":
+                # Steady progress that stays well inside the read timeout but needs more than a minute overall.
+                step = len(body) // 65 + 1
+                for start in range(0, len(body), step):
+                    try:
+                        self.wfile.write(body[start:start + step])
+                    except ConnectionError:
+                        return
+                    time.sleep(1)
+                return
             self.wfile.write(body)
 
         def log_message(self, *args):
@@ -571,6 +583,12 @@ def check(case, root):
                 wait_for(lambda: status()["remote_version"] == "3")
                 assert status()["version"] == "2" and connection()["generation"] == first["generation"]
                 wait_for(checked)
+                if slow_download:
+                    started = time.monotonic()
+                    ctl(env, "extensions", "install-update", ext, timeout=110)
+                    assert time.monotonic() - started > 60
+                    assert status()["version"] == "3"
+                    return
                 if automatic:
                     assert status()["auto_update"] is False
                     ctl(env, "extensions", "auto-update", ext, "on")

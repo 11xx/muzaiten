@@ -28,13 +28,15 @@ bool occupied(const std::string &path) noexcept
 }
 
 // The errors link(2) reports on filesystems without hard links: vfat and
-// exFAT, and many FUSE and SMB mounts.
+// exFAT, and many FUSE and SMB mounts. A FUSE filesystem that does not
+// implement link reports ENOSYS on kernels that pass its answer through.
 bool lacksHardLinks(int code) noexcept
 {
     switch (code) {
     case EPERM:
     case EOPNOTSUPP:
     case EXDEV:
+    case ENOSYS:
         return true;
     default:
         return code == ENOTSUP;
@@ -73,7 +75,9 @@ bool fsyncFile(int fd) noexcept
 
 // The sibling name stays in the destination's directory, so the link never
 // crosses a filesystem boundary. The random suffix keeps concurrent exports apart.
-std::string temporaryName(std::string_view path)
+// The short form leaves the destination's own name out, for names so long that
+// nothing can be added to them.
+std::string temporaryName(std::string_view path, bool shortForm)
 {
     static constexpr char kAlphabet[] = "abcdefghijklmnopqrstuvwxyz0123456789";
     constexpr std::size_t kAlphabetLen = sizeof(kAlphabet) - 1;
@@ -83,7 +87,7 @@ std::string temporaryName(std::string_view path)
     for (const std::uint8_t b : rnd) {
         suffix.push_back(kAlphabet[b % kAlphabetLen]);
     }
-    std::string out(path);
+    std::string out(shortForm ? path.substr(0, path.rfind('/') + 1) : path);
     out.push_back('.');
     out.append(suffix);
     out.append(".tmp");
@@ -95,10 +99,15 @@ std::string temporaryName(std::string_view path)
 bool writeTemporary(std::string_view path, std::span<const std::uint8_t> bytes,
     std::optional<mode_t> explicitMode, std::string *temporary)
 {
+    bool shortForm = false;
     for (int attempt = 0; attempt < 16; ++attempt) {
-        const std::string candidate = temporaryName(path);
+        const std::string candidate = temporaryName(path, shortForm);
         const int fd = ::open(candidate.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
         if (fd < 0) {
+            if (errno == ENAMETOOLONG && !shortForm) {
+                shortForm = true;
+                continue;
+            }
             if (errno == EEXIST || occupied(candidate)) {
                 continue;
             }

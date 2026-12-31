@@ -17,6 +17,7 @@
 #include "reco/RadioMix.h"
 #include "reco/RadioSession.h"
 #include "reco/ReasonText.h"
+#include "reco/SelectedRadioLibrary.h"
 #include "reco/TrackScorer.h"
 #include "reco/WeightLearner.h"
 #include "reco/WeightLearnerData.h"
@@ -256,6 +257,7 @@ public:
         NT_CASE(weightLearnerWeakensUselessPenalties)
         NT_CASE(weightLearnerDataPreservesPenaltyGradientSign)
         NT_CASE(weightLearnerIsDeterministic)
+        NT_CASE(weightLearnerIgnoresPlaysCutShort)
         NT_CASE(weightLearnerClampsExtremeSuggestions)
         NT_CASE(weightLearnerRefusesSparseData)
         NT_CASE(weightLearnerScalesSamplesByWeight)
@@ -267,10 +269,12 @@ public:
         NT_CASE(skipPenaltyScalesWithSkipRate)
         NT_CASE(recencyPenaltyDecaysWithTime)
         NT_CASE(noveltyAtZeroHistoryScalesWithExploration)
+        NT_CASE(oneListenIsCountedOnce)
         NT_CASE(decayInactiveBeforeThreshold)
         NT_CASE(linearDecayProgression)
         NT_CASE(exponentialDecayProgression)
         NT_CASE(decayFloorsAreEnforced)
+        NT_CASE(decayFloorNeverRaisesWeight)
         NT_CASE(sessionDepthDecaysBehavioralWeights)
         NT_CASE(sessionDecayPreservesSonicHierarchy)
         NT_CASE(componentsSumAndSignsMatchScore)
@@ -278,7 +282,9 @@ public:
         NT_CASE(mutationGenerationMovesEvenWhenNoPickResolves)
         NT_CASE(unresolvedPinnedCandidateLeavesConstraintsUntouched)
         NT_CASE(artistThrottleNeverPicksSameArtistConsecutively)
+        NT_CASE(artistThrottleIgnoresFilesWithoutArtistTag)
         NT_CASE(albumCapLimitsTracksPerAlbum)
+        NT_CASE(albumCapIgnoresFilesWithoutAlbumTag)
         NT_CASE(songKeyDedupUsesRecordingMbid)
         NT_CASE(songKeyDedupFallsBackToArtistTitle)
         NT_CASE(albumCapUsesReleaseGroupKey)
@@ -303,6 +309,7 @@ public:
         NT_CASE(setExplorationTakesEffectOnSubsequentPicks)
         NT_CASE(batchOfFifteenRespectsThrottlesAndIsDistinct)
         NT_CASE(movingBatchMatchesRepeatedSingles)
+        NT_CASE(copiedSessionContinuesOnItsOwn)
         NT_CASE(movingPendingArtistThrottlePersistsAcrossCalls)
         NT_CASE(retainPendingPathsReportsNoOpRemovalAndReorder)
         NT_CASE(movingConfirmationReplacesPendingContext)
@@ -330,9 +337,11 @@ public:
         NT_CASE(syntheticArtistSeedThrottlesSeedArtistAndIsNotPickable)
         NT_CASE(foreignNotePlayedEntersRollingConstraints)
         NT_CASE(constraintStateRoundTripPreservesSequencing)
+        NT_CASE(restoredSessionContinuesDecay)
         NT_CASE(artistConstraintStateMetadataRoundTrips)
         NT_CASE(radioCandidatesJoinsGenresAndFallback)
         NT_CASE(unplayableTracksAreNeverRadioCandidates)
+        NT_CASE(candidateYearNeedsFourDigits)
         NT_CASE(neighborCandidateRowsAugmentTagPoorPoolAndRespectFlags)
         NT_CASE(featureStoreV3ScalarsFeedTempoEnergyScoring)
         NT_CASE(genreAliasesExpandCandidatesAndMergeCounts)
@@ -407,6 +416,7 @@ public:
     void weightLearnerWeakensUselessPenalties();
     void weightLearnerDataPreservesPenaltyGradientSign();
     void weightLearnerIsDeterministic();
+    void weightLearnerIgnoresPlaysCutShort();
     void weightLearnerClampsExtremeSuggestions();
     void weightLearnerRefusesSparseData();
     void weightLearnerScalesSamplesByWeight();
@@ -418,10 +428,12 @@ public:
     void skipPenaltyScalesWithSkipRate();
     void recencyPenaltyDecaysWithTime();
     void noveltyAtZeroHistoryScalesWithExploration();
+    void oneListenIsCountedOnce();
     void decayInactiveBeforeThreshold();
     void linearDecayProgression();
     void exponentialDecayProgression();
     void decayFloorsAreEnforced();
+    void decayFloorNeverRaisesWeight();
     void sessionDepthDecaysBehavioralWeights();
     void sessionDecayPreservesSonicHierarchy();
     void componentsSumAndSignsMatchScore();
@@ -431,7 +443,9 @@ public:
     void mutationGenerationMovesEvenWhenNoPickResolves();
     void unresolvedPinnedCandidateLeavesConstraintsUntouched();
     void artistThrottleNeverPicksSameArtistConsecutively();
+    void artistThrottleIgnoresFilesWithoutArtistTag();
     void albumCapLimitsTracksPerAlbum();
+    void albumCapIgnoresFilesWithoutAlbumTag();
     void songKeyDedupUsesRecordingMbid();
     void songKeyDedupFallsBackToArtistTitle();
     void albumCapUsesReleaseGroupKey();
@@ -456,6 +470,7 @@ public:
     void setExplorationTakesEffectOnSubsequentPicks();
     void batchOfFifteenRespectsThrottlesAndIsDistinct();
     void movingBatchMatchesRepeatedSingles();
+    void copiedSessionContinuesOnItsOwn();
     void movingPendingArtistThrottlePersistsAcrossCalls();
     void retainPendingPathsReportsNoOpRemovalAndReorder();
     void movingConfirmationReplacesPendingContext();
@@ -483,11 +498,13 @@ public:
     void syntheticArtistSeedThrottlesSeedArtistAndIsNotPickable();
     void foreignNotePlayedEntersRollingConstraints();
     void constraintStateRoundTripPreservesSequencing();
+    void restoredSessionContinuesDecay();
     void artistConstraintStateMetadataRoundTrips();
 
     // Database + ListenHistoryStore round-trips
     void radioCandidatesJoinsGenresAndFallback();
     void unplayableTracksAreNeverRadioCandidates();
+    void candidateYearNeedsFourDigits();
     void neighborCandidateRowsAugmentTagPoorPoolAndRespectFlags();
     void featureStoreV3ScalarsFeedTempoEnergyScoring();
     void genreAliasesExpandCandidatesAndMergeCounts();
@@ -1292,6 +1309,55 @@ void RadioTest::weightLearnerDataPreservesPenaltyGradientSign()
     runScenario(/*penalizedSkipped=*/false);
 }
 
+void RadioTest::weightLearnerIgnoresPlaysCutShort()
+{
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    const std::string historyPath = dir.filePathString("history.sqlite");
+    {
+        ListenHistoryStore store(historyPath);
+        NT_VERIFY(store.isOpen());
+        const auto record = [&](const std::string &outcome, std::int64_t playedMs) {
+            static int next = 0;
+            Track track;
+            track.path = "/music/cut-short-" + std::to_string(next) + ".flac";
+            track.title = "Song " + std::to_string(next);
+            track.artistName = "Artist";
+            track.durationMs = 240000;
+            const std::int64_t at = 10000 + 1000 * next++;
+            ListenHistoryStore::RadioPickEvent pick;
+            pick.occurredAtSecs = at;
+            pick.sessionKind = "track";
+            pick.track = track;
+            pick.weightsJson = TrackScorer::weightsToJson(TrackScorer::defaultWeights());
+            pick.components = {{"genre", 1.0}};
+            NT_VERIFY(store.recordRadioPick(pick) > 0);
+            ListenHistoryStore::PlayEvent play;
+            play.startedAtSecs = at + 10;
+            play.endedAtSecs = at + 10 + playedMs / 1000;
+            play.playedMs = playedMs;
+            play.durationMs = track.durationMs;
+            play.outcome = outcome;
+            play.source = "radio";
+            play.sessionId = "session";
+            play.track = track;
+            NT_VERIFY(store.recordPlayEvent(play) > 0);
+        };
+        // Clear answers: heard to the end, heard long enough, skipped early.
+        record("finished", 240000);
+        record("session_end", 200000);
+        record("skipped", 5000);
+        // The player was closed or stopped, or another song was chosen.
+        for (const char *outcome : {"session_end", "stopped", "navigated"}) record(outcome, 5000);
+    }
+    auto db = muzaiten::native::SqliteDb::open(historyPath);
+    NT_VERIFY(db.has_value());
+    const auto loaded = WeightLearnerData::loadSamples(*db);
+    NT_VERIFY2(loaded.error.empty(), loaded.error);
+    NT_COMPARE(loaded.playSamples, 3);
+    NT_COMPARE(std::ranges::count_if(loaded.samples, [](const auto &sample) { return sample.earlySkip; }), 1);
+}
+
 void RadioTest::weightLearnerIsDeterministic()
 {
     std::vector<WeightLearner::Sample> samples;
@@ -1642,6 +1708,47 @@ void RadioTest::noveltyAtZeroHistoryScalesWithExploration()
     NT_VERIFY(!hasComponent(scored, std::string("novelty")));
 }
 
+void RadioTest::oneListenIsCountedOnce()
+{
+    // A finished play is stored as a play event and as a listen.
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    ListenHistoryStore store(dir.filePathString("history.sqlite"));
+    NT_VERIFY(store.isOpen());
+    Track track;
+    track.path = "/music/song.flac";
+    track.title = "Song";
+    track.artistName = "Artist";
+    for (int i = 0; i < 2; ++i) {
+        ListenHistoryStore::PlayEvent event;
+        event.track = track;
+        event.startedAtSecs = 1000 + 1000 * i;
+        event.durationMs = 240000;
+        event.playedMs = 240000;
+        event.outcome = "finished";
+        event.source = "queue_auto";
+        event.sessionId = "s1";
+        NT_VERIFY(store.recordPlayEvent(event) > 0);
+        NT_VERIFY(store.recordListen(track, event.startedAtSecs, {}) > 0);
+    }
+    const auto row = store.trackAffinities().at(track.path);
+    const TrackScorer::Affinity twice = makeAffinity(row.playEvents, row.finished, row.skipped,
+                                                     row.lastPlayedAtSecs, row.listenCount, row.baselineMax);
+    NT_COMPARE(twice.finished, 2);
+    NT_COMPARE(twice.listenCount, 2);
+
+    const TrackScorer::Candidate song = makeCandidate(track.path, std::string("liked-artist"), {});
+    const TrackScorer::Scored scored = TrackScorer::score(song, twice, {});
+    NT_VERIFY(nt::fuzzyCompare(componentValue(scored, std::string("history")), std::log1p(2) / std::log1p(50.0)));
+    NT_VERIFY(nt::fuzzyCompare(componentValue(scored, std::string("novelty")), 0.8 * (1.0 - 2.0 / 10.0) * 0.8));
+
+    // Two listens is the most a deep cut may have.
+    const std::vector<TrackScorer::Candidate> filtered = RadioMix::filterCandidates(
+        RadioMix::Mode::DeepCuts, {makeCandidate(std::string("/hit"), std::string("liked-artist"), {}), song},
+        {{"/hit", makeAffinity(0, 0, 0, 100, 20, 0)}, {track.path, twice}}, 1'000'000);
+    NT_VERIFY(containsCandidatePath(filtered, track.path));
+}
+
 void RadioTest::decayInactiveBeforeThreshold()
 {
     const TrackScorer::RadioSessionDecay decay = TrackScorer::defaultSessionDecay();
@@ -1679,6 +1786,21 @@ void RadioTest::decayFloorsAreEnforced()
                            decay.ratingDecayFloor));
     NT_COMPARE(TrackScorer::applyDecayToNoveltyWeight(0.0, 100, decay), 0.0);
     NT_COMPARE(TrackScorer::applyDecayToRatingWeight(0.0, 100, decay), 0.0);
+}
+
+void RadioTest::decayFloorNeverRaisesWeight()
+{
+    const TrackScorer::RadioSessionDecay decay = TrackScorer::defaultSessionDecay();
+    for (const int trackNumber : {1, 5, 100}) {
+        NT_COMPARE(TrackScorer::applyDecayToNoveltyWeight(0.02, trackNumber, decay), 0.02);
+        NT_COMPARE(TrackScorer::applyDecayToRatingWeight(0.05, trackNumber, decay), 0.05);
+    }
+
+    TrackScorer::Weights weights = TrackScorer::defaultWeights();
+    weights.ratingWeight = 0.05;
+    const TrackScorer::Scored scored = TrackScorer::score(
+        makeCandidate(std::string("/rated"), std::string("a"), {}, 0, 100), {}, {}, weights);
+    NT_VERIFY(nt::fuzzyCompare(componentValue(scored, std::string("rating")), 0.05));
 }
 
 void RadioTest::sessionDepthDecaysBehavioralWeights()
@@ -1961,6 +2083,20 @@ void RadioTest::artistThrottleNeverPicksSameArtistConsecutively()
     }
 }
 
+void RadioTest::artistThrottleIgnoresFilesWithoutArtistTag()
+{
+    std::vector<TrackScorer::Candidate> pool;
+    for (int i = 0; i < 8; ++i) {
+        const std::string suffix = std::to_string(i);
+        pool.push_back(makeCandidate("/untagged" + suffix, FoldKey::fold("[unknown artist]"), {}, 0, -1, false,
+                                     "album:" + suffix));
+    }
+    std::mt19937_64 rng(999u);
+    RadioSession session(pool, {}, {}, 30, 1'000'000'000, &rng);
+    session.notePlayed(playedTrack(std::string("/untagged0"), std::string("[unknown artist]")));
+    NT_COMPARE(session.nextTracks(7, {}, resolvePathToTrack).size(), std::size_t{7});
+}
+
 void RadioTest::albumCapLimitsTracksPerAlbum()
 {
     // Three tracks share one album (distinct artists so the artist throttle does
@@ -1990,6 +2126,23 @@ void RadioTest::albumCapLimitsTracksPerAlbum()
         }
     }
     NT_VERIFY2(albumCount <= 2, "more than two tracks from one album in a session");
+}
+
+void RadioTest::albumCapIgnoresFilesWithoutAlbumTag()
+{
+    // The scanner titles an untagged album "[unknown album]"; other sources
+    // leave it empty. Neither names an album the songs have in common.
+    for (const std::string_view album : {"[unknown album]", ""}) {
+        std::vector<TrackScorer::Candidate> pool;
+        for (int i = 0; i < 12; ++i) {
+            const std::string artist = "artist" + std::to_string(i % 4);
+            pool.push_back(makeCandidate("/loose" + std::to_string(i), artist, {std::string("rock")}, 2000, -1, false,
+                                         FoldKey::albumGroupKey({}, i < 6 ? artist : std::string("various artists"), album)));
+        }
+        std::mt19937_64 rng(999u);
+        RadioSession session(pool, {}, {}, 30, 1'000'000'000, &rng);
+        NT_COMPARE(session.nextTracks(12, {}, resolvePathToTrack).size(), std::size_t{12});
+    }
 }
 
 void RadioTest::songKeyDedupUsesRecordingMbid()
@@ -2568,6 +2721,33 @@ void RadioTest::movingBatchMatchesRepeatedSingles()
     NT_COMPARE(trackPaths(batchPicks), trackPaths(singlePicks));
     NT_COMPARE(muzaiten::native::dumpJson(batch.constraintState()),
                muzaiten::native::dumpJson(singles.constraintState()));
+}
+
+void RadioTest::copiedSessionContinuesOnItsOwn()
+{
+    std::vector<TrackScorer::Candidate> pool;
+    for (int i = 0; i < 40; ++i) {
+        const std::string number = std::to_string(i);
+        pool.push_back(makeCandidate("/copied" + number, "artist" + number,
+                                     {i % 2 == 0 ? std::string("rock") : std::string("jazz")}, 2000));
+    }
+    std::mt19937_64 rng(2027u);
+    auto original = std::make_unique<RadioSession>(pool, std::unordered_map<std::string, TrackScorer::Affinity>{},
+        std::unordered_map<std::string, double>{{"rock", 2.0}, {"jazz", 2.0}},
+        std::vector<TrackScorer::Candidate>{makeCandidate("/copied-anchor", "anchor", {"rock"}, 2000)},
+        RadioSession::ContextMode::MovingContext, 30, 1'000'000'000, &rng);
+    original->nextTracks(3, {}, resolvePathToTrack);
+    const std::string before = muzaiten::native::dumpJson(original->constraintState());
+
+    RadioSession copy(*original);
+    const auto copyPicks = trackPaths(copy.nextTracks(5, {}, resolvePathToTrack));
+    copy.aliasResolvedPath(copyPicks.front(), "/copied-elsewhere");
+    NT_COMPARE(copyPicks.size(), std::size_t{5});
+    NT_COMPARE(muzaiten::native::dumpJson(original->constraintState()), before);
+    NT_COMPARE(trackPaths(original->nextTracks(5, {}, resolvePathToTrack)), copyPicks);
+
+    original.reset();
+    NT_COMPARE(copy.nextTracks(5, {}, resolvePathToTrack).size(), std::size_t{5});
 }
 
 void RadioTest::movingPendingArtistThrottlePersistsAcrossCalls()
@@ -3714,6 +3894,37 @@ void RadioTest::constraintStateRoundTripPreservesSequencing()
     NT_VERIFY(!pickedPaths.contains("/recent-c"));
 }
 
+void RadioTest::restoredSessionContinuesDecay()
+{
+    std::vector<TrackScorer::Candidate> pool;
+    for (int i = 0; i < 24; ++i) {
+        const std::string suffix = std::to_string(i);
+        pool.push_back(makeCandidate("/track" + suffix, "artist" + suffix, {}, 0, 100));
+    }
+    const TrackScorer::Candidate seed = makeCandidate(std::string("/seed"), std::string("seed"), {});
+    const auto ratingOfNextPick = [](RadioSession &session) {
+        const std::vector<Track> picks = session.nextTracks(1, {}, resolvePathToTrack);
+        NT_COMPARE(picks.size(), std::size_t{1});
+        return componentValue(session.reasonComponentsFor(picks.front().path), std::string("rating"));
+    };
+
+    // Seeded and anchorless sessions restore through different constructors.
+    for (const bool seeded : {true, false}) {
+        const auto fresh = [&] {
+            return seeded ? RadioSession(pool, {}, {}, seed, 30, 1'000'000'000)
+                          : RadioSession(pool, {}, {}, 30, 1'000'000'000);
+        };
+        RadioSession original = fresh();
+        NT_COMPARE(original.nextTracks(10, {}, resolvePathToTrack).size(), std::size_t{10});
+        RadioSession restored = fresh();
+        restored.restoreConstraintState(original.constraintState());
+
+        const double continued = ratingOfNextPick(original);
+        NT_VERIFY(nt::fuzzyCompare(continued, 1.5 * 0.4));
+        NT_VERIFY(nt::fuzzyCompare(ratingOfNextPick(restored), continued));
+    }
+}
+
 void RadioTest::artistConstraintStateMetadataRoundTrips()
 {
     RadioSession session({}, {}, {}, ArtistRadio::syntheticSeedCandidate("The Artist", {"rock"}, 1999),
@@ -4182,6 +4393,21 @@ void RadioTest::unplayableTracksAreNeverRadioCandidates()
     NT_COMPARE(shuffledPaths, kept);
 }
 
+void RadioTest::candidateYearNeedsFourDigits()
+{
+    const auto yearOf = [](std::string_view date) {
+        SelectedRadioLibrary::File file;
+        file.track.path = "/song.flac";
+        file.track.date = std::string(date);
+        return SelectedRadioLibrary::candidateRow(file).year;
+    };
+    NT_COMPARE(yearOf("1999"), 1999);
+    NT_COMPARE(yearOf("1999-05-12"), 1999);
+    NT_COMPARE(yearOf("12/05/1999"), 0);
+    NT_COMPARE(yearOf("5 May 1999"), 0);
+    NT_COMPARE(yearOf("-999"), 0);
+}
+
 void RadioTest::neighborCandidateRowsAugmentTagPoorPoolAndRespectFlags()
 {
     nt::TempDir dir;
@@ -4500,6 +4726,13 @@ void RadioTest::artistMedianYearIgnoresUnknowns()
     std::vector<Track> unknownOnly(1);
     unknownOnly[0].date = "xxxx";
     NT_COMPARE(ArtistRadio::medianTrackYear(unknownOnly), 0);
+
+    std::vector<Track> unreadableOriginal(2);
+    unreadableOriginal[0].originalDate = "0000";
+    unreadableOriginal[0].date = "2004";
+    unreadableOriginal[1].originalDate = "ca. 1972";
+    unreadableOriginal[1].date = "2004-03-01";
+    NT_COMPARE(ArtistRadio::medianTrackYear(unreadableOriginal), 2004);
 }
 
 void RadioTest::artistRepresentativeTrackUsesRatingThenAffinity()

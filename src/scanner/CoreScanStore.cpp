@@ -17,6 +17,7 @@
 #include <mutex>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <unordered_set>
 #include <utility>
 
 using namespace muzaiten::domain;
@@ -35,6 +36,24 @@ struct CoreScanStore::EnumeratedRoot {
     {
         std::lock_guard lock(mutex);
         return identity;
+    }
+};
+
+// Files that stay pending because they could not be opened. The metadata fill
+// passes over them until the next directory scan, so that it can finish.
+struct CoreScanStore::UnreadFiles {
+    std::mutex mutex;
+    // Root identities seen by this process's walks, to recognize a drive that
+    // is gone from a mount point that is still there.
+    std::unordered_map<std::string, binding::RootIdentity> walked;
+    std::unordered_set<std::string> files;
+    std::unordered_set<std::int64_t> roots;
+    // Every pending file of the root up to this path is unread.
+    std::unordered_map<std::int64_t, std::string> passed;
+
+    bool holds(const PendingFileRead &file) const
+    {
+        return roots.contains(file.target.scan.root) || files.contains(file.target.handle.file);
     }
 };
 
@@ -127,6 +146,12 @@ VerifiedRoot verifyEnumeratedRoot(std::string_view rootPath, binding::RootIdenti
     return {RootCheckStatus::Matched, std::move(fd)};
 }
 
+std::string rootOf(const PendingFileRead &file)
+{
+    const auto length = file.absolutePath.size() - file.target.relativePath.size();
+    return file.absolutePath.substr(0, std::max<std::size_t>(1, length - 1));
+}
+
 std::string commandId()
 {
     return muzaiten::native::randomUuidV4();
@@ -155,12 +180,17 @@ std::uint64_t parseUint64(std::string_view text)
 CoreScanStore::CoreScanStore(CorePath path, Database &configuration)
     : m_path(std::move(path))
     , m_configuration(configuration)
+    , m_unread(std::make_shared<UnreadFiles>())
     , m_loop(&muzaiten::native::EventLoop::requireCurrent())
     , m_tracksFlushTimer(*m_loop)
+    , m_heldTimer(*m_loop)
 {
     m_tracksFlushTimer.setSingleShot(true);
     m_tracksFlushTimer.setInterval(100);
     m_tracksFlushTimer.onTimeout([this] { flushCommittedTracks(); });
+    m_heldTimer.setSingleShot(true);
+    m_heldTimer.setInterval(10);
+    m_heldTimer.onTimeout([this] { retryHeld(); });
 }
 
 void CoreScanStore::bind(DomainCoordinator &owner)
@@ -210,10 +240,26 @@ void CoreScanStore::clearPendingFill(std::function<void(bool ok, std::string err
         if (done) done(false, "Selected scanner owner is unavailable");
         return;
     }
+    m_pendingCountKnown = false;
+    clearPendingPage(++m_discard, std::move(done));
+}
+
+void CoreScanStore::clearPendingPage(std::uint64_t discard, std::function<void(bool ok, std::string error)> done)
+{
     auto submitted = m_owner->submit(m_alive.token(), {commandId(), ClearPendingFileCaptures{}, {}},
-        [this, done = std::move(done)](CoreResult<CoreCommandOutcome> outcome) mutable {
+        [this, discard, done](CoreResult<CoreCommandOutcome> outcome) {
             if (!outcome) {
                 if (done) done(false, errorText(outcome.error()));
+                return;
+            }
+            if (outcome->changed) {
+                if (discard != m_discard) {
+                    if (done) done(true, {});
+                } else if (!hasOwner() || m_stopped) {
+                    if (done) done(false, "Selected scanner owner is unavailable");
+                } else {
+                    clearPendingPage(discard, done);
+                }
                 return;
             }
             m_pendingCount = 0;
@@ -267,6 +313,7 @@ void CoreScanStore::cancelRun(std::uint64_t run)
             request.cancel();
         }
     }
+    dropHeld(run);
     flushCommittedTracks(run);
 }
 
@@ -281,6 +328,7 @@ std::expected<std::unordered_map<std::string, TrackFingerprint>, std::string> Co
 void CoreScanStore::configurePipeline(ScanPipeline *pipeline, const Run &run,
     const std::shared_ptr<ScanDelivery> &delivery)
 {
+    if (run.kind == Kind::Directory) ++m_discard;
     auto &previous = run.kind == Kind::Directory ? m_previousScan : m_previousFill;
     m_counts.erase(std::exchange(previous, run.id));
     m_counts[run.id] = CaptureCounts{};
@@ -300,8 +348,23 @@ void CoreScanStore::configurePipeline(ScanPipeline *pipeline, const Run &run,
             });
         });
 
+    pipeline->fileUnread.connect(guard, [this, loop, guard, id = run.id, unread = m_unread](const PendingFileRead &file) {
+        {
+            const std::lock_guard lock(unread->mutex);
+            unread->files.insert(file.target.handle.file);
+            const auto rootPath = rootOf(file);
+            const auto walked = unread->walked.find(rootPath);
+            const auto live = binding::FileContentProof::observeRoot(rootPath);
+            if (!live || (walked != unread->walked.end() && *live != walked->second))
+                unread->roots.insert(file.target.scan.root);
+        }
+        muzaiten::native::postGuarded(*loop, guard, [this, id] { ++m_counts[id].deferred; });
+    });
+
     if (run.kind == Kind::MetadataFill) {
-        pipeline->selectFileFill([path = m_path, priority = run.priorityDirectory]
+        std::vector<std::string> roots;
+        for (const auto &root : enabledRoots()) roots.push_back(root.path);
+        pipeline->selectFileFill([path = m_path, priority = run.priorityDirectory, unread = m_unread, roots = std::move(roots)]
             (const std::vector<std::string> &paths) -> std::expected<ScanPipeline::FileReadList, std::string> {
             auto reader = CoreStore::open(path);
             if (!reader) return std::unexpected(errorText(reader.error()));
@@ -315,18 +378,51 @@ void CoreScanStore::configurePipeline(ScanPipeline *pipeline, const Run &run,
                 }
                 return reads;
             }
+            const std::lock_guard lock(unread->mutex);
+            const auto select = [&](std::string_view directory, unsigned limit) {
+                auto selected = reader->pendingFileReads(directory, limit);
+                if (selected) std::erase_if(*selected, [&](const auto &file) { return unread->holds(file); });
+                return selected;
+            };
             if (!priority.empty()) {
-                auto selected = reader->pendingFileReads(priority, 256);
+                auto selected = select(priority, 256);
                 if (!selected) return std::unexpected(errorText(selected.error()));
                 if (!selected->empty()) return std::move(*selected);
             }
-            auto selected = reader->pendingFileReads({}, 512);
+            auto selected = select({}, 512);
             if (!selected) return std::unexpected(errorText(selected.error()));
+            if (!selected->empty() || (unread->files.empty() && unread->roots.empty())) return std::move(*selected);
+            // The first page holds unread files only. Look behind them.
+            for (const auto &root : roots) {
+                const auto scan = reader->fileRoot(root);
+                if (!scan) return std::unexpected(errorText(scan.error()));
+                if (!*scan || unread->roots.contains((**scan).root)) continue;
+                auto &passed = unread->passed[(**scan).root];
+                for (;;) {
+                    auto page = reader->filePlacements((**scan).root, passed, maxFilePlacementPage, FilePlacementFilter::Pending);
+                    if (!page) return std::unexpected(errorText(page.error()));
+                    if (page->empty()) break;
+                    for (auto &file : *page) {
+                        if (unread->files.contains(file.handle.file)) continue;
+                        const auto absolutePath = absolute(root, file.relativePath);
+                        selected->push_back({{**scan, file.relativePath, file.handle, file.signature}, absolutePath});
+                    }
+                    if (!selected->empty()) return std::move(*selected);
+                    passed = page->back().relativePath;
+                }
+            }
             return std::move(*selected);
         });
         return;
     }
 
+    // A new scan looks at the unread files again.
+    {
+        const std::lock_guard lock(m_unread->mutex);
+        m_unread->files.clear();
+        m_unread->roots.clear();
+        m_unread->passed.clear();
+    }
     const auto &root = run.rootPath;
     const auto token = m_activeRoot = std::make_shared<std::optional<Token>>();
     const auto walkedRoot = m_enumeratedRoot = std::make_shared<EnumeratedRoot>();
@@ -334,7 +430,7 @@ void CoreScanStore::configurePipeline(ScanPipeline *pipeline, const Run &run,
     m_revalidatedChanges.clear();
     m_rootChanged = false;
     m_rootChangeUnavailable = false;
-    pipeline->selectPlacementObserver([this, loop, guard, token, walkedRoot]() -> std::optional<ScanPipeline::Options::ObservePlacements> {
+    pipeline->selectPlacementObserver([this, loop, guard, token, walkedRoot, unread = m_unread, root]() -> std::optional<ScanPipeline::Options::ObservePlacements> {
         if (!*token) return {};
         return ScanPipeline::Options::ObservePlacements{
             **token,
@@ -343,8 +439,10 @@ void CoreScanStore::configurePipeline(ScanPipeline *pipeline, const Run &run,
                     m_walk = std::move(walk);
                 });
             },
-            [walkedRoot](binding::RootIdentity identity) {
+            [walkedRoot, unread, root](binding::RootIdentity identity) {
                 walkedRoot->set(identity);
+                const std::lock_guard lock(unread->mutex);
+                unread->walked.insert_or_assign(root, identity);
             }};
     });
     pipeline->fileScanStarted.connect(guard, [this, loop, guard, id = run.id, root, token, delivery] {
@@ -397,8 +495,18 @@ void CoreScanStore::configurePipeline(ScanPipeline *pipeline, const Run &run,
 
 void CoreScanStore::send(std::uint64_t run, CoreCommand command, Reply reply)
 {
+    Held next{run, std::move(command), std::move(reply), {}};
+    // The writer applies commands in the order they were sent.
+    if (m_held.empty() && admitted(next)) return;
+    m_held.push_back(std::move(next));
+    if (!m_heldTimer.isActive()) m_heldTimer.start();
+}
+
+// False when the writer's queue is full. The command can then be sent again.
+bool CoreScanStore::admitted(Held &held)
+{
     const std::uint64_t token = ++m_nextRequestToken;
-    auto delivered = [this, run, token, reply = std::move(reply)](CoreResult<CoreCommandOutcome> outcome) mutable {
+    auto delivered = [this, run = held.run, token, reply = held.reply](CoreResult<CoreCommandOutcome> outcome) mutable {
         if (auto it = m_inFlight.find(run); it != m_inFlight.end()) {
             it->second.erase(token);
             if (it->second.empty()) m_inFlight.erase(it);
@@ -407,11 +515,42 @@ void CoreScanStore::send(std::uint64_t run, CoreCommand command, Reply reply)
     };
     if (!hasOwner()) {
         delivered(std::unexpected(CoreError{CoreErrorCode::Unopened, "Selected scanner owner is unavailable"}));
-        return;
+        return true;
     }
-    auto submitted = m_owner->submit(m_alive.token(), std::move(command), delivered);
-    if (submitted) m_inFlight[run].emplace(token, *submitted);
+    auto submitted = m_owner->submit(m_alive.token(), held.command, delivered);
+    if (submitted) m_inFlight[held.run].emplace(token, *submitted);
+    else if (submitted.error().code == CoreErrorCode::Busy) return false;
     else delivered(std::unexpected(submitted.error()));
+    return true;
+}
+
+void CoreScanStore::retryHeld()
+{
+    while (!m_held.empty()) {
+        auto next = std::move(m_held.front());
+        m_held.pop_front();
+        if (next.barrier) {
+            flushOwner(std::move(next.barrier));
+        } else if (!admitted(next)) {
+            m_held.push_front(std::move(next));
+            m_heldTimer.start();
+            return;
+        }
+    }
+}
+
+void CoreScanStore::dropHeld(std::optional<std::uint64_t> onlyRun)
+{
+    auto held = std::exchange(m_held, {});
+    std::vector<Held> dropped;
+    for (auto &next : held) {
+        if (!onlyRun || (!next.barrier && next.run == *onlyRun)) dropped.push_back(std::move(next));
+        else m_held.push_back(std::move(next));
+    }
+    for (auto &next : dropped) {
+        if (next.barrier) next.barrier();
+        else next.reply(std::unexpected(CoreError{CoreErrorCode::Cancelled, "Scan command canceled"}));
+    }
 }
 
 void CoreScanStore::commitPlacements(std::uint64_t run, const std::shared_ptr<std::optional<Token>> &token,
@@ -575,6 +714,17 @@ void CoreScanStore::admit(std::uint64_t run, const std::shared_ptr<ScanDelivery>
                 } else {
                     scheduleTracksFlush();
                 }
+                delivery->release();
+                return;
+            }
+            if (outcome.error().code == CoreErrorCode::StaleRevision && !delivery->state().closed) {
+                // The song was read, but it changed or its drive went away before
+                // it was saved. It stays pending for the next directory scan.
+                {
+                    const std::lock_guard lock(m_unread->mutex);
+                    m_unread->files.insert(file.target.handle.file);
+                }
+                ++m_counts[run].deferred;
                 delivery->release();
                 return;
             }
@@ -795,6 +945,12 @@ void CoreScanStore::settleBindingsAtCut(std::uint64_t run, int remainingRetries,
 
 void CoreScanStore::whenCommitted(std::function<void()> done)
 {
+    if (m_held.empty()) flushOwner(std::move(done));
+    else m_held.push_back({0, {}, {}, done ? std::move(done) : [] {}});
+}
+
+void CoreScanStore::flushOwner(std::function<void()> done)
+{
     if (hasOwner()) {
         m_owner->flush(m_alive.token(), [this, done = std::move(done)](bool) mutable {
             flushCommittedTracks();
@@ -813,7 +969,9 @@ void CoreScanStore::shutdown()
     m_stopped = true;
     m_bindingPending = false;
     m_tracksFlushTimer.stop();
+    m_heldTimer.stop();
     m_bufferedTracks.clear();
+    dropHeld();
     stopped();
 }
 

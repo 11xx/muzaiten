@@ -208,6 +208,8 @@ private:
     std::thread::id m_frontendThread;
     muzaiten::native::AliveGuard m_alive;
     std::unique_ptr<Lanes> lanes;
+    struct RuntimeEvents;
+    std::shared_ptr<RuntimeEvents> runtimeEvents;
     HistoryPath selected;
     std::shared_ptr<std::atomic<std::shared_ptr<const SourceIndex>>> publishedSources;
     std::shared_ptr<std::atomic_bool> openingCancelled = std::make_shared<std::atomic_bool>(false);
@@ -231,7 +233,7 @@ private:
     std::function<void(const PairedCut &)> frontierObserver;
     Phase phase = Phase::Starting;
     unsigned stoppingLanes = 0;
-    unsigned pendingCore = 0, pendingHistory = 0, pendingScans = 0;
+    unsigned pendingCore = 0, pendingHistory = 0, pendingEvents = 0, pendingScans = 0;
     std::size_t pendingScanBytes = 0;
     bool propagationQueued = false, propagationNeeded = false;
     bool fileSummaryBackfillNeeded = false;

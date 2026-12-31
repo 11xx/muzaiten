@@ -1114,6 +1114,41 @@ void ExtensionLeasesReportingTest::nativeAdvanceRequiresDurableStart()
     NT_VERIFY(!fx.host->isStorageHealthy());
 }
 
+// Claim: a start that could not be saved refuses service playback only while the
+// store refuses writes. Rejects needing a restart once writes succeed again.
+void ExtensionLeasesReportingTest::refusedReportStoreIsUsedAgainOnceItAcceptsWrites()
+{
+    const std::string id = "example.store-recovers";
+    HostFixture fx;
+    fx.timing.maintenanceMs = 50;
+    NT_VERIFY(fx.addE1b(id));
+    NT_VERIFY(fx.start());
+    NT_VERIFY(fx.enableAndConnect(id, {"connections", "lease"}));
+    auto *backend = new FakeBackend();
+    PlayerCore player(backend);
+    player.setMediaResolver(&fx.host->resolver());
+    player.playbackSessionEvent.connect([host = fx.host.get()](const PlaybackSessionEvent &ev) { host->recordSessionEvent(ev); });
+
+    {
+        auto writer = nj::SqliteDb::open(fs::path(fx.paths.outboxPath));
+        NT_VERIFY(writer.has_value());
+        NT_VERIFY(writer->exec("BEGIN IMMEDIATE").has_value());
+        player.resetQueue({makeExtTrack(id, "while-refused")});
+        player.playAt(0);
+        NT_VERIFY(nt::waitFor([&] { return !fx.host->isStorageHealthy(); }, 8000));
+        NT_VERIFY(!fx.host->canAdmitReportablePlayback(id));
+        NT_COMPARE(backend->state(), PlaybackBackend::State::Stopped);
+        NT_VERIFY(writer->exec("ROLLBACK").has_value());
+    }
+
+    NT_VERIFY(nt::waitFor([&] { return fx.host->isStorageHealthy(); }, 8000));
+    NT_VERIFY(nj::getString(fx.host->handleIpc("extensions-status", nj::Json::object()), "storage_error").empty());
+    player.resetQueue({makeExtTrack(id, "after-recovery")});
+    player.playAt(0);
+    NT_VERIFY(nt::waitFor([&] { return backend->state() == PlaybackBackend::State::Playing; }, 5000));
+    NT_VERIFY(player.currentTrack().path.ends_with("/after-recovery"));
+}
+
 void ExtensionLeasesReportingTest::nativeLoopbackDeliveryRefusesRedirects()
 {
     const std::string id = "example.loopback";

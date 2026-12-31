@@ -475,6 +475,7 @@ void SearchWorker::buildSelected(bool forceRefresh)
     if (cancelled()) return;
 
     CacheSignature current;
+    StoredRatings storedRatings;
     try {
         using namespace muzaiten::domain;
         if (!m_db->beginTransaction()) {
@@ -503,6 +504,8 @@ void SearchWorker::buildSelected(bool forceRefresh)
             throw AsyncStoreRejection(Async::classifyStorageMessage(
                 "Selected search content revision is unavailable", "search_index"));
         }
+        // A forced build reads the ratings itself.
+        if (!forceRefresh) storedRatings = readStoredRatings(*m_coreReader, cancelled);
     } catch (const AsyncStoreRejection &error) {
         if (!cancelled() && error.error().kind != Async::ErrorKind::Cancelled) {
             m_lastBuildFailed = true;
@@ -527,6 +530,7 @@ void SearchWorker::buildSelected(bool forceRefresh)
 
     if (!forceRefresh && current == m_installedSignature && !m_selectedBuildThread.joinable() && !m_selectedBuildPending) {
         m_lastBuildFailed = false;
+        applyStoredRatings(storedRatings, true);
         cacheDecision("hit", current.catalogueRevision);
         indexLoaded(m_index.size());
         return;
@@ -556,11 +560,14 @@ void SearchWorker::buildSelected(bool forceRefresh)
         auto mapped = muzaiten::projections::CatalogueRegistry::openCached(catPath, expectedStamp);
         if (mapped) {
             cancelSelectedBuild();
+            // The mapped file holds everything the older format did.
+            if (!m_hasCustomCacheWriter) removeFileQuietly(path);
             const bool hadIndex = !m_index.isEmpty() && m_installedSignature.valid();
             m_index.attachMapped(std::move(mapped));
             m_installedSignature = current;
             m_cacheDirty = false;
             m_lastBuildFailed = false;
+            applyStoredRatings(storedRatings, true);
             cacheDecision("hit", current.catalogueRevision);
             if (hadIndex) indexRefreshed(m_index.size());
             else indexLoaded(m_index.size());
@@ -579,6 +586,7 @@ void SearchWorker::buildSelected(bool forceRefresh)
             m_installedSignature = staleSig;
             m_cacheDirty = false;
             m_lastBuildFailed = false;
+            applyStoredRatings(storedRatings, false);
             indexLoaded(m_index.size());
             indexRefreshing();
             m_selectedBuildPendingForce = m_selectedBuildPendingForce || forceRefresh;
@@ -623,6 +631,7 @@ void SearchWorker::buildSelected(bool forceRefresh)
         m_installedSignature = current;
         m_cacheDirty = false;
         m_lastBuildFailed = false;
+        applyStoredRatings(storedRatings, true);
         if (hadIndex) indexRefreshed(m_index.size());
         else indexLoaded(m_index.size());
         return;
@@ -637,6 +646,7 @@ void SearchWorker::buildSelected(bool forceRefresh)
         m_installedSignature = cached.signature;
         m_cacheDirty = false;
         m_lastBuildFailed = false;
+        applyStoredRatings(storedRatings, false);
         indexLoaded(m_index.size());
         indexRefreshing();
     }
@@ -721,7 +731,8 @@ void SearchWorker::startCacheWrite()
     const auto epoch = m_scopeEpoch.load();
     const auto cancelled = std::make_shared<std::atomic<bool>>(false);
     m_cacheCancelled = cancelled;
-    auto prepared = std::make_shared<std::unique_ptr<IndexCache::PreparedWrite>>();
+    // A mapped index is already on disk. Only rating edits are left to save, and
+    // the older format is written for indexes that cannot be mapped.
     if (m_index.isMapped() && !m_hasCustomCacheWriter) {
         auto mapped = m_index.mappedSnapshot();
         auto overrides = m_index.mappedRatingOverrides();
@@ -732,7 +743,7 @@ void SearchWorker::startCacheWrite()
         auto updatedMapped = std::make_shared<std::shared_ptr<const muzaiten::projections::CatalogueSnapshot>>();
         m_cacheThread = std::jthread(
             [path = scopedCachePath(m_core.get()), catPath, stagedCatPath, signature, mapped = std::move(mapped),
-             overrides = std::move(overrides), cancelled, prepared, updatedMapped, this, generation, epoch]() mutable {
+             overrides = std::move(overrides), cancelled, updatedMapped, this, generation, epoch]() mutable {
                 const auto isCancelled = [cancelled, this, epoch] {
                     return cancelled->load() || m_scopeEpoch.load() != epoch;
                 };
@@ -746,21 +757,10 @@ void SearchWorker::startCacheWrite()
                         removeFileQuietly(stagedCatPath);
                     }
                 }
-                if (!isCancelled()) {
-                    *prepared = IndexCache::prepareFromGenerator(
-                        path, signature, static_cast<std::uint64_t>(mapped->trackCount()),
-                        [&mapped, &overrides](std::uint64_t idx) {
-                            const int key = static_cast<int>(idx);
-                            const auto it = overrides.find(key);
-                            std::optional<int> ratingOv;
-                            if (it != overrides.end()) ratingOv = it->second;
-                            return mapped->materializeSearchRecord(static_cast<std::uint32_t>(idx), ratingOv);
-                        },
-                        isCancelled);
-                }
+                const bool ratingsPending = !overrides.empty();
                 mapped.reset();
                 trimMallocHeap();
-                post([this, generation, signature, cancelled, prepared, updatedMapped, catPath, stagedCatPath, epoch]() {
+                post([this, path, generation, signature, cancelled, ratingsPending, updatedMapped, catPath, stagedCatPath, epoch]() {
                     if (m_cacheThread.joinable()) {
                         m_cacheThread.join();
                     }
@@ -796,7 +796,8 @@ void SearchWorker::startCacheWrite()
                                     }
                                 }
                             }
-                            if (*prepared) published = (*prepared)->publish();
+                            published = catPromoted || !ratingsPending;
+                            if (published) removeFileQuietly(path);
                         } else if (!m_cursor && !m_selectedBuildThread.joinable()) {
                             scheduleRefresh(generation);
                         }
@@ -805,7 +806,6 @@ void SearchWorker::startCacheWrite()
                         removeFileQuietly(stagedCatPath);
                     }
                     updatedMapped->reset();
-                    prepared->reset();
                     trimMallocHeap();
                     cacheWriteFinished(published);
                     startCacheWrite();
@@ -813,6 +813,7 @@ void SearchWorker::startCacheWrite()
             });
         return;
     }
+    auto prepared = std::make_shared<std::unique_ptr<IndexCache::PreparedWrite>>();
     m_cacheThread = std::jthread(
         [writer = m_cacheWriter, path = scopedCachePath(m_core.get()), signature,
          records = m_index.records(), cancelled, prepared, this, generation, epoch]() mutable {
@@ -909,13 +910,29 @@ void SearchWorker::updateTrackRating(const std::string &path, int rating0To100, 
         m_cacheDirty = true;
         ratingsUpdated();
     }
-    if (persistCache && m_cacheDirty && m_installedSignature.valid() && !m_cursor && !m_selectedBuildThread.joinable()) {
-        m_cacheDirty = false;
-        m_cacheWriteSignature = m_installedSignature;
-        cancelCacheWrite();
-        m_cacheWritePending = true;
-        startCacheWrite();
+    if (persistCache) persistRatings();
+}
+
+void SearchWorker::applyStoredRatings(const StoredRatings &ratings, bool persist)
+{
+    if (m_index.isMapped()) {
+        muzaiten::projections::CatalogueRegistry::deltaFor(muzaiten::projections::catalogueProjectionPath(*m_core))
+            ->applyStoredRatings(*m_index.mappedSnapshot(), ratings);
     }
+    if (!m_index.applyStoredRatings(ratings)) return;
+    m_cacheDirty = true;
+    ratingsUpdated();
+    if (persist) persistRatings();
+}
+
+void SearchWorker::persistRatings()
+{
+    if (!m_cacheDirty || !m_installedSignature.valid() || m_cursor || m_selectedBuildThread.joinable()) return;
+    m_cacheDirty = false;
+    m_cacheWriteSignature = m_installedSignature;
+    cancelCacheWrite();
+    m_cacheWritePending = true;
+    startCacheWrite();
 }
 
 void SearchWorker::submitQuery(std::uint64_t queryId, const std::string &queryString, bool fuzzyMode)

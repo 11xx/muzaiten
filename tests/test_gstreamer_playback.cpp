@@ -9,20 +9,24 @@
 #include "native/EventLoop.h"
 #include "native/Fs.h"
 #include "native/Json.h"
+#include "native/ScopeGuard.h"
 #include "playback/GStreamerInit.h"
 #include "playback/OutputEndpointMonitor.h"
+#include "playback/PlaybackProfileJson.h"
 #include "player/PlayerCore.h"
 
 #include "native_test/NativeSockets.h"
 #include "native_test/NativeTest.h"
 #include "native_test/NativeTestSupport.h"
 
+#include <gst/audio/audio.h>
 #include <gst/gst.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -33,6 +37,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -178,6 +183,35 @@ bool writeToneWav(const std::string &path, double frequencyHz, int durationMs)
     return nt::writeFile(path, buf);
 }
 
+// Stereo DSD64 in the DSF container, filled with the DSD idle pattern.
+bool writeSilentDsf(const std::string &path, int seconds)
+{
+    constexpr std::uint64_t rate = 2822400;
+    constexpr std::uint64_t block = 4096;
+    constexpr std::uint64_t channels = 2;
+    const std::uint64_t samples = rate * static_cast<std::uint64_t>(seconds);
+    const std::uint64_t audio = (samples / 8 + block - 1) / block * block * channels;
+    std::string dsf;
+    const auto put = [&dsf](std::uint64_t value, int width) {
+        for (int i = 0; i < width; ++i) dsf.push_back(static_cast<char>((value >> (8 * i)) & 0xFFu));
+    };
+    dsf += "DSD ";
+    put(28, 8);
+    put(28 + 52 + 12 + audio, 8);
+    put(0, 8);
+    dsf += "fmt ";
+    put(52, 8);
+    for (const std::uint64_t field : {std::uint64_t{1}, std::uint64_t{0}, std::uint64_t{2}, channels, rate,
+                                      std::uint64_t{1}}) put(field, 4);
+    put(samples, 8);
+    put(block, 4);
+    put(0, 4);
+    dsf += "data";
+    put(12 + audio, 8);
+    dsf.append(audio, '\x69');
+    return nt::writeFile(path, dsf);
+}
+
 // The initial response delivers 1.5 seconds of PCM. A flushing seek must
 // request a new byte range before it can preroll at the requested position.
 class RangeAudioServer final {
@@ -280,6 +314,7 @@ class GStreamerPlaybackTest final {
 public:
     NT_SUITE(GStreamerPlaybackTest)
         NT_DATA_CASE(duplicateSourceFailureReportsOnce)
+        NT_DATA_CASE(refusalBeforeTheSourceExistsIsReported)
         NT_CASE(toggleDuringStartupSeekKeepsPause)
         NT_CASE(networkContinuationDripAndHold)
         NT_CASE(stalledHttpOpenPausesUntilExplicitPlay)
@@ -289,6 +324,7 @@ public:
         NT_CASE(terminalStallObserverCanPlayAnotherOccurrence)
         NT_DATA_CASE(streamErrorWhileReplacementIsPending)
         NT_DATA_CASE(releasingPauseRestoresPositionOnTheCorrectSinkState)
+        NT_CASE(releasedPauseStopsPolling)
         NT_DATA_CASE(nativeRestoreKeepsTheLatestPauseAndSeekIntent)
         NT_CASE(nativeRestoreCanReloadPausedAndCancelForAnotherTrack)
         NT_CASE(nativeRestoreResumesBeforeTheFirstPlayingMessageIsDrained)
@@ -302,28 +338,44 @@ public:
         NT_CASE(lateErrorAfterRestoreFailureDoesNotRecover)
         NT_DATA_CASE(endpointReturnDoesNotResumeAfterRestoreFailure)
         NT_CASE(endpointReturnStillResumesAfterArmedRestoreCompletes)
+        NT_CASE(failedSongStaysFailedWhenTheOutputLeaves)
         NT_CASE(zeroPositionPrerollDeadlineIsNotARestoreFailure)
         NT_CASE(zeroPositionPrerollErrorIsReportedAsItsPipelineError)
         NT_CASE(nativeRestoreRetargetedToZeroSeeksToZero)
         NT_CASE(transportsNameEndpointsTheirOwnWay)
         NT_CASE(outputStatusIsHonestAboutDestinations)
         NT_CASE(directOpenWaitsForItsCard)
+        NT_CASE(missingDirectSinkNeverPlaysElsewhere)
         NT_DATA_CASE(exclusiveSourceReplacement)
         NT_CASE(nativeDsdStartWaitsForItsCard)
+        NT_DATA_CASE(exclusivePauseClosesTheDevice)
         NT_CASE(shortSuccessorCannotCancelPendingHandoff)
+        NT_CASE(brokenPreparedServiceSongLetsTheCurrentOneFinish)
         NT_CASE(lateStopSuppressionCancelsConsumedSuccessor)
         NT_CASE(gaplessHandoffsCommitEverySuccessorAtZero)
+        NT_CASE(startingASongOverDropsItsFingerprint)
+        NT_CASE(shortGaplessSongsReportTheirOwnLength)
+        NT_CASE(lengthMissedAtAHandoffIsLearnedLater)
         NT_CASE(pipelineRebuildInvalidatesArmedHandoff)
         NT_CASE(pauseDuringArmedHandoffResumesTheAudibleTrack)
         NT_DATA_CASE(cancelledHandoffErrorCannotRestartPreroll)
+        NT_CASE(pauseStopsAPipelineThatRefusesReady)
         NT_CASE(playerCorePresentsEveryTrackOnceInAudibleOrder)
         NT_CASE(playNextDuringArmedHandoffChangesTheAudibleSuccessor)
+        NT_CASE(damagedSongsDoNotEndPlayback)
+        NT_CASE(songsDamagedInTheMiddleDoNotAddUp)
         NT_CASE(hostStreamFetcherContract)
         NT_CASE(retiringPrerollingPipelineDoesNotDeadlock)
+        NT_DATA_CASE(hungClosesDoNotBlockTheNextSong)
+        NT_CASE(quittingDoesNotWaitForAHungClose)
         NT_CASE(immediatePauseOnAboutToNeedNextDoesNotDeadlock)
         NT_CASE(nonServiceGaplessBoundaryNeverEmitsSpuriousSeek)
         NT_CASE(profileFlagsControlSoftVolumeAndReplayGain)
+        NT_CASE(dsdSongKeepsItsPlaceWhileTheDeviceIsMissing)
+        NT_CASE(completeStreamOpeningIsNotCopiedAgain)
+        NT_DATA_CASE(serviceSeekBetweenPrerollAndPlayingIsKept)
         NT_CASE(localRestoreSeekRoutesThroughIssueSeekAndCoalescesScrubs)
+        NT_DATA_CASE(seekRightAfterAStartIsKept)
         NT_CASE(gstreamerInitUsesPrivateAudioPluginRegistry)
     NT_END_SUITE()
 
@@ -384,6 +436,68 @@ public:
             NT_COMPARE(backend.state(), PlaybackBackend::State::Error);
             NT_COMPARE(errors.size(), std::size_t{1});
         }
+        backend.stop();
+    }
+
+    void refusalBeforeTheSourceExistsIsReported_data()
+    {
+        nt::addRow("refused by the server", false);
+        nt::addRow("against the delivery policy", true);
+    }
+
+    // The worker can learn of a refusal before playbin has made the appsrc. The
+    // appsrc has no bus while playbin sets it up, so an error posted then is lost.
+    void refusalBeforeTheSourceExistsIsReported()
+    {
+        const bool policyViolation = nt::fetch<bool>();
+        nt::TempDir dir;
+        const auto path = dir.filePathString("next.wav");
+        NT_VERIFY(writeToneWav(path, 440.0, 10000));
+        const auto audio = nt::readFile(path);
+        NT_VERIFY(audio);
+        RangeAudioServer server(*audio, 0);
+        NT_VERIFY(server.listen());
+        const auto base = "http://127.0.0.1:" + std::to_string(server.serverPort());
+        GStreamerPlaybackBackend backend;
+        backend.setStreamFetcherModeOverride(StreamFetcherMode::Host);
+        backend.setServiceSourceCheck([](const std::string &) { return true; });
+        backend.setSourceIdentity(MediaRef{"example.native", "refused"}.toUri(), base + "/refused");
+        nt::SignalSpy errors(backend.errorOccurred);
+
+        struct Refusal {
+            GStreamerPlaybackBackend &backend;
+            const bool policyViolation;
+            int sources = 0;
+        } refusal{backend, policyViolation};
+        // An emission hook runs before the backend's own source-setup handler.
+        const auto signal = g_signal_lookup("source-setup", G_OBJECT_TYPE(backend.m_playbin));
+        const auto hook = g_signal_add_emission_hook(signal, 0,
+            +[](GSignalInvocationHint *, guint, const GValue *, gpointer data) -> gboolean {
+                auto &state = *static_cast<Refusal *>(data);
+                std::shared_ptr<HostStreamSession> session;
+                {
+                    const std::scoped_lock lock(state.backend.m_mutex);
+                    session = state.backend.m_hostSession;
+                }
+                if (!session || session->m_request.url.ends_with("/next")) return TRUE;
+                ++state.sources;
+                session->failSession(state.policyViolation, state.policyViolation
+                    ? "Media source violates the delivery policy" : "Stream playback failed");
+                return TRUE;
+            }, &refusal, nullptr);
+        const auto removeHook = nt::makeScopeGuard([&] { g_signal_remove_emission_hook(signal, hook); });
+
+        backend.play(base + "/refused");
+        NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Error, 4000);
+        NT_VERIFY(refusal.sources > 0);
+        NT_COMPARE(errors.size(), std::size_t{1});
+        NT_COMPARE(backend.lastErrorCode(), std::string(policyViolation
+            ? "delivery_policy_violation" : "source_open_failed"));
+
+        backend.setSourceIdentity(MediaRef{"example.native", "next"}.toUri(), base + "/next");
+        backend.play(base + "/next");
+        NT_TRY_VERIFY(backend.position() > 0);
+        NT_COMPARE(errors.size(), std::size_t{1});
         backend.stop();
     }
 
@@ -903,6 +1017,33 @@ public:
         g_object_get(G_OBJECT(backend.m_playbin), "mute", &muted, nullptr);
         NT_VERIFY(!muted);
         NT_VERIFY(backend.m_profile.releaseSinkOnPause);
+        backend.stop();
+    }
+
+    void releasedPauseStopsPolling()
+    {
+        nt::TempDir dir;
+        const std::string tone = dir.filePathString("idle.wav");
+        NT_VERIFY(writeToneWav(tone, 440.0, 30'000));
+        GStreamerPlaybackBackend backend;
+        backend.play(fileUrlStd(tone));
+        NT_TRY_VERIFY(backend.position() > 300);
+        NT_VERIFY(backend.m_pollTimer.isActive());
+        backend.pause();
+        NT_COMPARE(backend.state(), PlaybackBackend::State::Paused);
+        NT_VERIFY(backend.m_softPaused);
+        NT_VERIFY(!backend.m_pollTimer.isActive());
+
+        const std::int64_t held = backend.position();
+        backend.seek(12'000);
+        NT_WAIT(250);
+        NT_VERIFY(!backend.m_pollTimer.isActive());
+        NT_COMPARE(backend.position(), std::int64_t{12'000});
+        NT_VERIFY(held < 12'000);
+        backend.resume();
+        NT_TRY_COMPARE(backend.state(), PlaybackBackend::State::Playing);
+        NT_TRY_VERIFY(backend.position() > 12'300);
+        NT_VERIFY(backend.m_pollTimer.isActive());
         backend.stop();
     }
 
@@ -1672,6 +1813,41 @@ public:
         backend.stop();
     }
 
+    // A song that failed while its preferred output was there keeps its error when
+    // that output leaves, and the output's return starts nothing.
+    void failedSongStaysFailedWhenTheOutputLeaves()
+    {
+        nt::TempDir dir;
+        const std::string broken = dir.filePathString("broken.flac");
+        NT_VERIFY(nt::writeFile(broken, "invalid audio"));
+        const std::string endpoint = "muzaiten-test-sink";
+        GStreamerPlaybackBackend backend;
+        nt::SignalSpy errors(backend.errorOccurred);
+        backend.play(fileUrlStd(broken));
+        NT_TRY_COMPARE(backend.state(), PlaybackBackend::State::Error);
+        NT_COMPARE(errors.count(), std::size_t{1});
+        const std::string message = backend.lastErrorMessage();
+        NT_VERIFY(!message.empty());
+
+        // The endpoint monitor never runs here, so the endpoint counts as present
+        // until it is removed below.
+        backend.m_sinkFactory = "pipewiresink";
+        backend.m_profile.mode = "shared";
+        backend.m_profile.sharedEndpoint = endpoint;
+        backend.m_profile.sharedEndpointFallback = false;
+        int stateEvents = 0;
+        backend.stateChanged.connect([&stateEvents](PlaybackBackend::State) { ++stateEvents; });
+        backend.handleEndpointRemoved(endpoint);
+        NT_COMPARE(backend.state(), PlaybackBackend::State::Error);
+        NT_VERIFY(!backend.m_waitingForOutput);
+        backend.handleEndpointAdded(endpoint);
+        NT_WAIT(200);
+        NT_COMPARE(stateEvents, 0);
+        NT_COMPARE(backend.state(), PlaybackBackend::State::Error);
+        NT_COMPARE(backend.lastErrorMessage(), message);
+        NT_COMPARE(errors.count(), std::size_t{1});
+    }
+
     // A resume at position zero arms a preroll that holds no position. The deadline
     // abandons that preroll without a restore error, and the late preroll does not
     // request playback behind the observed state.
@@ -1916,6 +2092,46 @@ public:
         backend.stop();
     }
 
+    void missingDirectSinkNeverPlaysElsewhere()
+    {
+        nt::TempDir dir;
+        const auto path = dir.filePathString("tone.wav");
+        NT_VERIFY(writeToneWav(path, 440.0, 10000));
+        GStreamerPlaybackBackend backend;
+        ::unsetenv("MUZAITEN_DEMO_SILENT_AUDIO");
+        auto *registry = gst_registry_get();
+        auto *removed = gst_registry_lookup_feature(registry, "alsasink");
+        if (removed != nullptr) gst_registry_remove_feature(registry, removed);
+        const auto restore = muzaiten::native::makeScopeGuard([&] {
+            ::setenv("MUZAITEN_DEMO_SILENT_AUDIO", "1", 1);
+            if (removed != nullptr) {
+                gst_registry_add_feature(registry, removed);
+                gst_object_unref(removed);
+            }
+        });
+        nt::SignalSpy errors(backend.errorOccurred);
+        PlaybackProfile direct;
+        direct.mode = "bit-perfect";
+        direct.device = "hw:7";
+        backend.setProfile(direct);
+        NT_COMPARE(backend.state(), PlaybackBackend::State::Error);
+        NT_COMPARE(errors.count(), std::size_t{1});
+
+        backend.play(fileUrlStd(path));
+        nt::wait(500);
+        NT_COMPARE(backend.position(), std::int64_t{0});
+        NT_COMPARE(backend.state(), PlaybackBackend::State::Error);
+        NT_COMPARE(errors.count(), std::size_t{2});
+        NT_COMPARE(backend.lastErrorMessage(), std::string("No usable GStreamer audio sink is available"));
+
+        // The next output that exists plays again.
+        ::setenv("MUZAITEN_DEMO_SILENT_AUDIO", "1", 1);
+        backend.setProfile(PlaybackProfile{});
+        backend.play(fileUrlStd(path));
+        NT_TRY_VERIFY(backend.position() > 200);
+        NT_COMPARE(backend.state(), PlaybackBackend::State::Playing);
+    }
+
     void exclusiveSourceReplacement_data()
     {
         nt::addRow("direct", false, true);
@@ -1981,6 +2197,59 @@ public:
         NT_VERIFY(!backend.hasSource());
     }
 
+    void exclusivePauseClosesTheDevice_data()
+    {
+        nt::addRow("bit-perfect", false);
+        nt::addRow("native-dsd", true);
+    }
+
+    // ALSA's null device opens and closes like a card without being one. It
+    // takes audio as fast as it comes, so the song is loaded paused.
+    void exclusivePauseClosesTheDevice()
+    {
+        const auto dsd = nt::fetch<bool>();
+        nt::TempDir dir;
+        const auto path = dir.filePathString(dsd ? "tone.dsf" : "tone.wav");
+        NT_VERIFY(dsd ? writeSilentDsf(path, 10) : writeToneWav(path, 440.0, 10'000));
+        ::unsetenv("MUZAITEN_DEMO_SILENT_AUDIO");
+        const auto restore = muzaiten::native::makeScopeGuard([] {
+            ::setenv("MUZAITEN_DEMO_SILENT_AUDIO", "1", 1);
+        });
+        GStreamerPlaybackBackend backend;
+        PlaybackProfile profile;
+        profile.mode = "bit-perfect";
+        profile.device = "null";
+        backend.setProfile(profile);
+        if (dsd) {
+            if (!backend.dsdSupport().nativePassthrough) NT_SKIP("no native DSD plugins");
+            backend.setOutputMode(PlaybackBackend::OutputMode::NativeDsd, "null");
+        }
+        const auto deviceOpen = [&backend] {
+            auto *ring = GST_AUDIO_BASE_SINK(backend.m_audioSink)->ringbuffer;
+            return ring != nullptr && gst_audio_ring_buffer_device_is_open(ring);
+        };
+        backend.loadPaused(fileUrlStd(path));
+        NT_COMPARE(backend.m_dsdActive, dsd);
+        NT_TRY_VERIFY(backend.state() == PlaybackBackend::State::Paused && !backend.m_waitingForTargetState);
+        NT_VERIFY(deviceOpen());
+        backend.seek(4'000);
+        NT_TRY_VERIFY(backend.position() == 4'000 && !backend.m_seekInFlight);
+
+        backend.pause();
+        NT_COMPARE(backend.state(), PlaybackBackend::State::Paused);
+        NT_VERIFY(!deviceOpen());
+        const auto held = backend.resumePosition();
+        NT_VERIFY(std::abs(held - 4'000) < 100);
+
+        nt::SignalSpy finished(backend.finished);
+        nt::SignalSpy errors(backend.errorOccurred);
+        backend.resume();
+        NT_TRY_COMPARE(finished.count(), std::size_t{1});
+        NT_COMPARE(errors.count(), std::size_t{0});
+        NT_VERIFY(backend.position() >= held);
+        backend.stop();
+    }
+
     void shortSuccessorCannotCancelPendingHandoff()
     {
         nt::TempDir dir;
@@ -2011,6 +2280,54 @@ public:
         NT_COMPARE(positionAtAdvance, std::int64_t{0});
         NT_TRY_COMPARE_WITH_TIMEOUT(finished.count(), std::size_t{1}, 5000);
         NT_COMPARE(errors.count(), std::size_t{0});
+    }
+
+    void brokenPreparedServiceSongLetsTheCurrentOneFinish()
+    {
+        nt::TempDir dir;
+        const auto path = dir.filePathString("song.wav");
+        NT_VERIFY(writeToneWav(path, 440.0, 3000));
+        const auto audio = nt::readFile(path);
+        NT_VERIFY(audio);
+        OwnedTcpServer server;
+        NT_VERIFY(server.listen());
+        server.onNewConnection([&] {
+            auto *socket = server.nextPendingConnection();
+            socket->onReadyRead([&, socket] {
+                if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
+                const bool prepared = socket->readAll().find("/prepared") != std::string::npos;
+                socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: "
+                              + std::to_string(audio->size()) + "\r\nConnection: close\r\n\r\n"
+                              + (prepared ? audio->substr(0, 24044) : *audio));
+                if (!prepared) socket->disconnectFromHost();
+            });
+        });
+        const auto base = "http://127.0.0.1:" + std::to_string(server.serverPort());
+        GStreamerPlaybackBackend backend;
+        backend.setStreamFetcherModeOverride(StreamFetcherMode::Host);
+        backend.setServiceSourceCheck([](const std::string &) { return true; });
+        backend.setSourceIdentity(MediaRef{"example.native", "current"}.toUri(), base + "/current");
+        nt::SignalSpy errors(backend.errorOccurred);
+        nt::SignalSpy finished(backend.finished);
+        std::int64_t furthestMs = 0;
+        backend.positionChanged.connect([&](std::int64_t ms) { furthestMs = std::max(furthestMs, ms); });
+        backend.play(base + "/current");
+        NT_TRY_VERIFY(backend.position() > 0);
+
+        PlaybackBackend::ServiceStreamInfo info;
+        info.openingKey = "prepared";
+        info.deliveryKind = "loopback-gateway";
+        info.representation.mode = StreamRepresentation::Mode::Sequential;
+        backend.prepareServiceOpening(base + "/prepared", info, true);
+        NT_TRY_VERIFY(backend.preparedServiceOpeningUsable(base + "/prepared", "prepared"));
+        const auto prepared = backend.m_preparedSession;
+        NT_VERIFY(backend.armServiceHandoff(1, PlaybackTiming::request()));
+        prepared->failSession(false, "Stream playback failed");
+
+        NT_TRY_COMPARE(finished.size(), std::size_t{1});
+        NT_VERIFY(errors.empty());
+        NT_VERIFY2(furthestMs >= 2500, std::to_string(furthestMs).c_str());
+        NT_COMPARE(backend.state(), PlaybackBackend::State::Stopped);
     }
 
     void lateStopSuppressionCancelsConsumedSuccessor()
@@ -2089,6 +2406,81 @@ public:
         NT_COMPARE(errors.count(), std::size_t{0});
         NT_COMPARE(positionsAtAdvance, std::vector<std::int64_t>({0, 0}));
         NT_COMPARE(backend.state(), PlaybackBackend::State::Stopped);
+    }
+
+    // A fingerprint covers the opening as it is heard once. Going back to the
+    // beginning would put the first seconds in twice.
+    void startingASongOverDropsItsFingerprint()
+    {
+        nt::TempDir dir;
+        const std::string path = dir.filePathString("tone.wav");
+        NT_VERIFY(writeToneWav(path, 440.0, 6000));
+        GStreamerPlaybackBackend backend;
+        backend.setPlaybackFingerprintTarget("ext://example.fingerprint/one");
+        backend.play(fileUrlStd(path));
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() > 500, 5000);
+        NT_VERIFY(backend.m_fpArmed.load());
+        backend.seek(0);
+        NT_VERIFY(!backend.m_fpArmed.load());
+        NT_VERIFY(backend.m_fpTargetUri.empty());
+        backend.stop();
+
+        // Nothing was heard yet, so the capture has a clean beginning.
+        backend.setPlaybackFingerprintTarget("ext://example.fingerprint/two");
+        backend.seek(0);
+        NT_VERIFY(backend.m_fpArmed.load());
+    }
+
+    // A short song is read to its end before it is heard, so its own
+    // about-to-finish comes before its first sound and nothing follows it. Its
+    // length must still replace the one before.
+    void shortGaplessSongsReportTheirOwnLength()
+    {
+        nt::TempDir dir;
+        const std::vector<int> lengths{2500, 1000, 1200, 3000};
+        std::vector<Track> tracks;
+        for (const int length : lengths) {
+            Track track;
+            track.path = dir.filePathString(std::to_string(length) + ".wav");
+            NT_VERIFY(writeToneWav(track.path, 440.0, length));
+            tracks.push_back(track);
+        }
+        auto *backend = new GStreamerPlaybackBackend;
+        PlayerCore player(backend);
+        player.resetQueue(tracks);
+        std::vector<int> heard;
+        std::vector<std::string> wrong;
+        backend->positionChanged.connect([&](std::int64_t position) {
+            // Leave a few polls for the length to arrive.
+            if (position < 500) return;
+            const int length = lengths.at(static_cast<std::size_t>(player.queueIndex()));
+            if (heard.empty() || heard.back() != length) heard.push_back(length);
+            if (backend->duration() != length) {
+                wrong.push_back(std::to_string(length) + " ms song at " + std::to_string(position)
+                                + " ms reported " + std::to_string(backend->duration()) + " ms");
+            }
+        });
+        player.playAt(0);
+        NT_TRY_VERIFY_WITH_TIMEOUT(player.queueIndex() == 3 && backend->state() == PlaybackBackend::State::Stopped,
+                                   15000);
+        NT_COMPARE(heard, lengths);
+        NT_VERIFY2(wrong.empty(), wrong.empty() ? "" : wrong.front().c_str());
+    }
+
+    // A song read to its end with nothing queued behind it leaves the boundary
+    // closed. A length that was unknown when it reached the sink must still arrive.
+    void lengthMissedAtAHandoffIsLearnedLater()
+    {
+        nt::TempDir dir;
+        const std::string path = dir.filePathString("tone.wav");
+        NT_VERIFY(writeToneWav(path, 440.0, 1000));
+        GStreamerPlaybackBackend backend;
+        nt::SignalSpy readToItsEnd(backend.aboutToNeedNext);
+        backend.play(fileUrlStd(path));
+        NT_TRY_VERIFY_WITH_TIMEOUT(readToItsEnd.count() > 0 && backend.state() == PlaybackBackend::State::Playing,
+                                   3000);
+        backend.m_durationMs = 0;
+        NT_TRY_COMPARE_WITH_TIMEOUT(backend.duration(), std::int64_t{1000}, 700);
     }
 
     void pipelineRebuildInvalidatesArmedHandoff()
@@ -2227,6 +2619,51 @@ public:
         NT_COMPARE(errors.count(), std::size_t{0});
     }
 
+    // playbin can refuse the way down while it sets up the successor, and then
+    // goes on playing. The refusal is rare, so the test causes it once.
+    void pauseStopsAPipelineThatRefusesReady()
+    {
+        nt::TempDir dir;
+        const auto first = dir.filePathString("outgoing.wav");
+        const auto second = dir.filePathString("successor.wav");
+        NT_VERIFY(writeToneWav(first, 440.0, 2500));
+        NT_VERIFY(writeToneWav(second, 660.0, 1000));
+        GStreamerPlaybackBackend backend;
+        nt::SignalSpy needNext(backend.aboutToNeedNext);
+        nt::SignalSpy errors(backend.errorOccurred);
+        backend.play(fileUrlStd(first));
+        backend.prepareNext(fileUrlStd(second));
+        NT_TRY_VERIFY_WITH_TIMEOUT(needNext.count() >= 1, 3000);
+        NT_VERIFY(backend.m_gaplessAdvancePending);
+
+        using ChangeState = GstStateChangeReturn (*)(GstElement *, GstStateChange);
+        static ChangeState original;
+        static bool refused;
+        refused = false;
+        GstElementClass *const type = GST_ELEMENT_GET_CLASS(backend.m_playbin);
+        original = type->change_state;
+        type->change_state = [](GstElement *element, GstStateChange change) {
+            if (change == GST_STATE_CHANGE_PLAYING_TO_PAUSED && !std::exchange(refused, true))
+                return GST_STATE_CHANGE_FAILURE;
+            return original(element, change);
+        };
+        backend.pause();
+        type->change_state = original;
+        NT_VERIFY(refused);
+
+        GstState current = GST_STATE_NULL;
+        gst_element_get_state(backend.m_playbin, &current, nullptr, 0);
+        NT_COMPARE(current, GST_STATE_READY);
+        NT_COMPARE(backend.state(), PlaybackBackend::State::Paused);
+        const auto held = backend.resumePosition();
+        NT_VERIFY(held > 0);
+
+        backend.resume();
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() > held + 150, 3000);
+        NT_COMPARE(errors.count(), std::size_t{0});
+        backend.stop();
+    }
+
     void playerCorePresentsEveryTrackOnceInAudibleOrder()
     {
         nt::TempDir dir;
@@ -2268,6 +2705,79 @@ public:
         NT_COMPARE(presented, (std::vector<std::string>{tracks.at(0).path, tracks.at(1).path, tracks.at(2).path}));
         NT_COMPARE(positionsAtPresentation, std::vector<std::int64_t>({0, 0, 0}));
         NT_COMPARE(finished, (std::vector<std::string>{tracks.at(0).path, tracks.at(1).path, tracks.at(2).path}));
+    }
+
+    void songsDamagedInTheMiddleDoNotAddUp()
+    {
+        nt::TempDir dir;
+        auto *backend = new GStreamerPlaybackBackend;
+        PlayerCore player(backend);
+        const std::string whole = dir.filePathString("whole.flac");
+        const std::string description = "audiotestsrc num-buffers=60 ! flacenc ! filesink location=" + whole;
+        GstElement *writer = gst_parse_launch(description.c_str(), nullptr);
+        NT_VERIFY(writer != nullptr);
+        gst_element_set_state(writer, GST_STATE_PLAYING);
+        GstBus *bus = gst_element_get_bus(writer);
+        GstMessage *end = gst_bus_timed_pop_filtered(bus, 5 * GST_SECOND,
+            static_cast<GstMessageType>(GST_MESSAGE_EOS | GST_MESSAGE_ERROR));
+        if (end != nullptr) gst_message_unref(end);
+        gst_object_unref(bus);
+        gst_element_set_state(writer, GST_STATE_NULL);
+        gst_object_unref(writer);
+        std::ifstream in(whole, std::ios::binary);
+        std::string bytes((std::istreambuf_iterator<char>(in)), {});
+        NT_VERIFY(bytes.size() > 8192);
+        for (std::size_t i = bytes.size() / 2; i < bytes.size(); ++i) bytes[i] = static_cast<char>(i * 37 % 251);
+        std::vector<Track> tracks;
+        for (int i = 0; i < 7; ++i) {
+            Track track;
+            track.path = dir.filePathString("half" + std::to_string(i) + ".flac");
+            NT_VERIFY(nt::writeFile(track.path, bytes));
+            tracks.push_back(track);
+        }
+        Track last;
+        last.path = dir.filePathString("last.wav");
+        NT_VERIFY(writeToneWav(last.path, 440.0, 300));
+        tracks.push_back(last);
+        player.resetQueue(tracks);
+        player.playAt(0);
+        NT_TRY_COMPARE_WITH_TIMEOUT(player.queueIndex(), 7, 20000);
+    }
+
+    void damagedSongsDoNotEndPlayback()
+    {
+        nt::TempDir dir;
+        NT_VERIFY(dir.isValid());
+        std::vector<Track> tracks;
+        const auto add = [&](const std::string &name, int durationMs) {
+            Track track;
+            track.path = dir.filePathString(name);
+            track.title = name;
+            const bool ok = durationMs > 0 ? writeToneWav(track.path, 440.0, durationMs)
+                                           : nt::writeFile(track.path, std::string(4096, 'x'));
+            tracks.push_back(track);
+            return ok;
+        };
+        NT_VERIFY(add("opening.wav", 1500));
+        NT_VERIFY(add("noise.flac", 0));
+        NT_VERIFY(add("empty-inside.mp3", 0));
+        NT_VERIFY(add("closing.wav", 600));
+
+        auto *backend = new GStreamerPlaybackBackend;
+        PlayerCore player(backend);
+        player.resetQueue(tracks);
+        std::vector<std::string> finished, skipped;
+        player.trackFinished.connect([&](const Track &track) { finished.push_back(track.title); });
+        player.trackStartSkipped.connect([&](const Track &track, const std::string &, const std::string &) {
+            skipped.push_back(track.title);
+        });
+        player.playAt(0);
+        NT_TRY_COMPARE_WITH_TIMEOUT(player.queueIndex(), 3, 12000);
+        NT_TRY_COMPARE_WITH_TIMEOUT(backend->state(), PlaybackBackend::State::Stopped, 5000);
+        // The song before a damaged one ends by itself, and each notice names
+        // the file that is damaged.
+        NT_COMPARE(finished, (std::vector<std::string>{"opening.wav", "closing.wav"}));
+        NT_COMPARE(skipped, (std::vector<std::string>{"noise.flac", "empty-inside.mp3"}));
     }
 
     void playNextDuringArmedHandoffChangesTheAudibleSuccessor()
@@ -2564,6 +3074,100 @@ public:
         }
     }
 
+    // Holds the streaming thread of a graph at its sink. Closing the graph waits
+    // for that thread, the way it does when GStreamer itself hangs.
+    struct SinkGate {
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool open = false;
+        int held = 0;
+
+        void block(GStreamerPlaybackBackend &backend)
+        {
+            const int before = heldNow();
+            GstPad *pad = gst_element_get_static_pad(backend.m_audioSink, "sink");
+            NT_VERIFY(pad != nullptr);
+            gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER, [](GstPad *, GstPadProbeInfo *, gpointer data) {
+                auto *gate = static_cast<SinkGate *>(data);
+                std::unique_lock lock(gate->mutex);
+                ++gate->held;
+                gate->changed.wait(lock, [gate] { return gate->open; });
+                --gate->held;
+                return GST_PAD_PROBE_OK;
+            }, this, nullptr);
+            gst_object_unref(pad);
+            NT_TRY_VERIFY_WITH_TIMEOUT(heldNow() > before, 3000);
+        }
+        int heldNow()
+        {
+            const std::scoped_lock lock(mutex);
+            return held;
+        }
+        void release()
+        {
+            const std::scoped_lock lock(mutex);
+            open = true;
+            changed.notify_all();
+        }
+    };
+
+    void hungClosesDoNotBlockTheNextSong_data()
+    {
+        nt::addRow("shared", false);
+        nt::addRow("exclusive", true);
+    }
+
+    void hungClosesDoNotBlockTheNextSong()
+    {
+        const bool exclusive = nt::fetch<bool>();
+        nt::TempDir dir;
+        const std::string path = dir.filePathString("tone.wav");
+        NT_VERIFY(writeToneWav(path, 440.0, 30000));
+        SinkGate gate;
+        GStreamerPlaybackBackend backend;
+        const auto openGate = nt::makeScopeGuard([&gate] { gate.release(); });
+        for (int i = 0; i < 2; ++i) {
+            backend.play(fileUrlStd(path));
+            NT_TRY_VERIFY_WITH_TIMEOUT(backend.state() == PlaybackBackend::State::Playing && backend.position() > 0,
+                                       5000);
+            gate.block(backend);
+        }
+        if (exclusive) backend.m_graphExclusive = true;
+        backend.play(fileUrlStd(path));
+        if (exclusive) {
+            // The device must be free before it is opened again, so say why nothing plays.
+            NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Error, 8000);
+            NT_VERIFY(!backend.lastErrorMessage().empty());
+            gate.release();
+            NT_WAIT(500);
+            backend.play(fileUrlStd(path));
+        }
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.state() == PlaybackBackend::State::Playing && backend.position() > 0, 8000);
+    }
+
+    void quittingDoesNotWaitForAHungClose()
+    {
+        nt::TempDir dir;
+        const std::string path = dir.filePathString("tone.wav");
+        NT_VERIFY(writeToneWav(path, 440.0, 30000));
+        SinkGate gate;
+        auto backend = std::make_unique<GStreamerPlaybackBackend>();
+        backend->play(fileUrlStd(path));
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend->state() == PlaybackBackend::State::Playing && backend->position() > 0, 5000);
+        gate.block(*backend);
+        // Ends the hang in any case, so that a failure is a result and not a hang.
+        std::jthread rescue([&gate] {
+            std::this_thread::sleep_for(std::chrono::seconds(9));
+            gate.release();
+        });
+        ElapsedTimer elapsed;
+        elapsed.start();
+        backend.reset();
+        const auto waited = elapsed.elapsed();
+        gate.release();
+        NT_VERIFY2(waited < 8000, ("waited " + std::to_string(waited) + " ms").c_str());
+    }
+
     void immediatePauseOnAboutToNeedNextDoesNotDeadlock()
     {
         nt::TempDir dir;
@@ -2856,12 +3460,236 @@ public:
         if (rgFactory != nullptr) gst_object_unref(rgFactory);
         NT_COMPARE(backend.playbinReplayGainActive(), hasRgPlugin);
 
+        // The mode and the pre-amp reach the element, and a change of either counts.
+        const auto applied = [&backend] {
+            GstElement *filter = nullptr;
+            g_object_get(G_OBJECT(backend.m_playbin), "audio-filter", &filter, nullptr);
+            gboolean album = FALSE;
+            double preamp = 0.0;
+            g_object_get(G_OBJECT(filter), "album-mode", &album, "pre-amp", &preamp, nullptr);
+            gst_object_unref(filter);
+            return std::pair{album != FALSE, preamp};
+        };
+        PlaybackProfile saved;
+        applyReplayGainSettings(saved, "album", "-1.50");
+        NT_COMPARE(saved.replayGainMode, std::string("album"));
+        NT_COMPARE(saved.replayGainPreampDb, -1.5);
+        applyReplayGainSettings(saved, "off", "90");
+        NT_COMPARE(saved.replayGainMode, std::string("album"));
+        NT_COMPARE(saved.replayGainPreampDb, -1.5);
+        if (hasRgPlugin) {
+            NT_VERIFY(applied() == std::pair(false, 0.0));
+            withRg.replayGainMode = "album";
+            backend.setProfile(withRg);
+            NT_VERIFY(applied() == std::pair(true, 0.0));
+            withRg.replayGainPreampDb = -1.5;
+            backend.setProfile(withRg);
+            NT_VERIFY(applied() == std::pair(true, -1.5));
+        }
+
         // Bit-perfect mode clears GST_PLAY_FLAG_SOFT_VOLUME and never attaches rgvolume.
         PlaybackProfile bitPerfect = withRg;
         bitPerfect.mode = "bit-perfect";
         backend.setProfile(bitPerfect);
         NT_VERIFY(!backend.playbinSoftVolumeEnabled());
         NT_VERIFY(!backend.playbinReplayGainActive());
+    }
+
+    // A song is restored at its saved position before the card is switched on.
+    void dsdSongKeepsItsPlaceWhileTheDeviceIsMissing()
+    {
+        nt::TempDir dir;
+        const auto path = dir.filePathString("tone.dsf");
+        NT_VERIFY(writeSilentDsf(path, 10));
+        ::unsetenv("MUZAITEN_DEMO_SILENT_AUDIO");
+        const auto restore = muzaiten::native::makeScopeGuard([] {
+            ::setenv("MUZAITEN_DEMO_SILENT_AUDIO", "1", 1);
+        });
+        GStreamerPlaybackBackend backend;
+        if (!backend.dsdSupport().nativePassthrough) NT_SKIP("no native DSD plugins");
+        PlaybackProfile profile;
+        profile.mode = "bit-perfect";
+        profile.device = "null";
+        backend.setProfile(profile);
+        bool present = false;
+        backend.setDirectDeviceCheck([&present](const std::string &, const std::string &) {
+            return PlaybackBackend::DirectDevice{present, "null", "Test card"};
+        });
+        backend.setOutputMode(PlaybackBackend::OutputMode::NativeDsd, "null");
+        backend.loadPaused(fileUrlStd(path));
+        backend.seek(4'000);
+        NT_COMPARE(backend.resumePosition(), std::int64_t{4'000});
+
+        // Play while it is still missing, then the card appears.
+        backend.resume();
+        NT_COMPARE(backend.state(), PlaybackBackend::State::Buffering);
+        NT_COMPARE(backend.resumePosition(), std::int64_t{4'000});
+        std::vector<std::int64_t> positions;
+        backend.positionChanged.connect([&positions](std::int64_t position) { positions.push_back(position); });
+        nt::SignalSpy finished(backend.finished);
+        nt::SignalSpy errors(backend.errorOccurred);
+        present = true;
+        backend.retryDirectDevice();
+        NT_VERIFY(backend.m_dsdActive);
+        NT_COMPARE(backend.resumePosition(), std::int64_t{4'000});
+        NT_TRY_COMPARE(finished.count(), std::size_t{1});
+        NT_COMPARE(errors.count(), std::size_t{0});
+        NT_VERIFY(!positions.empty());
+        for (const auto position : positions) NT_VERIFY(position == 0 || position >= 4'000);
+        backend.stop();
+    }
+
+    // The opening is stored from a timer that runs while the stream is open.
+    void completeStreamOpeningIsNotCopiedAgain()
+    {
+        nt::TempDir dir;
+        const std::string path = dir.filePathString("tone.wav");
+        NT_VERIFY(writeToneWav(path, 440.0, 20000));
+        const std::string wav = nt::readFile(path).value();
+        OwnedTcpServer server;
+        NT_VERIFY(server.listen());
+        server.onNewConnection([&] {
+            auto *socket = server.nextPendingConnection();
+            socket->onReadyRead([&, socket] {
+                if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
+                (void)socket->readAll();
+                socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nETag: \"v1\"\r\nContent-Length: "
+                              + std::to_string(wav.size()) + "\r\nConnection: close\r\n\r\n" + wav);
+                socket->disconnectFromHost();
+            });
+        });
+        GStreamerPlaybackBackend backend;
+        backend.setStreamFetcherModeOverride(StreamFetcherMode::Host);
+        const std::string url = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/whole";
+        PlaybackBackend::ServiceStreamInfo info;
+        info.deliveryKind = "loopback-gateway";
+        info.openingKey = "whole";
+        info.extensionId = "example.opening";
+        info.durationMs = 20000;
+        info.representation.mode = StreamRepresentation::Mode::Ranged;
+        info.representation.contentLength = static_cast<std::int64_t>(wav.size());
+        info.representation.etag = "\"v1\"";
+        backend.prepareServiceOpening(url, info, true);
+        NT_TRY_COMPARE_WITH_TIMEOUT(backend.serviceOpeningCacheBytes(), static_cast<std::int64_t>(wav.size()), 5000);
+        const void *const stored = backend.m_openings.m_entries.at("whole").bytes.data();
+        for (int i = 0; i < 6; ++i) {
+            NT_WAIT(110);
+            NT_VERIFY(backend.m_openingTimer.isActive());
+            NT_COMPARE(static_cast<const void *>(backend.m_openings.m_entries.at("whole").bytes.data()), stored);
+        }
+        backend.discardPreparedServiceOpening();
+    }
+
+    // The player reads the preroll of a song and, a moment later, that it plays.
+    // A seek in between must not wait for a preroll that is already over.
+    void serviceSeekBetweenPrerollAndPlayingIsKept_data()
+    {
+        nt::addRow("sequential", false);
+        nt::addRow("ranged", true);
+    }
+
+    void serviceSeekBetweenPrerollAndPlayingIsKept()
+    {
+        const auto ranged = nt::fetch<bool>();
+        nt::TempDir dir;
+        const std::string path = dir.filePathString("tone.wav");
+        NT_VERIFY(writeToneWav(path, 440.0, 30000));
+        const std::string wav = nt::readFile(path).value();
+        OwnedTcpServer server;
+        NT_VERIFY(server.listen());
+        server.onNewConnection([&] {
+            auto *socket = server.nextPendingConnection();
+            socket->onReadyRead([&, socket] {
+                if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
+                const auto range = parseRangeHeader(socket->readAll());
+                const auto first = range ? static_cast<std::size_t>(range->first) : 0;
+                socket->write(std::string(range ? "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes "
+                                                  + std::to_string(first) + "-" + std::to_string(wav.size() - 1) + "/"
+                                                  + std::to_string(wav.size()) + "\r\n"
+                                                : "HTTP/1.1 200 OK\r\n")
+                              + "Content-Type: audio/wav\r\nETag: \"v1\"\r\nContent-Length: "
+                              + std::to_string(wav.size() - first) + "\r\nConnection: close\r\n\r\n" + wav.substr(first));
+                socket->disconnectFromHost();
+            });
+        });
+        GStreamerPlaybackBackend backend;
+        backend.setStreamFetcherModeOverride(StreamFetcherMode::Host);
+        backend.setServiceSourceCheck([](const std::string &) { return true; });
+        nt::SignalSpy errors(backend.errorOccurred);
+        const std::string url = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/song";
+        PlaybackBackend::ServiceStreamInfo info;
+        info.deliveryKind = "loopback-gateway";
+        info.durationMs = 30000;
+        if (ranged) {
+            info.representation.mode = StreamRepresentation::Mode::Ranged;
+            info.representation.contentLength = static_cast<std::int64_t>(wav.size());
+            info.representation.etag = "\"v1\"";
+        }
+        backend.setSourceIdentity(MediaRef{"example.start", "song"}.toUri(), url);
+        backend.setServiceStreamInfo(url, info);
+        backend.play(url);
+        // The step from the preroll to PLAYING needs this lock. Holding it keeps
+        // the pipeline in between, where it is for a moment on every start.
+        GST_STATE_LOCK(backend.m_playbin);
+        const auto prerolled = [&backend] {
+            GstState current = GST_STATE_NULL;
+            gst_element_get_state(backend.m_playbin, &current, nullptr, 0);
+            return current == GST_STATE_PAUSED;
+        };
+        NT_TRY_VERIFY_WITH_TIMEOUT(prerolled(), 5000);
+        NT_WAIT(200);
+        backend.pollBus();
+        NT_VERIFY(backend.m_waitingForTargetState);
+        backend.seek(16000);
+        GST_STATE_UNLOCK(backend.m_playbin);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.state() == PlaybackBackend::State::Playing && backend.position() >= 16300, 6000);
+        NT_COMPARE(errors.count(), std::size_t{0});
+        backend.stop();
+    }
+
+    // An output change reopens the song and seeks back at once, long before the
+    // new pipeline has prerolled.
+    void seekRightAfterAStartIsKept_data()
+    {
+        nt::addRow("playing", true, false);
+        nt::addRow("paused", false, false);
+        nt::addRow("playing-reopened", true, true);
+        nt::addRow("paused-reopened", false, true);
+    }
+
+    void seekRightAfterAStartIsKept()
+    {
+        const auto [playing, reopened] = nt::fetch<bool, bool>();
+        nt::TempDir dir;
+        const std::string path = dir.filePathString("start-seek.wav");
+        NT_VERIFY(writeToneWav(path, 440.0, 30'000));
+        const auto url = fileUrlStd(path);
+        GStreamerPlaybackBackend backend;
+        if (reopened) {
+            backend.play(url);
+            NT_TRY_VERIFY(backend.position() > 200);
+            auto profile = backend.m_profile;
+            profile.replayGain = true;
+            backend.setProfile(profile);
+        }
+        nt::SignalSpy errors(backend.errorOccurred);
+        if (playing) backend.play(url);
+        else backend.loadPaused(url);
+        backend.seek(12'000);
+        NT_COMPARE(backend.resumePosition(), std::int64_t{12'000});
+        std::int64_t earliest = 12'000;
+        backend.positionChanged.connect([&](std::int64_t position) { earliest = std::min(earliest, position); });
+
+        const auto target = playing ? PlaybackBackend::State::Playing : PlaybackBackend::State::Paused;
+        NT_TRY_COMPARE(backend.state(), target);
+        if (playing) NT_TRY_VERIFY(backend.position() > 12'300);
+        else NT_WAIT(300);
+        NT_COMPARE(earliest, std::int64_t{12'000});
+        NT_VERIFY(backend.position() < 16'000);
+        NT_VERIFY(playing || backend.position() == 12'000);
+        NT_COMPARE(backend.state(), target);
+        NT_COMPARE(errors.count(), std::size_t{0});
+        backend.stop();
     }
 
     void localRestoreSeekRoutesThroughIssueSeekAndCoalescesScrubs()

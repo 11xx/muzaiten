@@ -32,6 +32,8 @@ public:
         NT_CASE(freezePolicyPerPlayAcrossDurationCorrections)
         NT_CASE(samePlayResumeCannotDuplicateAfterPolicyRaise)
         NT_CASE(restoredResumeStatePreventsDuplicateAcrossRestart)
+        NT_CASE(restoredPositionPastTheThresholdStillRecords)
+        NT_CASE(samePlayResumeKeepsTheTimeHeard)
         NT_CASE(pausedPlaybackStopsProgressTimer)
     NT_END_SUITE()
 
@@ -227,6 +229,47 @@ public:
             NT_COMPARE(tracker.activePolicy(), (ListenTracker::Policy{50, 240}));
             NT_COMPARE(tracker.currentRequiredListenMs(), std::int64_t{50'000});
         }
+    }
+
+    void restoredPositionPastTheThresholdStillRecords()
+    {
+        const Track track = makeTrack("/music/jumped.flac", 1'200'000, "occ-j");
+        {
+            ListenTracker tracker;
+            nt::SignalSpy reached(tracker.listenReached);
+            // The saved state says that nothing was recorded, although the
+            // listener had jumped far past the threshold.
+            tracker.resumeTrack(track, 600'000, true,
+                ListenTracker::ResumeState{false, ListenTracker::Policy{50, 1}});
+            NT_VERIFY(!tracker.isListenReached());
+            NT_COMPARE(reached.count(), std::size_t{0});
+            NT_TRY_COMPARE_WITH_TIMEOUT(reached.count(), std::size_t{1}, 3000);
+        }
+        {
+            // Without a saved state the position still counts as recorded.
+            ListenTracker tracker;
+            NT_VERIFY(tracker.setThreshold(50, 1));
+            tracker.resumeTrack(track, 600'000, true);
+            NT_VERIFY(tracker.isListenReached());
+        }
+    }
+
+    void samePlayResumeKeepsTheTimeHeard()
+    {
+        ListenTracker tracker;
+        nt::SignalSpy reached(tracker.listenReached);
+        NT_VERIFY(tracker.setThreshold(50, 2));
+        const Track track = makeTrack("/music/jumped-output.flac", 1'200'000, "occ-jo");
+        tracker.trackStarted(track);
+        NT_WAIT(300);
+
+        // An output switch after a jump: the position is far past the threshold,
+        // the time heard is not.
+        tracker.resumeTrack(track, 600'000, true);
+        NT_VERIFY(!tracker.isListenReached());
+        tracker.checkListenProgress();
+        NT_COMPARE(reached.count(), std::size_t{0});
+        NT_TRY_COMPARE_WITH_TIMEOUT(reached.count(), std::size_t{1}, 4000);
     }
 
     void pausedPlaybackStopsProgressTimer()

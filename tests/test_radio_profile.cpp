@@ -51,6 +51,8 @@ public:
         NT_CASE(missingStorageFallsBack)
         NT_CASE(legacyWeightsSeedDefaultOnce)
         NT_CASE(corruptStorageFallsBack)
+        NT_DATA_CASE(storedDecayOutsideImportLimitsUsesDefaults)
+        NT_CASE(savingKeepsUnusableStorage)
         NT_CASE(writeReadRoundTrip)
         NT_CASE(historyCapsAtFiftySnapshots)
         NT_CASE(undoRedoDiscardsRedoTail)
@@ -64,6 +66,7 @@ public:
         NT_CASE(atomicExportAndConsent)
         NT_CASE(exportPublishesCompleteFile)
         NT_CASE(exportRefusesExistingSymlink)
+        NT_CASE(exportReplaceKeepsLink)
         NT_CASE(exportRefusesDestinationAppearingBeforePublication)
         NT_CASE(exportRefusesSymlinkAppearingBeforePublication)
         NT_CASE(exportRefusesDestinationWithoutHardLinks)
@@ -143,6 +146,75 @@ public:
         }));
         NT_COMPARE(store.profiles().size(), std::size_t{1});
         NT_COMPARE(store.activeProfileName(), std::string("Default"));
+    }
+
+    void storedDecayOutsideImportLimitsUsesDefaults_data()
+    {
+        nt::addRow("start-huge", std::string("decayStartTrack"), 1e18);
+        nt::addRow("start-negative", std::string("decayStartTrack"), -2147483648.0);
+        nt::addRow("start-fraction", std::string("decayStartTrack"), 2.5);
+        nt::addRow("curve-high", std::string("decayCurve"), 40.0);
+        nt::addRow("novelty-floor-high", std::string("noveltyDecayFloor"), 5000.0);
+        nt::addRow("rating-floor-negative", std::string("ratingDecayFloor"), -3.0);
+    }
+
+    void storedDecayOutsideImportLimitsUsesDefaults()
+    {
+        const auto &[key, stored] = nt::fetch<std::string, double>();
+        RadioProfileStore store;
+        RadioProfile profile = store.activeProfile();
+        profile.weights.audioWeight = 4.25;
+        profile.sessionDecay = {17, 1.0, 0.35, 0.6};
+        NT_VERIFY(store.setProfiles({profile}, profile.name));
+        NT_VERIFY(store.save());
+
+        auto document = native::parseJson(contents(RadioProfileStore::storagePath()));
+        NT_VERIFY(document.has_value());
+        (*document)["profiles"][0]["sessionDecay"][key] = stored;
+        NT_VERIFY(writeFile(RadioProfileStore::storagePath(), native::dumpJson(*document)));
+
+        RadioProfileStore restored;
+        NT_VERIFY(restored.load());
+        const TrackScorer::RadioSessionDecay defaults = TrackScorer::defaultSessionDecay();
+        const TrackScorer::RadioSessionDecay &loaded = restored.activeProfile().sessionDecay;
+        NT_COMPARE(loaded.decayStartTrack, key == "decayStartTrack" ? defaults.decayStartTrack : 17);
+        NT_COMPARE(loaded.decayCurve, key == "decayCurve" ? defaults.decayCurve : 1.0);
+        NT_COMPARE(loaded.noveltyDecayFloor, key == "noveltyDecayFloor" ? defaults.noveltyDecayFloor : 0.35);
+        NT_COMPARE(loaded.ratingDecayFloor, key == "ratingDecayFloor" ? defaults.ratingDecayFloor : 0.6);
+        NT_COMPARE(restored.activeProfile().weights.audioWeight, 4.25);
+    }
+
+    void savingKeepsUnusableStorage()
+    {
+        // One weight this version does not know makes the whole file unusable.
+        RadioProfileStore written;
+        NT_VERIFY(written.createProfile("Evening", true));
+        NT_VERIFY(written.save());
+        const std::string path = RadioProfileStore::storagePath();
+        const std::string unusable = replaceAll(contents(path), "\"genreWeight\"", "\"laterWeight\"");
+        NT_VERIFY(unusable != contents(path));
+
+        const std::string kept = path + ".damaged";
+        const std::string second = kept + ".1";
+        std::error_code ec;
+        for (const std::string &copy : {kept, second}) {
+            NT_VERIFY(writeFile(path, unusable));
+            RadioProfileStore store;
+            NT_VERIFY(!store.load());
+            NT_COMPARE(contents(path), unusable);
+            NT_VERIFY(!std::filesystem::exists(copy, ec));
+            NT_VERIFY(store.createProfile("New", true));
+            NT_VERIFY(store.save());
+            NT_COMPARE(contents(copy), unusable);
+            NT_VERIFY(store.save());
+
+            RadioProfileStore restored;
+            NT_VERIFY(restored.load());
+            NT_COMPARE(restored.activeProfileName(), std::string("New"));
+        }
+        NT_VERIFY(!std::filesystem::exists(kept + ".2", ec));
+        NT_VERIFY(std::filesystem::remove(kept, ec));
+        NT_VERIFY(std::filesystem::remove(second, ec));
     }
 
     void writeReadRoundTrip()
@@ -507,6 +579,27 @@ public:
         std::error_code ec;
         NT_VERIFY(std::filesystem::is_symlink(path, ec));
         NT_COMPARE(contents(target), std::string(foreignContent));
+    }
+
+    void exportReplaceKeepsLink()
+    {
+        NT_VERIFY(m_temp.mkpath("replace-link"));
+        const auto directory = m_temp.filePath("replace-link");
+        const auto target = directory / "target.json";
+        const auto dangling = directory / "dangling.json";
+        const auto path = directory / "export.json";
+        NT_VERIFY(writeFile(target, foreignContent));
+        NT_VERIFY(makeSymlink(target, path));
+        NT_VERIFY(makeSymlink(directory / "missing.json", dangling));
+        for (const auto &link : {path, dangling}) {
+            std::string error;
+            NT_VERIFY(!RadioProfileExchange::write(link.string(), RadioProfileStore::defaultProfile(), false, true, &error));
+            NT_COMPARE(error, std::string("Export needs a regular file destination. Links are not replaced."));
+            std::error_code ec;
+            NT_VERIFY(std::filesystem::is_symlink(link, ec));
+        }
+        NT_COMPARE(contents(target), std::string(foreignContent));
+        NT_COMPARE(entries(directory), (std::vector<std::string>{"dangling.json", "export.json", "target.json"}));
     }
 
     void exportRefusesDestinationAppearingBeforePublication()

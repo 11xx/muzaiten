@@ -5,14 +5,19 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
+
+#include <fcntl.h>
+#include <unistd.h>
 
 using namespace muzaiten::projections;
 
@@ -25,9 +30,12 @@ class MappedProjectionTest final {
 public:
     NT_SUITE(MappedProjectionTest)
         NT_CASE(roundTripSectionsAndVerifyChecksum)
+        NT_CASE(writeRemovesWhatAKilledProcessLeft)
         NT_CASE(rejectsCorruptStaleWrongVersionAndNonLocalFs)
         NT_CASE(concurrentAtomicSwapKeepsOldSnapshotValid)
         NT_CASE(sqliteStampDetectsWalWritesAndCheckpoints)
+        NT_CASE(sqliteStampKeepsTheLocksOfOpenConnections)
+        NT_CASE(sqliteStampReleasesDeletedFiles)
     NT_END_SUITE()
 
     void roundTripSectionsAndVerifyChecksum()
@@ -77,6 +85,33 @@ public:
         NT_VERIFY(gotText.has_value());
         NT_COMPARE(std::string_view(gotText->data(), gotText->size()), std::string_view(text));
         NT_VERIFY(!res.snapshot->section(999).has_value());
+    }
+
+    void writeRemovesWhatAKilledProcessLeft()
+    {
+        nt::TempDir dir;
+        NT_VERIFY(dir.isValid());
+        const std::string path = dir.filePathString("sample.idx");
+        const auto leave = [&](const std::string &name, std::chrono::hours age) {
+            const std::filesystem::path file = dir.filePath(name);
+            NT_VERIFY(nt::writeFile(file, std::string("half")));
+            std::filesystem::last_write_time(file, std::filesystem::file_time_type::clock::now() - age);
+            return file;
+        };
+        using std::chrono::hours;
+        const auto oldWrite = leave("sample.idx.tmp.123.4", hours(2));
+        const auto oldRatings = leave("sample.idx.ratings-staged-1", hours(2));
+        const auto running = leave("sample.idx.tmp.124.0", hours(0));
+        const auto otherIndex = leave("other.idx.tmp.123.4", hours(2));
+
+        const std::vector<std::uint64_t> ids = {1, 2, 3};
+        const std::array<SectionSpec, 1> sections{{{1, 8, std::as_bytes(std::span(ids))}}};
+        NT_VERIFY(writeMappedProjection(path, kTestMagic, kTestVersion, "stamp", sections));
+        NT_VERIFY(std::filesystem::exists(path));
+        NT_VERIFY(!std::filesystem::exists(oldWrite));
+        NT_VERIFY(!std::filesystem::exists(oldRatings));
+        NT_VERIFY(std::filesystem::exists(running));
+        NT_VERIFY(std::filesystem::exists(otherIndex));
     }
 
     void rejectsCorruptStaleWrongVersionAndNonLocalFs()
@@ -249,6 +284,70 @@ public:
             NT_VERIFY(!s3.empty());
             NT_VERIFY(s2 != s3);
         }
+    }
+
+    void sqliteStampKeepsTheLocksOfOpenConnections()
+    {
+        nt::TempDir dir;
+        NT_VERIFY(dir.isValid());
+        const std::string path = dir.filePathString("locked.sqlite");
+        // An open-file-description lock conflicts with the POSIX locks of this
+        // process too, so it shows them. These descriptors outlive the reader,
+        // because closing one would drop the locks under test.
+        std::vector<int> probes;
+        const auto closeProbes = nt::makeScopeGuard([&] {
+            for (const int fd : probes) ::close(fd);
+        });
+        const auto locked = [&](const std::string &file) {
+            const int fd = ::open(file.c_str(), O_RDWR | O_CLOEXEC);
+            NT_VERIFY(fd >= 0);
+            probes.push_back(fd);
+            struct flock lock{};
+            lock.l_type = F_WRLCK;
+            lock.l_whence = SEEK_SET;
+            NT_COMPARE(::fcntl(fd, F_OFD_GETLK, &lock), 0);
+            return lock.l_type != F_UNLCK;
+        };
+
+        auto reader = muzaiten::native::SqliteDb::open(path);
+        NT_VERIFY(reader.has_value());
+        NT_VERIFY(reader->exec("PRAGMA journal_mode=WAL").has_value());
+        NT_VERIFY(reader->exec("CREATE TABLE t(v)").has_value());
+        NT_VERIFY(reader->exec("INSERT INTO t VALUES(1)").has_value());
+        NT_VERIFY(reader->exec("BEGIN").has_value());
+        NT_VERIFY(reader->exec("SELECT v FROM t").has_value());
+        NT_VERIFY(locked(path));
+        NT_VERIFY(locked(path + "-shm"));
+
+        NT_VERIFY(!sqliteFileStamp(path).empty());
+        NT_VERIFY(locked(path));
+        NT_VERIFY(locked(path + "-shm"));
+        NT_VERIFY(reader->exec("COMMIT").has_value());
+    }
+
+    void sqliteStampReleasesDeletedFiles()
+    {
+        nt::TempDir dir;
+        NT_VERIFY(dir.isValid());
+        const auto openFiles = [] {
+            return std::distance(std::filesystem::directory_iterator("/proc/self/fd"),
+                                 std::filesystem::directory_iterator{});
+        };
+        const auto stampOnce = [&](int run) {
+            const std::string path = dir.filePathString("run-" + std::to_string(run) + ".sqlite");
+            {
+                auto db = muzaiten::native::SqliteDb::open(path);
+                NT_VERIFY(db.has_value());
+                NT_VERIFY(db->exec("PRAGMA journal_mode=WAL").has_value());
+                NT_VERIFY(db->exec("CREATE TABLE t(v)").has_value());
+                NT_VERIFY(!sqliteFileStamp(path).empty());
+            }
+            std::filesystem::remove(path);
+        };
+        stampOnce(0);
+        const auto before = openFiles();
+        for (int run = 1; run <= 20; ++run) stampOnce(run);
+        NT_VERIFY(openFiles() <= before + 2);
     }
 };
 

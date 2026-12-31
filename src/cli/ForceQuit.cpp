@@ -76,10 +76,10 @@ struct Process {
     Process(const Process &) = delete;
     ~Process() { if (fd >= 0) ::close(fd); }
 
-    bool exited() const
+    bool exited(int waitMs = 0) const
     {
         pollfd event{fd, POLLIN, 0};
-        return ::poll(&event, 1, 0) == 1 && (event.revents & (POLLIN | POLLHUP));
+        return ::poll(&event, 1, waitMs) == 1 && (event.revents & (POLLIN | POLLHUP));
     }
 
     bool verify(pid_t parent = 0)
@@ -91,11 +91,13 @@ struct Process {
         const auto fields = nj::split(std::string_view(*row).substr(row->rfind(')') + 2), ' ');
         if (fields.size() < 20 || (parent && fields[1] != std::to_string(parent))) return false;
         stopped = fields[0] == "T";
+        // The parent chooses a helper's program, and the helper may still be about to start it.
+        const bool helper = std::string_view(role) == "helper";
         if (start.empty()) {
-            if (::stat((proc / "exe").c_str(), &exe)) return false;
+            if (!helper && ::stat((proc / "exe").c_str(), &exe)) return false;
             start = fields[19];
         }
-        return start == fields[19] && sameNode(proc / "exe", exe) && !exited();
+        return start == fields[19] && (helper || sameNode(proc / "exe", exe)) && !exited();
     }
 
     void send(int sig)
@@ -104,7 +106,8 @@ struct Process {
         const bool verified = verify();
         if (verified && sig == SIGCONT && !stopped) return;
         if (!verified || ::syscall(SYS_pidfd_send_signal, fd, sig, nullptr, 0u) != 0) {
-            if (exited()) return;
+            // A process that is ending loses its program before its exit shows.
+            if (exited(1000)) return;
             throw std::runtime_error("Could not safely signal a profile process");
         }
         if (sig == SIGTERM) method = "terminated";

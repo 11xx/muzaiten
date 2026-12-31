@@ -159,6 +159,13 @@ std::string cleanRootPath(const std::string &path)
     return normalizeCleanPath(ec ? fsPath : abs);
 }
 
+// True when path lies below directory, at any depth. "/" holds every absolute path.
+bool isBelowDirectory(std::string_view path, std::string_view directory)
+{
+    if (directory == "/") return path.size() > 1 && path.front() == '/';
+    return path.size() > directory.size() && path.starts_with(directory) && path[directory.size()] == '/';
+}
+
 bool hasScanRoots(const SqliteDb &database)
 {
     auto stmt = SqlUtil::prepare(database, "SELECT 1 FROM scan_roots LIMIT 1;");
@@ -196,18 +203,26 @@ std::string playablePredicate(std::string_view alias)
 // correlated EXISTS subquery that re-scanned scan_roots for every track row.
 // Empty roots -> "0" (no track matches), matching the EXISTS semantics when
 // scan_roots exist but none are library-enabled.
+//
+// Binary path order puts every descendant of a root between its slash prefix
+// and the same prefix ending in the next ASCII character, so letter case is
+// kept apart and % and _ are plain characters. The unary plus leaves the choice
+// of index to the query's own conditions: a root usually holds most tracks.
 std::string enabledLibraryRootPredicate(std::string_view trackAlias, const std::vector<ScanRoot> &roots)
 {
     if (roots.empty()) {
         return "0";
     }
+    const std::string column = "+" + std::string(trackAlias) + ".path";
     std::string out = "(";
     for (std::size_t i = 0; i < roots.size(); ++i) {
         if (i > 0) out += " OR ";
-        std::string likePrefix = SqlUtil::likeEscaped(roots[i].path);
-        likePrefix += "/%";
-        out += std::string(trackAlias) + ".path = " + sqlQuote(roots[i].path)
-            + " OR " + std::string(trackAlias) + ".path LIKE " + sqlQuote(likePrefix) + " ESCAPE '\\'";
+        std::string first = roots[i].path;
+        if (!first.ends_with('/')) first.push_back('/');
+        std::string end = first;
+        end.back() = '0';
+        out += column + " = " + sqlQuote(roots[i].path)
+            + " OR (" + column + " >= " + sqlQuote(first) + " AND " + column + " < " + sqlQuote(end) + ")";
     }
     out += ")";
     return out;
@@ -217,12 +232,17 @@ std::string enabledLibraryRootPredicate(std::string_view trackAlias, const std::
 // placeholders (metadata_scanned=0 with a guessed album_artist_name) when the
 // "show guessed metadata" setting is on. Blank placeholders (NULL artist) and the
 // off state both reduce to the plain metadata_scanned=1 check.
+//
+// Nearly every row is scanned and present, but SQLite has no statistics here
+// and would rate the indexes on those flags as highly as one on an artist, a
+// folder or a path. A unary plus keeps a flag out of that choice. Queries that
+// narrow the library down write +t.missing for the same reason.
 std::string visibleTrackPredicate(std::string_view alias, bool showGuessed)
 {
     if (showGuessed) {
-        return "(" + std::string(alias) + ".metadata_scanned = 1 OR " + std::string(alias) + ".album_artist_name IS NOT NULL)";
+        return "(+" + std::string(alias) + ".metadata_scanned = 1 OR " + std::string(alias) + ".album_artist_name IS NOT NULL)";
     }
-    return std::string(alias) + ".metadata_scanned = 1";
+    return "+" + std::string(alias) + ".metadata_scanned = 1";
 }
 
 std::vector<std::string> radioGenreLookupTerms(
@@ -364,8 +384,9 @@ RadioCandidateRow readRadioCandidateRow(const SqliteStmt &stmt)
             pos = next + 1;
         }
     }
-    const std::string original = SqlUtil::columnString(stmt, 8);
-    row.year = parseLeadingYear(!original.empty() ? std::string_view(original) : stmt.columnTextView(9));
+    // An original date without a readable year says nothing; the release date still does.
+    row.year = parseLeadingYear(stmt.columnTextView(8));
+    if (row.year == 0) row.year = parseLeadingYear(stmt.columnTextView(9));
     const int scannedRating = stmt.columnIsNull(10) ? Rating::unset : stmt.columnInt(10);
     row.hasUserRating = !stmt.columnIsNull(11);
     row.effectiveRating0To100 = LegacyRating::effective(scannedRating,
@@ -487,17 +508,16 @@ bool Database::open(const std::string &path, bool ensureWalFrame)
     m_db = std::move(*opened);
     registerExclusionSqlFunction();
 
-    // Configure connection pragmas in one round-trip, setting synchronous=NORMAL
-    // before switching a new database into WAL mode. Keep temp B-trees/sorts in
-    // RAM and cap mmap and page cache to bounded interactive budgets.
+    // Configure the connection, setting synchronous=NORMAL before switching a
+    // new database into WAL mode. Keep temp B-trees/sorts in RAM and cap mmap
+    // and page cache to bounded interactive budgets.
     const std::string initPragmas =
         "PRAGMA foreign_keys = ON;"
         "PRAGMA synchronous = NORMAL;"
-        "PRAGMA journal_mode = WAL;"
         "PRAGMA temp_store = MEMORY;"
         "PRAGMA mmap_size = 67108864;"
         "PRAGMA cache_size = -" + std::to_string(kInteractiveCacheKiB) + ";";
-    if (!execSql(m_db, initPragmas, &m_lastError)) {
+    if (!execSql(m_db, initPragmas, &m_lastError) || !SqlUtil::enableWal(m_db, &m_lastError)) {
         return false;
     }
 
@@ -711,6 +731,11 @@ bool Database::migrate()
         }
     }
 
+    // One connection changes the schema while the others wait here. What they
+    // read below is under the write lock, so they find the finished schema.
+    SqlUtil::Savepoint upgrade(m_db, &m_lastError, SqlUtil::Savepoint::Lock::Immediate);
+    if (!upgrade.active()) return false;
+
     bool hasMigrationsTable = false;
     bool latest = false;
     if (auto current = m_db.prepare("SELECT MAX(version), COUNT(*) FROM schema_migrations WHERE version > 0;")) {
@@ -743,7 +768,7 @@ bool Database::migrate()
         if (auto kv = m_db.prepare("SELECT key_version FROM track_song_identity_meta WHERE slot=1;")) {
             if (auto row = kv->step(); row && *row && kv->columnInt(0) == kTrackSongIdentityKeyVersion) {
                 kv->reset();
-                return ensureSearchRevision();
+                return ensureSearchRevision() && upgrade.commit();
             }
         }
     }
@@ -849,7 +874,7 @@ bool Database::migrate()
                 return false;
             }
             if (!ensureSearchRevision()) return false;
-            if (!migration.commit()) return false;
+            if (!migration.commit() || !upgrade.commit()) return false;
             m_walFrameWrittenOnOpen = true;
             m_hasMissingPathIndexOnOpen = true;
             return true;
@@ -1295,7 +1320,7 @@ bool Database::migrate()
             return false;
     }
 
-    if (!migration.commit()) return false;
+    if (!migration.commit() || !upgrade.commit()) return false;
     m_walFrameWrittenOnOpen = true;
     return true;
 }
@@ -1408,41 +1433,71 @@ void Database::endScanSession()
     m_albumIdCache.clear();
 }
 
-std::int64_t Database::upsertArtist(const std::string &name, const std::string &sortName)
+std::int64_t Database::upsertArtist(const std::string &name, const std::string &sortName,
+                                    const std::string &musicBrainzId)
 {
     MUZAITEN_ASSERT_NOT_GUI("Database::upsertArtist");
     const std::string trimmed = muzaiten::native::trimUnicode(name);
     const std::string safeName = trimmed.empty() ? std::string("[unknown]") : trimmed;
+    // Files that name no artist share a row that stands for nobody, so it takes no ID.
+    // The scanner writes "[unknown artist]" for them.
+    const std::string artistId = trimmed.empty() || trimmed == "[unknown artist]"
+        ? std::string() : muzaiten::native::toLowerAscii(muzaiten::native::trimUnicode(musicBrainzId));
+    const std::string cacheKey = safeName + '\x1f' + artistId;
     if (m_scanSession) {
-        const auto cached = m_artistIdCache.find(safeName);
+        const auto cached = m_artistIdCache.find(cacheKey);
         if (cached != m_artistIdCache.end()) {
             return cached->second;
         }
     }
+    // A row with the same MusicBrainz ID is the artist. Otherwise the row that
+    // has no ID yet takes it, so reading an existing library again keeps its
+    // rows and links. A file without an ID joins any artist of that name.
     std::int64_t id = 0;
+    bool adoptId = false;
     {
-        auto select = SqlUtil::prepare(m_db, "SELECT id FROM artists WHERE name = ? ORDER BY id LIMIT 1;", &m_lastError);
+        auto select = SqlUtil::prepare(
+            m_db,
+            artistId.empty()
+                ? std::string_view("SELECT id, 0 FROM artists WHERE name = ?1 "
+                                   "ORDER BY musicbrainz_artist_id IS NOT NULL, id LIMIT 1;")
+                : std::string_view("SELECT id, musicbrainz_artist_id IS NULL FROM artists "
+                                   "WHERE name = ?1 AND (musicbrainz_artist_id = ?2 OR musicbrainz_artist_id IS NULL) "
+                                   "ORDER BY musicbrainz_artist_id IS NULL, id LIMIT 1;"),
+            &m_lastError);
         if (!select) return 0;
         SqlUtil::bindText(*select, 1, safeName);
+        if (!artistId.empty()) SqlUtil::bindText(*select, 2, artistId);
         bool hadError = false;
         if (SqlUtil::stepChecked(*select, &hadError, &m_lastError)) {
             id = select->columnInt64(0);
+            adoptId = select->columnInt(1) != 0;
         } else if (hadError) {
             return 0;
         }
     }
+    if (adoptId) {
+        auto update = SqlUtil::prepare(m_db, "UPDATE artists SET musicbrainz_artist_id = ? WHERE id = ?;", &m_lastError);
+        if (!update) return 0;
+        SqlUtil::bindText(*update, 1, artistId);
+        update->bind(2, id);
+        if (!SqlUtil::execStmt(*update, &m_lastError)) {
+            return 0;
+        }
+    }
     if (id == 0) {
-        auto insert = SqlUtil::prepare(m_db, "INSERT INTO artists(name, sort_name, musicbrainz_artist_id) VALUES(?, ?, NULL);", &m_lastError);
+        auto insert = SqlUtil::prepare(m_db, "INSERT INTO artists(name, sort_name, musicbrainz_artist_id) VALUES(?, ?, ?);", &m_lastError);
         if (!insert) return 0;
         SqlUtil::bindText(*insert, 1, safeName);
         SqlUtil::bindNullableText(*insert, 2, sortName);
+        SqlUtil::bindNullableText(*insert, 3, artistId);
         if (!SqlUtil::execStmt(*insert, &m_lastError)) {
             return 0;
         }
         id = m_db.lastInsertRowId();
     }
     if (m_scanSession) {
-        m_artistIdCache[safeName] = id;
+        m_artistIdCache[cacheKey] = id;
     }
     return id;
 }
@@ -1456,19 +1511,22 @@ std::int64_t Database::upsertAlbum(const Track &track, std::int64_t albumArtistI
     if (m_scanSession) {
         cacheKey = std::to_string(albumArtistId) + '\x1f' + title;
         const auto cached = m_albumIdCache.find(cacheKey);
-        if (cached != m_albumIdCache.end()) {
-            return cached->second;
+        if (cached != m_albumIdCache.end()
+            && (track.musicBrainz.releaseGroupId.empty() || cached->second.releaseGroupId == track.musicBrainz.releaseGroupId)) {
+            return cached->second.id;
         }
     }
     std::int64_t id = 0;
+    std::string releaseGroupId;
     {
-        auto select = SqlUtil::prepare(m_db, "SELECT id FROM albums WHERE title = ? AND album_artist_id = ? ORDER BY id LIMIT 1;", &m_lastError);
+        auto select = SqlUtil::prepare(m_db, "SELECT id, musicbrainz_release_group_id FROM albums WHERE title = ? AND album_artist_id = ? ORDER BY id LIMIT 1;", &m_lastError);
         if (!select) return 0;
         SqlUtil::bindText(*select, 1, title);
         select->bind(2, albumArtistId);
         bool hadError = false;
         if (SqlUtil::stepChecked(*select, &hadError, &m_lastError)) {
             id = select->columnInt64(0);
+            releaseGroupId = SqlUtil::columnString(*select, 1);
         } else if (hadError) {
             return 0;
         }
@@ -1490,9 +1548,21 @@ std::int64_t Database::upsertAlbum(const Track &track, std::int64_t albumArtistI
             return 0;
         }
         id = m_db.lastInsertRowId();
+        releaseGroupId = track.musicBrainz.releaseGroupId;
+    } else if (!track.musicBrainz.releaseGroupId.empty() && releaseGroupId != track.musicBrainz.releaseGroupId) {
+        // Tagging an album after its first scan reaches the existing row. A file
+        // without the tag leaves the stored value alone.
+        auto update = SqlUtil::prepare(m_db, "UPDATE albums SET musicbrainz_release_group_id = ? WHERE id = ?;", &m_lastError);
+        if (!update) return 0;
+        SqlUtil::bindText(*update, 1, track.musicBrainz.releaseGroupId);
+        update->bind(2, id);
+        if (!SqlUtil::execStmt(*update, &m_lastError)) {
+            return 0;
+        }
+        releaseGroupId = track.musicBrainz.releaseGroupId;
     }
     if (m_scanSession) {
-        m_albumIdCache[cacheKey] = id;
+        m_albumIdCache[cacheKey] = {id, std::move(releaseGroupId)};
     }
     return id;
 }
@@ -1524,7 +1594,12 @@ bool Database::updateTrackSongIdentityKey(SqliteStmt &stmt, std::int64_t trackId
 bool Database::upsertTrack(const Track &track)
 {
     MUZAITEN_ASSERT_NOT_GUI("Database::upsertTrack");
-    const std::int64_t artistId = upsertArtist(track.albumArtistName.empty() ? track.artistName : track.albumArtistName);
+    // The scanner copies the artist into an absent album artist, so equal names
+    // mean the track artist's ID identifies the album artist too.
+    const std::string &albumArtist = track.albumArtistName.empty() ? track.artistName : track.albumArtistName;
+    const std::string &albumArtistMbid = track.musicBrainz.albumArtistId.empty() && albumArtist == track.artistName
+        ? track.musicBrainz.artistId : track.musicBrainz.albumArtistId;
+    const std::int64_t artistId = upsertArtist(albumArtist, {}, albumArtistMbid);
     if (artistId == 0) {
         return false;
     }
@@ -1882,7 +1957,7 @@ std::vector<Database::TrackMatchRow> Database::trackMatchRowsForIdentityKeys(
             const std::size_t count = std::min(kChunk, values.size() - start);
             std::string sql =
                 "SELECT t.path, t.artist_name, t.title, t.musicbrainz_recording_id "
-                "FROM tracks t " + std::string(join) + " WHERE t.missing = 0 AND "
+                "FROM tracks t " + std::string(join) + " WHERE +t.missing = 0 AND "
                 + std::string(valueExpression) + " IN (" + SqlUtil::sqlPlaceholders(count) + ")";
             if (!extraPredicate.empty()) {
                 sql += " AND " + std::string(extraPredicate);
@@ -2003,16 +2078,23 @@ std::unordered_map<std::string, int> Database::genreTrackCounts(int *taggedTrack
 {
     MUZAITEN_ASSERT_NOT_GUI("Database::genreTrackCounts");
     std::unordered_map<std::string, int> counts;
+    std::string sql = "FROM track_genres g JOIN tracks t ON t.id = g.track_id WHERE t.missing = 0";
+    if (hasScanRoots(m_db)) {
+        sql += " AND " + enabledLibraryRootPredicate("t", enabledLibraryRoots());
+    }
+    if (prepareExclusionFilter()) {
+        sql += " AND mzt_path_excluded(t.path) = 0";
+    }
     // track_genres' primary key is (track_id, genre_folded), so COUNT(*) per
     // genre_folded is already a distinct-track count.
-    if (auto query = SqlUtil::prepare(m_db, "SELECT genre_folded, COUNT(*) FROM track_genres GROUP BY genre_folded;")) {
+    if (auto query = SqlUtil::prepare(m_db, "SELECT g.genre_folded, COUNT(*) " + sql + " GROUP BY g.genre_folded")) {
         while (SqlUtil::step(*query)) {
             counts[SqlUtil::columnString(*query, 0)] = query->columnInt(1);
         }
     }
     if (taggedTrackTotal != nullptr) {
         *taggedTrackTotal = 0;
-        if (auto totalQuery = SqlUtil::prepare(m_db, "SELECT COUNT(DISTINCT track_id) FROM track_genres;");
+        if (auto totalQuery = SqlUtil::prepare(m_db, "SELECT COUNT(DISTINCT g.track_id) " + sql);
             totalQuery && SqlUtil::step(*totalQuery)) {
             *taggedTrackTotal = totalQuery->columnInt(0);
         }
@@ -2031,10 +2113,13 @@ std::vector<std::pair<std::string, int>> Database::genreCountsForArtist(const st
     std::string sql =
         "SELECT g.genre_folded, COUNT(*) "
         "FROM track_genres g JOIN tracks t ON t.id = g.track_id "
-        "WHERE t.album_artist_name = ? AND t.missing = 0 AND "
+        "WHERE t.album_artist_name = ? AND +t.missing = 0 AND "
         + visibleTrackPredicate("t", m_showGuessedPlaceholders);
     if (hasScanRoots(m_db)) {
         sql += " AND " + enabledLibraryRootPredicate("t", enabledLibraryRoots());
+    }
+    if (prepareExclusionFilter()) {
+        sql += " AND mzt_path_excluded(t.path) = 0";
     }
     sql += " GROUP BY g.genre_folded ORDER BY COUNT(*) DESC, g.genre_folded";
 
@@ -2055,13 +2140,18 @@ std::vector<std::string> Database::sampleArtistsForGenre(const std::string &fold
         return artists;
     }
 
-    auto query = SqlUtil::prepare(
-        m_db,
+    std::string sql =
         "SELECT DISTINCT t.artist_name "
         "FROM track_genres g JOIN tracks t ON t.id = g.track_id "
-        "WHERE g.genre_folded = ? AND t.artist_name IS NOT NULL AND t.artist_name <> '' "
-        "ORDER BY t.artist_name COLLATE NOCASE, t.artist_name "
-        "LIMIT ?;");
+        "WHERE g.genre_folded = ? AND t.artist_name IS NOT NULL AND t.artist_name <> '' AND t.missing = 0";
+    if (hasScanRoots(m_db)) {
+        sql += " AND " + enabledLibraryRootPredicate("t", enabledLibraryRoots());
+    }
+    if (prepareExclusionFilter()) {
+        sql += " AND mzt_path_excluded(t.path) = 0";
+    }
+    sql += " ORDER BY t.artist_name COLLATE NOCASE, t.artist_name LIMIT ?";
+    auto query = SqlUtil::prepare(m_db, sql);
     if (!query) return artists;
     SqlUtil::bindText(*query, 1, folded);
     query->bind(2, limit);
@@ -2195,7 +2285,7 @@ std::vector<Album> Database::albumsForArtist(const std::string &albumArtist) con
         "LEFT JOIN user_track_ratings utr ON utr.track_path = t.path "
         "LEFT JOIN pending_track_rating_writes p ON p.track_path = t.path "
         "LEFT JOIN user_album_ratings uar ON uar.album_artist_name = t.album_artist_name AND uar.album_title = t.album_title "
-        "WHERE t.album_artist_name = ? AND t.missing = 0 AND " + visibleTrackPredicate("t", m_showGuessedPlaceholders)
+        "WHERE t.album_artist_name = ? AND +t.missing = 0 AND " + visibleTrackPredicate("t", m_showGuessedPlaceholders)
         + " " + rootClause + excludedClause + " "
         "GROUP BY t.album_title, uar.rating_0_100";
     auto query = SqlUtil::prepare(m_db, sql);
@@ -2278,7 +2368,7 @@ std::vector<Track> Database::tracksForArtist(const std::string &albumArtist, con
 
     std::vector<Track> tracks;
     std::string sql = trackSelectPrefix()
-        + "WHERE t.album_artist_name = ? AND t.missing = 0 AND "
+        + "WHERE t.album_artist_name = ? AND +t.missing = 0 AND "
         + visibleTrackPredicate("t", m_showGuessedPlaceholders);
     if (hasScanRoots(m_db)) {
         sql += " AND " + enabledLibraryRootPredicate("t", enabledLibraryRoots());
@@ -2428,13 +2518,18 @@ std::vector<Track> Database::searchTracksLike(const std::string &text, int limit
         return tracks;
     }
 
-    auto query = SqlUtil::prepare(
-        m_db,
-        trackSelectPrefix() +
-            "WHERE t.missing = 0 AND (t.title LIKE ? ESCAPE '\\' OR t.artist_name LIKE ? ESCAPE '\\' "
-            "OR t.album_artist_name LIKE ? ESCAPE '\\' OR t.album_title LIKE ? ESCAPE '\\' OR t.filename LIKE ? ESCAPE '\\') "
-            "ORDER BY lower(t.album_artist_name), lower(t.album_title), t.disc_number, t.track_number, lower(t.title) "
-            "LIMIT ?");
+    std::string sql = trackSelectPrefix()
+        + "WHERE t.missing = 0 AND (t.title LIKE ? ESCAPE '\\' OR t.artist_name LIKE ? ESCAPE '\\' "
+          "OR t.album_artist_name LIKE ? ESCAPE '\\' OR t.album_title LIKE ? ESCAPE '\\' OR t.filename LIKE ? ESCAPE '\\')";
+    if (hasScanRoots(m_db)) {
+        sql += " AND " + enabledLibraryRootPredicate("t", enabledLibraryRoots());
+    }
+    if (prepareExclusionFilter()) {
+        sql += " AND mzt_path_excluded(t.path) = 0";
+    }
+    sql += " ORDER BY lower(t.album_artist_name), lower(t.album_title), t.disc_number, t.track_number, lower(t.title) "
+           "LIMIT ?";
+    auto query = SqlUtil::prepare(m_db, sql);
     if (!query) return tracks;
     const std::string pattern = "%" + SqlUtil::likeEscaped(needle) + "%";
     for (int i = 1; i <= 5; ++i) {
@@ -3152,7 +3247,7 @@ std::vector<Track> Database::tracksForDirectory(const std::string &directory) co
             cleanDirectory, m_exclusionState->roots, /*isFile=*/false)) {
         return tracks;
     }
-    std::string sql = trackSelectPrefix() + "WHERE t.parent_dir = ? AND t.missing = 0";
+    std::string sql = trackSelectPrefix() + "WHERE t.parent_dir = ? AND +t.missing = 0";
     if (hasScanRoots(m_db)) {
         sql += " AND " + enabledLibraryRootPredicate("t", enabledLibraryRoots());
     }
@@ -3184,7 +3279,7 @@ bool Database::visitDirectoryTree(const std::string &directory, std::size_t maxF
     const std::string first = cleanDirectory == "/" ? cleanDirectory : cleanDirectory + '/';
     std::string end = first;
     end.back() = '0';
-    std::string sql = "SELECT t.path FROM tracks t WHERE t.path >= ? AND t.path < ? AND t.missing = 0";
+    std::string sql = "SELECT t.path FROM tracks t WHERE t.path >= ? AND t.path < ? AND +t.missing = 0";
     if (hasScanRoots(m_db)) {
         sql += " AND " + enabledLibraryRootPredicate("t", enabledLibraryRoots());
     }
@@ -3221,6 +3316,9 @@ std::vector<Track> Database::randomTracks(int count, const std::unordered_set<st
     if (hasScanRoots(m_db)) {
         sql += " AND " + enabledLibraryRootPredicate("t", enabledLibraryRoots());
     }
+    if (prepareExclusionFilter()) {
+        sql += " AND mzt_path_excluded(t.path) = 0";
+    }
     sql += " ORDER BY RANDOM() LIMIT ?";
     auto query = SqlUtil::prepare(m_db, sql);
     if (!query) return tracks;
@@ -3247,24 +3345,29 @@ std::vector<RadioCandidateRow> Database::radioCandidates(const std::vector<std::
     }
     // Genre join selects the pool; the correlated subquery keeps a track that
     // shares ANY seed genre, while the outer GROUP_CONCAT still returns ALL of
-    // that track's folded genres (not just the matched ones).
+    // that track's folded genres (not just the matched ones). A genre larger
+    // than the limit is sampled, so every track in it has the same chance;
+    // the sample comes back in library order.
     std::string sql =
-        "SELECT t.path, t.artist_name, t.title, t.album_artist_name, t.album_title, "
+        "SELECT * FROM (SELECT t.path, t.artist_name, t.title, t.album_artist_name, t.album_title, "
         "t.musicbrainz_recording_id, a.musicbrainz_release_group_id, "
         "GROUP_CONCAT(g.genre_folded, char(31)), t.original_date, t.date, "
-        "t.rating_0_100, utr.rating_0_100, p.status "
+        "t.rating_0_100, utr.rating_0_100, p.status, t.id AS sample_id "
         "FROM tracks t "
         "JOIN track_genres g ON g.track_id = t.id "
         "LEFT JOIN albums a ON a.id = t.album_id "
         "LEFT JOIN user_track_ratings utr ON utr.track_path = t.path "
         "LEFT JOIN pending_track_rating_writes p ON p.track_path = t.path "
-        "WHERE t.missing = 0 AND t.metadata_scanned = 1 AND " + playablePredicate("t")
+        "WHERE +t.missing = 0 AND +t.metadata_scanned = 1 AND " + playablePredicate("t")
         + " AND t.id IN (SELECT track_id FROM track_genres WHERE genre_folded IN ("
         + SqlUtil::sqlPlaceholders(lookupGenres.size()) + "))";
     if (hasScanRoots(m_db)) {
         sql += " AND " + enabledLibraryRootPredicate("t", enabledLibraryRoots());
     }
-    sql += " GROUP BY t.id LIMIT ?";
+    if (prepareExclusionFilter()) {
+        sql += " AND mzt_path_excluded(t.path) = 0";
+    }
+    sql += " GROUP BY t.id ORDER BY RANDOM() LIMIT ?) ORDER BY sample_id";
 
     auto query = SqlUtil::prepare(m_db, sql);
     if (!query) return rows;
@@ -3299,6 +3402,9 @@ std::vector<RadioCandidateRow> Database::radioFallbackCandidates(int limit) cons
         "WHERE t.missing = 0 AND t.metadata_scanned = 1 AND " + playablePredicate("t");
     if (hasScanRoots(m_db)) {
         sql += " AND " + enabledLibraryRootPredicate("t", enabledLibraryRoots());
+    }
+    if (prepareExclusionFilter()) {
+        sql += " AND mzt_path_excluded(t.path) = 0";
     }
     sql += " GROUP BY t.id ORDER BY RANDOM() LIMIT ?";
 
@@ -3344,10 +3450,13 @@ std::vector<RadioCandidateRow> Database::radioCandidatesForPaths(const std::vect
             "LEFT JOIN albums a ON a.id = t.album_id "
             "LEFT JOIN user_track_ratings utr ON utr.track_path = t.path "
             "LEFT JOIN pending_track_rating_writes p ON p.track_path = t.path "
-            "WHERE t.missing = 0 AND t.metadata_scanned = 1 AND " + playablePredicate("t")
+            "WHERE +t.missing = 0 AND +t.metadata_scanned = 1 AND " + playablePredicate("t")
             + " AND t.path IN (" + SqlUtil::sqlPlaceholders(count) + ")";
         if (hasScanRoots(m_db)) {
             sql += " AND " + enabledLibraryRootPredicate("t", enabledLibraryRoots());
+        }
+        if (prepareExclusionFilter()) {
+            sql += " AND mzt_path_excluded(t.path) = 0";
         }
         sql += " GROUP BY t.id";
 
@@ -3380,6 +3489,9 @@ bool Database::libraryRadioRows(std::vector<RadioCandidateRow> *rows, std::strin
         "WHERE t.missing = 0 AND t.metadata_scanned = 1 AND " + playablePredicate("t");
     if (hasScanRoots(m_db)) {
         sql += " AND " + enabledLibraryRootPredicate("t", enabledLibraryRoots());
+    }
+    if (prepareExclusionFilter()) {
+        sql += " AND mzt_path_excluded(t.path) = 0";
     }
     sql += " GROUP BY t.id ORDER BY t.path";
 
@@ -3482,7 +3594,7 @@ std::vector<std::string> Database::localLibraryDirectories(const std::string &pa
                 continue;
             }
             for (const ScanRoot &root : libraryRoots) {
-                if (dir == root.path || (dir.size() > root.path.size() && dir.starts_with(root.path) && dir[root.path.size()] == '/')) {
+                if (dir == root.path || isBelowDirectory(dir, root.path)) {
                     pushUnique(root.path);
                     break;
                 }
@@ -3490,14 +3602,15 @@ std::vector<std::string> Database::localLibraryDirectories(const std::string &pa
             continue;
         }
 
-        if (!(dir.size() > parent.size() && dir.starts_with(parent) && dir[parent.size()] == '/')) {
+        if (!isBelowDirectory(dir, parent)) {
             continue;
         }
-        const std::string_view remainder(dir.data() + parent.size() + 1, dir.size() - parent.size() - 1);
+        const std::string prefix = parent == "/" ? parent : parent + '/';
+        const std::string_view remainder = std::string_view(dir).substr(prefix.size());
         const std::size_t slash = remainder.find('/');
         pushUnique(slash == std::string_view::npos
             ? dir
-            : parent + '/' + std::string(remainder.substr(0, slash)));
+            : prefix + std::string(remainder.substr(0, slash)));
     }
 
     std::sort(directories.begin(), directories.end(), [](const std::string &left, const std::string &right) {

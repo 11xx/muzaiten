@@ -27,8 +27,10 @@ public:
         NT_CASE(externalIdRoundTripAndV2Migration)
         NT_CASE(sourceTextRoundTripAndImmutability)
         NT_CASE(openInitializesWalBeforeFirstEdit)
+        NT_CASE(concurrentOpenersShareOneMigration)
         NT_CASE(addingItemsKeepsTheWalCheckpointed)
         NT_CASE(appendWaitsForAnotherWriter)
+        NT_CASE(removeWaitsForAnotherWriter)
     NT_END_SUITE()
 
     void createListRenameDelete();
@@ -41,8 +43,10 @@ public:
     void externalIdRoundTripAndV2Migration();
     void sourceTextRoundTripAndImmutability();
     void openInitializesWalBeforeFirstEdit();
+    void concurrentOpenersShareOneMigration();
     void addingItemsKeepsTheWalCheckpointed();
     void appendWaitsForAnotherWriter();
+    void removeWaitsForAnotherWriter();
 
 private:
     static PlaylistItem makeItem(const std::string &path, const std::string &title,
@@ -322,6 +326,36 @@ void TestPlaylistDatabase::sourceTextRoundTripAndImmutability()
     NT_COMPARE(after.sourceText, std::string("Static-X - Skinnyman (Clean)"));
 }
 
+// Claim: connections that open the same new or older store together all
+// succeed, because one migrates it while the others wait.
+void TestPlaylistDatabase::concurrentOpenersShareOneMigration()
+{
+    const auto openTogether = [](const std::string &path) {
+        std::vector<std::string> errors(6);
+        std::vector<std::thread> threads;
+        for (std::size_t i = 0; i < errors.size(); ++i) {
+            threads.emplace_back([&errors, &path, i] {
+                PlaylistDatabase db("pl-test-together-" + std::to_string(i));
+                if (!db.open(path)) errors[i] = db.lastError();
+            });
+        }
+        for (std::thread &thread : threads) thread.join();
+        std::erase(errors, std::string());
+        return errors;
+    };
+    for (int round = 0; round < 10; ++round) {
+        nt::TempDir dir;
+        const std::string path = dir.filePathString("playlists.sqlite");
+        NT_COMPARE(openTogether(path), std::vector<std::string>{});
+
+        auto raw = muzaiten::native::SqliteDb::open(std::filesystem::path(path));
+        NT_VERIFY(raw.has_value());
+        NT_VERIFY(raw->exec("DELETE FROM schema_migrations WHERE version > 3").has_value());
+        raw->close();
+        NT_COMPARE(openTogether(path), std::vector<std::string>{});
+    }
+}
+
 // Claim: opening a current store leaves a WAL frame behind, so the session's
 // first playlist edit appends to a live WAL instead of starting one (which
 // syncs the WAL header and its directory on the editing thread). Rejects an
@@ -419,6 +453,52 @@ void TestPlaylistDatabase::appendWaitsForAnotherWriter()
     locker.join();
 
     NT_COMPARE(rows.size(), std::size_t{1});
+    NT_COMPARE(db.items(id).size(), std::size_t{1});
+}
+
+// Claim: removing an item outside a batch waits for a writer on another
+// connection, such as a drop import. Rejects a removal that reads first and
+// then fails at once with "database is locked".
+void TestPlaylistDatabase::removeWaitsForAnotherWriter()
+{
+    nt::TempDir dir;
+    const std::string pathStd = dir.filePathString("playlists.sqlite");
+    PlaylistDatabase db("pl-test-remove-wait");
+    NT_VERIFY(db.open(pathStd));
+    const std::int64_t id = db.createPlaylist("Mix");
+    const std::int64_t first = db.addItem(id, makeItem("/a.flac", "A"));
+    const std::int64_t second = db.addItem(id, makeItem("/b.flac", "B"));
+    NT_VERIFY(first > 0 && second > 0);
+
+    std::atomic_bool holding = false;
+    std::thread locker([&] {
+        PlaylistDatabase lock("pl-test-remove-lock");
+        if (!lock.open(pathStd) || !lock.beginBatch()) return;
+        lock.createPlaylist("Import");
+        holding = true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        lock.commitBatch();
+    });
+    muzaiten::native::ElapsedTimer started;
+    started.start();
+    while (!holding && started.elapsedMs() < 5000) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const bool removed = db.removeItem(first);
+    const std::string error = db.lastError();
+    locker.join();
+
+    NT_VERIFY(holding.load());
+    NT_VERIFY2(removed, error);
+    const std::vector<PlaylistItem> items = db.items(id);
+    NT_COMPARE(items.size(), std::size_t{1});
+    NT_COMPARE(items.front().id, second);
+    NT_COMPARE(items.front().ordinal, 0);
+
+    // Inside a batch the removal joins the open transaction.
+    NT_VERIFY(db.beginBatch());
+    NT_VERIFY2(db.removeItem(second), db.lastError());
+    db.rollbackBatch();
     NT_COMPARE(db.items(id).size(), std::size_t{1});
 }
 

@@ -71,6 +71,8 @@ struct Approval {
 };
 
 Approval readApproval(const std::string &setting);
+// Capabilities the user has neither granted nor been asked about.
+std::vector<std::string> unreviewedCapabilities(const ExtensionStatus &status, const Approval &approval);
 std::vector<std::string> grantFor(const ExtensionManifest &manifest, const Approval &approval);
 muzaiten::native::Json failure(const std::string &error);
 std::string plainText(const std::string &text);
@@ -470,7 +472,11 @@ public:
     bool shutdownStarting = false, shutdownDraining = false, refreshPending = false, outboxClosed = false, outboxClosing = false;
     bool correlationsDrained = true, shutdownStorageClean = true;
     std::map<std::string, std::string> approvedPaths;
-    std::string startupStorageError, storageError;
+    std::string startupStorageError, storageError, storageNotice;
+    bool storageCheckRunning = false;
+    int storageCheckFailures = 0;
+    std::int64_t nextStorageCheckMs = 0;
+    std::optional<std::int64_t> storageRecoveredMs;
     bool reportStorageStarted = false;
     bool checkingFingerprints = false;
     muzaiten::native::NativeTimer maintenance, shutdownTimer, wakeTimer;
@@ -524,6 +530,7 @@ public:
     void resolveLaunchCompletion(const std::string &id, bool ok, const std::string &code);
     void finishLaunch(const std::string &id);
     void checkLaunch(const std::string &id, const muzaiten::native::Deadline &deadline);
+    void keepUpdateRetryable();
     void rollbackRelease(const std::string &id, const std::string &code);
     void resumeReleaseApprovals();
     void startReportStorage();
@@ -556,6 +563,8 @@ public:
     void appendReport(const PlaybackSessionEvent &event, MediaResolver::AdmissionDone done);
     void dispatchNextReportAppend(const std::string &id);
     void recoverStorageHealth();
+    void checkStorage();
+    std::int64_t storageRetryDelayMs(int failures) const;
     bool registerLease(const MediaLease &lease);
     std::optional<std::uint64_t> beginRead(const PlayableSource &source, bool speculative);
     void endRead(const std::string &extensionId, std::uint64_t reservation);

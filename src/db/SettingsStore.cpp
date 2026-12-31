@@ -57,10 +57,8 @@ SettingsStore::PreparedOpen SettingsStore::openStorage(const std::string &path)
     }
     result.db = std::move(*opened);
 
-    if (!SqlUtil::exec(result.db,
-            "PRAGMA synchronous = NORMAL;"
-            "PRAGMA journal_mode = WAL;",
-            &result.lastError)) {
+    if (!SqlUtil::exec(result.db, "PRAGMA synchronous = NORMAL;", &result.lastError)
+        || !SqlUtil::enableWal(result.db, &result.lastError)) {
         return result;
     }
 
@@ -105,7 +103,9 @@ SettingsStore::PreparedOpen SettingsStore::openStorage(const std::string &path)
         }
     }
 
-    SqlUtil::Savepoint migration(result.db, &result.lastError);
+    // The statements below change nothing in a finished schema, so a connection
+    // that waited here for another one repeats them safely.
+    SqlUtil::Savepoint migration(result.db, &result.lastError, SqlUtil::Savepoint::Lock::Immediate);
     if (!migration.active()) return result;
 
     static constexpr const char kCreateSql[] =

@@ -67,9 +67,11 @@ public:
     // Resume an already-in-progress listen (e.g. playback restored with a
     // non-zero position or continued across an output switch). elapsedMs is how
     // much of this track has already been played; playing is the current
-    // play/pause state. Preserves the active play's frozen policy and reached
-    // state when resuming the currently tracked play; a listen that already
-    // crossed the threshold is assumed recorded by the prior session.
+    // play/pause state. Resuming the currently tracked play keeps its frozen
+    // policy, reached state, start time and the time heard so far. For another
+    // play, a position past the threshold is assumed recorded by the prior
+    // session, unless the given state says that it was not; such a play counts
+    // from zero.
     void resumeTrack(const Track &track, std::int64_t elapsedMs, bool playing);
     void resumeTrack(const Track &track, std::int64_t elapsedMs, bool playing, const ResumeState &state);
     void playbackStateChanged(bool playing);
@@ -80,6 +82,8 @@ public:
     muzaiten::native::Signal<Track, std::int64_t> listenReached;
 
 private:
+    void resumePlay(const Track &track, std::int64_t elapsedMs, bool playing, const ResumeState &state,
+                    bool stateKnown);
     std::int64_t requiredListenMs(const Track &track, Policy policy) const;
     std::int64_t playedMs() const;
 

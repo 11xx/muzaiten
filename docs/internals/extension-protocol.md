@@ -39,7 +39,7 @@ failures are reported through the application's storage warning surface.
   "name": "Example",
   "version": "1.0",
   "publisher": "Unverified publisher text",
-  "executable": "./extension",
+  "executable": "extension",
   "args": [],
   "protocol_versions": [1],
   "requires_features": ["stream-transport"],
@@ -213,8 +213,9 @@ This environment filtering is not a sandbox.
 
 Every message is one JSON object followed by LF. Its `v` field is `1`, and its
 `type` field selects the message. The line limit including LF is 1 MiB.
-The host accepts inbound bulk replies up to 16 MiB for pending
-`actions.invoke` and `playlists.read` requests. Invalid UTF-8, malformed
+The host accepts inbound bulk replies up to 16 MiB for
+`actions.invoke` and `playlists.read` requests that are pending or canceled
+and not yet answered. Several replies may arrive together. Invalid UTF-8, malformed
 JSON, unknown message types, truly unsolicited
 reply identifiers and invalid acknowledgements terminate the process. Standard
 error and extension `log` payloads are drained without recording their content.
@@ -234,6 +235,8 @@ using the same backoff. Each retry waits for process exit and checks the
 current approval again. Pending requests fail once. Playback waiting for
 the helper can request a fresh resolution when the helper is ready.
 A failed handshake during managed update probation triggers rollback.
+So does an exit during probation, but a normal quit does not mark the new
+version as failed, so an automatic update can install it later.
 
 A host shutdown kills extension processes asynchronously and closes the report
 worker within the supplied shutdown budget. Durable unacknowledged reports
@@ -1058,6 +1061,8 @@ upstream delivery uncertainty:
 
 - A failed local outbox append or unhealthy outbox blocks admission of new
   reportable service playback with `storage_unavailable` until storage recovers.
+  The host retries a queued append, or checks the outbox with a write that
+  changes no report, at intervals that grow to 15 seconds.
 - Upstream outages or helper crashes never stop active playback; unacknowledged
   rows remain safely in the local outbox for at-least-once idempotent retry.
 - Disabling an extension rejects new provider work, cancels queued consumers,
@@ -1348,7 +1353,8 @@ offline inspection/reset, and `restart_required` behavior.
 
 Package one manifest named `<id>.extension.json` and the regular files it
 uses in a source directory. Its executable must name a file within that
-directory. Build one uncompressed POSIX USTAR archive per architecture. Use
+directory by its plain relative path, such as `extension` or `bin/helper`, without
+`./`. Build one uncompressed POSIX USTAR archive per architecture. Use
 the machine name reported by `uname -m`. Build a signed publisher release with the packaging tool.
 
 ```sh
@@ -1381,6 +1387,9 @@ or hyphen. Directories are implicit. Link, device, compressed and extended
 header entries are refused. Every file digest is checked before extraction.
 Installed files are private to the profile owner. The declared helper receives
 execute permission.
+
+A download may take ten minutes in total and fails when the server sends
+nothing for 12 seconds. Update checks and local installs have one minute.
 
 The first-party public key slot is `FIRST_PARTY_KEY` (base64 binary
 certificate) and `FIRST_PARTY_FINGERPRINT` in
@@ -1416,7 +1425,8 @@ A native `actions.invoke` request carries `action`, `connection`,
 Echo the `connection` and `generation` at the top level. Return a `kind`
 equal to the declared outcome and a `binding` object echoing the action,
 route serial and subject from the request. A message outcome also returns `text`. A queue outcome
-uses the already checked subject. Invocation through the Extensions menu
+uses the already checked subject, or 1 to 5,000 `items` in its place. With `items`, an optional
+`next` holds a continuation token of up to 512 bytes, or null when nothing follows. Invocation through the Extensions menu
 or `muzaiten extensions invoke` uses the v1 action contract.
 
 ## Accounts and service lifecycle

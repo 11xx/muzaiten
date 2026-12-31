@@ -34,10 +34,18 @@ public:
     std::vector<std::string> sentCommands() const;
 
 private:
+    // Reads one listing up to its OK. Folder names go to directories when set.
+    bool readListing(const std::function<bool(MpdTrack)> &receive, std::vector<std::string> *directories,
+                     std::string *error);
+    bool streamFolders(const std::function<bool(MpdTrack)> &receive, std::string *error);
     std::optional<std::string> readLine(int timeoutMs, std::string *error);
     bool isCancelled() const { return m_cancelFlag != nullptr && m_cancelFlag->load(); }
 
     muzaiten::native::TcpClientSocket m_socket;
     std::vector<std::string> m_sentCommands;
+    std::string m_host;
+    std::string m_password;
+    std::uint16_t m_port = 0;
+    int m_timeoutMs = 0;
     const std::atomic_bool *m_cancelFlag = nullptr;
 };

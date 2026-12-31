@@ -44,7 +44,8 @@ struct PairProtocol {
     static HistoryProgress historyProgress(const HistoryStore &history);
 
     static void start(CoreStore &core, const HistoryCall &history);
-    static void recover(CoreStore &core, const HistoryCall &history, const std::function<bool()> &cancelled = {});
+    static void recover(CoreStore &core, const HistoryCall &history, const std::function<bool()> &cancelled = {},
+        bool restoring = false);
     static CrossStoreOutcome execute(CoreStore &core, const HistoryCall &history,
         const CrossStoreCommand &command, const std::function<bool()> &cancelled);
     static PortableImportOutcome importPortable(CoreStore &core, const HistoryCall &history,

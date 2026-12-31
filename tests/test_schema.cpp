@@ -5,10 +5,14 @@
 #include "core/MetadataBlob.h"
 #include "db/Database.h"
 #include "db/Schema.h"
+#include "db/SettingsStore.h"
 #include "db/SqlUtil.h"
+#include "native/EventLoop.h"
 #include "native/SqliteDb.h"
 #include "search/IndexCache.h"
 #include "search/SearchRecord.h"
+
+#include <sqlite3.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -17,6 +21,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -29,12 +34,15 @@ public:
         NT_CASE(searchRevisionSnapshotsAndRollback)
         NT_CASE(missingSearchTriggerInvalidatesIdentity)
         NT_CASE(migratesFreshDatabase)
+        NT_CASE(concurrentOpenersShareOneMigration)
         NT_CASE(enumeratedPlaceholdersStayIsolatedUntilScanned)
         NT_DATA_CASE(trackFingerprintsRejectsLateFetchError)
         NT_CASE(guessedPlaceholdersFollowVisibilitySetting)
         NT_CASE(upsertsTrackAndQueriesArtist)
         NT_CASE(repeatedScanSessionsReuseArtistsAndAlbums)
+        NT_CASE(artistMusicBrainzIdsSeparateSameNames)
         NT_CASE(dedupMigrationRepointsAndRemovesOnlyTwins)
+        NT_CASE(laterTagsSetTheAlbumReleaseGroup)
         NT_CASE(dateZeroMigrationClearsLegacyDates)
         NT_CASE(sortTagsFoldIntoSearchIndex)
         NT_CASE(scannedRatingOverridesUserRating)
@@ -49,19 +57,24 @@ public:
         NT_CASE(pendingTrackRatingAffectsAlbumAverage)
         NT_CASE(appSettingRoundTrips)
         NT_CASE(settingKeysUseLiteralPrefixes)
+        NT_CASE(sourceRootsMatchWholeDiskAndLetterCase)
         NT_CASE(linkRootRoundTrips)
         NT_CASE(sourceRootRoundTrips)
         NT_CASE(sourceRootVisibilityFiltersLocalLibrary)
+        NT_CASE(excludedFoldersStayOutOfPicksAndCounts)
         NT_CASE(mpdTracksRoundTrip)
         NT_CASE(searchCacheRoundTrips)
         NT_CASE(searchCacheSignatureDetectsChange)
+        NT_CASE(narrowQueriesReadOnlyTheirRows)
         NT_CASE(databaseCacheMemoryCanBeReleasedAndRestored)
         NT_CASE(trackGenresPopulatedOnUpsert)
+        NT_CASE(radioCandidatesSampleLargeGenres)
         NT_CASE(trackGenresBackfillOnceFromBlobs)
         NT_CASE(trackGenresCascadeOnTrackDelete)
         NT_CASE(genreAliasesRoundTripAndMigrationIsIdempotent)
         NT_CASE(genreTagsSplitsAndFolds)
         NT_CASE(contentGroupPinsRoundTrip)
+        NT_CASE(radioYearFallsBackToTheReleaseDate)
     NT_END_SUITE()
 
     void failedMigrationRollsBackCreatedTables();
@@ -69,13 +82,16 @@ public:
     void searchRevisionSnapshotsAndRollback();
     void missingSearchTriggerInvalidatesIdentity();
     void migratesFreshDatabase();
+    void concurrentOpenersShareOneMigration();
     void enumeratedPlaceholdersStayIsolatedUntilScanned();
     void trackFingerprintsRejectsLateFetchError_data();
     void trackFingerprintsRejectsLateFetchError();
     void guessedPlaceholdersFollowVisibilitySetting();
     void upsertsTrackAndQueriesArtist();
     void repeatedScanSessionsReuseArtistsAndAlbums();
+    void artistMusicBrainzIdsSeparateSameNames();
     void dedupMigrationRepointsAndRemovesOnlyTwins();
+    void laterTagsSetTheAlbumReleaseGroup();
     void dateZeroMigrationClearsLegacyDates();
     void sortTagsFoldIntoSearchIndex();
     void scannedRatingOverridesUserRating();
@@ -90,19 +106,24 @@ public:
     void pendingTrackRatingAffectsAlbumAverage();
     void appSettingRoundTrips();
     void settingKeysUseLiteralPrefixes();
+    void sourceRootsMatchWholeDiskAndLetterCase();
     void linkRootRoundTrips();
     void sourceRootRoundTrips();
     void sourceRootVisibilityFiltersLocalLibrary();
+    void excludedFoldersStayOutOfPicksAndCounts();
     void mpdTracksRoundTrip();
     void searchCacheRoundTrips();
     void searchCacheSignatureDetectsChange();
+    void narrowQueriesReadOnlyTheirRows();
     void databaseCacheMemoryCanBeReleasedAndRestored();
     void trackGenresPopulatedOnUpsert();
+    void radioCandidatesSampleLargeGenres();
     void trackGenresBackfillOnceFromBlobs();
     void trackGenresCascadeOnTrackDelete();
     void genreAliasesRoundTripAndMigrationIsIdempotent();
     void genreTagsSplitsAndFolds();
     void contentGroupPinsRoundTrip();
+    void radioYearFallsBackToTheReleaseDate();
 };
 
 namespace {
@@ -199,6 +220,72 @@ void SchemaTest::migratesFreshDatabase()
     NT_VERIFY(database.sqliteDb().prepare("SELECT 1 FROM content_group_pins LIMIT 1").has_value());
 }
 
+// Claim: opening one artist, folder or song costs the rows it shows, whatever
+// the size of the library. Rejects a plan that walks every present or scanned
+// track through the index on that flag.
+void SchemaTest::narrowQueriesReadOnlyTheirRows()
+{
+    nt::TempDir temp;
+    NT_VERIFY(temp.isValid());
+    NT_VERIFY(mkpath(temp.filePath("music")));
+
+    Database database(uniqueConn("schema-narrow-queries-"));
+    NT_VERIFY2(database.open(temp.filePathString("library.sqlite")), database.lastError());
+    ScanRoot root;
+    root.path = temp.filePathString("music");
+    NT_VERIFY2(database.saveScanRoot(root), database.lastError());
+
+    MetadataBlob::FullMetadata meta;
+    meta.tags["GENRE"] = {"Ambient"};
+    const MetadataBlob::Encoded encoded = MetadataBlob::encode(meta);
+    Track wanted;
+    NT_VERIFY2(database.beginTransaction(), database.lastError());
+    for (int i = 0; i < 1000; ++i) {
+        const std::string number = std::to_string(i);
+        Track track = makeTrack(temp, number + ".flac", -1);
+        track.parentDir = temp.filePathString("music/" + number);
+        track.path = track.parentDir + "/" + track.filename;
+        track.artistName = track.albumArtistName = "Artist " + number;
+        track.musicBrainz.recordingId = i % 2 == 0 ? "recording-" + number : std::string();
+        if (i == 500) {
+            track.fullMetadataBlob = encoded.data;
+            track.fullMetadataRawSize = encoded.rawSize;
+            wanted = track;
+        }
+        NT_VERIFY2(database.upsertTrack(track), database.lastError());
+    }
+    NT_VERIFY2(database.commitTransaction(), database.lastError());
+
+    // Each finished statement adds the virtual machine steps it took. One pass
+    // over 1,000 rows takes several thousand.
+    std::int64_t steps = 0;
+    const auto count = [](unsigned, void *context, void *statement, void *) {
+        *static_cast<std::int64_t *>(context)
+            += sqlite3_stmt_status(static_cast<sqlite3_stmt *>(statement), SQLITE_STMTSTATUS_VM_STEP, 1);
+        return 0;
+    };
+    NT_COMPARE(sqlite3_trace_v2(database.sqliteDb().raw(), SQLITE_TRACE_PROFILE, count, &steps), SQLITE_OK);
+    const auto expectNarrow = [&](const char *name, std::size_t rows) {
+        NT_VERIFY2(rows == 1, std::string(name) + " returned " + std::to_string(rows) + " rows");
+        NT_VERIFY2(steps > 0 && steps < 1000, std::string(name) + " took " + std::to_string(steps) + " steps");
+        steps = 0;
+    };
+    expectNarrow("tracksForArtist", database.tracksForArtist(wanted.albumArtistName).size());
+    expectNarrow("albumsForArtist", database.albumsForArtist(wanted.albumArtistName).size());
+    expectNarrow("genreCountsForArtist", database.genreCountsForArtist(wanted.albumArtistName).size());
+    expectNarrow("tracksForDirectory", database.tracksForDirectory(wanted.parentDir).size());
+    std::size_t visited = 0;
+    NT_VERIFY(database.visitDirectoryTree(wanted.parentDir, 10, [&](const std::string &) { ++visited; }));
+    expectNarrow("visitDirectoryTree", visited);
+    expectNarrow("trackMatchRowsForIdentityKeys by recording",
+                 database.trackMatchRowsForIdentityKeys({}, {wanted.musicBrainz.recordingId}, {}).size());
+    expectNarrow("trackMatchRowsForIdentityKeys by name",
+                 database.trackMatchRowsForIdentityKeys({}, {}, {"at:artist 501\n501.flac"}).size());
+    expectNarrow("radioCandidatesForPaths", database.radioCandidatesForPaths({wanted.path}).size());
+    expectNarrow("radioCandidates", database.radioCandidates({GenreTags::folded("Ambient")}).size());
+    sqlite3_trace_v2(database.sqliteDb().raw(), 0, nullptr, nullptr);
+}
+
 void SchemaTest::databaseCacheMemoryCanBeReleasedAndRestored()
 {
     nt::TempDir temp;
@@ -282,6 +369,76 @@ void SchemaTest::repeatedScanSessionsReuseArtistsAndAlbums()
     NT_COMPARE(queryInt("SELECT COUNT(*) FROM albums"), albumCount);
     NT_COMPARE(artistCount, 1);
     NT_COMPARE(albumCount, 1);
+}
+
+void SchemaTest::artistMusicBrainzIdsSeparateSameNames()
+{
+    nt::TempDir temp;
+    NT_VERIFY(temp.isValid());
+
+    Database database(uniqueConn("schema-artist-mbid-"));
+    NT_VERIFY2(database.open(temp.filePathString("library.sqlite")), database.lastError());
+    const auto queryText = [&](std::string_view sql) -> std::string {
+        auto q = database.sqliteDb().prepare(sql);
+        if (!q) return "error";
+        auto r = q->step();
+        return (r && *r) ? SqlUtil::columnString(*q, 0) : "none";
+    };
+    const std::string firstId = "11111111-1111-4111-8111-111111111111";
+    const std::string secondId = "22222222-2222-4222-8222-222222222222";
+
+    // A library whose artists have no ID yet.
+    Track first = makeTrack(temp, "01.flac", -1);
+    Track second = makeTrack(temp, "02.flac", -1);
+    Track untagged = makeTrack(temp, "03.flac", -1);
+    for (const Track &track : {first, second, untagged}) {
+        NT_VERIFY2(database.upsertTrack(track), database.lastError());
+    }
+    NT_COMPARE(queryText("SELECT COUNT(*) FROM artists"), std::string("1"));
+    const std::string artistRow = queryText("SELECT id FROM artists");
+    const std::string albumRow = queryText("SELECT id FROM albums");
+
+    first.musicBrainz.albumArtistId = firstId;
+    second.musicBrainz.albumArtistId = secondId;
+    // The second pass reads every file from the shared row's point of view,
+    // the third one reuses what the second one stored.
+    for (int pass = 0; pass < 2; ++pass) {
+        database.beginScanSession();
+        for (const Track &track : {first, second, untagged}) {
+            NT_VERIFY2(database.upsertTrack(track), database.lastError());
+        }
+        database.endScanSession();
+        NT_COMPARE(queryText("SELECT COUNT(*) FROM artists"), std::string("2"));
+        NT_COMPARE(queryText("SELECT COUNT(*) FROM albums"), std::string("2"));
+        // The existing row takes the first ID and keeps its album.
+        NT_COMPARE(queryText("SELECT musicbrainz_artist_id FROM artists WHERE id = " + artistRow), firstId);
+        NT_COMPARE(queryText("SELECT album_id FROM tracks WHERE filename = '01.flac'"), albumRow);
+        NT_COMPARE(queryText("SELECT a.musicbrainz_artist_id FROM tracks t JOIN albums b ON b.id = t.album_id "
+                             "JOIN artists a ON a.id = b.album_artist_id WHERE t.filename = '02.flac'"), secondId);
+        NT_COMPARE(queryText("SELECT COUNT(*) FROM tracks WHERE album_id IS NULL"), std::string("0"));
+    }
+
+    // The track artist's ID stands for the album artist only under the same name.
+    Track solo = makeTrack(temp, "04.flac", -1);
+    solo.artistName = solo.albumArtistName = "Solo";
+    solo.musicBrainz.artistId = firstId;
+    NT_VERIFY2(database.upsertTrack(solo), database.lastError());
+    NT_COMPARE(queryText("SELECT musicbrainz_artist_id FROM artists WHERE name = 'Solo'"), firstId);
+    Track guest = makeTrack(temp, "05.flac", -1);
+    guest.albumArtistName = "Various Artists";
+    guest.musicBrainz.artistId = secondId;
+    NT_VERIFY2(database.upsertTrack(guest), database.lastError());
+    NT_COMPARE(queryText("SELECT COUNT(*) FROM artists WHERE name = 'Various Artists' AND musicbrainz_artist_id IS NULL"),
+               std::string("1"));
+    // A file that names no artist gives its ID to nobody.
+    Track nameless = makeTrack(temp, "06.flac", -1);
+    nameless.musicBrainz.artistId = firstId;
+    for (const char *name : {"", "[unknown artist]"}) {
+        nameless.artistName = nameless.albumArtistName = name;
+        NT_VERIFY2(database.upsertTrack(nameless), database.lastError());
+    }
+    NT_COMPARE(queryText("SELECT COUNT(*) FROM artists WHERE name LIKE '[unknown%' AND musicbrainz_artist_id IS NULL"),
+               std::string("2"));
 }
 
 void SchemaTest::dedupMigrationRepointsAndRemovesOnlyTwins()
@@ -420,6 +577,44 @@ void SchemaTest::dedupMigrationRepointsAndRemovesOnlyTwins()
             NT_COMPARE(q->columnInt(0), 2);
         }
     }
+}
+
+void SchemaTest::laterTagsSetTheAlbumReleaseGroup()
+{
+    nt::TempDir temp;
+    NT_VERIFY(temp.isValid());
+
+    Database database(uniqueConn("schema-release-group-"));
+    NT_VERIFY2(database.open(temp.filePathString("library.sqlite")), database.lastError());
+    Track tagged = makeTrack(temp, "01.flac", -1);
+    Track untagged = makeTrack(temp, "02.flac", -1);
+    const auto scan = [&](const std::vector<Track> &tracks) {
+        database.beginScanSession();
+        for (const Track &track : tracks) {
+            NT_VERIFY2(database.upsertTrack(track), database.lastError());
+        }
+        database.endScanSession();
+    };
+    const auto releaseGroups = [&] {
+        std::vector<std::string> groups;
+        for (const RadioCandidateRow &row : database.radioCandidatesForPaths({tagged.path, untagged.path})) {
+            groups.push_back(row.releaseGroupId);
+        }
+        return groups;
+    };
+    scan({tagged, untagged});
+    NT_COMPARE(releaseGroups(), (std::vector<std::string>{"", ""}));
+
+    // The untagged file comes first, so the session has already met the album.
+    const std::string first = "33333333-3333-4333-8333-333333333333";
+    tagged.musicBrainz.releaseGroupId = first;
+    scan({untagged, tagged});
+    NT_COMPARE(releaseGroups(), (std::vector<std::string>{first, first}));
+
+    const std::string corrected = "44444444-4444-4444-8444-444444444444";
+    tagged.musicBrainz.releaseGroupId = corrected;
+    scan({tagged, untagged});
+    NT_COMPARE(releaseGroups(), (std::vector<std::string>{corrected, corrected}));
 }
 
 void SchemaTest::dateZeroMigrationClearsLegacyDates()
@@ -796,6 +991,57 @@ void SchemaTest::settingKeysUseLiteralPrefixes()
     NT_COMPARE(database.settingKeys("under_"), (std::vector<std::string>{"under__token"}));
 }
 
+void SchemaTest::sourceRootsMatchWholeDiskAndLetterCase()
+{
+    nt::TempDir temp;
+    NT_VERIFY(temp.isValid());
+    for (const char *folder : {"Music/Album", "music/Album", "music_100%/Album", "musicX100Y/Album"}) {
+        NT_VERIFY(mkpath(temp.filePath(folder)));
+    }
+
+    Database database(uniqueConn("schema-root-match-test-"));
+    NT_VERIFY2(database.open(temp.filePathString("library.sqlite")), database.lastError());
+    const auto insert = [&](const std::string &folder) {
+        Track track = makeTrack(temp, "01.flac", -1);
+        track.parentDir = temp.filePathString(folder);
+        track.path = track.parentDir + "/01.flac";
+        NT_VERIFY2(database.upsertTrack(track), database.lastError());
+        return track.path;
+    };
+    const std::string upper = insert("Music/Album");
+    const std::string lower = insert("music/Album");
+    const std::string wildcard = insert("music_100%/Album");
+    insert("musicX100Y/Album");
+
+    ScanRoot root;
+    root.path = temp.filePathString("music");
+    NT_VERIFY2(database.saveScanRoot(root), database.lastError());
+    const auto visible = [&] {
+        std::vector<std::string> paths;
+        for (const Track &track : database.allTracks()) paths.push_back(track.path);
+        std::sort(paths.begin(), paths.end());
+        return paths;
+    };
+    NT_COMPARE(visible(), std::vector<std::string>{lower});
+
+    root = database.scanRoots().front();
+    root.path = temp.filePathString("Music");
+    NT_VERIFY2(database.saveScanRoot(root), database.lastError());
+    NT_COMPARE(visible(), std::vector<std::string>{upper});
+
+    root.path = temp.filePathString("music_100%");
+    NT_VERIFY2(database.saveScanRoot(root), database.lastError());
+    NT_COMPARE(visible(), std::vector<std::string>{wildcard});
+
+    root.path = "/";
+    NT_VERIFY2(database.saveScanRoot(root), database.lastError());
+    NT_COMPARE(database.scanRoots().front().path, std::string("/"));
+    NT_COMPARE(visible().size(), std::size_t{4});
+    NT_COMPARE(database.localLibraryDirectories(), std::vector<std::string>{"/"});
+    const std::string top = "/" + temp.path().lexically_relative("/").begin()->string();
+    NT_COMPARE(database.localLibraryDirectories("/"), std::vector<std::string>{top});
+}
+
 void SchemaTest::linkRootRoundTrips()
 {
     nt::TempDir temp;
@@ -896,6 +1142,8 @@ void SchemaTest::sourceRootVisibilityFiltersLocalLibrary()
     NT_COMPARE(artists.front().name, std::string("Album Artist"));
     NT_COMPARE(database.tracksForArtist("Album Artist").size(), std::size_t{1});
     NT_VERIFY(database.tracksForArtist("Other Artist").empty());
+    NT_COMPARE(database.searchTracksLike("flac").size(), std::size_t{1});
+    NT_VERIFY(database.searchTracksLike("Other Artist").empty());
 
     std::vector<ScanRoot> roots = database.scanRoots();
     roots.front().libraryEnabled = false;
@@ -909,6 +1157,67 @@ void SchemaTest::sourceRootVisibilityFiltersLocalLibrary()
     NT_COMPARE(topDirs.at(0), cleanPath(temp.filePath("music")));
     const auto subDirs = database.localLibraryDirectories(temp.filePathString("music"));
     NT_COMPARE(subDirs.at(0), cleanPath(temp.filePath("music/Artist")));
+}
+
+void SchemaTest::excludedFoldersStayOutOfPicksAndCounts()
+{
+    nt::TempDir temp;
+    NT_VERIFY(temp.isValid());
+    NT_VERIFY(mkpath(temp.filePath("music/keep")));
+    NT_VERIFY(mkpath(temp.filePath("music/skip")));
+
+    Database database(uniqueConn("schema-excluded-picks-test-"));
+    NT_VERIFY2(database.open(temp.filePathString("library.sqlite")), database.lastError());
+    ScanRoot root;
+    root.path = temp.filePathString("music");
+    NT_VERIFY2(database.saveScanRoot(root), database.lastError());
+
+    MetadataBlob::FullMetadata meta;
+    meta.tags["GENRE"] = {"Ambient"};
+    const MetadataBlob::Encoded encoded = MetadataBlob::encode(meta);
+    const auto insert = [&](const std::string &folder, const std::string &filename, const std::string &artist) {
+        Track track = makeTrack(temp, filename, -1);
+        track.parentDir = temp.filePathString("music/" + folder);
+        track.path = track.parentDir + "/" + filename;
+        track.artistName = artist;
+        track.fullMetadataBlob = encoded.data;
+        track.fullMetadataRawSize = encoded.rawSize;
+        NT_VERIFY2(database.upsertTrack(track), database.lastError());
+        return track.path;
+    };
+    const std::string kept = insert("keep", "01.flac", "Kept Artist");
+    const std::string skipped = insert("skip", "02.flac", "Skipped Artist");
+
+    const std::string genre = GenreTags::folded("Ambient");
+    const auto expectCount = [&](std::size_t expected) {
+        int tagged = 0;
+        std::vector<RadioCandidateRow> rows;
+        NT_COMPARE(database.randomTracks(10).size(), expected);
+        NT_COMPARE(database.radioCandidates({genre}).size(), expected);
+        NT_COMPARE(database.radioFallbackCandidates().size(), expected);
+        NT_COMPARE(database.radioCandidatesForPaths({kept, skipped}).size(), expected);
+        NT_VERIFY(database.libraryRadioRows(&rows, nullptr));
+        NT_COMPARE(rows.size(), expected);
+        NT_COMPARE(database.genreTrackCounts(&tagged)[genre], static_cast<int>(expected));
+        NT_COMPARE(tagged, static_cast<int>(expected));
+        NT_COMPARE(database.genreCountsForArtist("Album Artist").at(0).second, static_cast<int>(expected));
+        NT_COMPARE(database.sampleArtistsForGenre(genre).size(), expected);
+        NT_COMPARE(database.searchTracksLike("Artist").size(), expected);
+    };
+    expectCount(2);
+    NT_VERIFY(database.setSetting("scan.excludedDirectories", "[\"skip\"]"));
+    expectCount(1);
+    NT_COMPARE(database.randomTracks(10).front().path, kept);
+    // The listener can still queue the song itself.
+    NT_COMPARE(database.trackForPath(skipped).path, skipped);
+    NT_COMPARE(database.tracksForPaths({skipped}).front().path, skipped);
+    NT_COMPARE(database.trackMatchRows().size(), std::size_t{2});
+
+    NT_VERIFY(database.setSetting("scan.excludedDirectories", "[]"));
+    expectCount(2);
+    NT_COMPARE(database.markTracksMissing({skipped}), 1);
+    NT_COMPARE(database.genreTrackCounts()[genre], 1);
+    NT_COMPARE(database.sampleArtistsForGenre(genre).size(), std::size_t{1});
 }
 
 void SchemaTest::mpdTracksRoundTrip()
@@ -959,6 +1268,49 @@ void SchemaTest::mpdTracksRoundTrip()
     NT_COMPARE(database.mpdTrackCount(sourceId), 1);
     NT_VERIFY2(database.clearMpdTracksForSource(sourceId), database.lastError());
     NT_COMPARE(database.mpdTrackCount(sourceId), 0);
+}
+
+// Claim: connections that open the same new or older library together all
+// succeed, because one migrates it while the others wait. Rejects an opener
+// that finds the write lock taken and gives up at once.
+void SchemaTest::concurrentOpenersShareOneMigration()
+{
+    const auto openTogether = [](const auto &open) {
+        std::vector<std::string> errors(6);
+        std::vector<std::thread> threads;
+        for (std::string &error : errors) {
+            threads.emplace_back([&open, &error] {
+                muzaiten::native::EventLoop loop;
+                muzaiten::native::EventLoopScope scope(&loop);
+                error = open();
+            });
+        }
+        for (std::thread &thread : threads) thread.join();
+        std::erase(errors, std::string());
+        return errors;
+    };
+    for (int round = 0; round < 10; ++round) {
+        nt::TempDir temp;
+        NT_VERIFY(temp.isValid());
+        const std::string path = temp.filePathString("library.sqlite");
+        const auto openLibrary = [&] {
+            Database database(uniqueConn("schema-together-"));
+            return database.open(path) ? std::string() : database.lastError();
+        };
+        NT_COMPARE(openTogether(openLibrary), std::vector<std::string>{});
+
+        auto raw = muzaiten::native::SqliteDb::open(std::filesystem::path(path));
+        NT_VERIFY(raw.has_value());
+        NT_VERIFY(raw->exec("DELETE FROM schema_migrations WHERE version BETWEEN 11 AND 19").has_value());
+        raw->close();
+        NT_COMPARE(openTogether(openLibrary), std::vector<std::string>{});
+
+        const std::string settingsPath = temp.filePathString("state.sqlite");
+        NT_COMPARE(openTogether([&] {
+            const SettingsStore::PreparedOpen opened = SettingsStore::openStorage(settingsPath);
+            return opened.ready ? std::string() : "not ready: " + opened.lastError;
+        }), std::vector<std::string>{});
+    }
 }
 
 void SchemaTest::enumeratedPlaceholdersStayIsolatedUntilScanned()
@@ -1352,6 +1704,49 @@ void SchemaTest::trackGenresPopulatedOnUpsert()
     NT_COMPARE(genres, (std::vector<std::string>{"Ambient"}));
 }
 
+void SchemaTest::radioCandidatesSampleLargeGenres()
+{
+    nt::TempDir temp;
+    NT_VERIFY(temp.isValid());
+
+    Database database(uniqueConn("schema-genre-sample-"));
+    NT_VERIFY2(database.open(temp.filePathString("library.sqlite")), database.lastError());
+    MetadataBlob::FullMetadata meta;
+    meta.tags["GENRE"] = {"Ambient", "Drone"};
+    const MetadataBlob::Encoded encoded = MetadataBlob::encode(meta);
+    std::vector<std::string> paths;
+    for (int i = 0; i < 20; ++i) {
+        char name[16];
+        std::snprintf(name, sizeof(name), "%02d.flac", i);
+        Track track = makeTrack(temp, name, -1);
+        track.fullMetadataBlob = encoded.data;
+        track.fullMetadataRawSize = encoded.rawSize;
+        NT_VERIFY2(database.upsertTrack(track), database.lastError());
+        paths.push_back(track.path);
+    }
+
+    // Below the limit every match comes back, in library order.
+    const std::string genre = GenreTags::folded("Ambient");
+    std::vector<std::string> all;
+    for (const RadioCandidateRow &row : database.radioCandidates({genre}, 20)) all.push_back(row.path);
+    NT_COMPARE(all, paths);
+
+    // Above it, repeated reads reach songs beyond the first ones scanned.
+    // A read misses the later half with probability below 0.02.
+    std::unordered_set<std::string> seen;
+    for (int read = 0; read < 40; ++read) {
+        const auto rows = database.radioCandidates({genre}, 5);
+        NT_COMPARE(rows.size(), std::size_t{5});
+        for (const RadioCandidateRow &row : rows) {
+            NT_COMPARE(row.genresFolded.size(), std::size_t{2});
+            NT_VERIFY(seen.contains(row.path) || std::ranges::contains(paths, row.path));
+            seen.insert(row.path);
+        }
+    }
+    NT_VERIFY2(std::any_of(paths.begin() + 10, paths.end(), [&](const std::string &path) { return seen.contains(path); }),
+               "only the first songs scanned were offered");
+}
+
 void SchemaTest::trackGenresBackfillOnceFromBlobs()
 {
     nt::TempDir temp;
@@ -1517,6 +1912,28 @@ void SchemaTest::contentGroupPinsRoundTrip()
     NT_COMPARE(database.contentGroupPin(42), std::string("/music/pinned.dsf"));
     NT_VERIFY2(database.removeContentGroupPin(42), database.lastError());
     NT_COMPARE(database.contentGroupPin(42), std::string());
+}
+
+void SchemaTest::radioYearFallsBackToTheReleaseDate()
+{
+    nt::TempDir temp;
+    NT_VERIFY(temp.isValid());
+
+    Database database(uniqueConn("schema-radio-year-"));
+    NT_VERIFY2(database.open(temp.filePathString("library.sqlite")), database.lastError());
+    const auto yearFor = [&](const std::string &originalDate, const std::string &date) {
+        Track track = makeTrack(temp, "01.flac", -1);
+        track.originalDate = originalDate;
+        track.date = date;
+        NT_VERIFY2(database.upsertTrack(track), database.lastError());
+        const auto rows = database.radioCandidatesForPaths({track.path});
+        return rows.size() == 1 ? rows.front().year : -1;
+    };
+    NT_COMPARE(yearFor("1972-05-01", "2004"), 1972);
+    NT_COMPARE(yearFor("", "2004"), 2004);
+    NT_COMPARE(yearFor("0000", "2004"), 2004);
+    NT_COMPARE(yearFor("ca. 1972", "2004-03"), 2004);
+    NT_COMPARE(yearFor("unknown", ""), 0);
 }
 
 NT_MAIN(SchemaTest)

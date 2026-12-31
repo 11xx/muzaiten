@@ -45,6 +45,16 @@ void mzt_workspace_compute_base_hash(const char *base_path, mzt_preset fallback_
     ush_sha256_hex((const unsigned char *)buf, len, out_sha256);
 }
 
+/* Development builds wrote these while the built-in text named the Files layout. */
+static bool is_former_preset_hash(mzt_preset preset, const char *sha256) {
+    static const char *const former[] = {
+        "7075a545f9270016b3fb63675196d7190fe051af6143ad809ec2461f46577dc5",
+        "2620f014b3f04bef0810170b4216a77a1a1ae20cbde80c3e349599560eb1ee54",
+        "83b28b3602f17b0cb41132d88f16eeb2273561e92ed924baadbcbccac8f23e02",
+    };
+    return (size_t)preset < sizeof(former) / sizeof(former[0]) && strcmp(former[preset], sha256) == 0;
+}
+
 static bool read_whole_file(const char *path, char **out_buf, size_t *out_len) {
     if (path == NULL || out_buf == NULL || out_len == NULL) return false;
     *out_buf = NULL;
@@ -74,6 +84,61 @@ static bool read_whole_file(const char *path, char **out_buf, size_t *out_len) {
     return true;
 }
 
+static void read_base_header(const char *text, char path[PATH_MAX], char sha256[65]) {
+    path[0] = '\0';
+    sha256[0] = '\0';
+    for (const char *line = text; *line == '#' || *line == '@';) {
+        size_t len = strcspn(line, "\r\n");
+        if (len > 18U && len - 18U < PATH_MAX && strncmp(line, "@base_layout_path ", 18U) == 0) {
+            memcpy(path, line + 18, len - 18U);
+            path[len - 18U] = '\0';
+        } else if (len == 84U && strncmp(line, "@base_layout_sha256 ", 20U) == 0) {
+            memcpy(sha256, line + 20, 64U);
+            sha256[64] = '\0';
+        }
+        line += len;
+        line += strspn(line, "\r\n");
+    }
+}
+
+static bool is_preset_hash(const char *sha256) {
+    for (int preset = MZT_PRESET_CLASSIC; preset <= MZT_PRESET_COMPACT; ++preset) {
+        char hash[65];
+        mzt_workspace_compute_base_hash(NULL, (mzt_preset)preset, hash, NULL);
+        if (strcmp(hash, sha256) == 0) return true;
+    }
+    return false;
+}
+
+/* A layout file is one base however often it is edited. Without a file, each preset is one. */
+static bool parked_state_file(const char *ws_path, const char *base_path, const char *preset_hash,
+                              char out[PATH_MAX]) {
+    char key[PATH_MAX + 66], hash[65] = "";
+    int n = snprintf(key, sizeof(key), "%s\n%s", base_path, preset_hash);
+    if (n <= 0 || (size_t)n >= sizeof(key)) return false;
+    ush_sha256_hex((const unsigned char *)key, (size_t)n, hash);
+    n = snprintf(out, PATH_MAX, "%s.%.16s", ws_path, hash);
+    return hash[0] != '\0' && n > 0 && n < PATH_MAX;
+}
+
+/* Parks the adjustments of another layout or preset and takes back those of this one. */
+static void switch_base(const char *ws_path, const char *base_path, bool from_disk, const char *base_sha256) {
+    char *text = NULL;
+    size_t len = 0U;
+    char old_path[PATH_MAX] = "", old_sha[65] = "", parked[PATH_MAX];
+    if (read_whole_file(ws_path, &text, &len)) read_base_header(text, old_path, old_sha);
+    free(text);
+    if (old_sha[0] != '\0') {
+        bool same_path = old_path[0] == '\0' || strcmp(old_path, base_path) == 0;
+        bool old_preset = is_preset_hash(old_sha);
+        bool other_preset = old_preset && !from_disk && strcmp(old_sha, base_sha256) != 0;
+        if (same_path && !other_preset) return;
+        if (!parked_state_file(ws_path, old_path[0] != '\0' ? old_path : base_path, old_preset ? old_sha : "", parked) ||
+            rename(ws_path, parked) != 0) return;
+    }
+    if (parked_state_file(ws_path, base_path, from_disk ? "" : base_sha256, parked)) (void)rename(parked, ws_path);
+}
+
 bool mzt_workspace_load(const mzt_paths *paths, const char *base_layout_path,
                         mzt_preset fallback_preset, mzt_layout_config *out_cfg,
                         mzt_workspace_load_result *out_res, char *err, size_t err_cap) {
@@ -93,6 +158,7 @@ bool mzt_workspace_load(const mzt_paths *paths, const char *base_layout_path,
     /* 1. Load base .layout (or built-in preset fallback) and compute its SHA-256. */
     mzt_layout_apply_preset(out_cfg, fallback_preset);
     bool from_disk = false;
+    bool base_refused = false;
     mzt_workspace_compute_base_hash(eff_base, fallback_preset, res.base_layout_sha256, &from_disk);
     if (from_disk) {
         char lerr[256] = "";
@@ -104,6 +170,7 @@ bool mzt_workspace_load(const mzt_paths *paths, const char *base_layout_path,
             mzt_layout_apply_preset(out_cfg, fallback_preset);
             mzt_workspace_compute_base_hash(NULL, fallback_preset, res.base_layout_sha256, NULL);
             from_disk = false;
+            base_refused = true;
         }
     }
 
@@ -112,6 +179,7 @@ bool mzt_workspace_load(const mzt_paths *paths, const char *base_layout_path,
     if (paths != NULL) {
         mzt_paths_workspace_state_file(paths, ws_path, sizeof(ws_path));
     }
+    if (ws_path[0] != '\0') switch_base(ws_path, eff_base, from_disk, res.base_layout_sha256);
     char *ws_buf = NULL;
     size_t ws_len = 0U;
     if (ws_path[0] != '\0' && read_whole_file(ws_path, &ws_buf, &ws_len)) {
@@ -153,17 +221,22 @@ bool mzt_workspace_load(const mzt_paths *paths, const char *base_layout_path,
             break;
         }
 
-        bool sha_matches = (stored_sha[0] != '\0' && strcmp(stored_sha, res.base_layout_sha256) == 0);
+        bool sha_matches = (stored_sha[0] != '\0' && strcmp(stored_sha, res.base_layout_sha256) == 0) ||
+                           (!from_disk && is_former_preset_hash(fallback_preset, stored_sha));
         bool path_matches = (stored_path[0] == '\0' || strcmp(stored_path, eff_base) == 0);
+        /* A refused file says nothing about the wanted layout. Keep the last one, with the hash
+         * it was saved against, so that a repaired file is still recognized as edited. */
+        bool keep_last = base_refused && stored_sha[0] != '\0' && path_matches;
 
-        if (sha_matches && path_matches && body_start < ws_len) {
+        if ((sha_matches || keep_last) && path_matches && body_start < ws_len) {
             mzt_layout_config delta_cfg = *out_cfg;
             if (mzt_layout_dsl_parse(&delta_cfg, ws_buf + body_start, ws_len - body_start,
                                      ws_path, NULL, 0U)) {
                 *out_cfg = delta_cfg;
                 res.applied_workspace_state = true;
+                if (keep_last) ccopy(res.base_layout_sha256, sizeof(res.base_layout_sha256), stored_sha);
             }
-        } else if (stored_sha[0] != '\0' && !sha_matches) {
+        } else if (stored_sha[0] != '\0' && !sha_matches && !base_refused) {
             /* User edited .layout on disk: edited .layout wins immediately!
              * Clear stale workspace deltas and record the new base hash. */
             res.base_hash_changed = true;
@@ -260,6 +333,12 @@ bool mzt_workspace_reset_to_base(const mzt_paths *paths, const char *base_layout
         mzt_paths_workspace_state_file(paths, ws_path, sizeof(ws_path));
         if (ws_path[0] != '\0') {
             (void)unlink(ws_path);
+            char base[PATH_MAX] = "", hash[65], parked[PATH_MAX];
+            if (base_layout_path != NULL && base_layout_path[0] != '\0') ccopy(base, sizeof(base), base_layout_path);
+            else mzt_paths_layout_file(paths, base, sizeof(base));
+            bool from_disk = false;
+            mzt_workspace_compute_base_hash(base, fallback_preset, hash, &from_disk);
+            if (parked_state_file(ws_path, base, from_disk ? "" : hash, parked)) (void)unlink(parked);
         }
     }
     mzt_workspace_load_result res;

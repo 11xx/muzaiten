@@ -9,9 +9,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -48,29 +50,23 @@ Json decayToJson(const TrackScorer::RadioSessionDecay &decay)
     };
 }
 
+// The limits RadioProfileExchange::parse applies to an imported profile. A
+// missing or unusable value keeps its default, so one damaged entry neither
+// reaches scoring nor discards the other profiles.
 TrackScorer::RadioSessionDecay decayFromJson(const Json &object)
 {
     TrackScorer::RadioSessionDecay decay = TrackScorer::defaultSessionDecay();
-    if (const Json *v = muzaiten::native::findField(object, "decayStartTrack")) {
-        if (const auto n = muzaiten::native::getDouble(*v)) {
-            decay.decayStartTrack = static_cast<int>(*n);
-        }
+    const auto within = [&object](std::string_view key, double minimum, double maximum) -> std::optional<double> {
+        const Json *field = muzaiten::native::findField(object, key);
+        const auto number = field != nullptr ? muzaiten::native::getDouble(*field) : std::nullopt;
+        return number && std::isfinite(*number) && *number >= minimum && *number <= maximum ? number : std::nullopt;
+    };
+    if (const auto start = within("decayStartTrack", 1.0, 1000.0); start && std::floor(*start) == *start) {
+        decay.decayStartTrack = static_cast<int>(*start);
     }
-    if (const Json *v = muzaiten::native::findField(object, "decayCurve")) {
-        if (const auto n = muzaiten::native::getDouble(*v)) {
-            decay.decayCurve = *n;
-        }
-    }
-    if (const Json *v = muzaiten::native::findField(object, "noveltyDecayFloor")) {
-        if (const auto n = muzaiten::native::getDouble(*v)) {
-            decay.noveltyDecayFloor = *n;
-        }
-    }
-    if (const Json *v = muzaiten::native::findField(object, "ratingDecayFloor")) {
-        if (const auto n = muzaiten::native::getDouble(*v)) {
-            decay.ratingDecayFloor = *n;
-        }
-    }
+    decay.decayCurve = within("decayCurve", 0.0, 1.0).value_or(decay.decayCurve);
+    decay.noveltyDecayFloor = within("noveltyDecayFloor", 0.0, 1.0).value_or(decay.noveltyDecayFloor);
+    decay.ratingDecayFloor = within("ratingDecayFloor", 0.0, 1.0).value_or(decay.ratingDecayFloor);
     return decay;
 }
 
@@ -176,6 +172,7 @@ bool RadioProfileStore::load(std::string_view legacyWeightsJson, bool persistLeg
     const std::string path = storagePath();
     const std::filesystem::path fsPath(path);
     std::error_code ec;
+    m_storageRejected = false;
     if (!std::filesystem::exists(fsPath, ec)) {
         restoreFactoryDefaults();
         if (!legacyWeightsJson.empty()) {
@@ -197,14 +194,12 @@ bool RadioProfileStore::load(std::string_view legacyWeightsJson, bool persistLeg
     const auto text = muzaiten::native::readFileText(fsPath);
     if (!text) {
         muzaiten::native::logWarnf("Could not read radio profiles: %s", path.c_str());
-        restoreFactoryDefaults();
-        return false;
+        return rejectStorage();
     }
     const auto document = muzaiten::native::parseJson(*text);
     if (!document || !document->is_object()) {
         muzaiten::native::logWarnf("Ignoring malformed radio profiles: %s", path.c_str());
-        restoreFactoryDefaults();
-        return false;
+        return rejectStorage();
     }
     const Json *profiles = muzaiten::native::getArray(*document, "profiles");
     std::vector<RadioProfile> loaded;
@@ -218,8 +213,7 @@ bool RadioProfileStore::load(std::string_view legacyWeightsJson, bool persistLeg
             std::string error;
             if (!profileFromJson(value, &profile, &error) || names.contains(profile.name)) {
                 muzaiten::native::logWarnf("Ignoring malformed radio profiles: %s %s", path.c_str(), error.c_str());
-                restoreFactoryDefaults();
-                return false;
+                return rejectStorage();
             }
             names.insert(profile.name);
             loaded.push_back(std::move(profile));
@@ -228,8 +222,7 @@ bool RadioProfileStore::load(std::string_view legacyWeightsJson, bool persistLeg
     const std::string active = muzaiten::native::getString(*document, "activeProfile");
     if (loaded.empty() || !names.contains(active)) {
         muzaiten::native::logWarnf("Ignoring malformed radio profiles: %s", path.c_str());
-        restoreFactoryDefaults();
-        return false;
+        return rejectStorage();
     }
     std::unordered_map<std::string, History> histories;
     const Json *historiesObject = muzaiten::native::getObject(*document, "histories");
@@ -245,8 +238,7 @@ bool RadioProfileStore::load(std::string_view legacyWeightsJson, bool persistLeg
                     std::string error;
                     if (!profileFromJson(snapshotValue, &snapshot, &error)) {
                         muzaiten::native::logWarnf("Ignoring malformed radio profile history: %s %s", path.c_str(), error.c_str());
-                        restoreFactoryDefaults();
-                        return false;
+                        return rejectStorage();
                     }
                     history.snapshots.push_back(std::move(snapshot));
                 }
@@ -281,6 +273,32 @@ bool RadioProfileStore::load(std::string_view legacyWeightsJson, bool persistLeg
     return true;
 }
 
+// Edits made on top of factory defaults must not erase what the file still holds.
+bool RadioProfileStore::rejectStorage()
+{
+    restoreFactoryDefaults();
+    m_storageRejected = true;
+    return false;
+}
+
+bool RadioProfileStore::keepRejectedStorage() const
+{
+    const std::string path = storagePath();
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        const std::string kept = path + ".damaged" + (attempt == 0 ? std::string{} : "." + std::to_string(attempt));
+        std::error_code ec;
+        if (std::filesystem::copy_file(path, kept, std::filesystem::copy_options::none, ec)) {
+            muzaiten::native::logWarnf("Kept unusable radio profiles as %s", kept.c_str());
+            m_storageRejected = false;
+            return true;
+        }
+        if (ec != std::errc::file_exists) {
+            break;
+        }
+    }
+    return false;
+}
+
 bool RadioProfileStore::save() const
 {
     Json profiles = Json::array();
@@ -298,6 +316,10 @@ bool RadioProfileStore::save() const
         {"histories", std::move(histories)},
     };
     const std::string path = storagePath();
+    if (m_storageRejected && !keepRejectedStorage()) {
+        muzaiten::native::logWarnf("Could not save radio profiles over an unusable file: %s", path.c_str());
+        return false;
+    }
     const std::string bytes = muzaiten::native::dumpJson(root, 4) + "\n";
     const auto written = muzaiten::native::atomicWriteFile(std::filesystem::path(path), bytes);
     if (!written) {

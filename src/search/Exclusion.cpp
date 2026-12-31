@@ -29,6 +29,9 @@ ExcludeMatcher::ExcludeMatcher(const ExcludeRule &rule)
     for (const char c : g) {
         if (c == '*' || c == '?') {
             appendLiteralRun();
+            // Stars in a row mean the same as one. Kept apart, the middle ones
+            // would read as interior wildcards that match any song.
+            if (c == '*' && !tokens.empty() && tokens.back().kind == TokenKind::Star) continue;
             tokens.push_back({c == '*' ? TokenKind::Star : TokenKind::Question, {}});
         } else {
             literalRun.push_back(c);

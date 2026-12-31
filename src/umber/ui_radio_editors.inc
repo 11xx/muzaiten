@@ -731,7 +731,7 @@ static float rdlg_emit_radio_tuning(mzt_ui *ui, float bx, float y, float bw, uin
     rdlg_emit_divider(ui, elem, bx, ry, bw, clip);
     rdlg_emit_stepper_row(ui, elem, bx, ry, bw, 42.0f, "Batch size", "Tracks added per refill",
                           mzt_arena_printf(ui, "%d tracks", d->radio_batch_size), 124.0f,
-                          d->radio_batch_size > 1, d->radio_batch_size < 200,
+                          d->radio_batch_size > 1, d->radio_batch_size < RADIO_BATCH_MAX,
                           clip, DACT_RADIO_BATCH_DEC, DACT_RADIO_BATCH_INC, 0);
     ry += 42.0f;
 
@@ -744,9 +744,9 @@ static float rdlg_emit_radio_tuning(mzt_ui *ui, float bx, float y, float bw, uin
 
     rdlg_emit_divider(ui, elem, bx, ry, bw, clip);
     float cmb_w = 168.0f;
-    rdlg_emit_row_labels(ui, elem, bx + 12.0f, ry, bw - cmb_w - 34.0f, 40.0f, "Anchor mode", NULL, true, clip);
+    rdlg_emit_row_labels(ui, elem, bx + 12.0f, ry, bw - cmb_w - 34.0f, 40.0f, "Anchor", "For new sessions", true, clip);
     gishur_box acmb = rdlg_box(bx + bw - 12.0f - cmb_w, ry + 6.0f, cmb_w, 28.0f);
-    dlg_emit_combo(ui, (*elem)++, &acmb, DCOMBO_RADIO_ANCHOR, ANCHOR_LABELS[d->radio_anchor_idx % 4],
+    dlg_emit_combo(ui, (*elem)++, &acmb, DCOMBO_RADIO_ANCHOR, ANCHOR_LABELS[d->radio_anchor_idx],
                    true, clip, DACT_RADIO_ANCHOR_SEL, 0, true);
     ry += 40.0f;
 

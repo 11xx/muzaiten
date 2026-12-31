@@ -62,6 +62,19 @@ public:
     using PlaylistLinks = std::unordered_map<std::string, std::string>; // Queue occurrence to backing playlist occurrence.
     const PlaylistLinks &playlistLinks() const { return m_playlistLinks; }
     void setPlaylistLinks(PlaylistLinks links);
+    // What Core was last given for each song of the current queue, by queue
+    // occurrence. A save encodes and looks up only the songs that changed.
+    struct SavedCoreRows {
+        struct Row {
+            std::size_t source; // Hash of everything the row was built from.
+            muzaiten::musicdata::Bytes body;
+            muzaiten::musicdata::Bytes privateHints;
+        };
+        std::unordered_map<std::string, Row> rows;
+        std::uint64_t built = 0;
+        std::uint64_t lookups = 0;
+    };
+    const SavedCoreRows &savedCoreRows() const { return m_savedCoreRows; }
     void setBasePlaylistTracks(const std::vector<Track> &tracks);
     const std::vector<Track> &basePlaylistTracks() const { return m_basePlaylistTracks; }
     const std::unordered_set<std::string> &ephemeralOccurrenceIds() const { return m_ephemeralOccurrenceIds; }
@@ -171,7 +184,8 @@ public:
     void serviceRoutingChanged();
     int mergeSnapshot(const muzaiten::native::Json &snapshot, const std::string &actorId);
     std::vector<std::string> enqueueEphemeral(std::vector<Track> tracks, bool playNext, const std::string &actorId);
-    void restoreSnapshot(const muzaiten::native::Json &snapshot, const std::string &snapshotKey, int playIndex);
+    // Returns false when nothing was restored and the current queue stays.
+    bool restoreSnapshot(const muzaiten::native::Json &snapshot, const std::string &snapshotKey, int playIndex);
     int removeSnapshots(const std::vector<std::string> &keys);
     void applySavedQueueLimits(bool regularUnlimited, bool radioUnlimited,
                                int regularLimit = 15, int radioLimit = 15);
@@ -237,6 +251,7 @@ private:
     std::uint64_t m_coreSaveSeq = 0;
     bool m_coreSaveFailed = false;
     std::unordered_set<std::string> m_knownCoreOccurrences;
+    SavedCoreRows m_savedCoreRows;
     int m_pendingExtensionEnqueues = 0;
     bool m_deferredQueueSave = false;
     bool m_coreSnapshotRefreshPending = false;
@@ -256,6 +271,9 @@ private:
     muzaiten::native::Json m_observed = muzaiten::native::Json::object();
     muzaiten::native::Json m_savedObserved = muzaiten::native::Json::object();
     std::string m_savedEphemeralJson;
+    // What belonged to a queue that was just emptied. Undo brings its rows back.
+    std::optional<RadioRollbackStash> m_clearedQueue;
+    bool restoreClearedQueue();
     std::vector<std::string> m_pendingEphemeralPaths;
     std::vector<PlaylistRevision> m_playlistRevisions;
     std::unordered_map<std::int64_t, ExtensionSuppliedDisplay> m_legacyExtensionSuppliedDisplay;

@@ -96,10 +96,14 @@ The native orchestrator creates the schema and holds the feature-store
 lock. The provider writes semantic generations, source evidence, vectors,
 neighbors and graph state. It can retire earlier generations.
 
-`muzaiten features query` accepts a selected pair. Refresh, model download and diagnostic
-parsers request `DomainSelection::Unavailable`, so a selected generation can
-cause refusal before the feature path is used, even with an explicit path.
-[AnalysisService](../../src/runtime/AnalysisService.cpp) invokes the same
+Every `muzaiten features` command accepts a selected pair. Refresh then takes
+its songs from Core: files the scanner placed in the enabled source folders,
+and files carried over from the older library that no scan has placed yet.
+The profile library file supplies only the source folders and excluded folders.
+Both kinds of song keep the recorded size and modification time, so an existing
+result still matches its file. A `--library` path other than the profile library
+is read as an older library. An ordinary profile accepts only its own store
+paths. [AnalysisService](../../src/runtime/AnalysisService.cpp) invokes the same
 refresh and provider-status commands for the desktop.
 
 ## Selected library source evidence
@@ -111,7 +115,8 @@ includes device, inode, size, and nanosecond modification and change times.
 `analysis_scalar_adoptions` binds an imported v1 scalar row to its matching
 representative and source version. `analysis_embedding_sources` records the representative path and source version
 for an embedding in a particular semantic generation. `analysis_neighbor_graph`
-identifies generations with a completed graph. Vector or graph row changes
+identifies generations with a completed graph. Refresh rebuilds the graph after
+new embeddings, and when the active embeddings have no completed graph. Vector or graph row changes
 invalidate the corresponding evidence until the writer publishes it again.
 
 The selected library confirms the file against its current placement and the
@@ -134,7 +139,7 @@ recorded top-k, and omits neighbors whose selected files or embeddings fail
 qualification. The surviving graph is a candidate list for radio.
 
 Schema-5 stores without source observations remain readable in the legacy
-profile. An explicit refresh before selecting Core records source evidence for
+profile. An explicit refresh, before or after selecting Core, records source evidence for
 eligible files it analyzes. Existing model output with no source observation
 requires a semantic refresh to become eligible. Selecting a generation never
 starts either refresh or writes the analysis database.
@@ -161,6 +166,7 @@ bliss-era `features` shape is dropped and recreated because no shipped database
 contains authoritative rows in that shape. Schema v3/v4 scalar rows are
 preserved. The v5 migration assigns a uniform known CLAP corpus to its current
 generation; mixed or unknown semantic rows become inactive and require refresh.
+Refresh refuses a store with a newer schema before it changes anything.
 `muzaiten features status` and `doctor` check schema 5 in `meta`, the
 seven tables in the sketch besides `meta`, the current `features` shape,
 the two `generation_id` columns and absence of v4 migration remnants.
@@ -186,7 +192,12 @@ read-only connection.
 - `content_group_id`: assigned by the indexer after grouping.
 - `status`: `ok`, `decode_failed`, `fp_failed`, or `oversized` (the decode
   passed the per-track `--decode-ceiling`; such a row has no duration,
-  identity or fingerprint, and no scalar row).
+  identity or fingerprint, and no scalar row). A row other than `ok` is final
+  for its size and modification time. A file that cannot be opened or read
+  gets no status: its row stays as it is, the run counts it in `failed`, and
+  the next run tries it again. `meta.decode_failures_verified` marks a store
+  whose `decode_failed` rows were all recorded under this rule. Refresh clears
+  the earlier ones once and tries them again.
 
 ## Grouping
 
@@ -203,7 +214,9 @@ The first scan computes those relations across every successful file. Normal
 incremental scans instead treat each unaffected existing group as an already
 known connected component and compare only new or changed files plus all
 members of a changed file's previous group. This preserves exact split, merge,
-and stable-group-id behavior without repeating Chromaprint comparisons between
+and stable-group-id behavior. A changed file with the same `decode_hash`, such as
+one with a new tag, starts from its previous group, so its embeddings and pinned
+copy remain. This works without repeating Chromaprint comparisons between
 unchanged groups. A full regroup remains the recovery path when successful
 ungrouped rows predate the current process, such as after cancellation between
 file analysis and grouping. The incremental path keeps lightweight metadata and
@@ -237,7 +250,8 @@ embedder representative policy. After grouping, the feature phase copies a
 fresh representative `file_features` row into `features` without touching the
 audio. If that per-file row is missing or stale, the existing parallel fallback
 decodes and analyzes the representative once, writes both rows, and thereby
-backfills the copy path for a retry or later refresh. Files analyzed in the
+backfills the copy path for a retry or later refresh. If the representative
+cannot be read, that decode uses the first copy in path order that can. Files analyzed in the
 same scan already have their per-file row, so they are never decoded a second
 time merely to create the group row.
 

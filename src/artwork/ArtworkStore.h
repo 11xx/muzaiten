@@ -255,8 +255,9 @@ public:
 
     // Reads untouched original local artwork bytes (sidecar image or TagLib
     // embedded PICTURE) off the display path for post-delivery Core signing.
+    // embeddedPicture receives the position of the chosen picture in the file.
     [[nodiscard]] static std::vector<std::uint8_t> readLocalArtworkSourceBytes(
-        LocalArtSourceKind kind, const std::string &sourcePath);
+        LocalArtSourceKind kind, const std::string &sourcePath, std::uint32_t *embeddedPicture = nullptr);
 
     // Batched LRU touch for resident/warm renditions in one SQLite transaction.
     // Returns the number of rendition rows updated.
@@ -376,7 +377,8 @@ private:
 
     // Internal DB helpers (caller holds dbMutex_)
     bool openDbLocked();
-    void reloadPoolTotalsLocked();
+    int openIndexLocked();        // SQLite result code
+    int reloadPoolTotalsLocked(); // SQLite result code
     std::int64_t recentExtensionBytesLocked(std::int64_t nowSec) const;
     std::int64_t nextAccessLocked();
     ArtworkSizing::PoolBudgetResult computeBudgetLocked(std::int64_t nowSec) const;
@@ -484,6 +486,7 @@ private:
     std::vector<std::thread> workers_;
     std::size_t activeWorkers_ = 0;
     bool stopping_ = false;
+    std::atomic<bool> abandonSweep_{false}; // set by shutdown() for a running sweep
     std::uint64_t nextJobId_ = 1;
     std::uint64_t nextSeq_ = 1;
     std::atomic<std::uint64_t> clearEpoch_{0};

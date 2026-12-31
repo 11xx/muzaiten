@@ -1,6 +1,6 @@
 # Runtime IPC v2
 
-`muzaiten-umber` communicates with `muzaiten-runtime` over newline-delimited JSON messages on the profile's `AF_UNIX` socket using protocol version `2` (with 2 MiB outbound/reply buffer caps). `muzaiten-runtime` links the headless native-codec `muzaiten_artwork` library (`libpng`, `libjpeg-turbo`, built-in BMP, and optional `libwebp`, `libjxl`, `libtiff-4`, `giflib`) and hosts `LibraryReader`, a resident `SearchWorker`, and `ArtworkCache` directly on the runtime side with no `Qt6::Gui` or `Qt6::Widgets` dependency.
+`muzaiten-umber` communicates with `muzaiten-runtime` over newline-delimited JSON messages on the profile's `AF_UNIX` socket using protocol version `2` (with 2 MiB outbound/reply buffer caps and at most 256 connected clients; a further one receives a single `too-many-clients` error and is closed). `muzaiten-runtime` links the headless native-codec `muzaiten_artwork` library (`libpng`, `libjpeg-turbo`, built-in BMP, and optional `libwebp`, `libjxl`, `libtiff-4`, `giflib`) and hosts `LibraryReader`, a resident `SearchWorker`, and `ArtworkCache` directly on the runtime side with no `Qt6::Gui` or `Qt6::Widgets` dependency.
 
 On handshake, `hello` and `runtime-info` advertise `protocol_version: 2` and `v2_capabilities`:
 
@@ -72,6 +72,21 @@ stays visible during background revalidation and while a replacement decodes.
 An explicit cache clear removes the materialized files and requests fresh covers
 for the visible items.
 
+- **Command IDs** let a client send a command again when it missed the answer.
+  A write that carries a `command_id` runs once for its `actor_id` and store
+  generation. A repeat with the same arguments receives the first answer with
+  `deduplicated: true`, also on another connection. A repeat that arrives while
+  the command is still running waits for it. Other arguments under the same ID
+  are refused with `idempotency-conflict`. The runtime remembers the last 256
+  answers of an actor for 60 seconds and refuses older IDs with `expired`.
+  Reads and commands that carry secrets are never remembered. A command that
+  failed because its client left is not remembered either, so the repeat runs.
+  An answer that is lost inside the runtime ends its waiting repeats with
+  `command-unanswered`.
+- **Restarts** forget all command IDs. Send the `incarnation` from `hello` with
+  each write. It differs in every run, so a repeat after a restart is refused
+  with `resync-required`. Read the current state before sending it as a new
+  command. Without `incarnation` it runs again.
 - **Bounded playlist paging** keeps `playlists-list` and `playlist-tracks`
   replies inside the runtime's IPC outbound and ready-reply byte limits
   (4 MiB by default) even when playlists and items carry full 64 KiB comments

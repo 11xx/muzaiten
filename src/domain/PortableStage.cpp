@@ -1,5 +1,6 @@
 #include "domain/PortableStage.h"
 
+#include "musicdata/Framing.h"
 #include "musicdata/ReaderRules.h"
 
 #include <algorithm>
@@ -79,7 +80,9 @@ void PortableStage::begin(Carrier carrier)
 
 void PortableStage::charge(std::size_t size)
 {
-    if (ownCheckpoint && size > CatalogueBatch::maxRecordBytes)
+    // A published checkpoint has passed its reader, so the stage admits every
+    // record the reader does. Records bound for a store meet its limit there.
+    if (ownCheckpoint && size > maxFrameBytes)
         fail(CoreErrorCode::ResourceRefused, "Checkpoint restore record exceeds the admission byte limit");
     if (!ownCheckpoint && (size > CatalogueBatch::maxRecordBytes || position >= 1'000'000))
         fail(CoreErrorCode::ResourceRefused, "Portable import exceeds its staging record limit");

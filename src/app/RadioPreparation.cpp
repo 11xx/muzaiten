@@ -29,6 +29,7 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <random>
 #include <ranges>
@@ -86,13 +87,13 @@ struct ArtistQueryMatcher {
 // 0 when neither carries a parseable year.
 int trackYear(const Track &track)
 {
-    const std::string &date = !track.originalDate.empty() ? track.originalDate : track.date;
-    if (date.size() < 4) {
-        return 0;
+    for (const std::string *date : {&track.originalDate, &track.date}) {
+        if (date->size() < 4) continue;
+        int year = 0;
+        const auto [ptr, ec] = std::from_chars(date->data(), date->data() + 4, year);
+        if (ec == std::errc() && ptr == date->data() + 4 && year > 0) return year;
     }
-    int year = 0;
-    const auto [ptr, ec] = std::from_chars(date.data(), date.data() + 4, year);
-    return (ec == std::errc() && ptr == date.data() + 4) ? year : 0;
+    return 0;
 }
 
 std::pair<std::unordered_map<std::string, std::string>, std::unordered_set<std::string>>
@@ -122,6 +123,14 @@ std::vector<std::string> canonicalRadioGenres(const std::vector<std::string> &fo
     return genres;
 }
 
+std::string songKeyForFile(const std::string &path, const std::string &mbRecordingId,
+                           const std::string &artist, const std::string &title)
+{
+    return mbRecordingId.empty() && !textIdentifiesSong(artist)
+        ? "path:" + path
+        : FoldKey::songKey(mbRecordingId, artist, title);
+}
+
 TrackScorer::Candidate candidateFromRow(const RadioCandidateRow &row,
                                         const std::unordered_map<std::string, std::string> &genreAliases,
                                         const std::unordered_set<std::string> &ignoredRadioGenres,
@@ -132,7 +141,7 @@ TrackScorer::Candidate candidateFromRow(const RadioCandidateRow &row,
     if (const auto it = resolvedSongKeys.find(row.path); it != resolvedSongKeys.end()) {
         candidate.songKey = it->second;
     } else {
-        candidate.songKey = FoldKey::songKey(row.mbRecordingId, row.artistName, row.title);
+        candidate.songKey = songKeyForFile(row.path, row.mbRecordingId, row.artistName, row.title);
     }
     candidate.artistFolded = FoldKey::fold(row.artistName);
     candidate.albumKey = FoldKey::albumGroupKey(row.releaseGroupId, row.albumArtistName, row.albumTitle);
@@ -202,6 +211,12 @@ std::string jsonStr(const muzaiten::native::Json &obj, std::string_view key)
 }
 
 } // namespace
+
+bool textIdentifiesSong(std::string_view artist)
+{
+    const std::string folded = FoldKey::fold(artist);
+    return !folded.empty() && folded != "[unknown artist]";
+}
 
 RadioSources::RadioSources(const Database *library, const FeatureStore *features, const ListenHistoryStore *history)
     : m_library(library)
@@ -463,6 +478,13 @@ std::vector<Track> RadioSources::tracksForArtist(const std::string &artist) cons
         }
     }
     return tracks;
+}
+
+bool RadioSources::isByArtist(const Track &track, const std::string &artist) const
+{
+    if (track.path.empty()) return false;
+    if (!m_selected) return track.albumArtistName == artist;
+    return ArtistQueryMatcher(artist).matches(track.albumArtistName, track.artistName);
 }
 
 std::vector<std::pair<std::string, int>> RadioSources::genreCountsForArtist(const std::string &artist) const
@@ -750,10 +772,12 @@ std::unordered_map<std::string, std::string> RadioSources::resolvedSongKeys() co
             const std::string canonRec((tr.flags & muzaiten::projections::TrackFlagMultiMembership)
                 ? snap.string(tr.observedRecording)
                 : snap.string(tr.canonicalRecording));
+            const std::string_view artist = snap.string(tr.artistName);
+            const bool known = textIdentifiesSong(artist);
             identities.push_back({
                 path,
-                std::string(snap.string(tr.artistName)),
-                std::string(snap.string(titleRef)),
+                known ? std::string(artist) : std::string{},
+                known ? std::string(snap.string(titleRef)) : std::string{},
                 std::string(snap.string(tr.mbRecordingId)),
                 contentGroup(contentGroups, path),
                 canonRec,
@@ -770,10 +794,11 @@ std::unordered_map<std::string, std::string> RadioSources::resolvedSongKeys() co
         identities.reserve(files.size());
         for (const auto &[_, file] : files) {
             const auto &track = file.track;
+            const bool known = textIdentifiesSong(track.artistName);
             identities.push_back({
                 track.path,
-                track.artistName,
-                track.title,
+                known ? track.artistName : std::string{},
+                known ? track.title : std::string{},
                 track.musicBrainz.recordingId,
                 contentGroup(contentGroups, track.path),
                 track.localCatalogue ? track.localCatalogue->canonicalRecording : std::string{},
@@ -786,10 +811,11 @@ std::unordered_map<std::string, std::string> RadioSources::resolvedSongKeys() co
     std::vector<SongIdentity::TrackIdentity> identities;
     identities.reserve(rows.size());
     for (const auto &[path, artist, title, recordingMbid] : rows) {
+        const bool known = textIdentifiesSong(artist);
         identities.push_back({
             path,
-            artist,
-            title,
+            known ? artist : std::string{},
+            known ? title : std::string{},
             recordingMbid,
             contentGroup(contentGroups, path),
         });
@@ -1033,6 +1059,15 @@ std::unordered_map<std::int64_t, std::vector<float>> RadioSources::embeddingsFor
     return store->embeddingsForGroups(groupIds);
 }
 
+Track RadioSources::withReleaseGroup(Track track) const
+{
+    if (!m_selected && m_library != nullptr && track.musicBrainz.releaseGroupId.empty()) {
+        const auto rows = m_library->radioCandidatesForPaths({track.path});
+        if (!rows.empty()) track.musicBrainz.releaseGroupId = rows.front().releaseGroupId;
+    }
+    return track;
+}
+
 TrackScorer::Candidate RadioSources::seedCandidate(
     const Track &seed, const std::vector<std::string> &seedGenresFolded,
     const std::unordered_map<std::string, std::string> &resolvedSongKeys) const
@@ -1042,10 +1077,10 @@ TrackScorer::Candidate RadioSources::seedCandidate(
     if (const auto it = resolvedSongKeys.find(seed.path); it != resolvedSongKeys.end()) {
         seedCandidate.songKey = it->second;
     } else {
-        seedCandidate.songKey = FoldKey::songKey(seed.musicBrainz.recordingId, seed.artistName, seed.title);
+        seedCandidate.songKey = songKeyForFile(seed.path, seed.musicBrainz.recordingId, seed.artistName, seed.title);
     }
     seedCandidate.artistFolded = FoldKey::fold(seed.artistName);
-    seedCandidate.albumKey = FoldKey::albumGroupKey(seed.musicBrainz.releaseGroupId,
+    seedCandidate.albumKey = FoldKey::albumGroupKey(withReleaseGroup(seed).musicBrainz.releaseGroupId,
                                                     seed.albumArtistName, seed.albumTitle);
     seedCandidate.genresFolded = seedGenresFolded;
     seedCandidate.year = trackYear(seed);
@@ -1121,6 +1156,7 @@ std::vector<TrackScorer::Candidate> RadioSources::candidatePool(
     std::vector<TrackScorer::Candidate> pool;
     pool.reserve(rows.size());
     for (const RadioCandidateRow &row : rows) {
+        if (isExcluded(row.artistName, row.albumTitle)) continue;
         pool.push_back(candidateFromRow(row, genreAliases, ignoredRadioGenres, resolvedSongKeys));
     }
     // User taste flags are path-scoped storage but radio applies them at the
@@ -1145,10 +1181,38 @@ std::vector<TrackScorer::Candidate> RadioSources::fallbackPool(
     const auto rows = m_selected ? localCandidateRows(limit) : m_library->radioFallbackCandidates(limit);
     pool.reserve(rows.size());
     for (const RadioCandidateRow &row : rows) {
+        if (isExcluded(row.artistName, row.albumTitle)) continue;
         pool.push_back(candidateFromRow(row, genreAliases, ignoredRadioGenres, resolvedSongKeys));
     }
     pool = RadioFilters::excludeFlaggedCandidates(
         pool, flaggedPaths(Database::TrackFlag::NeverRadio));
+    attachFeatures(pool);
+    return pool;
+}
+
+std::vector<TrackScorer::Candidate> RadioSources::mixPool(
+    RadioMix::Mode mode, int limit, std::int64_t nowSecs,
+    const std::unordered_map<std::string, TrackScorer::Affinity> &affinities,
+    const std::unordered_map<std::string, std::string> &genreAliases,
+    const std::unordered_set<std::string> &ignoredRadioGenres,
+    const std::unordered_map<std::string, std::string> &resolvedSongKeys) const
+{
+    std::vector<TrackScorer::Candidate> pool;
+    if (m_library == nullptr) {
+        return pool;
+    }
+    const auto rows = m_selected ? localCandidateRows(0)
+                                 : m_library->radioFallbackCandidates(std::numeric_limits<int>::max());
+    pool.reserve(rows.size());
+    for (const RadioCandidateRow &row : rows) {
+        pool.push_back(candidateFromRow(row, genreAliases, ignoredRadioGenres, resolvedSongKeys));
+    }
+    pool = RadioFilters::excludeFlaggedCandidates(pool, flaggedPaths(Database::TrackFlag::NeverRadio));
+    pool = RadioMix::filterCandidates(mode, pool, affinities, nowSecs);
+    if (limit > 0 && pool.size() > static_cast<std::size_t>(limit)) {
+        std::shuffle(pool.begin(), pool.end(), threadRng());
+        pool.resize(static_cast<std::size_t>(limit));
+    }
     attachFeatures(pool);
     return pool;
 }
@@ -1302,7 +1366,42 @@ std::unordered_map<std::string, TrackScorer::Affinity> RadioSources::localAffini
     return {};
 }
 
+struct RadioSources::Exclusions {
+    std::vector<ArtistQueryMatcher> artists;
+    std::unordered_set<std::string> albums;
+};
+
+bool RadioSources::isExcluded(std::string_view artist, std::string_view album) const
+{
+    if (!m_exclusions) {
+        namespace nj = muzaiten::native;
+        auto read = std::make_shared<Exclusions>();
+        const auto saved = m_library
+            ? nj::parseJsonArray(m_library->setting("taste.exclusions")).value_or(nj::Json::array())
+            : nj::Json::array();
+        for (const auto &entry : saved) {
+            const std::string kind = nj::getString(entry, "kind");
+            const std::string value = nj::getString(entry, "value");
+            if (kind == "artist") read->artists.emplace_back(value);
+            else if (kind == "album") read->albums.insert(FoldKey::fold(value));
+        }
+        read->albums.erase(std::string{});
+        m_exclusions = std::move(read);
+    }
+    return std::ranges::any_of(m_exclusions->artists, [&](const ArtistQueryMatcher &excluded) {
+        return excluded.matchesSingleField(artist);
+    }) || (!m_exclusions->albums.empty() && m_exclusions->albums.contains(FoldKey::fold(album)));
+}
+
 Track RadioSources::bestCopyForPick(const Track &track, const std::unordered_set<std::string> &blockedPaths) const
+{
+    // A running session holds the candidates it started with, so a name
+    // excluded since then is refused here.
+    Track best = bestCopy(track, blockedPaths);
+    return best.path.empty() || isExcluded(best.artistName, best.albumTitle) ? Track{} : best;
+}
+
+Track RadioSources::bestCopy(const Track &track, const std::unordered_set<std::string> &blockedPaths) const
 {
     if (m_selected) {
         if (!m_selected->core || track.path.empty() || track.hasServiceSource()) return {};
@@ -1444,17 +1543,19 @@ Track RadioSources::bestCopyForPick(const Track &track, const std::unordered_set
         return best(paths, false);
     }
 
+    // A blocked song may still be heard as another copy, never as itself.
+    const Track own = blockedPaths.contains(track.path) ? Track{} : track;
     if (m_library == nullptr || m_features == nullptr || track.path.empty()) {
-        return track;
+        return own;
     }
 
     const std::int64_t groupId = m_features->contentGroupForPath(track.path);
     if (groupId < 0) {
-        return track;
+        return own;
     }
     const auto groupPaths = m_features->pathsInGroup(groupId);
     if (groupPaths.size() < 2) {
-        return track;
+        return own;
     }
 
     const std::string pinnedPath = m_library->contentGroupPin(groupId);
@@ -1478,10 +1579,10 @@ Track RadioSources::bestCopyForPick(const Track &track, const std::unordered_set
 
     const std::string bestPath = QualityRank::bestPath(copies, pinnedPath);
     if (bestPath.empty() || bestPath == track.path) {
-        return track;
+        return own;
     }
     const auto it = tracksByPath.find(bestPath);
-    return it == tracksByPath.end() ? track : it->second;
+    return it == tracksByPath.end() ? own : it->second;
 }
 
 Track RadioSources::resolvePick(const std::string &path, const std::unordered_set<std::string> &blockedPaths) const
@@ -1606,11 +1707,10 @@ PoolRadioStart preparePoolRadio(const RadioSources &sources, const PoolRadioRequ
     if (!settings) return {};
     const auto [genreAliases, ignoredRadioGenres] = unpackGenreSettings(*settings);
     const auto resolvedSongKeys = sources.resolvedSongKeys();
-    auto pool = sources.fallbackPool(5000, genreAliases, ignoredRadioGenres, resolvedSongKeys);
     auto affinities = sources.affinities(resolvedSongKeys);
-    if (mixMode) {
-        pool = RadioMix::filterCandidates(*mixMode, pool, affinities, request.nowSecs);
-    }
+    auto pool = mixMode
+        ? sources.mixPool(*mixMode, 5000, request.nowSecs, affinities, genreAliases, ignoredRadioGenres, resolvedSongKeys)
+        : sources.fallbackPool(5000, genreAliases, ignoredRadioGenres, resolvedSongKeys);
     if (pool.empty()) {
         return start;
     }
@@ -2045,9 +2145,9 @@ RestoredRadio prepareRestoredRadio(const RadioSources &sources, const RestoredRa
                                                  request.sessionDecay);
         session->setTasteProfile(name, std::move(taste));
     } else if (const std::optional<RadioMix::Mode> mixMode = RadioMix::modeFromString(kind)) {
-        auto pool = sources.fallbackPool(5000, genreAliases, ignoredRadioGenres, resolvedSongKeys);
         auto affinities = sources.affinities(resolvedSongKeys);
-        pool = RadioMix::filterCandidates(*mixMode, pool, affinities, nowSecs);
+        auto pool = sources.mixPool(
+            *mixMode, 5000, nowSecs, affinities, genreAliases, ignoredRadioGenres, resolvedSongKeys);
         if (pool.empty()) {
             restored.discardReason = "stale mix session; filtered pool is empty";
             return restored;

@@ -409,6 +409,11 @@ void OutputController::applyProfile(const PlaybackProfile &profile, const std::s
     m_profile = profile;
     saveProfile();
     const auto priorState = m_backend->state();
+    if (previous.autoReleaseExclusiveDevice != profile.autoReleaseExclusiveDevice
+        || previous.autoReleaseTimeoutSec != profile.autoReleaseTimeoutSec) {
+        // The pause that started the countdown can be older than this choice.
+        updateReleaseTimer(priorState);
+    }
     const int index = m_player->queueIndex();
     const std::int64_t position = m_backend->position();
     const bool playing = priorState == PlaybackBackend::State::Playing || priorState == PlaybackBackend::State::Buffering;
@@ -452,9 +457,16 @@ void OutputController::applyOutputProfile(const PlaybackProfile &profile, const 
         }
         const bool resume = active && transport == m_transportGeneration && requests == m_backend->transportRequests()
             && index == m_player->queueIndex() && path == m_player->currentTrack().path;
+        const std::uint64_t beforeProfile = m_backend->transportRequests();
         m_backend->setProfile(target);
-        if (resume)
+        // Settings such as read-ahead leave the open stream alone. Restarting it
+        // would interrupt the song for a change that cannot be heard.
+        const bool interrupted = beforeProfile != m_backend->transportRequests()
+            || m_backend->sourceStartPending() || !m_backend->hasSource();
+        if (resume && interrupted)
             resumePlaybackAt(index, position, playing, 600);
+        else if (resume)
+            m_profileResumePending = false;
         notice(m_profileSaveError.empty() ? std::string("Playback output updated")
                                           : ("Output changed for this session; could not save it: " + m_profileSaveError),
                m_profileSaveError.empty() ? 3000 : 8000);
@@ -912,13 +924,18 @@ void OutputController::handlePlaybackState(PlaybackBackend::State state)
 {
     if (state != PlaybackBackend::State::Error)
         m_takeoverAvailable = false;
-    if (state == PlaybackBackend::State::Playing) {
-        m_releaseTimer.stop();
-    } else if (!m_shuttingDown && canReleaseOutputDevice() && m_profile.autoReleaseExclusiveDevice
-               && (state == PlaybackBackend::State::Paused || state == PlaybackBackend::State::Stopped)) {
-        m_releaseTimer.start(std::clamp(m_profile.autoReleaseTimeoutSec, 1, 600) * 1000);
-    }
+    updateReleaseTimer(state);
     publishActions();
+}
+
+void OutputController::updateReleaseTimer(PlaybackBackend::State state)
+{
+    const bool idle = state == PlaybackBackend::State::Paused || state == PlaybackBackend::State::Stopped;
+    if (idle && !m_shuttingDown && canReleaseOutputDevice() && m_profile.autoReleaseExclusiveDevice) {
+        m_releaseTimer.start(std::clamp(m_profile.autoReleaseTimeoutSec, 1, 600) * 1000);
+    } else if (state != PlaybackBackend::State::Error) {
+        m_releaseTimer.stop();
+    }
 }
 
 void OutputController::handlePlaybackError(PlaybackBackend::OutputFailure output)

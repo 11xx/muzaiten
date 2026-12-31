@@ -34,7 +34,9 @@
 #include "native/ScopeGuard.h"
 #include "native/Utf8.h"
 #include "projections/CatalogueCompiler.h"
+#include "projections/HistoryAffinityProjection.h"
 #include "reco/SelectedRadioLibrary.h"
+#include "search/SearchSource.h"
 #include "scanner/DirectoryExclusion.h"
 #include "scrobble/ListenHistoryStore.h"
 
@@ -504,7 +506,72 @@ public:
     bool consulted() const { return m_consulted; }
     bool failed() const { return m_failed; }
 
+    // Where the queried recordings can be played from now, by query index. A
+    // recording without a file on this computer stays empty. shownTitles holds
+    // the title of each listen.
+    std::vector<std::string> paths(std::span<const muzaiten::domain::CoreStore::PlaylistRecordingQuery> queries,
+        std::span<const std::string> shownTitles, const std::optional<std::vector<std::string>> &roots,
+        const std::function<bool()> &cancelled)
+    {
+        std::vector<std::string> found(queries.size());
+        auto *core = queries.empty() ? nullptr : open();
+        if (!core) return found;
+        resolve(*core, queries, roots, cancelled, [&](std::size_t query, std::string path, const auto *) {
+            found[query] = std::move(path);
+        });
+
+        // The first scan after a restore records the files as new ones, so the
+        // recording of an old listen holds none. Its file record still says
+        // where the file was. The song there now is the same one if it has the
+        // title of the listen.
+        std::vector<std::optional<muzaiten::domain::RatingSelection>> now(queries.size());
+        std::vector<muzaiten::domain::CoreStore::PlaylistRecordingQuery> moved;
+        std::vector<std::size_t> indexes;
+        for (std::size_t i = 0; i < queries.size(); ++i) {
+            if (!found[i].empty() || queries[i].boundSource.empty() || shownTitles[i].empty()) continue;
+            if (cancelled && cancelled()) return found;
+            now[i] = recordedNow(*core, queries[i].boundSource);
+            if (!now[i]) continue;
+            moved.push_back({now[i]->recording, now[i]->file});
+            indexes.push_back(i);
+        }
+        resolve(*core, moved, roots, cancelled, [&](std::size_t query, std::string path, const auto *summary) {
+            const auto i = indexes[query];
+            if (summary && summary->hasSummary && summary->title == shownTitles[i]) found[i] = std::move(path);
+        });
+        return found;
+    }
+
 private:
+    // Calls visit(query, path, summary) for each query with a file. A failed
+    // read leaves the rest without a path.
+    template <class Visit>
+    static void resolve(const muzaiten::domain::CoreStore &core,
+        std::span<const muzaiten::domain::CoreStore::PlaylistRecordingQuery> queries,
+        const std::optional<std::vector<std::string>> &roots, const std::function<bool()> &cancelled, Visit visit)
+    {
+        if (queries.empty()) return;
+        (void)core.resolvePlaylistRecordings(queries, roots,
+            [&](std::size_t query, std::string_view, const muzaiten::domain::CoreStore::LocalFileSummaryRow *summary,
+                const muzaiten::domain::LocalDirectoryFile *adHoc) {
+                if (summary) visit(query, LocalCatalogue::representablePath(summary->path), summary);
+                else if (adHoc) visit(query, LocalCatalogue::representablePath(adHoc->path), summary);
+            }, cancelled);
+    }
+
+    // What Core holds now at the path that the file record names.
+    static std::optional<muzaiten::domain::RatingSelection> recordedNow(const muzaiten::domain::CoreStore &core,
+        std::string_view file)
+    {
+        const auto locator = core.fileLocator(file);
+        if (!locator || !*locator) return std::nullopt;
+        const auto path = (*locator)->starts_with("file:")
+            ? muzaiten::native::localPathFromFileUrl(**locator) : *locator;
+        if (!path || !path->starts_with('/')) return std::nullopt;
+        auto current = core.ratingSelection(*path);
+        return current ? std::move(*current) : std::nullopt;
+    }
+
     muzaiten::domain::CoreStore *open()
     {
         if (m_cached) return &m_cached->core;
@@ -568,6 +635,56 @@ ListenHistoryStore::HistoryRow selectedHistoryRow(const muzaiten::domain::Histor
     if (delivery) row.deliveries = delivery->deliveries(row.listenId);
     return row;
 }
+
+// A listen without a snapshot, such as an imported or a restored one, still
+// names its recording and often its file. Rows as shown on one page get the
+// path from there. Longer reads are totals, which do not need it.
+constexpr std::size_t maxRowsWithPaths = 2000;
+
+class HistoryRowPaths final {
+public:
+    void add(std::size_t row, const muzaiten::domain::HistoryDisplayRow &displayed)
+    {
+        using namespace muzaiten;
+        if (!displayed.entry.snapshot.empty()) return;
+        const auto body = musicdata::decodeRecord(displayed.entry.listen.body);
+        std::string recording(musicdata::textMember(body, "recording"));
+        if (recording.empty()) return;
+        const auto *source = musicdata::member(body, "source");
+        const auto *file = source ? musicdata::get<std::string>(musicdata::member(*source, "file")) : nullptr;
+        m_wanted.push_back({row, std::move(recording), file ? *file : std::string()});
+    }
+
+    void fill(std::vector<ListenHistoryStore::HistoryRow> &rows, ListenTitles &titles, const Database &library,
+        const std::function<bool()> &cancelled) const
+    {
+        if (m_wanted.empty() || rows.size() > maxRowsWithPaths) return;
+        std::vector<muzaiten::domain::CoreStore::PlaylistRecordingQuery> queries;
+        std::vector<std::string> shownTitles;
+        queries.reserve(m_wanted.size());
+        shownTitles.reserve(m_wanted.size());
+        for (const auto &wanted : m_wanted) {
+            queries.push_back({wanted.recording, wanted.file});
+            shownTitles.push_back(rows[wanted.row].track.title);
+        }
+        const auto paths = titles.paths(queries, shownTitles, LocalCatalogue::configuredLocalRoots(library, {}), cancelled);
+        for (std::size_t i = 0; i < m_wanted.size(); ++i) {
+            if (paths[i].empty()) continue;
+            Track &track = rows[m_wanted[i].row].track;
+            const std::filesystem::path path(paths[i]);
+            track.path = paths[i];
+            track.parentDir = path.parent_path().string();
+            track.filename = path.filename().string();
+        }
+    }
+
+private:
+    struct Wanted {
+        std::size_t row;
+        std::string recording, file;
+    };
+    std::vector<Wanted> m_wanted;
+};
 
 // Adds the text selectedHistoryRow displays, without building the whole row.
 void indexSelectedListen(HistoryFilterIndex &index, const muzaiten::domain::HistoryStore::ListenText &listen,
@@ -637,15 +754,18 @@ std::vector<ListenHistoryStore::HistoryRow> LibraryReader::Stores::historyRows(i
     if (!snapshot) throw AsyncStoreRejection(Async::errorFromCore(snapshot.error(), "listen_history"));
     std::vector<ListenHistoryStore::HistoryRow> rows;
     ListenTitles titles(*selectedHistory, coreCache);
+    HistoryRowPaths paths;
     ScrobbleDeliveryStore *activeDelivery = delivery ? delivery : (ensureDelivery ? ensureDelivery() : nullptr);
     const auto visited = snapshot->visitRecentListens(
         static_cast<std::uint64_t>(safeOffset),
         limit > 0 ? static_cast<std::uint64_t>(limit) : std::uint64_t{0},
         [&](domain::HistoryDisplayRow &&displayed) -> bool {
+            if (rows.size() < maxRowsWithPaths) paths.add(rows.size(), displayed);
             rows.push_back(selectedHistoryRow(displayed, titles, activeDelivery));
             return true;
         });
     if (!visited) throw AsyncStoreRejection(Async::errorFromCore(visited.error(), "listen_history"));
+    paths.fill(rows, titles, library, cancelled);
     return rows;
 }
 
@@ -715,10 +835,13 @@ std::optional<LibraryReader::Stores::FilteredHistory> LibraryReader::Stores::fil
     FilteredHistory result{page->total, {}};
     result.rows.reserve(page->rows.size());
     ScrobbleDeliveryStore *activeDelivery = delivery ? delivery : (ensureDelivery ? ensureDelivery() : nullptr);
+    HistoryRowPaths paths;
     const auto visited = snapshot->visitListensAt(page->rows, [&](domain::HistoryDisplayRow &&displayed) {
+        if (result.rows.size() < maxRowsWithPaths) paths.add(result.rows.size(), displayed);
         result.rows.push_back(selectedHistoryRow(displayed, titles, activeDelivery));
     });
     if (!visited) throw AsyncStoreRejection(Async::errorFromCore(visited.error(), "listen_history"));
+    paths.fill(result.rows, titles, library, cancelled);
     return result;
 }
 
@@ -1067,6 +1190,51 @@ bool trackMatchesFilter(const Track &track, const TrackFilterMatcher &matcher)
         || matcher.matches(track.filename);
 }
 
+struct AlbumRatings {
+    std::map<std::string, ActiveRating, std::less<>> releases;
+    CoreStore::LegacyAlbumRatings legacy;
+};
+
+// The ratings that these albums can have.
+AlbumRatings readAlbumRatings(const CoreStore &core, const std::string &listener,
+    std::span<const BrowseAlbum *const> albums, const std::function<bool()> &cancelled)
+{
+    std::vector<std::string> releases;
+    for (const auto *album : albums) {
+        for (const auto &source : album->sources) {
+            if (auto release = album->releaseId(source); !release.empty()) releases.push_back(std::move(release));
+        }
+    }
+    const auto active = requireRead(core.activeRatings(listener, releases, {}, {{}, cancelled}));
+    AlbumRatings result{{}, requireRead(core.legacyAlbumRatings())};
+    for (std::size_t i = 0; i < releases.size(); ++i) {
+        if (active[i].state != PersonalState::Unobserved) result.releases.emplace(std::move(releases[i]), active[i]);
+    }
+    return result;
+}
+
+// The rating of an album lies on the releases of its songs. Songs can join an
+// album or leave it later, so the newest act among them counts. Without one,
+// a rating of the legacy library counts, which belongs to the names of an album.
+std::optional<ActiveRating> albumRating(const AlbumRatings &ratings, const BrowseAlbum &album)
+{
+    const ActiveRating *newest = nullptr;
+    for (const auto &source : album.sources) {
+        if (ratings.releases.empty()) break;
+        const auto held = ratings.releases.find(album.releaseId(source));
+        if (held == ratings.releases.end()) continue;
+        if (!newest || std::tie(newest->at, newest->revision) < std::tie(held->second.at, held->second.revision))
+            newest = &held->second;
+    }
+    if (newest) return *newest;
+    const auto legacy = ratings.legacy.find({album.display.albumArtistName, album.display.title});
+    if (legacy == ratings.legacy.end()) return {};
+    ActiveRating rating;
+    rating.state = PersonalState::Set;
+    rating.score = legacy->second;
+    return rating;
+}
+
 std::pair<int, int> computeSliceBounds(int total, const LibraryReader::CatalogueQuery &query) noexcept
 {
     const int offset = std::clamp(query.sliceOffset.value_or(0), 0, total);
@@ -1182,7 +1350,21 @@ struct CompactBrowseSourceRef {
     std::string filename;
     std::string title;
     std::size_t origOrder = 0;
+    // Known only after the file summaries are read.
+    std::string artist = {};
+    std::int64_t durationMs = 0;
+    std::int64_t fileSize = 0;
+    std::int64_t fileMtime = 0;
+    int rating = Rating::unset;
 };
+
+// Whether a sort reads a value that the browse index does not hold.
+bool sortReadsFileSummary(MusicSort::SortField field)
+{
+    using S = MusicSort::SortField;
+    return field == S::Artist || field == S::Duration || field == S::FileSize
+        || field == S::DateAdded || field == S::Rating;
+}
 
 int compareCompactSourceField(MusicSort::SortField field,
                               const CompactBrowseSourceRef &a,
@@ -1201,15 +1383,15 @@ int compareCompactSourceField(MusicSort::SortField field,
                                          yearOfSv(db.originalDate, db.date));
     case S::Title:       return cmpUtf8Natural(effectiveTitle(a), effectiveTitle(b));
     case S::AlbumTitle:  return cmpUtf8Natural(da.title, db.title);
-    case S::AlbumArtist:
-    case S::Artist:      return cmpUtf8Natural(da.albumArtistName, db.albumArtistName);
+    case S::AlbumArtist: return cmpUtf8Natural(da.albumArtistName, db.albumArtistName);
+    case S::Artist:      return cmpUtf8Natural(a.artist, b.artist);
     case S::DiscNumber:  return cmpInt64(sa.medium, sb.medium);
     case S::TrackNumber: return cmpInt64(sa.position, sb.position);
-    case S::DateAdded:   return cmpInt64(da.addedMtime, db.addedMtime);
+    case S::DateAdded:   return cmpInt64(a.fileMtime, b.fileMtime);
     case S::FileName:    return cmpUtf8Natural(a.filename, b.filename);
-    case S::Rating:
-    case S::Duration:
-    case S::FileSize:
+    case S::Rating:      return cmpInt64(a.rating, b.rating);
+    case S::Duration:    return cmpInt64(a.durationMs, b.durationMs);
+    case S::FileSize:    return cmpInt64(a.fileSize, b.fileSize);
     case S::TrackCount:  return 0;
     }
     return 0;
@@ -1575,6 +1757,15 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
         const auto deltaSnap = deltaHandle
             ? deltaHandle->snapshot()
             : muzaiten::projections::CatalogueDelta::Snapshot{};
+        // An order by rating reads the store, as the shown ratings do. Rating
+        // edits leave a saved index current, and only a running search worker
+        // adds them to the shared delta.
+        const auto ratings = [&] {
+            muzaiten::projections::CatalogueDelta stored;
+            if (query.applySlice && query.sortField == MusicSort::SortField::Rating)
+                stored.applyStoredRatings(*mappedBrowse, Search::readStoredRatings(core, cancelled));
+            return stored.snapshot();
+        }();
 
         if (query.page == Page::Albums) {
             const auto attachMappedAlbumRatings = [&](const std::vector<BrowseAlbum> &ownedAlbums) -> bool {
@@ -1585,23 +1776,10 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                     PersonalState state = PersonalState::Unobserved;
                     std::optional<unsigned> score;
                 };
-                std::unordered_map<std::ptrdiff_t, PersonalRatingSummary> releaseRatings;
-                std::vector<std::string> releaseSubjects;
-                std::vector<std::ptrdiff_t> releaseRows;
-                for (std::ptrdiff_t row = 0; row < static_cast<std::ptrdiff_t>(result.albums.size()); ++row) {
-                    if (cancelled()) return false;
-                    const auto &key = result.albums[row].browseId;
-                    if (!key.starts_with("release_")) continue;
-                    releaseSubjects.push_back(key);
-                    releaseRows.push_back(row);
-                }
-                if (!releaseSubjects.empty()) {
-                    const auto active = requireRead(core.activeRatings(install.listener, releaseSubjects, {}, {{}, cancelled}));
-                    for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(releaseRows.size()); ++i) {
-                        const auto &rating = active[static_cast<std::size_t>(i)];
-                        releaseRatings[releaseRows[i]] = {rating.state, rating.score};
-                    }
-                }
+                std::vector<const BrowseAlbum *> shown;
+                shown.reserve(ownedAlbums.size());
+                for (const auto &album : ownedAlbums) shown.push_back(&album);
+                const auto albumRatings = readAlbumRatings(core, install.listener, shown, cancelled);
                 if (cancelled()) return false;
 
                 struct TrackEntry {
@@ -1692,9 +1870,9 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                     album.averageRating0To100 = ratingCounts[row] > 0
                         ? static_cast<int>((ratingSums[row] * 2 + ratingCounts[row]) / (static_cast<std::int64_t>(ratingCounts[row]) * 2))
                         : Rating::unset;
-                    const auto explicitIt = releaseRatings.find(row);
-                    if (explicitIt != releaseRatings.cend()) {
-                        const auto &release = explicitIt->second;
+                    const auto personal = albumRating(albumRatings, ownedAlbums[static_cast<std::size_t>(row)]);
+                    if (personal) {
+                        const auto &release = *personal;
                         if (release.state == PersonalState::Set && release.score) {
                             album.hasUserRating = true;
                             album.effectiveRating0To100 = static_cast<int>(*release.score);
@@ -1758,16 +1936,10 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
             if (query.sortField == MusicSort::SortField::Rating) {
                 std::unordered_map<std::string_view, std::size_t> candByBrowseId;
                 candByBrowseId.reserve(candidates.size());
-                std::vector<std::string> releaseSubjects;
-                std::vector<std::size_t> releaseCandRows;
                 for (std::size_t row = 0; row < candidates.size(); ++row) {
                     const auto &pba = allBrowseAlbums[candidates[row].albIdx];
                     const std::string_view bid = mappedBrowse->string(pba.browseId);
                     if (!bid.empty()) candByBrowseId.emplace(bid, row);
-                    if (bid.starts_with("release_")) {
-                        releaseSubjects.emplace_back(bid);
-                        releaseCandRows.push_back(row);
-                    }
                 }
                 struct RatedSlot {
                     std::size_t candRow = 0;
@@ -1781,7 +1953,7 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                     if ((ti & 4095u) == 0 && cancelled()) return {};
                     const auto &tr = allTracks[ti];
                     if ((tr.flags & muzaiten::projections::TrackFlagMpd) != 0) continue;
-                    const int eff = effectivePackedTrackRating(*mappedBrowse, deltaSnap, tr);
+                    const int eff = effectivePackedTrackRating(*mappedBrowse, ratings, tr);
                     if (eff < 0) continue;
                     const auto it = candByBrowseId.find(mappedBrowse->string(tr.albumKey));
                     if (it == candByBrowseId.end()) continue;
@@ -1807,18 +1979,16 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                         ? static_cast<int>((sums[row] * 2 + counts[row]) / (static_cast<std::int64_t>(counts[row]) * 2))
                         : Rating::unset;
                 }
-                if (!releaseSubjects.empty()) {
-                    const auto install = requireRead(core.installation());
-                    const auto active = requireRead(core.activeRatings(install.listener, releaseSubjects, {}, {{}, cancelled}));
+                const AlbumRatings albumRatings{requireRead(core.allActiveRatings(
+                    requireRead(core.installation()).listener, {}, {{}, cancelled}, "release")), requireRead(core.legacyAlbumRatings())};
+                const bool rated = !albumRatings.releases.empty() || !albumRatings.legacy.empty();
+                for (std::size_t row = 0; rated && row < candidates.size(); ++row) {
                     if (cancelled()) return {};
-                    for (std::size_t i = 0; i < releaseCandRows.size(); ++i) {
-                        auto &alb = candidates[releaseCandRows[i]].display;
-                        if (active[i].state == PersonalState::Set && active[i].score) {
-                            alb.effectiveRating0To100 = static_cast<int>(*active[i].score);
-                        } else if (active[i].state != PersonalState::Unobserved) {
-                            alb.effectiveRating0To100 = Rating::unset;
-                        }
-                    }
+                    const auto personal = albumRating(albumRatings,
+                        muzaiten::projections::browseAlbumFromSnapshot(*mappedBrowse, candidates[row].albIdx));
+                    if (!personal) continue;
+                    candidates[row].display.effectiveRating0To100 = personal->state == PersonalState::Set && personal->score
+                        ? static_cast<int>(*personal->score) : Rating::unset;
                 }
             }
 
@@ -1854,7 +2024,7 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
 
         if (query.applySlice) {
             const auto cmpIdx = [&](std::uint32_t idxA, std::uint32_t idxB) {
-                return comparePackedTracksStrict(*mappedBrowse, deltaSnap,
+                return comparePackedTracksStrict(*mappedBrowse, ratings,
                     query.sortField, query.sortDescending, query.reverseGroups, idxA, idxB);
             };
             const auto materializePage = [&](const std::vector<std::uint32_t> &rows, int start, int end) -> bool {
@@ -2078,24 +2248,11 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                 PersonalState state = PersonalState::Unobserved;
                 std::optional<unsigned> score;
             };
-            std::unordered_map<std::ptrdiff_t, PersonalRatingSummary> releaseRatings;
-            std::vector<std::string> releaseSubjects;
-            std::vector<std::ptrdiff_t> releaseRows;
-            for (std::ptrdiff_t row = 0; row < static_cast<std::ptrdiff_t>(result.albums.size()); ++row) {
-                if (cancelled()) return false;
-                if (browseAlbums[row].matching) continue;
-                const auto &key = result.albums[row].browseId;
-                if (!key.starts_with("release_")) continue;
-                releaseSubjects.push_back(key);
-                releaseRows.push_back(row);
+            std::vector<const BrowseAlbum *> shown;
+            for (const auto &view : browseAlbums) {
+                if (!view.matching) shown.push_back(view.album);
             }
-            if (!releaseSubjects.empty()) {
-                const auto active = requireRead(core.activeRatings(install.listener, releaseSubjects, {}, {{}, cancelled}));
-                for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(releaseRows.size()); ++i) {
-                    const auto &rating = active[static_cast<std::size_t>(i)];
-                    releaseRatings[releaseRows[i]] = {rating.state, rating.score};
-                }
-            }
+            const auto albumRatings = readAlbumRatings(core, install.listener, shown, cancelled);
             if (cancelled()) return false;
 
             struct TrackEntry {
@@ -2202,9 +2359,10 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                 album.averageRating0To100 = ratingCounts[row] > 0
                     ? static_cast<int>((ratingSums[row] * 2 + ratingCounts[row]) / (static_cast<std::int64_t>(ratingCounts[row]) * 2))
                     : Rating::unset;
-                const auto explicitIt = releaseRatings.find(row);
-                if (explicitIt != releaseRatings.cend()) {
-                    const auto &release = explicitIt->second;
+                const auto personal = browseAlbums[row].matching ? std::nullopt
+                    : albumRating(albumRatings, *browseAlbums[row].album);
+                if (personal) {
+                    const auto &release = *personal;
                     if (release.state == PersonalState::Set && release.score) {
                         album.hasUserRating = true;
                         album.effectiveRating0To100 = static_cast<int>(*release.score);
@@ -2471,43 +2629,60 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
             }
         }
 
-        // Scanner slots may lack a layout title. Use the same captured title
-        // as the displayed track before choosing the page, even on a cache miss.
-        if (query.sortField == MusicSort::SortField::Title || !filterMatcher.isEmpty) {
-            std::unordered_multimap<std::string_view, std::size_t> missing;
+        // Scanner slots may lack a layout title, and the index holds no track
+        // artist, duration, size or rating. Read the values that the displayed
+        // track will have before choosing the page, even on a cache miss.
+        const bool readsEveryFile = !filterMatcher.isEmpty || sortReadsFileSummary(query.sortField);
+        if (readsEveryFile || query.sortField == MusicSort::SortField::Title) {
+            std::unordered_multimap<std::string_view, std::size_t> wanted;
             for (std::size_t i = 0; i < refs.size(); ++i) {
                 const auto &ref = refs[i];
-                if (!ref.title.empty()) continue;
-                const auto &id = ref.album->sources[ref.sourceIdx].file;
-                missing.emplace(id, i);
+                if (!readsEveryFile && !ref.title.empty()) continue;
+                wanted.emplace(ref.album->sources[ref.sourceIdx].file, i);
             }
-            if (!missing.empty()) {
+            if (!wanted.empty()) {
                 requireRead(core.visitLocalFileSummaries(roots, [&](const CoreStore::LocalFileSummaryRow &row) {
-                    const auto [first, last] = missing.equal_range(row.fileId);
+                    const auto [first, last] = wanted.equal_range(row.fileId);
                     for (auto it = first; it != last; ++it) {
                         auto &ref = refs[it->second];
                         const auto &src = ref.album->sources[ref.sourceIdx];
                         if (src.version != row.placementVersion || src.path != representablePath(row.path)) continue;
-                        if (row.hasSummary) {
-                            ref.title.assign(row.title.data(), row.title.size());
-                        } else if (!row.archive.empty()) {
-                            const auto decoded = MetadataBlob::decodeChecked(
-                                std::span<const std::uint8_t>(row.archive.data(), row.archive.size()),
-                                row.archiveSize, 256 * 1024);
-                            if (decoded) {
-                                ref.title = MetadataBlob::summarizeCaptured(*decoded, ref.filename).title;
-                            }
-                        }
+                        auto shown = projectLocalSummary(row, src.path);
+                        if (ref.title.empty()) ref.title = std::move(shown.title);
+                        ref.artist = std::move(shown.artistName);
+                        ref.durationMs = shown.durationMs;
+                        ref.fileSize = shown.fileSize;
+                        ref.fileMtime = shown.fileMtime;
+                        ref.rating = shown.effectiveRating0To100;
                     }
                 }, cancelled));
             }
             if (!filterMatcher.isEmpty) {
                 std::erase_if(refs, [&](const CompactBrowseSourceRef &ref) {
                     return !filterMatcher.matches(ref.title)
+                        && !filterMatcher.matches(ref.artist)
                         && !filterMatcher.matches(ref.album->display.title)
                         && !filterMatcher.matches(ref.album->display.albumArtistName)
                         && !filterMatcher.matches(ref.filename);
                 });
+            }
+        }
+        if (query.sortField == MusicSort::SortField::Rating && !refs.empty()) {
+            std::vector<std::string> subjects;
+            std::vector<std::size_t> rows;
+            for (std::size_t i = 0; i < refs.size(); ++i) {
+                auto recording = refs[i].album->recordingId(refs[i].album->sources[refs[i].sourceIdx]);
+                if (recording.empty()) continue;
+                subjects.push_back(std::move(recording));
+                rows.push_back(i);
+            }
+            if (!subjects.empty()) {
+                const auto install = requireRead(core.installation());
+                const auto active = requireRead(core.activeRatings(install.listener, subjects, {}, {{}, cancelled}));
+                for (std::size_t i = 0; i < rows.size(); ++i) {
+                    if (active[i].state == PersonalState::Unobserved) continue;
+                    refs[rows[i]].rating = active[i].score ? static_cast<int>(*active[i].score) : Rating::unset;
+                }
             }
         }
         const int total = static_cast<int>(refs.size());
@@ -2756,6 +2931,43 @@ auto readCoreStore(LibraryReader::CoreCache *cache, const CorePath &path, Call c
     auto core = requireRead(CoreStore::open(path));
     return call(core);
 }
+}
+
+LibraryReader::Stores::TrackPlays LibraryReader::Stores::trackPlays(const Track &track) const
+{
+    if (!selectedHistory) {
+        const auto rows = history.trackAffinities();
+        const auto it = rows.find(track.path);
+        if (it == rows.end()) return {};
+        return {std::max(it->second.listenCount, it->second.playEvents), it->second.lastPlayedAtSecs};
+    }
+    using namespace muzaiten::projections;
+    return readCoreStore(coreCache, selectedHistory->corePath(), [&](const CoreStore &core) -> TrackPlays {
+        const auto compiled = openOrCompileHistoryAffinity(*selectedHistory, core, nullptr, cancelled);
+        if (!compiled.ok) {
+            throw AsyncStoreRejection(compiled.error.empty() ? "Listen history could not be read" : compiled.error);
+        }
+        AffinityTrackTarget target;
+        target.path = track.path;
+        if (track.localFile) target.fileId = track.localFile->id;
+        const auto canonical = [&](const std::string &recording) {
+            return recording.empty() ? recording : requireRead(core.canonicalRecordings({&recording, 1})).front();
+        };
+        if (track.localCatalogue) {
+            target.canonicalRecording = canonical(track.localCatalogue->recording);
+            target.observedCanonicalRecording = canonical(track.localCatalogue->observedRecording);
+        }
+        // Plays reach the delta and history.sqlite together, so a table compiled
+        // just now already holds what the delta would add.
+        const auto delta = compiled.fromCache
+            ? HistoryAffinityRegistry::deltaFor(historyAffinityProjectionPath(*selectedHistory)) : nullptr;
+        const auto rows = compiled.snapshot
+            ? compiled.snapshot->resolveForLibrary({&target, 1}, {}, delta.get())
+            : resolveHistoryAffinityFallback(*compiled.fallback, {&target, 1}, {}, delta.get());
+        const auto it = rows.find(track.path);
+        if (it == rows.end()) return {};
+        return {std::max(it->second.listenCount, it->second.playEvents), it->second.lastPlayedAtSecs};
+    });
 }
 
 std::int64_t LibraryReader::Stores::mpdSourceId() const

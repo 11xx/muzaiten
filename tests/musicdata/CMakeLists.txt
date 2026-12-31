@@ -32,6 +32,12 @@ add_test(NAME test_musicdata_reader
             "$<TARGET_FILE:mdm-conform>" "$<TARGET_FILE:test_musicdata_codec>"
             "${MUZAITEN_MUSICDATA_CONTRACT}")
 
+add_executable(test_musicdata_large_history test_large_history.cpp)
+set_target_properties(test_musicdata_large_history PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+target_link_libraries(test_musicdata_large_history PRIVATE testlib::musicdata PkgConfig::GLIB)
+target_compile_options(test_musicdata_large_history PRIVATE ${MUZAITEN_TEST_CXX_OPT_FLAGS})
+add_test(NAME test_musicdata_large_history COMMAND test_musicdata_large_history)
+
 add_executable(test_musicdata_transform_control test_transform_control.cpp)
 set_target_properties(test_musicdata_transform_control PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 target_link_libraries(test_musicdata_transform_control PRIVATE testlib::musicdata PkgConfig::GLIB)
@@ -40,6 +46,12 @@ add_test(NAME test_musicdata_transforms
     COMMAND "${Python3_EXECUTABLE}" -BE "${CMAKE_CURRENT_SOURCE_DIR}/check_transforms.py"
             "$<TARGET_FILE:mdm-conform>" "$<TARGET_FILE:test_musicdata_codec>"
             "${MUZAITEN_MUSICDATA_CONTRACT}" "$<TARGET_FILE:test_musicdata_transform_control>")
+
+add_executable(test_musicdata_transform_publish test_transform_publish.cpp)
+set_target_properties(test_musicdata_transform_publish PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+target_link_libraries(test_musicdata_transform_publish PRIVATE testlib::musicdata PkgConfig::GLIB)
+target_compile_options(test_musicdata_transform_publish PRIVATE ${MUZAITEN_TEST_CXX_OPT_FLAGS})
+add_test(NAME test_musicdata_transform_publish COMMAND test_musicdata_transform_publish)
 
 add_executable(test_musicdata_adapter_control test_adapter_control.cpp)
 set_target_properties(test_musicdata_adapter_control PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
@@ -63,6 +75,12 @@ add_test(NAME test_musicdata_adapter_write
     COMMAND "${Python3_EXECUTABLE}" -BE "${CMAKE_CURRENT_SOURCE_DIR}/check_adapter_write.py"
             "$<TARGET_FILE:mdm-conform>" "$<TARGET_FILE:test_musicdata_codec>"
             "$<TARGET_FILE:test_musicdata_adapter_control>")
+
+add_executable(test_musicdata_link_fallback test_link_fallback.cpp)
+set_target_properties(test_musicdata_link_fallback PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+target_link_libraries(test_musicdata_link_fallback PRIVATE testlib::musicdata PkgConfig::GLIB)
+target_compile_options(test_musicdata_link_fallback PRIVATE ${MUZAITEN_TEST_CXX_OPT_FLAGS})
+add_test(NAME test_musicdata_link_fallback COMMAND test_musicdata_link_fallback)
 
 set_tests_properties(test_musicdata_reader test_musicdata_contract_pin PROPERTIES LABELS publication)
 

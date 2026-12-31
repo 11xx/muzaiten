@@ -56,6 +56,7 @@ muzaiten_add_native_helper(
 )
 add_test(NAME test_domain_source_index COMMAND test_domain_source_index)
 add_test(NAME test_domain_core_scanner COMMAND test_domain_source_index --core-scan)
+add_test(NAME test_domain_restored_library COMMAND test_domain_source_index --restored-library)
 add_test(NAME test_domain_rating_intents COMMAND test_domain_source_index --rating-intents)
 add_test(NAME test_domain_rating_publication
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/../scanner/check_rating_publication.py"
@@ -70,6 +71,7 @@ add_test(NAME test_domain_scanner_migration
 add_test(NAME test_domain_core_bindings COMMAND test_domain_source_index --core-bindings
     "$<TARGET_FILE:test_legacy_bridge_caller>")
 add_test(NAME test_domain_binding_backlog COMMAND test_domain_source_index --binding-backlog)
+add_test(NAME test_domain_large_file_moves COMMAND test_domain_source_index --large-file-moves)
 add_test(NAME test_domain_binding_root_coverage COMMAND test_domain_source_index --binding-root-coverage)
 add_test(NAME test_domain_source_migration
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_source_migration.py"
@@ -107,6 +109,42 @@ muzaiten_add_native_helper(
 )
 add_test(NAME test_domain_playlists COMMAND test_domain_playlists)
 add_test(NAME test_domain_queues COMMAND test_domain_playlists --queues)
+
+muzaiten_add_native_helper(
+    TARGET test_domain_playlist_full_history
+    LINK_TEST_RUNNER
+    SOURCES playlist_full_history_caller.cpp
+    INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}/.."
+    LIBS testlib::domain ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB
+)
+add_test(NAME test_domain_playlist_full_history COMMAND test_domain_playlist_full_history)
+
+muzaiten_add_native_helper(
+    TARGET test_domain_playlist_history_places
+    LINK_TEST_RUNNER
+    SOURCES playlist_history_places_caller.cpp
+    INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}/.."
+    LIBS testlib::domain ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB
+)
+add_test(NAME test_domain_playlist_history_places COMMAND test_domain_playlist_history_places)
+
+muzaiten_add_native_helper(
+    TARGET test_domain_playlist_undo_import
+    LINK_TEST_RUNNER
+    SOURCES playlist_undo_import_caller.cpp
+    INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}/.."
+    LIBS testlib::domain ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB
+)
+add_test(NAME test_domain_playlist_undo_import COMMAND test_domain_playlist_undo_import)
+
+muzaiten_add_native_helper(
+    TARGET test_domain_playlist_full_songs
+    LINK_TEST_RUNNER
+    SOURCES playlist_full_songs_caller.cpp
+    INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}/.."
+    LIBS testlib::domain ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB
+)
+add_test(NAME test_domain_playlist_full_songs COMMAND test_domain_playlist_full_songs)
 
 muzaiten_add_native_helper(
     TARGET test_domain_checkpoint_caller

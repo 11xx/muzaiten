@@ -70,6 +70,18 @@ std::vector<std::string> grantFor(const ExtensionManifest &manifest, const Appro
     return grant;
 }
 
+std::vector<std::string> unreviewedCapabilities(const ExtensionStatus &status, const Approval &approval)
+{
+    std::vector<std::string> added;
+    const auto declined = muzaiten::native::getStringList(approval.requested, "optional");
+    for (const auto &capability : status.capabilities)
+        if (approval.legacy || !containsStr(approval.capabilities, capability)) added.push_back(capability);
+    for (const auto &capability : status.optionalCapabilities)
+        if ((approval.legacy || !containsStr(approval.capabilities, capability)) && !containsStr(declined, capability))
+            added.push_back(capability);
+    return added;
+}
+
 Json failure(const std::string &error) { return Json{{"ok", false}, {"error", error}}; }
 
 std::string plainText(const std::string &text)
@@ -677,6 +689,18 @@ void ExtensionHost::Impl::checkLaunch(const std::string &id, const muzaiten::nat
     }
 }
 
+// Quitting ends the check of a new release before it can pass or fail. The
+// previous release returns at the next start, and the new one may be tried again.
+void ExtensionHost::Impl::keepUpdateRetryable()
+{
+    for (const auto &[id, entry] : entries) {
+        auto record = releaseRecordFor(releases, id);
+        if (!record.contains("probation") || !record["probation"].is_object()) continue;
+        record["probation"]["quit"] = true;
+        releases.save(id, record);
+    }
+}
+
 void ExtensionHost::Impl::rollbackRelease(const std::string &id, const std::string &code)
 {
     auto *entry = find(id);
@@ -695,12 +719,15 @@ void ExtensionHost::Impl::rollbackRelease(const std::string &id, const std::stri
     invalidateSignIn(*entry);
     replaceProcess(*entry, std::string("Restoring the previous extension release"));
     clearBinding(*entry);
+    const bool releaseFailed = !muzaiten::native::getBool(probation, "quit", false);
     const bool adoptRollback = muzaiten::native::getBool(probation, "adopt_local", false)
         || muzaiten::native::getBool(record, "restore_adopt_local", false);
     if (!probation.empty()) {
         if (adoptRollback) {
-            copyField(record, "failed_version", record, "version");
-            record["rollback_reason"] = code;
+            if (releaseFailed) {
+                copyField(record, "failed_version", record, "version");
+                record["rollback_reason"] = code;
+            }
             copyField(record, "restore_approval", probation, "approval");
             copyField(record, "restore_from", record, "approved_files");
             record["restore_adopt_local"] = true;
@@ -722,8 +749,10 @@ void ExtensionHost::Impl::rollbackRelease(const std::string &id, const std::stri
             copyField(previous, "previous_digest", record, "installed_digest");
             copyField(previous, "highest", record, "highest");
             copyField(previous, "highest_digest", record, "highest_digest");
-            copyField(previous, "failed_version", record, "version");
-            previous["rollback_reason"] = code;
+            if (releaseFailed) {
+                copyField(previous, "failed_version", record, "version");
+                previous["rollback_reason"] = code;
+            }
             copyField(previous, "restore_approval", probation, "approval");
             copyField(previous, "restore_from", record, "approved_files");
             previous.erase("auto_reason");
@@ -1051,7 +1080,7 @@ void ExtensionHost::Impl::verifyApprovals()
     muzaiten::native::ThreadPool::global().submitTo(
         *loop,
         alive.token(),
-        [inputs = std::move(inputs), managedRoot = paths.managedRoot] {
+        [inputs = std::move(inputs), managedRoot = releases.root()] {
             Results results;
             for (const auto &[id, input] : inputs) {
                 auto manifest = ExtensionManifestReader::read(input.path);
@@ -1510,10 +1539,7 @@ void ExtensionHost::Impl::dispatchNextReportAppend(const std::string &id)
             const bool firstFailure = !current->reportAppendRetrying;
             current->reportAppendRetrying = true;
             ++current->reportAppendFailures;
-            const std::int64_t baseMs = std::max<std::int64_t>(1, timing.maintenanceMs);
-            const int shift = std::min(current->reportAppendFailures - 1, 4);
-            const std::int64_t delayMs = std::min<std::int64_t>(baseMs << shift, std::max<std::int64_t>(baseMs, 15000));
-            current->nextReportAppendRetryMs = monotonicNow() + delayMs;
+            current->nextReportAppendRetryMs = monotonicNow() + storageRetryDelayMs(current->reportAppendFailures);
             if (shuttingDown) {
                 current->shutdownReportAppendFailed = true;
                 shutdownStorageClean = false;
@@ -1523,6 +1549,29 @@ void ExtensionHost::Impl::dispatchNextReportAppend(const std::string &id)
             syncMaintenanceTimer();
         }
         if (shuttingDown) checkShutdown();
+    });
+}
+
+std::int64_t ExtensionHost::Impl::storageRetryDelayMs(int failures) const
+{
+    const std::int64_t baseMs = std::max<std::int64_t>(1, timing.maintenanceMs);
+    const int shift = std::clamp(failures - 1, 0, 4);
+    return std::min<std::int64_t>(baseMs << shift, std::max<std::int64_t>(baseMs, 15000));
+}
+
+// A queued report proves recovery when its own retry succeeds. Every other
+// failed write or read leaves nothing to retry, so the store is asked directly.
+void ExtensionHost::Impl::checkStorage()
+{
+    if (!initialized || outboxClosing || outboxClosed || shuttingDown || storageHealthy || storageCheckRunning
+        || monotonicNow() < nextStorageCheckMs
+        || std::ranges::any_of(entries, [](const auto &kv) { return kv.second.reportAppendRetrying; })) return;
+    storageCheckRunning = true;
+    outbox.checkWritable([this](bool ok, std::string) {
+        storageCheckRunning = false;
+        if (ok) recoverStorageHealth();
+        else nextStorageCheckMs = monotonicNow() + storageRetryDelayMs(++storageCheckFailures);
+        syncMaintenanceTimer();
     });
 }
 
@@ -1536,12 +1585,15 @@ void ExtensionHost::Impl::recoverStorageHealth()
     for (auto &[id, entry] : entries) {
         if (entry.manifest.status.lastError == previousError)
             entry.manifest.status.lastError.clear();
+        entry.wakeFailed = false;
     }
     storageHealthy = true;
+    storageRecoveredMs = monotonicNow();
     if (!shuttingDown) {
         q->extensionsChanged();
         refresh();
         scheduleCredentialCleanup();
+        scheduleWakes();
     }
     for (auto &[id, entry] : entries) {
         if (entry.ackWanted > entry.lastAck && !entry.ackWriting
@@ -2038,7 +2090,9 @@ std::int64_t ExtensionHost::Impl::wakeAt(const Entry &entry) const
         || !containsStr(status.granted, "connections") || !row
         || row->fingerprint != entry.manifest.fingerprint || row->status.work.nextWakeMs == 0) return 0;
     if (entry.process && entry.process->ready() && entry.binding != row->status.ref) return 0;
-    return std::max(row->status.work.nextWakeMs, entry.retryAt);
+    // The wake is a time of day, the retry delay a span.
+    const std::int64_t delay = std::max<std::int64_t>(0, entry.retryAt - monotonicNow());
+    return delay ? std::max(row->status.work.nextWakeMs, wakeNow() + delay) : row->status.work.nextWakeMs;
 }
 
 void ExtensionHost::Impl::scheduleWakes()
@@ -2091,11 +2145,20 @@ void ExtensionHost::Impl::consumeWake(Entry &entry)
 
 void ExtensionHost::Impl::storageFailure(const std::string &problem)
 {
-    storageHealthy = false;
+    // A store that accepts the check and still fails real work is asked less
+    // and less often, and repeats no notice.
+    const std::int64_t nowMs = monotonicNow();
+    const bool relapsed = storageRecoveredMs && nowMs - *storageRecoveredMs < 60000;
+    if (std::exchange(storageHealthy, false)) {
+        storageCheckFailures = relapsed ? storageCheckFailures + 1 : 1;
+        nextStorageCheckMs = nowMs + storageRetryDelayMs(storageCheckFailures);
+    }
     storageError = error = problem;
     for (auto &[id, entry] : entries) entry.manifest.status.lastError = problem;
-    q->notice(problem, 12000);
+    if (!relapsed || problem != storageNotice) q->notice(problem, 12000);
+    storageNotice = problem;
     q->extensionsChanged();
+    syncMaintenanceTimer();
 }
 
 void ExtensionHost::Impl::refresh()
@@ -2159,7 +2222,7 @@ bool ExtensionHost::Impl::eligible(const Entry &entry)
     return !entry.updating && entry.enabled && entry.manifest.valid && !entry.blocked && !shuttingDown
         && entry.manifest.status.state != ExtensionStatus::State::NeedsApproval
         && entry.manifest.status.state != ExtensionStatus::State::Refused
-        && entry.retryAt <= now();
+        && entry.retryAt <= monotonicNow();
 }
 
 bool ExtensionHost::Impl::dispatchArtworkClear(Entry &entry)
@@ -2310,15 +2373,16 @@ bool ExtensionHost::Impl::start(Entry &entry, std::optional<ExtensionConnectionR
         const auto retries = std::exchange(current->helloRetries, 0);
         if (crashed && !shuttingDown && current->enabled) {
             auto &crashes = current->crashes;
-            crashes.erase(std::remove_if(crashes.begin(), crashes.end(), [](std::int64_t t) { return now() - t > 120000; }), crashes.end());
-            crashes.push_back(now());
+            const std::int64_t crashedAt = monotonicNow();
+            std::erase_if(crashes, [crashedAt](std::int64_t t) { return crashedAt - t > 120000; });
+            crashes.push_back(crashedAt);
             // A suspended host can outlive the rolling crash window during one startup.
             const bool missedHello = reason == "extension_hello_timeout" && !current->checkingLaunch
                 && !current->removing && !current->updating;
             const auto failures = missedHello ? std::max(crashes.size(), retries + 1) : crashes.size();
             current->blocked = current->blocked || failures >= 3;
             constexpr std::int64_t delays[] = {1000, 5000, 30000};
-            current->retryAt = now() + delays[std::min<std::size_t>(failures - 1, 2)];
+            current->retryAt = crashedAt + delays[std::min<std::size_t>(failures - 1, 2)];
             current->manifest.status.state = current->blocked ? ExtensionStatus::State::Crashed : ExtensionStatus::State::Stopped;
             current->manifest.status.lastError = reason;
             if (current->blocked) {
@@ -2813,6 +2877,7 @@ void ExtensionHost::Impl::writeAck(const std::string &id, std::uint64_t generati
 bool ExtensionHost::Impl::needsMaintenance() const
 {
     if (shuttingDown) return false;
+    if (initialized && !storageHealthy && !outboxClosing && !outboxClosed) return true;
     for (const auto &[id, entry] : entries) {
         if (entry.helloRetries || !entry.pendingScoped.empty()) return true;
         if (!entry.pendingReportAppends.empty()) return true;
@@ -2896,6 +2961,7 @@ void ExtensionHost::Impl::tick()
             entry.process->stop();
         }
     }
+    checkStorage();
     syncMaintenanceTimer();
 }
 
@@ -2943,7 +3009,7 @@ void ExtensionHost::Impl::checkShutdown()
                 }
             }
         }
-        if (!drainBusy || now() >= shutdownDrainUntil) {
+        if (!drainBusy || monotonicNow() >= shutdownDrainUntil) {
             beginShutdownStop();
         } else {
             return;
@@ -2953,7 +3019,7 @@ void ExtensionHost::Impl::checkShutdown()
         const auto &entry = kv.second;
         return entry.pendingWrites > 0 || entry.reportAppendInFlight || entry.hasDrainableReportAppends();
     });
-    if (!outboxClosing && ((correlationsDrained && reportWritesDrained) || now() >= shutdownDeadline)) {
+    if (!outboxClosing && ((correlationsDrained && reportWritesDrained) || monotonicNow() >= shutdownDeadline)) {
         outboxClosing = true;
         outbox.shutdown([this] { outboxClosed = true; storageHealthy = false; checkShutdown(); });
     }
@@ -2961,12 +3027,12 @@ void ExtensionHost::Impl::checkShutdown()
     for (auto &[id, entry] : entries) {
         if (entry.process && entry.process->running()) running = true;
     }
-    if (!shutdownExpired && now() >= shutdownDeadline) {
+    if (!shutdownExpired && monotonicNow() >= shutdownDeadline) {
         shutdownExpired = true;
         q->notice(std::string("Extension shutdown exceeded its budget; retained reports will recover on restart"), 12000);
     }
     const bool hardTimeoutReached = shutdownExpired && outboxClosed && !running
-        && now() >= shutdownDeadline + 2000;
+        && monotonicNow() >= shutdownDeadline + 2000;
     if ((outboxClosed && !running && secrets.idle() && artwork.empty()
          && !libraryRead && approvalRunning == 0) || hardTimeoutReached) {
         finishShutdown(!shutdownExpired && correlationsDrained && shutdownStorageClean);
@@ -3718,10 +3784,7 @@ void ExtensionHost::releaseCommand(const std::string &operation, Json args, std:
                         hold = manifest.status.compatibilityMessage();
                     else if (!manifest.valid) hold = std::string("Invalid staged extension manifest");
                     else {
-                        auto added = manifest.status.capabilities;
-                        added.insert(added.end(), manifest.status.optionalCapabilities.begin(),
-                                     manifest.status.optionalCapabilities.end());
-                        for (const auto &granted : entry->approval.capabilities) std::erase(added, granted);
+                        const auto added = unreviewedCapabilities(manifest.status, entry->approval);
                         if (!added.empty()) {
                             hold = std::string("Approve new capabilities: ") + joinStrings(added, ", ");
                             reviewDigest = muzaiten::native::getString(record, "installed_digest");
@@ -3763,12 +3826,7 @@ void ExtensionHost::releaseCommand(const std::string &operation, Json args, std:
                     adoptedApproval = readApproval(priorApprovalRaw);
                     std::vector<std::string> added;
                     if (adoptedApproval.enabled) {
-                        added = manifest.status.capabilities;
-                        added.insert(added.end(), manifest.status.optionalCapabilities.begin(),
-                                     manifest.status.optionalCapabilities.end());
-                        if (!adoptedApproval.legacy) {
-                            for (const auto &granted : adoptedApproval.capabilities) std::erase(added, granted);
-                        }
+                        added = unreviewedCapabilities(manifest.status, adoptedApproval);
                     }
                     if (!adoptedApproval.enabled || adoptedApproval.fingerprint.empty() || !added.empty()) {
                         if (!added.empty()) {
@@ -4362,7 +4420,7 @@ void ExtensionHost::shutdown(std::chrono::milliseconds budget, std::function<voi
     d->shutdownStarting = true;
     if (done) d->shutdownDone.push_back(std::move(done));
     const std::int64_t budgetMs = std::max<std::int64_t>(0, budget.count());
-    d->shutdownDeadline = now() + budgetMs;
+    d->shutdownDeadline = d->monotonicNow() + budgetMs;
     d->correlationsDrained = !drainCorrelations;
 
     d->refreshPlaybackArtwork();
@@ -4381,6 +4439,7 @@ void ExtensionHost::shutdown(std::chrono::milliseconds budget, std::function<voi
     d->releaseTimer.stop();
     d->autoDispatch.stop();
     d->releases.cancelDownload();
+    d->keepUpdateRetryable();
     if (d->activationCheck) d->activationCheck->cancel();
     const auto pendingLaunches = std::exchange(d->pendingLaunchCompletions, {});
     for (const auto &[k, cb] : pendingLaunches) {
@@ -4423,7 +4482,7 @@ void ExtensionHost::shutdown(std::chrono::milliseconds budget, std::function<voi
 
     if (hasPermittedDrain) {
         d->shutdownDraining = true;
-        d->shutdownDrainUntil = now() + std::min<std::int64_t>(budgetMs / 2, 500);
+        d->shutdownDrainUntil = d->monotonicNow() + std::min<std::int64_t>(budgetMs / 2, 500);
         for (auto &[id, entry] : d->entries) {
             if (entry.enabled && entry.process && entry.process->ready()
                 && containsStr(entry.manifest.status.granted, "playback.report")

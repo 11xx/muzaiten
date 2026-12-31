@@ -18,6 +18,7 @@ def main():
     scripts = {
         "test_legacy_source": "check_source.py",
         "test_legacy_settled": "check_settled.py",
+        "test_legacy_album_ratings": "check_album_ratings.py",
         "test_legacy_migration_e2e": "check_migration_e2e.py",
         **{f"test_legacy_return_{part}": "check_return.py" for part in ("Edits", "Exchange", "Delivery", "RoundTrip")},
     }

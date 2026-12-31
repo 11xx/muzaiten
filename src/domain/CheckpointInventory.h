@@ -18,6 +18,7 @@ inline constexpr auto checkpointListenerMember = "org.muzaiten.recovery-listener
 inline constexpr auto checkpointArchiveManifestKind = "org.muzaiten.recovery-section-archive/1";
 inline constexpr auto checkpointArchiveRowKind = "org.muzaiten.recovery-retired-section-row/1";
 inline constexpr auto checkpointHistoricalSectionKind = "org.muzaiten.recovery-historical-section/1";
+inline constexpr auto checkpointQueueHintsKind = "org.muzaiten.recovery-queue-hints/1";
 inline constexpr auto checkpointInertExtensionKind = "org.muzaiten.recovery-portable-inert-extension/1";
 
 struct InertExtensionRecord {
@@ -99,6 +100,7 @@ public:
         const musicdata::BundleRecoveryPoint *base, CheckpointMetrics &metrics, const std::function<bool()> &cancelled);
     std::uint64_t bytes() const;
     bool requiresOccurrenceAncestor() const;
+    bool previousHintsExceedRestore() const { return previousHintsOversized; }
     void pruneExtensions(const std::function<bool()> &cancelled);
     void validatePassages(const std::function<bool()> &cancelled) const;
     void placeListenWitnesses(const std::function<bool()> &cancelled);
@@ -116,12 +118,13 @@ private:
     void recordArchiveSnapshot(std::string_view playlist, bool retired,
         const std::vector<ArchiveSnapshotRow> &rows);
     void archivePortable(std::string_view name, std::string_view owner, musicdata::Value payload);
+    void recordQueueHints(const musicdata::Value &body, musicdata::ByteView raw);
+    void emitQueueHints(Side side, bool delta, const std::function<void()> &check);
     void collectPortable(const Database &core, std::string_view origin, const std::function<void()> &check);
     void collectSections(const Database &core, const std::function<void()> &check);
     void collectRuntime(const Database &history, const std::function<void()> &check);
     void collectTrust(const Database &core, const std::function<void()> &check);
 
-    std::filesystem::path scratchFile;
     Database db;
     std::unique_ptr<Query> stmtFindFactBlob;
     std::unique_ptr<Query> stmtInsertFactBlob;
@@ -140,6 +143,7 @@ private:
     std::string previousSection;
     std::map<std::string, std::string> previousSectionKinds;
     std::set<std::string> previousSegmentArchiveManifests;
+    bool previousHintsOversized = false;
     RowId previousSeq = 0;
     RowId previousSegment = 0;
     RowId previousSectionId = 0;

@@ -743,33 +743,10 @@ Json RuntimeIpcV2::handleStopAfterSet(const Json &args)
         m_core.m_player->armStopAfterCompletions(value);
         m_stopAfterModeLabel = "count";
     } else if (mode == "album") {
-        const auto &queue = m_core.m_player->queue();
-        const int idx = m_core.m_player->queueIndex();
-        int remainingInAlbum = 1;
-        if (idx >= 0 && static_cast<std::size_t>(idx) < queue.size()) {
-            const Track &cur = queue.at(static_cast<std::size_t>(idx));
-            remainingInAlbum = 1;
-            for (int i = idx + 1; static_cast<std::size_t>(i) < queue.size(); ++i) {
-                const Track &next = queue.at(static_cast<std::size_t>(i));
-                if (next.albumTitle == cur.albumTitle && next.albumArtistName == cur.albumArtistName) {
-                    ++remainingInAlbum;
-                } else {
-                    break;
-                }
-            }
-        }
-        m_core.m_player->armStopAfterCompletions(remainingInAlbum);
+        m_core.m_player->armStopAfterAlbum();
         m_stopAfterModeLabel = "album";
     } else if (mode == "end") {
-        const auto &queue = m_core.m_player->queue();
-        const int idx = m_core.m_player->queueIndex();
-        int remainingToEnd = 1;
-        if (!queue.empty()) {
-            remainingToEnd = idx >= 0 && static_cast<std::size_t>(idx) < queue.size()
-                ? static_cast<int>(queue.size()) - idx
-                : static_cast<int>(queue.size());
-        }
-        m_core.m_player->armStopAfterCompletions(std::max(1, remainingToEnd));
+        m_core.m_player->armStopAfterQueueEnd();
         m_stopAfterModeLabel = "end";
     } else if (mode == "minutes") {
         const int value = nj::hasField(args, "minutes")
@@ -1125,6 +1102,7 @@ Json RuntimeIpcV2::handleAudioProfileSet(const Json &args)
                              "invalid-request");
         }
         profile.replayGain = (rg != "off");
+        if (profile.replayGain) profile.replayGainMode = rg;
         if (m_core.m_database != nullptr) {
             m_core.m_database->setSetting("playback.replayGainMode", rg);
         }
@@ -1135,6 +1113,7 @@ Json RuntimeIpcV2::handleAudioProfileSet(const Json &args)
             return makeError("audio-profile-set \"replaygain_preamp_db\" must be between -24 and 24",
                              "invalid-request");
         }
+        profile.replayGainPreampDb = preamp;
         if (m_core.m_database != nullptr) {
             m_core.m_database->setSetting("playback.replayGainPreampDb", std::format("{:.2f}", preamp));
         }
@@ -1544,7 +1523,8 @@ Json RuntimeIpcV2::handlePlaybackResumeApply(const Json &args)
     const bool playing = state == "playing"
         && !m_core.m_player->queue().at(static_cast<std::size_t>(targetIdx)).hasServiceSource();
     if (m_core.m_playbackStateKeeper != nullptr) {
-        m_core.m_playbackStateKeeper->resumeAt(targetIdx, std::max<std::int64_t>(0, positionMs), playing, 0);
+        m_core.m_playbackStateKeeper->resumeAt(targetIdx, std::max<std::int64_t>(0, positionMs), playing, 0,
+                                                PlaybackStateKeeper::savedListenState(saved));
     } else {
         m_core.m_player->playAt(targetIdx, false, !playing);
         if (positionMs > 0) m_core.m_player->seekTo(positionMs);
@@ -1663,11 +1643,10 @@ Json RuntimeIpcV2::handleQueueSnapshotsList()
     }
     auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
     ensureLibraryReader()->read(ctx->token(), 1, readQueueSnapshotsList,
-        [ctx, reply = std::move(reply), finalize = m_core.m_ipcDeferredFinalizer](Async::Result<Json> result) {
-            Json payload = result.ok() && result.value
+        [ctx, reply = std::move(reply)](Async::Result<Json> result) {
+            reply(result.ok() && result.value
                 ? std::move(*result.value)
-                : makeError(result.error.message.empty() ? "Saved queues read failed" : result.error.message);
-            reply(finalize ? finalize(std::move(payload)) : std::move(payload));
+                : makeError(result.error.message.empty() ? "Saved queues read failed" : result.error.message));
         });
     return Json::object();
 }
@@ -1812,8 +1791,11 @@ Json RuntimeIpcV2::handleQueueSnapshotRestore(const Json &args)
     if (!snap.is_object() || snap.empty()) {
         return makeError("Queue snapshot not found", "not-found");
     }
-    const int playIndex = nj::getInt(args, "play_index", 0);
-    m_core.m_queueSession->restoreSnapshot(snap, key, playIndex);
+    const int playIndex = nj::getInt(args, "play_index", std::max(0, nj::getInt(snap, "index", 0)));
+    if (!m_core.m_queueSession->restoreSnapshot(snap, key, playIndex)) {
+        return makeError("The saved queue could not be restored. Its songs are not available.",
+                         "unavailable");
+    }
     return Json{
         {"restored", true},
         {"key", key},
@@ -1890,14 +1872,15 @@ Json RuntimeIpcV2::handleRateAlbum(const Json &args)
             if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return Json::object();
             return makeError("Deferred IPC reply is unavailable");
         }
-        auto submitRelease = [this, albumArtist, albumTitle, rating, clear, reply = std::move(reply)](const std::string &subject) mutable {
-            if (subject.empty()) {
+        auto rate = [this, albumArtist, albumTitle, rating, clear, reply = std::move(reply)](
+                        std::string album, std::vector<std::string> releases) mutable {
+            if (releases.empty()) {
                 reply(makeError("No Core release found for this album", "not-found"));
                 return;
             }
-            m_core.m_ratingSyncService->editPersonalAnnotation(
-                subject, {}, rating, std::nullopt,
-                [this, subject, albumArtist, albumTitle, rating, clear, reply = std::move(reply)](std::string editId, std::string error) mutable {
+            m_core.m_ratingSyncService->rateReleases(std::move(releases), rating,
+                [this, album = std::move(album), albumArtist, albumTitle, rating, clear, reply = std::move(reply)](
+                    std::string editId, std::string error) mutable {
                     if (!error.empty()) {
                         reply(makeError(error));
                         return;
@@ -1905,7 +1888,7 @@ Json RuntimeIpcV2::handleRateAlbum(const Json &args)
                     ++m_libraryRevision;
                     publishDomainEvent("library", {"album_rating"});
                     reply(Json{
-                        {"release", subject},
+                        {"release", album},
                         {"album_artist", albumArtist},
                         {"album_title", albumTitle},
                         {"rating", clear ? Rating::unset : rating},
@@ -1914,29 +1897,36 @@ Json RuntimeIpcV2::handleRateAlbum(const Json &args)
                     });
                 });
         };
-        if (!releaseId.empty()) {
-            submitRelease(releaseId);
-            return Json::object();
-        }
+        // An album is found by its key first. The key of an album without an
+        // identifier changes with its tags, so the names remain a second way.
         LibraryReader::CatalogueQuery q;
-        q.page = LibraryReader::CatalogueQuery::Page::Albums;
-        q.artist = albumArtist;
+        q.page = LibraryReader::CatalogueQuery::Page::Tracks;
+        q.allArtists = true;
         q.showPlaceholders = false;
+        if (!releaseId.empty()) q.albums.push_back(releaseId);
+        if (!albumTitle.empty()) q.albums.push_back(albumTitle);
         auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
         ensureLibraryReader()->localCatalogue(
             ctx->token(), 1, std::move(q),
-            [ctx, albumTitle, submitRelease = std::move(submitRelease)](Async::Result<LibraryReader::CatalogueRows> res) mutable {
-                std::string matchedRelease;
+            [ctx, releaseId, albumArtist, albumTitle, rate = std::move(rate)](Async::Result<LibraryReader::CatalogueRows> res) mutable {
+                std::string album;
+                std::set<std::string> byKey, byName;
                 if (res.ok() && res.value) {
-                    const std::string albumTitleStd = albumTitle;
-                    for (const Album &a : res.value->albums) {
-                        if (a.title == albumTitleStd && a.browseId.starts_with("release_")) {
-                            matchedRelease = a.browseId;
-                            break;
-                        }
+                    for (const Track &track : res.value->tracks) {
+                        if (!track.localCatalogue || track.localCatalogue->release.empty()) continue;
+                        const auto &identity = *track.localCatalogue;
+                        if (!releaseId.empty() && identity.albumKey == releaseId) byKey.insert(identity.release);
+                        if (track.albumTitle != albumTitle || track.albumArtistName != albumArtist) continue;
+                        byName.insert(identity.release);
+                        if (album.empty()) album = identity.albumKey;
                     }
                 }
-                submitRelease(matchedRelease);
+                if (!byKey.empty() || releaseId.starts_with("release_")) {
+                    album = releaseId;
+                    if (byKey.empty()) byKey.insert(releaseId);
+                    byName = std::move(byKey);
+                }
+                rate(std::move(album), {byName.begin(), byName.end()});
             });
         return Json::object();
     }
@@ -2842,6 +2832,52 @@ Json RuntimeIpcV2::collectExclusionsJson() const
     return out;
 }
 
+namespace {
+
+// Exclusions that a Core library keeps outside the older database.
+struct CoreExclusions {
+    std::vector<std::string> tracks;
+    std::vector<std::string> genres;
+};
+
+void appendCoreExclusions(Json &exclusions, CoreExclusions core)
+{
+    std::set<std::pair<std::string, std::string>> listed;
+    for (const Json &v : exclusions) {
+        listed.emplace(nj::getString(v, "kind"), nj::getString(v, "value"));
+    }
+    const auto append = [&](const std::string &kind, std::vector<std::string> values) {
+        std::sort(values.begin(), values.end());
+        for (std::string &value : values) {
+            if (listed.emplace(kind, value).second) {
+                exclusions.push_back(Json{{"kind", kind}, {"value", std::move(value)}});
+            }
+        }
+    };
+    for (std::string &path : core.tracks) path = TrackJson::publicPath(path);
+    append("track", std::move(core.tracks));
+    append("genre", std::move(core.genres));
+}
+
+CoreExclusions readCoreExclusions(LibraryReader::Stores &stores)
+{
+    CoreExclusions out;
+    if (stores.selectedCatalogue == nullptr) return out;
+    const auto core = muzaiten::domain::CoreStore::open(*stores.selectedCatalogue);
+    if (!core) return out;
+    if (const auto settings = core->genreSettings()) {
+        out.genres.assign(settings->ignored.begin(), settings->ignored.end());
+    }
+    if (const auto files = SelectedRadioLibrary::read(*core, stores.library)) {
+        for (const auto &[filePath, file] : *files) {
+            if (file.canonicalNeverRadio || file.neverRadio) out.tracks.push_back(file.track.path);
+        }
+    }
+    return out;
+}
+
+} // namespace
+
 Json RuntimeIpcV2::handleTasteProfileStatus()
 {
     auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
@@ -2873,7 +2909,7 @@ Json RuntimeIpcV2::handleTasteProfileStatus()
         std::vector<ArtistAgg> topArtists;
         std::vector<GenreAgg> topGenres;
         std::vector<TrackAgg> topTracks;
-        std::vector<std::string> coreIgnoredGenres;
+        CoreExclusions coreExclusions;
     };
 
     auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
@@ -2894,11 +2930,14 @@ Json RuntimeIpcV2::handleTasteProfileStatus()
                     if (const auto gs = core->genreSettings()) {
                         genreAliases = gs->aliases;
                         for (const auto &ig : gs->ignored) {
-                            snap.coreIgnoredGenres.push_back(ig);
+                            snap.coreExclusions.genres.push_back(ig);
                         }
                     }
                     if (const auto files = SelectedRadioLibrary::read(*core, stores.library)) {
                         for (const auto &[filePath, file] : *files) {
+                            if (file.canonicalNeverRadio || file.neverRadio) {
+                                snap.coreExclusions.tracks.push_back(file.track.path);
+                            }
                             trackByPath.insert_or_assign(file.track.path, file.track);
                             genresByPath.insert_or_assign(file.track.path, file.foldedGenres);
                         }
@@ -3073,24 +3112,7 @@ Json RuntimeIpcV2::handleTasteProfileStatus()
             }
 
             Json exclusions = collectExclusionsJson();
-            if (m_core.m_selectedHistory && !snap.coreIgnoredGenres.empty()) {
-                std::unordered_set<std::string> existingGenres;
-                for (const Json &v : exclusions) {
-                    if (nj::getString(v, "kind") == "genre") {
-                        existingGenres.insert(nj::getString(v, "value"));
-                    }
-                }
-                std::vector<std::string> sortedCore = snap.coreIgnoredGenres;
-                std::sort(sortedCore.begin(), sortedCore.end());
-                for (const std::string &g : sortedCore) {
-                    if (!existingGenres.contains(g)) {
-                        exclusions.push_back(Json{
-                            {"kind", "genre"},
-                            {"value", g},
-                        });
-                    }
-                }
-            }
+            appendCoreExclusions(exclusions, std::move(snap.coreExclusions));
 
             Json tasteSeeds = Json::array();
             std::map<std::string, TasteProfile> seeds;
@@ -3127,6 +3149,34 @@ Json RuntimeIpcV2::handleTasteProfileExclude(const Json &args)
         return makeError("Library database is unavailable");
     }
 
+    // On Core the full list needs a read of the library, which runs on the
+    // library reader. The desktop replaces its list with the one in the reply.
+    const auto sendExclusions = [this](Json payload, std::shared_ptr<IpcServer::Reply> sharedReply) {
+        auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
+        ensureLibraryReader()->read(ctx->token(), 1, readCoreExclusions,
+            [this, ctx, payload = std::move(payload), sharedReply = std::move(sharedReply)](
+                Async::Result<CoreExclusions> result) mutable {
+                if (!*sharedReply) return;
+                Json exclusions = collectExclusionsJson();
+                if (result.ok() && result.value) appendCoreExclusions(exclusions, std::move(*result.value));
+                payload["exclusions"] = std::move(exclusions);
+                (*sharedReply)(std::move(payload));
+            });
+    };
+    const auto replyWithExclusions = [this, &sendExclusions](Json payload) {
+        if (!m_core.m_selectedHistory) {
+            payload["exclusions"] = collectExclusionsJson();
+            return payload;
+        }
+        auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+        if (!reply) {
+            if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return Json::object();
+            return makeError("Deferred IPC reply is unavailable");
+        }
+        sendExclusions(std::move(payload), std::make_shared<IpcServer::Reply>(std::move(reply)));
+        return Json::object();
+    };
+
     if (kind == "track") {
         if (m_core.m_selectedHistory) {
             auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
@@ -3138,19 +3188,18 @@ Json RuntimeIpcV2::handleTasteProfileExclude(const Json &args)
             const auto alive = m_alive.token();
             m_core.setTrackFlagForSongAsync(
                 value, "never_radio", !remove,
-                [this, alive, kind, value, remove, sharedReply](bool ok, const std::vector<std::string> &) mutable {
+                [this, alive, kind, value, remove, sharedReply, sendExclusions](bool ok, const std::vector<std::string> &) mutable {
                     if (!alive.alive() || !*sharedReply) return;
                     if (!ok) {
                         (*sharedReply)(makeError("Failed to update track exclusion"));
                         return;
                     }
                     publishDomainEvent("radio", {"exclusions"});
-                    (*sharedReply)(Json{
+                    sendExclusions(Json{
                         {"kind", kind},
                         {"value", value},
                         {"removed", remove},
-                        {"exclusions", collectExclusionsJson()},
-                    });
+                    }, sharedReply);
                 });
             return Json::object();
         }
@@ -3183,7 +3232,7 @@ Json RuntimeIpcV2::handleTasteProfileExclude(const Json &args)
             auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
             m_core.editGenreSettings(
                 edit, m_alive.token(),
-                [this, kind, folded, remove, sharedReply](muzaiten::domain::CoreResult<std::string> res) mutable {
+                [this, kind, remove, sharedReply, sendExclusions](muzaiten::domain::CoreResult<std::string> res) mutable {
                     if (!*sharedReply) return;
                     if (!res) {
                         (*sharedReply)(makeError(res.error().detail));
@@ -3191,12 +3240,11 @@ Json RuntimeIpcV2::handleTasteProfileExclude(const Json &args)
                     }
                     publishDomainEvent("radio", {"exclusions"});
                     publishDomainEvent("library", {"genres"});
-                    (*sharedReply)(Json{
+                    sendExclusions(Json{
                         {"kind", kind},
                         {"value", *res},
                         {"removed", remove},
-                        {"exclusions", collectExclusionsJson()},
-                    });
+                    }, sharedReply);
                 });
             return Json::object();
         }
@@ -3240,12 +3288,11 @@ Json RuntimeIpcV2::handleTasteProfileExclude(const Json &args)
         refreshSearchRanking();
         publishDomainEvent("search", {"ranking"});
         publishDomainEvent("radio", {"exclusions"});
-        return Json{
+        return replyWithExclusions(Json{
             {"kind", kind},
             {"value", value},
             {"removed", remove},
-            {"exclusions", collectExclusionsJson()},
-        };
+        });
     }
 
     if (kind == "artist" || kind == "pattern" || kind == "album") {
@@ -3272,12 +3319,11 @@ Json RuntimeIpcV2::handleTasteProfileExclude(const Json &args)
             return makeError(m_core.m_database->lastError());
         }
         publishDomainEvent("radio", {"exclusions"});
-        return Json{
+        return replyWithExclusions(Json{
             {"kind", kind},
             {"value", value},
             {"removed", remove},
-            {"exclusions", collectExclusionsJson()},
-        };
+        });
     }
 
     return makeError("taste-profile-exclude \"kind\" must be track, genre, artist, album, path, any, or pattern",

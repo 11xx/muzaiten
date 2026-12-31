@@ -8,6 +8,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -158,6 +159,7 @@ void testRefusalsAndSanity(ArtworkSignerClient &client)
         const std::vector<std::uint8_t> webp{'R', 'I', 'F', 'F', 20, 0, 0, 0, 'W', 'E', 'B', 'P', 'V', 'P', '8', ' '};
         const auto res = client.sign(webp);
         check(!res.ok && res.error == "unsupported-format", "WebP refused as unsupported-format");
+        check(res.refused, "an examined image is marked as refused");
     }
 
     // GIF magic refused.
@@ -221,7 +223,7 @@ void testCrashRecovery(ArtworkSignerClient &client)
     check(after.palette == before.palette, "recovered palette identical");
 }
 
-// Optional conformance check against music-data Draft 6 vectors when present alongside checkout.
+// Conformance check against the music-data Draft 6 vectors in tests/musicdata/contract.tar.gz.
 std::optional<std::string> extractJsonString(std::string_view block, std::string_view key)
 {
     const std::string needle = "\"" + std::string(key) + "\":";
@@ -245,13 +247,16 @@ std::optional<int> extractJsonInt(std::string_view block, std::string_view key)
     return std::stoi(std::string(block.substr(p)));
 }
 
-void testOptionalMusicDataVectorParity(ArtworkSignerClient &client)
+void testMusicDataVectorParity(ArtworkSignerClient &client)
 {
-    const std::filesystem::path vecDir("/home/lobo/code/music-data/vectors/artwork");
-    const std::filesystem::path manifestPath = vecDir / "manifest.json";
-    if (!std::filesystem::exists(manifestPath)) return;
-
-    std::ifstream in(manifestPath);
+    const char *configured = std::getenv("MUZAITEN_ARTWORK_VECTORS");
+    if (configured == nullptr || *configured == '\0') {
+        std::cout << "SKIP music-data vectors: set MUZAITEN_ARTWORK_VECTORS to vectors/artwork\n";
+        return;
+    }
+    const std::filesystem::path vecDir(configured);
+    std::ifstream in(vecDir / "manifest.json");
+    check(in.good(), "read manifest.json in " + vecDir.string());
     if (!in) return;
     std::ostringstream ss;
     ss << in.rdbuf();
@@ -361,7 +366,7 @@ int main()
     testSyntheticJpegAndPng(client);
     testRefusalsAndSanity(client);
     testCrashRecovery(client);
-    testOptionalMusicDataVectorParity(client);
+    testMusicDataVectorParity(client);
     client.shutdown();
     testCancelActiveFastShutdown();
 

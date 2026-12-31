@@ -32,6 +32,10 @@ more unfamiliar music. For just this session, try **Radio > Adventurous
 sets how many can be left when it starts looking for more. If your next
 song takes a while to appear, raise the threshold.
 
+**Anchor** applies to the next Radio you start. **Stay near the start**
+keeps comparing picks with the song or artist you started from. **Drift
+with what plays** lets the songs that play set the direction.
+
 Radio uses genre, year, ratings and listening history. For a closer match,
 run [sound analysis](semantic-analysis.md). When both songs have compatible
 measurements and sound comparisons, Radio uses tempo, energy and sound
@@ -43,7 +47,8 @@ to genre. You can still start Radio without downloading anything.
 Open **Radio > Taste profile...** to see the artists, genres and songs
 behind your recommendations. Use **Start radio** to play from that mix.
 In **Exclusions**, choose a kind, type an artist, genre or track and
-choose **Exclude**. **Remove** lets it back in.
+choose **Exclude**. **Remove** lets it back in. Excluding an artist also
+leaves out songs that credit them next to someone else.
 
 On a Library song's menu, **Never pick in radio** keeps it out of Radio.
 **Don't learn from this track** keeps your listening to that song from

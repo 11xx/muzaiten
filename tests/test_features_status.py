@@ -310,6 +310,18 @@ class FeaturesStatusTest(unittest.TestCase):
             writer.stdin.write("release\n")
             writer.stdin.flush()
 
+    def test_refresh_refuses_a_newer_store(self):
+        # The next schema may add a column that this build would drop the table for.
+        with closing(sqlite3.connect(self.store)) as db, db:
+            db.execute("ALTER TABLE features ADD COLUMN added_later REAL")
+            db.execute("UPDATE meta SET value = '6' WHERE key = 'schema_version'")
+        before = self.snapshot(self.store)
+        result = self.features("refresh", "--library", str(self.library), "--no-semantic", "--json")
+        self.assert_unchanged(self.store, before)
+        self.assertEqual(result.returncode, 4, result.stderr)
+        self.assertIn("feature store unsupported", result.stderr)
+        self.assertIn("schema version 6, newer than this build's 5", result.stderr)
+
     def test_absent_store_is_not_created(self):
         missing_file = self.store.parent / "absent.sqlite"
         missing_parent = self.root / "absent-dir" / "nested" / "features.sqlite"

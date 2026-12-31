@@ -161,6 +161,8 @@ std::string submissionSnapshot(const Track &track)
     const auto display = track.persistedDisplayFields(Track::Destination::Private);
     Track clean;
     clean.title = display.title;
+    // ListenBrainz gets the file name for a song without a title.
+    clean.filename = track.filename;
     clean.artistName = display.artistName;
     clean.albumTitle = display.albumTitle;
     clean.albumArtistName = display.albumArtistName;

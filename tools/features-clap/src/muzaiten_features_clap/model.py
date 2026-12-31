@@ -14,7 +14,8 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 from .db import normalize_vector
-from .install import install_directory
+from .embedder import AudioDecodeError
+from .install import download_directory, install_directory
 
 MODEL_NAME = "laion-clap-music-audioset"
 MODEL_VERSION = "music_audioset_epoch_15_esc_90.14.pt"
@@ -268,9 +269,7 @@ def download_artifacts(
     sizes = [artifacts[filename].get("bytes") for filename in to_download]
     total = sum(size for size in sizes if isinstance(size, int)) or None
 
-    target.parent.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=f".{ARTIFACT_DIRNAME}-", dir=target.parent))
-    try:
+    with download_directory(target) as staging:
         for filename in reusable:
             shutil.copy2(target / filename, staging / filename)
         completed = 0
@@ -300,9 +299,6 @@ def download_artifacts(
             raise RuntimeError("downloaded CLAP artifacts failed manifest verification")
         install_directory(staging, target)
         return ArtifactDownload(target, downloaded=True)
-    finally:
-        if staging.exists():
-            shutil.rmtree(staging)
 
 
 def _verify_sha256(path: Path) -> None:
@@ -443,6 +439,9 @@ def _run_ffmpeg(command: list[str], timeout: float | None = None):
         raise RuntimeError(
             "ffmpeg is required to decode audio; install ffmpeg and ensure it is on PATH"
         ) from exc
+    except subprocess.CalledProcessError as exc:
+        detail = exc.stderr.decode("utf-8", "replace").strip() if exc.stderr else ""
+        raise AudioDecodeError(detail or f"ffmpeg exited with status {exc.returncode}") from exc
 
 
 def decode_audio_ffmpeg(path: Path, duration_ms: int | None = None, offset_ms: int | None = None):
@@ -470,7 +469,7 @@ def decode_audio_ffmpeg(path: Path, duration_ms: int | None = None, offset_ms: i
         completed = _run_ffmpeg(_decode_audio_command(path))
     audio = np.frombuffer(completed.stdout, dtype="<f4").astype("float32", copy=True)
     if audio.size == 0:
-        raise RuntimeError(f"ffmpeg decoded no audio from {path}")
+        raise AudioDecodeError(f"ffmpeg decoded no audio from {path}")
     return audio.reshape(1, -1)
 
 

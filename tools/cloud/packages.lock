@@ -175,6 +175,7 @@ fc23170281e0455ab02ab8b0041eac4b3f46a3ae9df165c117999260ccbc093a  pool/main/g/gr
 744fefd339fd4e7281a7540e2dc03593fb22046ec1fbbe8581dc2a42c63b5ee6  pool/main/g/gst-plugins-bad1.0/gstreamer1.0-plugins-extra_1.28.6-1ubuntu1_amd64.deb
 98e9c4759c232b81721faba966d2a7d962d9ff690da366b2f931303a247c183f  pool/main/g/gst-plugins-bad1.0/libgstreamer-plugins-extra1.0-0_1.28.6-1ubuntu1_amd64.deb
 7f9d1e38dafb4bab7785831291f5e02bd583cc17599e86bbff782b936c55b9b2  pool/main/g/gst-plugins-base1.0/gir1.2-gst-plugins-base-1.0_1.28.7-1ubuntu0.3_amd64.deb
+2935e26f68f84df204a05ec41fd2b579740cee42296ca7c161668e11679c2d87  pool/main/g/gst-plugins-base1.0/gstreamer1.0-alsa_1.28.7-1ubuntu0.3_amd64.deb
 ee5729dc9a0e84e18e3d1791c59252d005744128a1969a5a47217ad20720cc1b  pool/main/g/gst-plugins-base1.0/gstreamer1.0-plugins-base_1.28.7-1ubuntu0.3_amd64.deb
 3e8715996eae58d17ffda46c3966791a71cf9b03a955eb7bad63838fe20abd92  pool/main/g/gst-plugins-base1.0/libgstreamer-gl1.0-0_1.28.7-1ubuntu0.3_amd64.deb
 cb4799acc89c45e236baa4807b9c1639e5b3ef785c02971e901607e14dc11978  pool/main/g/gst-plugins-base1.0/libgstreamer-plugins-base1.0-0_1.28.7-1ubuntu0.3_amd64.deb

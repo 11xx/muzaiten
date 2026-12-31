@@ -90,6 +90,12 @@ int linkWithoutHardLinks(const char *, const char *)
     return -1;
 }
 
+int linkNotImplemented(const char *, const char *)
+{
+    errno = ENOSYS;
+    return -1;
+}
+
 int linkFailingUnexpectedly(const char *, const char *)
 {
     errno = EIO;
@@ -120,7 +126,9 @@ public:
         NT_CASE(refusesSymlinkAppearingBeforePublication)
         NT_CASE(replacesExplicitlyAfterDestinationAppeared)
         NT_CASE(replacementKeepsExistingPermissions)
+        NT_CASE(publishesLongestFileName)
         NT_CASE(fallbackPublishesWithoutHardLinks)
+        NT_CASE(fallbackPublishesWhereLinkIsNotImplemented)
         NT_CASE(fallbackRefusesDestinationAppearingBeforePublication)
         NT_CASE(fallbackFailureKeepsForeignReplacement)
         NT_CASE(fallbackFailureLeavesOwnEntry)
@@ -201,6 +209,19 @@ public:
         NT_COMPARE(permissionBits(path), before);
     }
 
+    void publishesLongestFileName()
+    {
+        const auto directory = freshDirectory("long-name");
+        const std::string name = std::string(250, 'n') + ".json";
+        const auto path = directory / name;
+        NT_COMPARE(publishBytes(path, kExportContent, false), FilePublish::Outcome::Published);
+        NT_COMPARE(publishBytes(path, kForeignContent, false), FilePublish::Outcome::Exists);
+        NT_COMPARE(contents(path), kExportContent);
+        NT_COMPARE(publishBytes(path, kForeignContent, true), FilePublish::Outcome::Published);
+        NT_COMPARE(contents(path), kForeignContent);
+        NT_COMPARE(entries(directory), std::vector<std::string>{name});
+    }
+
     void fallbackPublishesWithoutHardLinks()
     {
         const auto directory = freshDirectory("fallback");
@@ -211,6 +232,17 @@ public:
         NT_COMPARE(contents(path), kExportContent);
         NT_COMPARE(permissionBits(path), referencePermissionBits(freshDirectory("reference-fallback")));
         NT_COMPARE(entries(directory), (std::vector<std::string>{"export.json"}));
+    }
+
+    void fallbackPublishesWhereLinkIsNotImplemented()
+    {
+        const SeamReset reset;
+        const auto directory = freshDirectory("fallback-enosys");
+        const auto path = directory / "export.json";
+        FilePublish::setLinkFunctionForTesting(linkNotImplemented);
+        NT_COMPARE(publishBytes(path, kExportContent, false), FilePublish::Outcome::Published);
+        NT_COMPARE(contents(path), kExportContent);
+        NT_COMPARE(entries(directory), std::vector<std::string>{"export.json"});
     }
 
     void fallbackRefusesDestinationAppearingBeforePublication()

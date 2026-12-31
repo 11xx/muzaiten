@@ -15,12 +15,27 @@ override MUZAITEN_LASTFM_SHARED_SECRET := $(value MUZAITEN_LASTFM_SHARED_SECRET)
 endif
 -include .env
 
+# packaging/build-release.sh reads .env with a shell, which drops the quotes
+# around a value. Make keeps them as part of it.
+unquote = $(patsubst "%",%,$(patsubst '%',%,$(strip $(1))))
+ifeq ($(origin MUZAITEN_LASTFM_API_KEY),file)
+MUZAITEN_LASTFM_API_KEY := $(call unquote,$(MUZAITEN_LASTFM_API_KEY))
+endif
+ifeq ($(origin MUZAITEN_LASTFM_SHARED_SECRET),file)
+MUZAITEN_LASTFM_SHARED_SECRET := $(call unquote,$(MUZAITEN_LASTFM_SHARED_SECRET))
+endif
+
+# Targets share one build directory, so -j must not run them side by side.
+# CMake chooses the number of compile jobs itself.
+.NOTPARALLEL:
+
 .PHONY: help configure build build-release seed-build rebuild prepare-landing test test-all test-asan test-release smoke run dev install uninstall clean distclean
 
 BUILD_DIR                  ?= build
 RELEASE_BUILD_DIR          ?= build-release
 ASAN_BUILD_DIR             ?= build-asan
 ASAN_JOBS                  ?= 2
+TEST_JOBS                  ?= $(default_landing_parallel)
 CTEST_REGEX                ?=
 ASAN_OPTIONS               ?= detect_leaks=0:halt_on_error=1:detect_stack_use_after_return=1
 UBSAN_OPTIONS              ?= print_stacktrace=1:halt_on_error=1
@@ -59,10 +74,9 @@ cache_options = base_dir=$(CURDIR);sloppiness=pch_defines,time_macros$(if $(wild
 # Default parallelism for prepare-landing: half of available CPUs, clamped to
 # [2, 8], while honoring any caller-supplied CMAKE_BUILD_PARALLEL_LEVEL.
 default_landing_parallel = $(shell n=$$(nproc 2>/dev/null || echo 4); p=$$((n / 2)); [ $$p -lt 2 ] && p=2; [ $$p -gt 8 ] && p=8; echo $$p)
-QT_QPA_PLATFORM            ?= offscreen
 MUZAITEN_LASTFM_API_KEY    ?=
 MUZAITEN_LASTFM_SHARED_SECRET ?=
-APP := $(BUILD_DIR)/muzaiten
+APP := $(abspath $(BUILD_DIR))/muzaiten
 
 help:
 	@printf '%s\n' \
@@ -75,7 +89,7 @@ help:
 		'  make test-all   Build and run all retained CTests' \
 		'  make test-asan  Build and run CTests under ASan+UBSan in $(ASAN_BUILD_DIR)' \
 		'  make test-release  Verify package, compatibility, and file-publication checks' \
-		'  make smoke      Run the existing build offscreen as a startup smoke test' \
+		'  make smoke      Start the existing build offscreen with a private profile' \
 		'  make run        Launch the existing build with --verbose (XDG dirs)' \
 		'  make dev        Build and launch with isolated ./dev-state (MUZAITEN_DEV_STATE)' \
 		'  make install    Install the existing build (user-space ~/.local by default)' \
@@ -93,14 +107,16 @@ help:
 		'  MUZAITEN_FAST_DEV=ON|OFF     (RelWithDebInfo -O1 -g1 dev preset; default ON for RelWithDebInfo)' \
 		'  RELEASE_BUILD_DIR=build-release  (separate build directory for make build-release)' \
 		'  ASAN_BUILD_DIR=build-asan    (separate build directory for make test-asan)' \
+		'  TEST_JOBS=4                  (CTest parallelism for make test-all)' \
 		'  ASAN_JOBS=2                  (CTest parallelism for make test-asan)' \
 		'  CTEST_REGEX=...              (optional test filter regex for make test-asan)' \
 		'  MUZAITEN_LASTFM_API_KEY=...     (set in .env or environment; passed via env, not CMake cache)' \
 		'  MUZAITEN_LASTFM_SHARED_SECRET=...'
 
-configure: export MUZAITEN_LASTFM_API_KEY ?=
-configure: export MUZAITEN_LASTFM_SHARED_SECRET ?=
-configure:
+# Every goal that builds configures for itself. As a shared prerequisite the step
+# would run once per make call, so `make build test` would test a build without
+# tests.
+define configure_build
 	@if [ -f "$(BUILD_DIR)/CMakeCache.txt" ]; then \
 		prog=$$(sed -n 's/^CMAKE_MAKE_PROGRAM:[^=]*=//p' "$(BUILD_DIR)/CMakeCache.txt"); \
 		if [ -n "$$prog" ] && [ ! -x "$$prog" ]; then \
@@ -121,6 +137,12 @@ configure:
 		$(if $(MUZAITEN_ALLOCATOR),-DMUZAITEN_ALLOCATOR="$(MUZAITEN_ALLOCATOR)") \
 		-DCMAKE_C_COMPILER_LAUNCHER="$(if $(COMPILER_CACHE),$(COMPILER_CACHE);$(cache_options))" \
 		-DCMAKE_CXX_COMPILER_LAUNCHER="$(if $(COMPILER_CACHE),$(COMPILER_CACHE);$(cache_options))"
+endef
+
+configure build prepare-landing: export MUZAITEN_LASTFM_API_KEY ?=
+configure build prepare-landing: export MUZAITEN_LASTFM_SHARED_SECRET ?=
+configure:
+	$(configure_build)
 
 # Configure leaves a marker behind when the compiler, Qt, or a packaged
 # dependency differs from the recorded fingerprint; the objects may predate
@@ -130,7 +152,8 @@ prepare-landing: BUILD_TARGETS := --target landing-inputs
 prepare-landing: override MUZAITEN_LASTFM_API_KEY :=
 prepare-landing: override MUZAITEN_LASTFM_SHARED_SECRET :=
 prepare-landing: export CMAKE_BUILD_PARALLEL_LEVEL ?= $(default_landing_parallel)
-build prepare-landing: configure
+build prepare-landing:
+	$(configure_build)
 	@if [ -f "$(BUILD_DIR)/toolchain-changed.stamp" ]; then \
 		rm -f "$(BUILD_DIR)/toolchain-changed.stamp"; \
 		env -u MUZAITEN_LASTFM_API_KEY -u MUZAITEN_LASTFM_SHARED_SECRET \
@@ -158,14 +181,15 @@ rebuild: clean build
 test: prepare-landing
 	tools/test-session "$(BUILD_DIR)" python3 -IB tools/check-landing.py "$(BUILD_DIR)"
 
-test-all test-release: override BUILD_TESTING := ON
-test-all test-release: build
-
 test-release:
+	@$(MAKE) --no-print-directory build BUILD_TESTING=ON
 	tools/test-session "$(BUILD_DIR)" $(CTEST) --test-dir "$(BUILD_DIR)" -L '^publication$$' -j1 --no-tests=error --output-on-failure
 
+# Checks marked RUN_SERIAL measure real time or claim a shared name. CTest runs
+# them alone, after the others.
 test-all:
-	tools/test-session "$(BUILD_DIR)" $(CTEST) --test-dir "$(BUILD_DIR)" -j1 --no-tests=error --output-on-failure
+	@$(MAKE) --no-print-directory build BUILD_TESTING=ON
+	tools/test-session "$(BUILD_DIR)" $(CTEST) --test-dir "$(BUILD_DIR)" -j"$(TEST_JOBS)" --no-tests=error --output-on-failure
 
 test-asan:
 	@$(MAKE) --no-print-directory build \
@@ -182,19 +206,20 @@ test-asan:
 		-j"$(ASAN_JOBS)" --no-tests=error --output-on-failure
 
 smoke:
-	timeout 2s env QT_QPA_PLATFORM=$(QT_QPA_PLATFORM) ./$(APP) gui; \
+	tools/test-session "$(BUILD_DIR)" env SDL_VIDEO_DRIVER=offscreen SDL_AUDIO_DRIVER=dummy \
+		timeout 2s "$(abspath $(APP))" gui; \
 	status=$$?; \
 	if [ $$status -ne 0 ] && [ $$status -ne 124 ]; then \
 		exit $$status; \
 	fi
 
 run:
-	./$(APP) gui --verbose
+	$(APP) gui --verbose
 
 # Dev launcher: MUZAITEN_DEV_STATE points all dirs at ./dev-state (CWD-relative),
 # so data/state/cache are isolated in the repo and shared across every build dir.
 dev: build
-	env -u MUZAITEN_LASTFM_API_KEY -u MUZAITEN_LASTFM_SHARED_SECRET MUZAITEN_DEV_STATE=1 ./$(APP) gui --verbose
+	env -u MUZAITEN_LASTFM_API_KEY -u MUZAITEN_LASTFM_SHARED_SECRET MUZAITEN_DEV_STATE=1 $(APP) gui --verbose
 
 # Installs the existing build. Run `make build` (optionally with
 # CMAKE_BUILD_TYPE=Release) first. Defaults to the user-space ~/.local prefix

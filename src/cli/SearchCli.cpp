@@ -1,6 +1,7 @@
 #include "cli/SearchCli.h"
 
 #include "db/Database.h"
+#include "domain/CoreStore.h"
 #include "native/Crypto.h"
 #include "native/ScopeGuard.h"
 #include "projections/CatalogueCompiler.h"
@@ -93,6 +94,10 @@ LoadResult loadIndex(const StoreFile &library, Search::SearchIndex &index, bool 
             const auto current = source.signature();
             if (!current.valid()) throw std::runtime_error("Selected search content revision is unavailable");
             result.sourceRevision = current.catalogueRevision;
+            // Rating edits do not move the revision that keeps a saved index current.
+            const auto store = muzaiten::domain::CoreStore::open(*core);
+            if (!store) throw std::runtime_error(store.error().detail);
+            const auto ratings = Search::readStoredRatings(*store);
             const std::string cache = Search::scopedCachePath(core.get());
             const std::string catPath = muzaiten::projections::catalogueProjectionPath(*core);
             const std::string expectedStamp = muzaiten::projections::catalogueStampFromSignature(current);
@@ -107,6 +112,7 @@ LoadResult loadIndex(const StoreFile &library, Search::SearchIndex &index, bool 
                     db.rollbackTransaction();
                     rollback.dismiss();
                     index.attachMapped(std::move(mapped));
+                    index.applyStoredRatings(ratings);
                     result.trackCount = index.size();
                     result.cacheReason = "hit";
                     result.usedCache = true;
@@ -127,6 +133,7 @@ LoadResult loadIndex(const StoreFile &library, Search::SearchIndex &index, bool 
                 throw std::runtime_error("Selected search sources changed during the read");
             if (prepared) prepared->publish();
             index.build(std::move(records));
+            if (hit) index.applyStoredRatings(ratings);
             result.trackCount = index.size();
             result.usedCache = hit;
             result.wasStale = cached.ok && !hit;

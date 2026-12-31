@@ -117,6 +117,43 @@ static bool matches(const mzt_json *value, const char *expected) {
            !memcmp(value->u.str.ptr, expected, value->u.str.len);
 }
 
+/* Reads all output of a command and ends it when it takes too long. */
+static char *read_process(SDL_Process *process, Uint64 limit_ms, size_t *size, int *code) {
+    SDL_IOStream *output = SDL_GetProcessOutput(process);
+    Uint64 until = SDL_GetTicks() + limit_ms;
+    char *reply = NULL;
+    size_t used = 0, capacity = 0;
+    bool finished = false;
+    while (output) {
+        if (used + 1 >= capacity) {
+            capacity = capacity ? capacity * 2 : 4096;
+            char *grown = SDL_realloc(reply, capacity);
+            if (!grown) break;
+            reply = grown;
+        }
+        size_t count = SDL_ReadIO(output, reply + used, capacity - used - 1);
+        used += count;
+        if (count) continue;
+        SDL_IOStatus status = SDL_GetIOStatus(output);
+        if (status == SDL_IO_STATUS_EOF) finished = true;
+        if (status != SDL_IO_STATUS_NOT_READY || SDL_GetTicks() >= until) break;
+        SDL_Delay(5);
+    }
+    while (finished && !SDL_WaitProcess(process, false, code)) {
+        if (SDL_GetTicks() >= until) finished = false;
+        else SDL_Delay(5);
+    }
+    if (!finished) {
+        SDL_KillProcess(process, true);
+        SDL_WaitProcess(process, true, NULL);
+        SDL_free(reply);
+        return NULL;
+    }
+    reply[used] = 0;
+    *size = used;
+    return reply;
+}
+
 /* The CLI owns selection and lineage validation. For a selected pointer, ask
  * its read-only status command to fence the live generation, without opening
  * stores here or invoking runtime start. */
@@ -132,7 +169,8 @@ static bool selected_generation(const mzt_paths *paths, const char *profile, cha
     if (!process) return false;
     int code = -1;
     size_t size = 0;
-    char *reply = SDL_ReadProcess(process, &size, &code);
+    /* The same wait as for the owner's answer in request_raise. */
+    char *reply = read_process(process, 15000, &size, &code);
     SDL_DestroyProcess(process);
     mzt_json *doc = reply ? mzt_json_parse(reply, size) : NULL;
     const char *id = mzt_json_str(mzt_json_get(doc, "generation"), "");

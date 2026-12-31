@@ -4,6 +4,7 @@ Run with python3 tests/check_umber_activation.py UMBER RUNTIME [QT_DESKTOP].
 Requires python-xlib, dbus-python, PyGObject and an sd-bus-enabled Umber.
 """
 import hashlib
+import importlib.util
 import json
 import os
 import shutil
@@ -16,6 +17,10 @@ import time
 
 
 def isolated():
+    missing = [name for name in ("dbus", "gi", "Xlib") if importlib.util.find_spec(name) is None]
+    if missing:
+        print("skipped: no Python module", *missing)
+        sys.exit(77)
     cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "muzaiten"
     cache.mkdir(parents=True, exist_ok=True)
     binaries = [str(Path(arg).absolute()) for arg in sys.argv[1:]]

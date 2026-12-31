@@ -331,59 +331,50 @@ mzt_text_style mzt_style_info(uint32_t style_id) {
     }
 }
 
+/* Skin and layout files accept more than the window can use. The nearest usable size is
+ * closer to what the file asks for than the built-in one. */
+static float usable_size(float wanted, float lo, float hi, float fallback) {
+    if (!isfinite(wanted) || wanted <= 0.0f) return fallback;
+    return fminf(fmaxf(wanted, lo), hi);
+}
+
 mzt_text_style mzt_style_info_for(const mzt_ui *ui, uint32_t style_id) {
     mzt_text_style st = mzt_style_info(style_id);
     if (ui == NULL) return st;
-    if ((style_id == STYLE_BODY || style_id == STYLE_BODY_MEDIUM || style_id == STYLE_BODY_BOLD) &&
-        ui->skin.type.body_size >= 8.0f && ui->skin.type.body_size <= 24.0f &&
-        fabsf(ui->skin.type.body_size - 12.0f) > 0.01f) {
-        st.size += (ui->skin.type.body_size - 12.0f);
-        if (st.size < 8.0f) st.size = 8.0f;
-    } else if ((style_id == STYLE_SMALL || style_id == STYLE_SMALL_MEDIUM ||
-                style_id == STYLE_SMALL_SEMIBOLD || style_id == STYLE_SMALL_BOLD) &&
-               ui->skin.type.small_size >= 8.0f && ui->skin.type.small_size <= 24.0f &&
-               fabsf(ui->skin.type.small_size - 11.5f) > 0.01f) {
-        st.size += (ui->skin.type.small_size - 11.5f);
-        if (st.size < 8.0f) st.size = 8.0f;
+    if (style_id == STYLE_BODY || style_id == STYLE_BODY_MEDIUM || style_id == STYLE_BODY_BOLD) {
+        st.size = fmaxf(8.0f, st.size + usable_size(ui->skin.type.body_size, 8.0f, 24.0f, 12.0f) - 12.0f);
+    } else if (style_id == STYLE_SMALL || style_id == STYLE_SMALL_MEDIUM ||
+               style_id == STYLE_SMALL_SEMIBOLD || style_id == STYLE_SMALL_BOLD) {
+        st.size = fmaxf(8.0f, st.size + usable_size(ui->skin.type.small_size, 8.0f, 24.0f, 11.5f) - 11.5f);
     }
     return st;
 }
 
 float mzt_ui_menu_height(const mzt_ui *ui) {
-    float h = (ui != NULL && ui->skin.geometry.menu_height >= 18.0f && ui->skin.geometry.menu_height <= 36.0f)
-        ? ui->skin.geometry.menu_height : 22.0f;
-    return h;
+    return usable_size(ui != NULL ? ui->skin.geometry.menu_height : 0.0f, 18.0f, 36.0f, 22.0f);
 }
 
 float mzt_ui_nav_height(const mzt_ui *ui) {
-    float h = (ui != NULL && ui->skin.geometry.nav_height >= 24.0f && ui->skin.geometry.nav_height <= 48.0f)
-        ? ui->skin.geometry.nav_height : 34.0f;
-    return h;
+    return usable_size(ui != NULL ? ui->skin.geometry.nav_height : 0.0f, 24.0f, 48.0f, 34.0f);
 }
 
 float mzt_ui_player_height(const mzt_ui *ui) {
-    if (ui != NULL && ui->skin.geometry.player_height >= 48.0f && ui->skin.geometry.player_height <= 96.0f &&
-        fabsf(ui->skin.geometry.player_height - 62.0f) > 0.5f) {
-        return ui->skin.geometry.player_height;
+    if (ui == NULL) return 66.0f;
+    /* The built-in value leaves the height to the layout. */
+    if (ui->skin.geometry.player_height > 0.0f && fabsf(ui->skin.geometry.player_height - 62.0f) > 0.5f) {
+        return usable_size(ui->skin.geometry.player_height, 48.0f, 96.0f, 66.0f);
     }
-    if (ui != NULL && ui->layout.player_bar_height >= 48 && ui->layout.player_bar_height <= 96) {
-        return (float)ui->layout.player_bar_height;
-    }
-    return 66.0f;
+    return usable_size((float)ui->layout.player_bar_height, 48.0f, 96.0f, 66.0f);
 }
 
 float mzt_ui_control_radius(const mzt_ui *ui) {
-    if (ui != NULL && ui->skin.radius.control_r >= 0.0f && ui->skin.radius.control_r <= 12.0f) {
-        return ui->skin.radius.control_r;
-    }
-    return 4.0f;
+    float r = ui != NULL ? ui->skin.radius.control_r : 4.0f;
+    return r >= 0.0f ? fminf(r, 12.0f) : 4.0f;
 }
 
 float mzt_ui_card_radius(const mzt_ui *ui) {
-    if (ui != NULL && ui->skin.radius.card_r >= 0.0f && ui->skin.radius.card_r <= 16.0f) {
-        return ui->skin.radius.card_r;
-    }
-    return 6.0f;
+    float r = ui != NULL ? ui->skin.radius.card_r : 6.0f;
+    return r >= 0.0f ? fminf(r, 16.0f) : 6.0f;
 }
 
 gishur_status mzt_gishur_umber_measure(void *user_data, gishur_id node_id,
@@ -2527,13 +2518,18 @@ bool mzt_prompt_matches_existing_playlist(const mzt_ui *ui, const mzt_ipc_state 
     return false;
 }
 
-void mzt_sel_clear(mzt_ui *ui) {
-    if (ui == NULL) return;
+static void clear_rows(mzt_ui *ui) {
     ush_selection_clear(ui->row_selection);
     ui->selected_row_count = 0;
     ui->selected_row = -1;
     ui->focused_row = -1;
     ui->selection_anchor_row = -1;
+}
+
+void mzt_sel_clear(mzt_ui *ui) {
+    if (ui == NULL) return;
+    clear_rows(ui);
+    ui->library_marks.valid = ui->library_marks.missing = false;
 }
 
 bool mzt_sel_contains(const mzt_ui *ui, int row) {
@@ -3294,6 +3290,9 @@ void mzt_ui_destroy(mzt_ui *ui) {
     mzt_catalog_free(&ui->catalog);
     free(ui->files_entries);
     free(ui->selected_rows);
+    free(ui->library_marks.items);
+    free(ui->library_marks.paths);
+    free(ui->library_marks.rows);
     free(ui->queue_drag);
     free(ui->queue_moved);
     free(ui->queue_frame_keys);
@@ -3508,6 +3507,17 @@ size_t mzt_ui_list_skins(const mzt_ui *ui, char (*out_names)[64], size_t max_nam
     return mzt_skin_list_available(cfg_dir, out_names, max_names);
 }
 
+/* The reason starts with the full path of the file, which would push it out of the notice. */
+static void report_refused_file(mzt_ui *ui, const char *kind, const char *reason) {
+    fprintf(stderr, "muzaiten-umber: %s file not loaded: %s\n", kind, reason);
+    const char *text = reason;
+    for (const char *c = reason; *c != '\0' && *c != ':'; ++c) {
+        if (*c == '/') text = c + 1;
+    }
+    snprintf(ui->file_notice, sizeof(ui->file_notice), "%s file not loaded. %s", kind, text);
+    mzt_ui_set_notice_ex(ui, ui->file_notice, true, false, 12000);
+}
+
 void mzt_ui_load_workspace_and_skin(mzt_ui *ui, const char *explicit_layout_path,
                                     bool has_preset_override, mzt_preset preset_override,
                                     bool update_view, const mzt_session_state *ss) {
@@ -3532,8 +3542,13 @@ void mzt_ui_load_workspace_and_skin(mzt_ui *ui, const char *explicit_layout_path
             mzt_ui_set_notice(ui, wres.notice);
         }
     }
+    ui->file_notice[0] = '\0';
+    if (err[0] != '\0') report_refused_file(ui, "Layout", err);
 
-    (void)mzt_ui_load_skin_name(ui, ui->layout.skin_name, NULL, 0U);
+    char skin_err[256] = "";
+    if (!mzt_ui_load_skin_name(ui, ui->layout.skin_name, skin_err, sizeof(skin_err)) && skin_err[0] != '\0') {
+        report_refused_file(ui, "Skin", skin_err);
+    }
 
     /* Declarative layouts own the view modes. A preset-only install can still
      * restore modes recorded by an older client. */
@@ -3771,6 +3786,181 @@ failed:
     mzt_sel_clear(ui);
 }
 
+static const char *library_row_path(const mzt_ui *ui, int row) {
+    if (row < 0 || row >= ui->catalog.filtered_count) return "";
+    const int track = ui->catalog.filtered_indices[row];
+    return track >= 0 && track < ui->catalog.track_count ? ui->catalog.tracks[track].path : "";
+}
+
+static bool library_marks_reserve(mzt_library_marks *marks, int rows) {
+    const size_t need = (size_t)rows + MZT_MARK_ROLES;
+    if (need > marks->cap) {
+        mzt_library_mark *items = realloc(marks->items, need * sizeof(*items));
+        if (!items) return false;
+        marks->items = items;
+        marks->cap = need;
+    }
+    if (rows > marks->row_cap) {
+        int *copy = realloc(marks->rows, (size_t)rows * sizeof(*copy));
+        if (!copy) return false;
+        marks->rows = copy;
+        marks->row_cap = rows;
+    }
+    return true;
+}
+
+/* Remember which selection the marks describe, to notice when a listener makes another. */
+static bool library_marks_describe(mzt_ui *ui) {
+    mzt_library_marks *marks = &ui->library_marks;
+    if (!library_marks_reserve(marks, ui->selected_row_count)) return false;
+    marks->row_count = ui->selected_row_count;
+    if (marks->row_count) memcpy(marks->rows, ui->selected_rows, (size_t)marks->row_count * sizeof(*marks->rows));
+    marks->roles[MZT_MARK_SELECTED] = ui->selected_row;
+    marks->roles[MZT_MARK_FOCUSED] = ui->focused_row;
+    marks->roles[MZT_MARK_ANCHOR] = ui->selection_anchor_row;
+    return true;
+}
+
+static bool library_marks_current(const mzt_ui *ui) {
+    const mzt_library_marks *marks = &ui->library_marks;
+    return marks->valid && marks->row_count == ui->selected_row_count &&
+           marks->roles[MZT_MARK_SELECTED] == ui->selected_row &&
+           marks->roles[MZT_MARK_FOCUSED] == ui->focused_row &&
+           marks->roles[MZT_MARK_ANCHOR] == ui->selection_anchor_row &&
+           (!marks->row_count ||
+            memcmp(marks->rows, ui->selected_rows, (size_t)marks->row_count * sizeof(*marks->rows)) == 0);
+}
+
+static bool library_marks_capture(mzt_ui *ui) {
+    mzt_library_marks *marks = &ui->library_marks;
+    marks->valid = marks->missing = false;
+    if (!library_marks_describe(ui)) return false;
+    marks->count = 0;
+    marks->paths_used = 1;
+    for (int i = 0; i < marks->row_count + MZT_MARK_ROLES; ++i) {
+        const int row = i < marks->row_count ? marks->rows[i] : marks->roles[i - marks->row_count];
+        const char *path = library_row_path(ui, row);
+        const size_t size = strlen(path) + 1U;
+        if (marks->paths_used + size > marks->paths_cap) {
+            const size_t cap = (marks->paths_used + size) * 2U;
+            char *paths = realloc(marks->paths, cap);
+            if (!paths) return false;
+            marks->paths = paths;
+            marks->paths_cap = cap;
+        }
+        marks->paths[0] = '\0';
+        mzt_library_mark *mark = &marks->items[marks->count++];
+        mark->row = row;
+        mark->path = *path ? marks->paths_used : 0U;
+        if (*path) {
+            memcpy(marks->paths + marks->paths_used, path, size);
+            marks->paths_used += size;
+        }
+    }
+    marks->placed = marks->hidden = false;
+    marks->valid = true;
+    return true;
+}
+
+struct library_mark_key {
+    const char *path;
+    mzt_library_mark *mark;
+};
+
+static int library_mark_cmp(const void *a, const void *b) {
+    const struct library_mark_key *x = a, *y = b;
+    return strcmp(x->path, y->path);
+}
+
+static bool library_marks_find(mzt_library_marks *marks, const mzt_ipc_state *st) {
+    struct library_mark_key *keys = malloc(marks->count * sizeof(*keys));
+    if (!keys) return false;
+    size_t n = 0U;
+    for (size_t i = 0; i < marks->count; ++i) {
+        marks->items[i].row = -1;
+        if (marks->items[i].path)
+            keys[n++] = (struct library_mark_key){marks->paths + marks->items[i].path, &marks->items[i]};
+    }
+    if (n) qsort(keys, n, sizeof(*keys), library_mark_cmp);
+    for (size_t row = 0; row < st->lib_track_count && row <= INT_MAX; ++row) {
+        size_t low = 0U, high = n;
+        while (low < high) {
+            const size_t mid = low + (high - low) / 2U;
+            if (strcmp(keys[mid].path, st->lib_tracks[row].path) < 0) low = mid + 1U;
+            else high = mid;
+        }
+        for (; low < n && keys[low].mark->row < 0 && !strcmp(keys[low].path, st->lib_tracks[row].path); ++low)
+            keys[low].mark->row = (int)row;
+    }
+    free(keys);
+    return true;
+}
+
+/* Library rows are positions in a table that a scan, a sort, a filter or a new
+ * connection replaces. Keep the selection on its songs. Songs that later pages
+ * may still bring stay remembered, and songs that left the table are dropped. */
+static void library_sync_marks(mzt_ui *ui, const mzt_ipc_state *st) {
+    mzt_library_marks *marks = &ui->library_marks;
+    if (ui->view != MZT_VIEW_LIBRARY || ui->library_music_explorer || !st || st->conn == MZT_CONN_DEMO) {
+        marks->valid = marks->missing = false;
+        return;
+    }
+    if (!library_marks_current(ui) && !library_marks_capture(ui)) goto failed;
+    bool any = false;
+    for (size_t i = 0; i < marks->count && !any; ++i) any = marks->items[i].path != 0U;
+    if (!any) return;
+    if (st->conn != MZT_CONN_CONNECTED || !st->hello_done || st->protocol_version < 2) {
+        if (!marks->placed) return;
+        marks->placed = false;
+        marks->hidden = true;
+        clear_rows(ui);
+        if (!library_marks_describe(ui)) goto failed;
+        return;
+    }
+    if (marks->placed && marks->state_version == st->state_version) return;
+    bool moved = false;
+    for (size_t i = 0; i < marks->count && !moved; ++i) {
+        const mzt_library_mark *mark = &marks->items[i];
+        moved = mark->path && (mark->row < 0 || (size_t)mark->row >= st->lib_track_count ||
+                               strcmp(st->lib_tracks[mark->row].path, marks->paths + mark->path) != 0);
+    }
+    marks->placed = true;
+    marks->state_version = st->state_version;
+    if (!moved && !marks->hidden) return;
+    marks->hidden = false;
+    if (!library_marks_find(marks, st)) goto failed;
+
+    const bool complete = st->lib_tracks_loaded && !st->lib_tracks_loading &&
+                          st->lib_track_count >= (size_t)(st->lib_track_total > 0 ? st->lib_track_total : 0);
+    clear_rows(ui);
+    marks->missing = false;
+    const size_t selected = marks->count - MZT_MARK_ROLES;
+    size_t kept = 0U;
+    for (size_t i = 0; i < marks->count; ++i) {
+        mzt_library_mark mark = marks->items[i];
+        if (mark.path && mark.row < 0) {
+            if (complete) mark.path = 0U;
+            else marks->missing = true;
+        }
+        if (i < selected) {
+            if (!mark.path) continue;
+            if (mark.row >= 0 && !mzt_sel_add(ui, mark.row)) goto failed;
+        }
+        marks->items[kept++] = mark;
+    }
+    marks->count = kept;
+    const mzt_library_mark *roles = &marks->items[kept - MZT_MARK_ROLES];
+    ui->selected_row = roles[MZT_MARK_SELECTED].row;
+    if (ui->selected_row < 0 && ui->selected_row_count > 0)
+        ui->selected_row = ui->selected_rows[ui->selected_row_count - 1];
+    ui->focused_row = roles[MZT_MARK_FOCUSED].row >= 0 ? roles[MZT_MARK_FOCUSED].row : ui->selected_row;
+    ui->selection_anchor_row = roles[MZT_MARK_ANCHOR].row >= 0 ? roles[MZT_MARK_ANCHOR].row : ui->selected_row;
+    if (!library_marks_describe(ui)) goto failed;
+    return;
+failed:
+    mzt_sel_clear(ui);
+}
+
 bool mzt_playlist_rows_current(const mzt_ui *ui, const mzt_ipc_state *st) {
     if (!st || ui->selected_playlist < 0) return false;
     if (st->conn == MZT_CONN_DEMO) return true;
@@ -3990,12 +4180,21 @@ bool mzt_ui_reset_layout_to_base(mzt_ui *ui, char *err, size_t err_cap) {
     if (ui == NULL) return false;
     mzt_layout_config base;
     char sha[65] = "";
-    if (!mzt_workspace_reset_to_base(&ui->paths, ui->layout_path, MZT_PRESET_CLASSIC,
+    /* Without a layout file the base is a preset, and its hash says which one the window started with. */
+    mzt_preset preset = MZT_PRESET_COMPACT;
+    while (preset > MZT_PRESET_CLASSIC) {
+        mzt_workspace_compute_base_hash(NULL, preset, sha, NULL);
+        if (strcmp(sha, ui->base_layout_sha256) == 0) break;
+        --preset;
+    }
+    if (!mzt_workspace_reset_to_base(&ui->paths, ui->layout_path, preset,
                                      &base, sha, err, err_cap)) {
         return false;
     }
     memcpy(ui->base_layout_sha256, sha, sizeof(ui->base_layout_sha256));
     mzt_ui_set_layout(ui, &base, false);
+    /* The base names a skin too. Without this the next start shows another one. */
+    if (strcmp(ui->skin.name, base.skin_name) != 0) (void)mzt_ui_load_skin_name(ui, base.skin_name, NULL, 0U);
     ui->menu_compact_menu = base.compact_menu;
     ui->library_music_explorer = base.library_explorer_mode;
     /* A layout says where Files starts; it never leaves the folder that is open. */
@@ -6557,6 +6756,32 @@ static int ext_match_sel_key(const struct mzt_ext_sel_key *old_k,
     return -1;
 }
 
+/* Numbers rows with the same key or identity from 0 in row order. */
+static bool ext_number_repeats(struct mzt_ext_sel_key *keys, size_t count, bool by_key) {
+    size_t cap = 16U;
+    while (cap / 2U < count) cap *= 2U;
+    size_t *latest = (size_t *)calloc(cap, sizeof(*latest)); /* Row + 1 of the last equal text. */
+    if (latest == NULL) return false;
+    for (size_t i = 0U; i < count; ++i) {
+        const char *text = by_key ? keys[i].key : keys[i].identity;
+        if (text[0] == '\0') continue;
+        uint64_t hash = ui_fnv1a64_bytes(text, strlen(text));
+        size_t slot = (size_t)(hash ^ (hash >> 32)) & (cap - 1U);
+        while (latest[slot] != 0U) {
+            const struct mzt_ext_sel_key *other = &keys[latest[slot] - 1U];
+            if (strcmp(by_key ? other->key : other->identity, text) == 0) {
+                if (by_key) keys[i].key_ordinal = other->key_ordinal + 1;
+                else keys[i].identity_ordinal = other->identity_ordinal + 1;
+                break;
+            }
+            slot = (slot + 1U) & (cap - 1U);
+        }
+        latest[slot] = i + 1U;
+    }
+    free(latest);
+    return true;
+}
+
 void mzt_ext_sync_selection(mzt_ui *ui, const mzt_ipc_state *st) {
     if (ui == NULL || st == NULL || ui->ext_sel == NULL) return;
     if (ui->ext_item_keys_rev == st->ext_items_rev &&
@@ -6576,19 +6801,10 @@ void mzt_ext_sync_selection(mzt_ui *ui, const mzt_ipc_state *st) {
         cat_copy(new_keys[i].key, sizeof(new_keys[i].key), it->key);
         cat_copy(new_keys[i].title, sizeof(new_keys[i].title), it->title);
         cat_copy(new_keys[i].artist, sizeof(new_keys[i].artist), it->artist);
-        int id_ord = 0, key_ord = 0;
-        for (size_t j = 0U; j < i; ++j) {
-            if (new_keys[i].identity[0] != '\0' &&
-                strcmp(new_keys[j].identity, new_keys[i].identity) == 0) {
-                ++id_ord;
-            }
-            if (new_keys[i].key[0] != '\0' &&
-                strcmp(new_keys[j].key, new_keys[i].key) == 0) {
-                ++key_ord;
-            }
-        }
-        new_keys[i].identity_ordinal = id_ord;
-        new_keys[i].key_ordinal = key_ord;
+    }
+    if (!ext_number_repeats(new_keys, new_n, false) || !ext_number_repeats(new_keys, new_n, true)) {
+        free(new_keys);
+        return;
     }
 
     bool same_view = (ui->ext_item_keys != NULL &&
@@ -7568,11 +7784,12 @@ void mzt_ext_prefs_save(const mzt_ui *ui) {
     mzt_paths_state_dir_umber(&ui->paths, sdir, sizeof(sdir));
     if (sdir[0] == '\0') return;
     if (!mzt_paths_mkdir_p(sdir, 0700)) return;
-    char path[PATH_MAX], tmp[PATH_MAX];
-    int n1 = snprintf(path, sizeof(path), "%s/extensions_prefs.json", sdir);
-    int n2 = snprintf(tmp, sizeof(tmp), "%s/extensions_prefs.json.tmp", sdir);
-    if (n1 < 0 || (size_t)n1 >= sizeof(path) || n2 < 0 || (size_t)n2 >= sizeof(tmp)) return;
-    FILE *fp = fopen(tmp, "wb");
+    char path[PATH_MAX];
+    int n = snprintf(path, sizeof(path), "%s/extensions_prefs.json", sdir);
+    if (n < 0 || (size_t)n >= sizeof(path)) return;
+    char *text = NULL;
+    size_t len = 0U;
+    FILE *fp = open_memstream(&text, &len);
     if (fp == NULL) return;
 
     char qbuf[512];
@@ -7613,11 +7830,9 @@ void mzt_ext_prefs_save(const mzt_ui *ui) {
         fputs("]", fp);
     }
     fputs("}}\n", fp);
-    if (fclose(fp) == 0) {
-        (void)rename(tmp, path);
-    } else {
-        (void)unlink(tmp);
-    }
+    bool complete = ferror(fp) == 0;
+    if (fclose(fp) == 0 && complete) (void)ush_file_write_atomic(path, text, len);
+    free(text);
 }
 
 void mzt_ext_hits_clear(mzt_ui *ui) {
@@ -8739,6 +8954,7 @@ static void clear_history_pending_sel(mzt_history_pane *pane) {
     free(pane->pending_sel);
     pane->pending_sel = NULL;
     pane->pending_sel_count = 0U;
+    pane->pending_sel_rows = 0U;
     pane->has_pending_anchor = false;
     pane->has_pending_focus = false;
     pane->pending_sel_serial = 0;
@@ -8778,6 +8994,8 @@ static void capture_history_pending_sel(mzt_history_pane *pane, const mzt_ipc_st
                 if (sel[i] < st->history_count && history_row_key_valid(&st->history_rows[sel[i]])) {
                     pane->pending_sel[pane->pending_sel_count++] =
                         history_row_make_key(&st->history_rows[sel[i]]);
+                    /* New listens push the row down a little. */
+                    if (sel[i] + 25U > pane->pending_sel_rows) pane->pending_sel_rows = sel[i] + 25U;
                 }
             }
         }
@@ -8811,6 +9029,7 @@ void mzt_history_apply_pending_selection(mzt_history_pane *pane, const mzt_ipc_s
         clear_history_pending_sel(pane);
         return;
     }
+    if (st->history_has_more && st->history_count < pane->pending_sel_rows) return;
     size_t *matched = pane->pending_sel_count > 0U
         ? (size_t *)malloc(pane->pending_sel_count * sizeof(*matched))
         : NULL;
@@ -8901,8 +9120,11 @@ void mzt_ui_sync_history(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
         } else {
             /* In-place refresh on live scrobble updates: keep scroll position
              * and remap selection by listen ID once the refreshed rows arrive. */
-            capture_history_pending_sel(pane, st);
+            if (!pane->pending_sel_active || ush_selection_count(pane->selection) > 0U)
+                capture_history_pending_sel(pane, st);
             ush_selection_clear(pane->selection);
+            /* Only the first page comes back at once. Hold the place until the others follow. */
+            if (pane == &ui->history_view && st->history_count > 200U) ui->history_scroll_restore = true;
         }
         if (!skip_history_fetch) {
             (void)mzt_ipc_fetch_history(ipc, 0, 200, "", destinations, dest_count);
@@ -8929,7 +9151,9 @@ void mzt_ui_sync_history(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
         const mzt_history_scroll *scroll = &pane->tabs[0];
         int row_height = ui->layout.history_row_height >= 18 ? ui->layout.history_row_height : 20;
         double end = (scroll->y + (double)scroll->viewport.height) / (double)row_height;
-        if (scroll->viewport.height > 0.0f && st->history_count > 0U && end + 24.0 >= (double)st->history_count) {
+        bool wanted = end + 24.0 >= (double)st->history_count ||
+            (pane->pending_sel_active && st->history_count < pane->pending_sel_rows);
+        if (scroll->viewport.height > 0.0f && st->history_count > 0U && wanted) {
             (void)mzt_ipc_fetch_history(ipc, (int)st->history_count, 200, "", destinations, dest_count);
         }
     }
@@ -8937,11 +9161,29 @@ void mzt_ui_sync_history(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
 
 #include "ui_observed.inc"
 
+/* Callers have no request in flight, so an offset that is still wanted was refused.
+ * Ask again after 2 seconds, then after twice as long each time, up to 32 seconds. */
+static bool live_page_due(mzt_ui *ui, mzt_live_page page, int *sent_offset, int offset, double now_ms) {
+    int *attempts = &ui->live_page_sent[page].attempts;
+    double *sent_ms = &ui->live_page_sent[page].sent_ms;
+    if (*sent_offset == offset) {
+        int doublings = *attempts < 5 ? *attempts : 5;
+        if (now_ms - *sent_ms < 1000.0 * (double)(1 << doublings)) return false;
+    } else {
+        *sent_offset = offset;
+        *attempts = 0;
+    }
+    ++*attempts;
+    *sent_ms = now_ms;
+    return true;
+}
+
 void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
     if (ui == NULL || ipc == NULL) return;
     ui->files_ipc = ipc;
     mzt_ui_sync_history(ui, ipc, now_ms);
     const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    library_sync_marks(ui, st);
     mzt_queue_page_sync(ui, ipc);
     if (!mzt_has_any_overlay(ui)) {
         mzt_queue_step_action(ui, ipc, now_ms);
@@ -8964,6 +9206,10 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
         ui->live_art_current_requested = false;
         ui->live_ext_opened_id[0] = 0;
         ui->live_ext_list_requested = false;
+        /* Requests died with the old connection, and events sent in between were missed. */
+        ui->live_lib_init_requested = false;
+        ui->live_radio_init_requested = false;
+        (void)mzt_str_assign(&ui->live_search_sent, "");
         ui->live_playlists_requested = false;
         ui->live_seen_playlist_list_rev = 0ULL;
         cat_copy(ui->live_store_generation, sizeof(ui->live_store_generation), st->store_generation);
@@ -9141,15 +9387,20 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
     }
     int current_art_tier = mzt_artwork_canonical_tier(current_phys, true);
     const char *facet_key = ui->selected_facet;
-    if (facet_key[0] != '\0') {
-        for (size_t i = 0; i < st->lib_artist_count; ++i) {
-            if (strcmp(st->lib_artists[i].name, ui->selected_facet) == 0 &&
-                st->lib_artists[i].selection_key[0] != '\0') {
-                facet_key = st->lib_artists[i].selection_key;
-                break;
-            }
+    /* The lists hold names cut to their own label size, and the runtime needs the whole one. */
+    const size_t facet_len = strlen(facet_key);
+    const bool facet_cut = facet_len + 1U == sizeof(ui->catalog.facets->label);
+    const mzt_lib_artist *facet = NULL;
+    for (size_t i = 0; facet_len > 0U && i < st->lib_artist_count; ++i) {
+        const mzt_lib_artist *artist = &st->lib_artists[i];
+        if (artist->selection_key[0] == '\0' || strncmp(artist->name, ui->selected_facet, facet_len) != 0) continue;
+        if (artist->name[facet_len] == '\0') {
+            facet = artist;
+            break;
         }
+        if (facet_cut && facet == NULL) facet = artist;
     }
+    if (facet != NULL) facet_key = facet->selection_key;
     const char *album_key = ui->selected_album_key[0] != '\0' ? ui->selected_album_key : ui->selected_album;
     if (ui->selected_album_key[0] == '\0' && album_key[0] != '\0') {
         for (size_t i = 0; i < st->lib_album_count; ++i) {
@@ -9279,8 +9530,8 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
             ui->vis_facet_count > 0) {
             int last_f = ui->vis_facet_indices[ui->vis_facet_count - 1];
             int next_off = (int)st->lib_artist_count;
-            if (last_f >= next_off - 24 && ui->live_lib_artist_req_off != next_off) {
-                ui->live_lib_artist_req_off = next_off;
+            if (last_f >= next_off - 24 &&
+                live_page_due(ui, MZT_LIVE_PAGE_ARTISTS, &ui->live_lib_artist_req_off, next_off, now_ms)) {
                 (void)mzt_ipc_fetch_library_artists(ipc, gmode, art_flt, "name", "asc", next_off, 0);
             }
         }
@@ -9289,8 +9540,8 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
             ui->vis_album_count > 0) {
             int last_a = ui->vis_album_indices[ui->vis_album_count - 1];
             int next_off = (int)st->lib_album_count;
-            if (last_a >= next_off - 24 && ui->live_lib_album_req_off != next_off) {
-                ui->live_lib_album_req_off = next_off;
+            if (last_a >= next_off - 24 &&
+                live_page_due(ui, MZT_LIVE_PAGE_ALBUMS, &ui->live_lib_album_req_off, next_off, now_ms)) {
                 (void)mzt_ipc_fetch_library_albums_ex(ipc, gmode, facet_key, alb_flt, asort, adir,
                                                       ui->layout.albums_reverse_groups, next_off, 512);
             }
@@ -9298,16 +9549,18 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
         if (!st->lib_tracks_loading && st->lib_track_count > 0U &&
             (int)st->lib_track_count < st->lib_track_total &&
             ui->vis_row_count > 0) {
-            int last_t = -1;
-            for (int i = ui->vis_row_count - 1; i >= 0; --i) {
+            /* A selected song that moved past the loaded rows is looked for in the next pages. */
+            const bool seek = ui->library_marks.missing;
+            int last_t = seek ? INT_MAX : -1;
+            for (int i = ui->vis_row_count - 1; i >= 0 && !seek; --i) {
                 if (!ui->vis_rows[i].is_skeleton && !ui->vis_rows[i].is_separator && ui->vis_rows[i].global_index >= 0) {
                     last_t = ui->vis_rows[i].global_index;
                     break;
                 }
             }
             int next_off = (int)st->lib_track_count;
-            if (last_t >= next_off - 48 && ui->live_lib_track_req_off != next_off) {
-                ui->live_lib_track_req_off = next_off;
+            if (last_t >= next_off - 48 &&
+                live_page_due(ui, MZT_LIVE_PAGE_TRACKS, &ui->live_lib_track_req_off, next_off, now_ms)) {
                 (void)mzt_ipc_fetch_library_tracks(ipc, gmode, facet_key, album_key, trk_flt,
                                                    tsort, tdir, next_off, 512);
             }
@@ -9427,8 +9680,8 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
                 }
             }
             int next_off = (int)st->search_hit_count;
-            if (last_r >= next_off - 24 && ui->live_search_req_off != next_off) {
-                ui->live_search_req_off = next_off;
+            if (last_r >= next_off - 24 &&
+                live_page_due(ui, MZT_LIVE_PAGE_SEARCH, &ui->live_search_req_off, next_off, now_ms)) {
                 (void)mzt_ipc_search_v2(ipc, sq, ui->live_search_fuzzy, next_off, 200);
             }
         }
@@ -10072,8 +10325,11 @@ void mzt_ui_apply_preset(mzt_ui *ui, mzt_preset preset, bool update_view) {
     if (ui == NULL) return;
     ui->allow_legacy_overflow = false;
     mzt_theme_id keep_theme = ui->layout.theme;
+    char keep_skin[sizeof(ui->layout.skin_name)];
+    memcpy(keep_skin, ui->layout.skin_name, sizeof(keep_skin));
     mzt_layout_apply_preset(&ui->layout, preset);
     ui->layout.theme = keep_theme;
+    if (keep_skin[0] != '\0') memcpy(ui->layout.skin_name, keep_skin, sizeof(keep_skin));
     mzt_refresh_active_theme(ui);
     if (update_view) {
         mzt_ui_set_view(ui, ui->layout.default_view);
@@ -10767,6 +11023,8 @@ void mzt_sync_ipc_to_settings(mzt_ui *ui, const mzt_ipc_state *ipc) {
     }
     if (first) {
         ui->initial_ipc_synced = true;
+        /* The connecting notice has replaced this one since startup. */
+        if (ui->file_notice[0] != '\0') mzt_ui_set_notice_ex(ui, ui->file_notice, true, false, 12000);
     }
 }
 
