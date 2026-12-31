@@ -141,6 +141,7 @@ typedef struct mzt_cover_entry {
     uint64_t trace_id;
     double queued_ms;
     double uploaded_ms;
+    double retry_ms;      /* earliest next read of a file that could not be decoded */
     bool has_file_stat;
     bool stale;
     bool occupied;
