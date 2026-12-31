@@ -85,6 +85,9 @@ public:
                              std::shared_ptr<const Track>,
                              std::shared_ptr<const muzaiten::domain::binding::FileContentProof>,
                              std::optional<muzaiten::domain::binding::RootIdentity>> fileReadReady;
+    // The file could not be opened, so nothing is known about its content.
+    // Runs on the producer thread and takes no delivery slot.
+    muzaiten::native::Signal<muzaiten::domain::PendingFileRead> fileUnread;
     muzaiten::native::Signal<std::int64_t, std::int64_t, std::int64_t, std::string> progress;
     muzaiten::native::Signal<std::vector<std::string>> missingReady;
     muzaiten::native::Signal<std::vector<std::string>> presentReady;

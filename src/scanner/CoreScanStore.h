@@ -52,6 +52,7 @@ public:
 
 private:
     struct EnumeratedRoot;
+    struct UnreadFiles;
     using Request = muzaiten::domain::DomainRequest;
     using Token = muzaiten::domain::FileScanToken;
     using Reply = muzaiten::domain::DomainCoordinator::CoreReply;
@@ -98,6 +99,7 @@ private:
     muzaiten::native::AliveToken m_ownerAlive;
     std::shared_ptr<std::optional<Token>> m_activeRoot;
     std::shared_ptr<EnumeratedRoot> m_enumeratedRoot;
+    std::shared_ptr<UnreadFiles> m_unread;
     std::optional<muzaiten::domain::binding::PlacementWalk> m_walk;
     std::unordered_map<std::string, std::optional<ScanFileChange>> m_revalidatedChanges;
     bool m_rootChanged = false;
