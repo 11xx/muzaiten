@@ -100,6 +100,7 @@ private:
     std::int64_t deliverFilePlacements(std::string_view root, std::vector<DirectoryWalker::Found> &found,
         PlacementMap &unseen, bool incomplete, std::vector<std::string> &foreground,
         muzaiten::domain::binding::PlacementWalk *walk);
+    int readerThreads(const FileReadList &files) const;
     std::int64_t processFileReads(FileReadList &files, std::int64_t enumerated = 0, std::int64_t overallTotal = 0,
         std::int64_t baseProcessed = 0, const std::string &phase = {});
     FileReadLoader m_fileReads;
