@@ -131,6 +131,8 @@ public:
         NT_DATA_CASE(mixerMoveHoldsAtImmediateReopen)
         NT_CASE(mixerMoveHoldsAtImmediateFormatChange)
         NT_DATA_CASE(forcedFallbackAtImmediateReopenIsNotAdopted)
+        NT_DATA_CASE(pausedSongCanBeLeft)
+        NT_CASE(stoppingWhileTheStreamStartsDoesNotHang)
         NT_CASE(nativeStreamWatchFollowsLinks)
         NT_DATA_CASE(nativeStreamWatchDropsEndedRuns)
         NT_CASE(endpointMonitorDropsEventsOfEndedRuns)
@@ -670,6 +672,50 @@ public:
         NT_COMPARE(awaitRoute(preferred, 12000), preferred);
         NT_COMPARE(adopted.count(), std::size_t{0});
         backend.stop();
+    }
+
+    void pausedSongCanBeLeft_data()
+    {
+        for (const auto *transport : {"auto", "pipewire", "pulse"}) {
+            nt::addRow(std::string("next, ") + transport, true, std::string(transport));
+            nt::addRow(std::string("stop, ") + transport, false, std::string(transport));
+        }
+    }
+
+    // A song that was loaded paused has a stream that never carried audio.
+    void pausedSongCanBeLeft()
+    {
+        const auto &[next, transport] = nt::fetch<bool, std::string>();
+        SKIP_UNLESS_TRANSPORT(transport);
+        GStreamerPlaybackBackend backend;
+        backend.setProfile(transportProfile(transport));
+        nt::SignalSpy errors(backend.errorOccurred);
+        backend.loadPaused(url("long-a"));
+        NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Paused, 8000);
+        NT_WAIT(500);
+        if (next) {
+            backend.play(url("long-b"));
+            NT_TRY_VERIFY_WITH_TIMEOUT(backend.state() == PlaybackBackend::State::Playing
+                                           && backend.position() > 300, 8000);
+        }
+        backend.stop();
+        NT_VERIFY(nt::waitFor([&] { return m_graph->streams().empty(); }, 8000));
+        NT_COMPARE(errors.count(), std::size_t{0});
+    }
+
+    // PipeWire can link the stream at any moment between its connection and
+    // its end, so the stop moves through the first 60 milliseconds.
+    void stoppingWhileTheStreamStartsDoesNotHang()
+    {
+        SKIP_UNLESS_TRANSPORT(std::string("pipewire"));
+        for (int delay = 0; delay < 120; ++delay) {
+            GStreamerPlaybackBackend backend;
+            backend.setProfile(transportProfile("pipewire"));
+            if (delay % 2 == 0) backend.play(url("long-a"));
+            else backend.loadPaused(url("long-a"));
+            NT_WAIT(delay / 2);
+            backend.stop();
+        }
     }
 
     // The stream watch follows a native PipeWire stream, found by its node

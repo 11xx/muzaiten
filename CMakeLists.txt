@@ -504,6 +504,8 @@ set(MUZAITEN_PLAYBACK_SOURCES
     src/playback/HostStreamFetcher.h
     src/playback/OutputEndpointMonitor.cpp
     src/playback/OutputEndpointMonitor.h
+    src/playback/PipeWireSink.cpp
+    src/playback/PipeWireSink.h
     src/playback/PipeWireStreamWatch.cpp
     src/playback/PipeWireStreamWatch.h
     src/playback/PlaybackBackend.h

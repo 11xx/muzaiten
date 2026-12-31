@@ -10,6 +10,7 @@
 #include "playback/GstPlaybackAnalysis.h"
 #include "playback/GstPlaybackTiming.h"
 #include "playback/OutputEndpointMonitor.h"
+#include "playback/PipeWireSink.h"
 #include "playback/PipeWireStreamWatch.h"
 #include "playback/PlaybackRedaction.h"
 #include "playback/SilentOutput.h"
@@ -169,7 +170,8 @@ GstElement *makeSink(const PlaybackProfile &profile, std::string *factory)
         if (!factoryExists(name)) {
             return nullptr;
         }
-        GstElement *sink = gst_element_factory_make(name, nullptr);
+        GstElement *sink = std::strcmp(name, "pipewiresink") == 0 ? makePipeWireSink()
+                                                                  : gst_element_factory_make(name, nullptr);
         if (sink != nullptr) {
             *factory = std::string(name);
         }
