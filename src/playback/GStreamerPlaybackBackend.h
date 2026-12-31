@@ -479,6 +479,8 @@ private:
     // Purely in-RAM streaming Chromaprint accumulator for live extension streams.
     enum class PcmSampleFormat { Unsupported, S16LE, S24LE, S24_32LE, S32LE, F32LE, F64LE };
     void disarmFingerprintCapture();
+    // A start over would add the opening a second time to what was captured.
+    bool fingerprintHasAudio();
     void handleSinkCapsForFingerprint(GstEvent *capsEvent);
     void handleSinkBufferForFingerprint(GstBuffer *buffer);
     void handleSinkEosForFingerprint();
