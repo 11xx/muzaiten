@@ -1204,6 +1204,7 @@ typedef struct mzt_history_pane {
     uint64_t drawn_scrobblers_revision;
     mzt_history_sel_key *pending_sel;
     size_t pending_sel_count;
+    size_t pending_sel_rows; /* Rows to load before the search for these is over. */
     mzt_history_sel_key pending_anchor;
     mzt_history_sel_key pending_focus;
     bool has_pending_anchor;
