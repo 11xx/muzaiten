@@ -3197,7 +3197,12 @@ void PlayerCore::next()
             return;
         }
         // Shuffle cycle exhausted with no repeat: nothing left to advance to.
-        return;
+        // Without a current row the queue has not started yet.
+        if (m_queueIndex >= 0) return;
+        if (m_shuffleMode != ShuffleMode::Off) {
+            playAt(std::max(0, pickShuffleIndex()), true, false, false, true, ResolvePurpose::Play, attempt);
+            return;
+        }
     }
     if (m_queueIndex + 1 < std::ssize(m_queue)) {
         const int nextIndex = m_queueIndex + 1;
