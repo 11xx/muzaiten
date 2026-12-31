@@ -371,6 +371,7 @@ public:
         NT_CASE(completeStreamOpeningIsNotCopiedAgain)
         NT_DATA_CASE(serviceSeekBetweenPrerollAndPlayingIsKept)
         NT_CASE(localRestoreSeekRoutesThroughIssueSeekAndCoalescesScrubs)
+        NT_DATA_CASE(seekRightAfterAStartIsKept)
         NT_CASE(gstreamerInitUsesPrivateAudioPluginRegistry)
     NT_END_SUITE()
 
@@ -3455,6 +3456,51 @@ public:
         backend.seek(16000);
         GST_STATE_UNLOCK(backend.m_playbin);
         NT_TRY_VERIFY_WITH_TIMEOUT(backend.state() == PlaybackBackend::State::Playing && backend.position() >= 16300, 6000);
+        NT_COMPARE(errors.count(), std::size_t{0});
+        backend.stop();
+    }
+
+    // An output change reopens the song and seeks back at once, long before the
+    // new pipeline has prerolled.
+    void seekRightAfterAStartIsKept_data()
+    {
+        nt::addRow("playing", true, false);
+        nt::addRow("paused", false, false);
+        nt::addRow("playing-reopened", true, true);
+        nt::addRow("paused-reopened", false, true);
+    }
+
+    void seekRightAfterAStartIsKept()
+    {
+        const auto [playing, reopened] = nt::fetch<bool, bool>();
+        nt::TempDir dir;
+        const std::string path = dir.filePathString("start-seek.wav");
+        NT_VERIFY(writeToneWav(path, 440.0, 30'000));
+        const auto url = fileUrlStd(path);
+        GStreamerPlaybackBackend backend;
+        if (reopened) {
+            backend.play(url);
+            NT_TRY_VERIFY(backend.position() > 200);
+            auto profile = backend.m_profile;
+            profile.replayGain = true;
+            backend.setProfile(profile);
+        }
+        nt::SignalSpy errors(backend.errorOccurred);
+        if (playing) backend.play(url);
+        else backend.loadPaused(url);
+        backend.seek(12'000);
+        NT_COMPARE(backend.resumePosition(), std::int64_t{12'000});
+        std::int64_t earliest = 12'000;
+        backend.positionChanged.connect([&](std::int64_t position) { earliest = std::min(earliest, position); });
+
+        const auto target = playing ? PlaybackBackend::State::Playing : PlaybackBackend::State::Paused;
+        NT_TRY_COMPARE(backend.state(), target);
+        if (playing) NT_TRY_VERIFY(backend.position() > 12'300);
+        else NT_WAIT(300);
+        NT_COMPARE(earliest, std::int64_t{12'000});
+        NT_VERIFY(backend.position() < 16'000);
+        NT_VERIFY(playing || backend.position() == 12'000);
+        NT_COMPARE(backend.state(), target);
         NT_COMPARE(errors.count(), std::size_t{0});
         backend.stop();
     }
