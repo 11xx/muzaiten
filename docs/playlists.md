@@ -64,7 +64,8 @@ its earlier files in order, starting with the first one.
 | A library bundle (.mlb) | **Export library bundle (.mlb)...** |
 
 For a playlist, choose **Portable .mzt** in the format selector.
-Enter the absolute path of a new file. An MZT can refer to songs outside your library. These
+Enter the absolute path of a new file. An export never replaces a file that
+is already there. An MZT can refer to songs outside your library. These
 files carry records and references. Keep a separate copy of the audio.
 Read [what a sharing copy includes](data-safety.md#sharing) before sending one.
 
