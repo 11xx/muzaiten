@@ -168,9 +168,10 @@ class Backup(unittest.TestCase):
             for _ in range(5):
                 backup = Path(self.cli("backup", "create", self.folder)["folder"])
                 self.cli("backup", "verify", backup)
+                # The player adds the songs in a second commit, so a new list can be empty but never half full.
                 partial = rows(backup, "data/playlists.sqlite",
                                "SELECT p.name FROM playlists p LEFT JOIN playlist_items i ON i.playlist_id = p.id "
-                               "GROUP BY p.id HAVING COUNT(i.id) <> 6")
+                               "GROUP BY p.id HAVING COUNT(i.id) NOT IN (0, 6)")
                 self.assertEqual(partial, [])
         finally:
             done.set()
