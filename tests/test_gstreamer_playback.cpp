@@ -281,6 +281,7 @@ public:
     NT_SUITE(GStreamerPlaybackTest)
         NT_DATA_CASE(duplicateSourceFailureReportsOnce)
         NT_CASE(toggleDuringStartupSeekKeepsPause)
+        NT_CASE(brokenFilesDoNotEndTheQueue)
         NT_CASE(networkContinuationDripAndHold)
         NT_CASE(stalledHttpOpenPausesUntilExplicitPlay)
         NT_CASE(openDeadlineChecksPipelineWhenBusNotificationsAreMissing)
@@ -418,6 +419,48 @@ public:
         NT_COMPARE(backend->resumePosition(), std::int64_t{12000});
         player.togglePlayPause();
         NT_TRY_VERIFY(backend->position() > 12150);
+        player.stop();
+    }
+
+    void brokenFilesDoNotEndTheQueue()
+    {
+        nt::TempDir dir;
+        const auto file = [&dir](const std::string &name) {
+            Track track;
+            track.path = dir.filePathString(name);
+            return track;
+        };
+        for (const char *name : {"one.flac", "two.flac", "three.flac"})
+            NT_VERIFY(nt::writeFile(file(name).path, std::string(4096, 'x')));
+        NT_VERIFY(writeToneWav(file("good.wav").path, 440.0, 3000));
+        auto *backend = new GStreamerPlaybackBackend;
+        PlayerCore player(backend);
+        nt::SignalSpy errors(backend->errorOccurred);
+
+        player.resetQueue({file("one.flac"), file("two.flac"), file("good.wav")});
+        player.playAt(0);
+        NT_TRY_COMPARE_WITH_TIMEOUT(player.queueIndex(), 2, 10000);
+        NT_TRY_VERIFY(backend->position() > 100);
+        NT_VERIFY(errors.size() >= 2);
+
+        // A song that waits, paused, does not start its successor.
+        errors.clear();
+        player.playAt(0, true, true);
+        NT_TRY_VERIFY_WITH_TIMEOUT(errors.size() >= 1, 5000);
+        NT_WAIT(100);
+        NT_COMPARE(player.queueIndex(), 0);
+
+        // With nothing playable the player gives up after one round.
+        nt::SignalSpy rows(player.currentIndexChanged);
+        player.setRepeatMode(RepeatMode::All);
+        player.resetQueue({file("one.flac"), file("two.flac"), file("three.flac")});
+        player.playAt(0);
+        NT_TRY_COMPARE_WITH_TIMEOUT(player.queueIndex(), 2, 10000);
+        NT_TRY_COMPARE_WITH_TIMEOUT(backend->state(), PlaybackBackend::State::Error, 5000);
+        rows.clear();
+        NT_WAIT(500);
+        NT_COMPARE(rows.size(), 0);
+        NT_COMPARE(backend->state(), PlaybackBackend::State::Error);
         player.stop();
     }
 

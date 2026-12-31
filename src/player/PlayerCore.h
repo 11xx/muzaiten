@@ -548,6 +548,7 @@ private:
     bool isPlayInstanceActive() const;
     bool sourceUsable(const PlayableSource &source) const;
     void skipCurrentTrack(const std::string &excludePath = {});
+    void skipBrokenFile(const std::string &code);
     void collapsePlayNextIfStale();
     void scheduleStopAfterDeadlineWakeup();
     void handleStopAfterDeadlineWakeup();
@@ -679,6 +680,10 @@ private:
     bool m_inOutputSwitch = false;
     bool m_startUserInitiated = true;
     std::ptrdiff_t m_resolutionFailures = 0;
+    std::ptrdiff_t m_brokenFilesInARow = 0;
+    std::uint64_t m_brokenFileCommand = 0;
+    // The loaded song is to be heard, now or as soon as it is ready.
+    bool m_playWhenReady = false;
     PlaybackSourceBreaker m_sourceBreaker;
     std::string m_failureStreakAnchorOccurrenceId;
     std::optional<PlaybackSourceKey> m_pendingTrippedSourceKey;

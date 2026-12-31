@@ -359,7 +359,7 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, muzaiten::native::EventLoop *lo
             m_playInstanceMonotonicAtMs = monotonicNowMs();
         }
     }));
-    m_internalConns.push_back(m_backend->errorOccurred.connectScoped(alive, [this](const std::string &errorStd, PlaybackBackend::OutputFailure) {
+    m_internalConns.push_back(m_backend->errorOccurred.connectScoped(alive, [this](const std::string &errorStd, PlaybackBackend::OutputFailure output) {
         clearServiceArtworkSource();
         const std::string error = std::string(errorStd);
         const std::string lastCode = m_backend->lastErrorCode();
@@ -379,6 +379,7 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, muzaiten::native::EventLoop *lo
             publishTimebaseSnapshot(m_playInstancePositionMs, 0.0);
         }
         playbackStallChanged();
+        if (generation == m_startGeneration && output == PlaybackBackend::OutputFailure::None) skipBrokenFile(code);
     }));
     m_internalConns.push_back(m_backend->serviceDeliveryStalled.connectScoped(alive, [this](bool started) {
         cancelMediaResolution();
@@ -428,6 +429,7 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, muzaiten::native::EventLoop *lo
     m_internalConns.push_back(m_backend->firstAudioRendered.connectScoped(alive, [this](std::uint64_t attempt) {
         if (attempt != m_firstAudioAttempt || m_currentFirstAudioRendered) return;
         m_currentFirstAudioRendered = true;
+        m_brokenFilesInARow = 0;
         if (!m_playInstanceId.empty() && m_playInstanceState == muzaiten::PlayInstanceState::Pending) {
             m_playInstanceHasRenderedAudio = true;
             m_playInstancePositionMs = std::max<std::int64_t>(0, m_backend->position());
@@ -456,6 +458,7 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, muzaiten::native::EventLoop *lo
             m_skipDsdTakeoverBlock = false;
             m_pausedAtMs = 0;
             clearPlaybackError();
+            if (m_playInstanceHasRenderedAudio) m_brokenFilesInARow = 0;
             if (!m_inOutputSwitch && !m_playInstanceId.empty()
                 && !m_pendingServiceResume && playbackStallReason().empty()) {
                 if (m_playInstanceHasRenderedAudio) {
@@ -2009,6 +2012,7 @@ void PlayerCore::startAt(int index, ServiceStart start, bool explicitJump, bool 
     cancelMediaResolution();
     m_startUserInitiated = userInitiated;
     if (userInitiated) m_resolutionFailures = 0;
+    if (userInitiated) m_brokenFilesInARow = 0;
     if (userInitiated || explicitJump) m_failureStreakAnchorOccurrenceId.clear();
 
     // A user may move on while the status-bar takeover question is visible. The
@@ -2869,6 +2873,7 @@ void PlayerCore::startResolvedTrack(Track track, PlayableSource source, bool not
             makeServiceStreamInfo(m_currentTrack, m_activeSource, restoredPositionMs > 0));
     }
     m_startInProgress = true;
+    m_playWhenReady = !startPaused;
     if (startPaused) {
         m_backend->loadPaused(toStd(m_activeSource.url));
     } else {
@@ -2977,6 +2982,23 @@ bool PlayerCore::setPendingDsdResumePosition(std::int64_t positionMs, bool seekO
     m_pendingDsdTakeover.resumePositionMs = std::max<std::int64_t>(0, positionMs);
     m_pendingDsdTakeover.seekOnResolve = seekOnResolve;
     return true;
+}
+
+void PlayerCore::skipBrokenFile(const std::string &code)
+{
+    // A file that cannot be read or decoded is passed like one that is missing.
+    // Anything else, such as the output, would fail for the next song as well.
+    if (!m_playWhenReady || !m_activeSource.local || (code != "decode_error" && code != "source_open_failed")) return;
+    // The backend can report one failure more than once.
+    if (std::exchange(m_brokenFileCommand, m_playbackCommandGeneration) == m_playbackCommandGeneration) return;
+    constexpr std::ptrdiff_t kMaxInARow = 10;
+    m_brokenFilesInARow = m_playInstanceHasRenderedAudio ? 1 : m_brokenFilesInARow + 1;
+    if (m_brokenFilesInARow >= std::min(kMaxInARow, std::ssize(m_queue))) return;
+    // The backend is still handling the failure.
+    muzaiten::native::postGuarded(*m_loop, m_alive.token(), [this, command = m_playbackCommandGeneration] {
+        if (command == m_playbackCommandGeneration && m_playWhenReady
+            && m_backend->state() == PlaybackBackend::State::Error) skipCurrentTrack();
+    });
 }
 
 void PlayerCore::skipCurrentTrack(const std::string &excludePath)
@@ -3217,6 +3239,7 @@ void PlayerCore::pause()
     if (m_pendingServiceResume) m_pendingServiceResume->playing = false;
     if (m_pendingServiceStart) m_pendingServiceStart->startPaused = true;
     if (m_routeWait) m_routeWait->start.startPaused = true;
+    m_playWhenReady = false;
     m_backend->pause();
 }
 
@@ -3228,6 +3251,7 @@ void PlayerCore::resumeActiveSource()
         return;
     }
     m_pausedAtMs = 0;
+    m_playWhenReady = true;
     consumePendingStagedStart();
     m_backend->resume();
 }
@@ -7381,6 +7405,7 @@ void PlayerCore::stageExistingAutoNext(const AutoNext &next)
             m_startUserInitiated = false;
             playCurrent({false, true, /*stagedStart=*/true});
         } else {
+            m_playWhenReady = false;
             m_activeSource = localSource(localFileUrl(candidatePath));
             m_activePlaybackDetachedByReset = false;
             m_sessionTracker->stage(candidate, m_activeSource, false, ++m_playbackSessionGeneration);
