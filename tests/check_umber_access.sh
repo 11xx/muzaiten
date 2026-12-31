@@ -54,7 +54,7 @@ for fixture in test_umber_access test_umber_access_actions test_umber_artwork te
                test_umber_dialog_notice test_umber_radio_anchor test_umber_radio_batch test_umber_radio_weight \
                test_umber_recovery_folder test_umber_scrobbler_disconnect test_umber_scrobbler_service \
                test_umber_taste_exclusion test_umber_album_highlight test_umber_damaged_cover \
-               test_umber_explorer_drawer; do
+               test_umber_explorer_drawer test_umber_extension_bio; do
     cc -std=c11 -D_XOPEN_SOURCE=700 "${features[@]}" -Wall -Wextra -Werror \
         -o "$scratch/$fixture" "../tests/$fixture.c" "${desktop[@]}" "${libs[@]}"
     env -i HOME="$scratch/home" PATH="$PATH" LANG=C.UTF-8 TMPDIR="$scratch" \
