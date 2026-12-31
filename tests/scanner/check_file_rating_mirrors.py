@@ -454,9 +454,42 @@ def check(root, caller, core):
     symlink.symlink_to(source)
     prepare(source, 87, symlink, "stage-unavailable")
     assert symlink.is_symlink() and originals == {path: sha(path) for path in media_root.iterdir()}
+    large_artwork(stage_root, caller)
     print("Exact staging, audio and image preservation, and mismatched output checks passed")
     if core is not None:
         print("Isolated Core read, restart, and no-annotation checks passed")
+
+
+def large_artwork(root, caller):
+    """Read songs whose embedded pictures take more than the usual read limit."""
+    picture = png(random.Random(7).randbytes(2000 * 1700 * 3), (2000, 1700))
+    song = root / "large-artwork.flac"
+    media(song, "85", "0.85")
+    raw = song.read_bytes()
+    first = 8 + int.from_bytes(raw[5:8], "big")
+    blocks = b""
+    for kind in (3, 4, 5):
+        body = struct.pack("!II", kind, 9) + b"image/png" + struct.pack("!5I", 0, 2000, 1700, 24, 0)
+        body += struct.pack("!I", len(picture)) + picture
+        blocks += b"\x06" + len(body).to_bytes(3, "big") + body
+    song.write_bytes(raw[:first] + blocks + raw[first:])
+    assert song.stat().st_size > 28 << 20
+    result = json.loads(output(caller, "observe", song))
+    assert result["legacy"] == 90, result
+    song.unlink()
+
+    song = root / "large-artwork.mp3"
+    media(song, "85")
+    raw = song.read_bytes()
+    size = unsyncsafe(raw[6:10])
+    frames = b""
+    for kind in (b"\x03", b"\x04", b"\x05"):
+        body = b"\0image/png\0" + kind + b"\0" + picture
+        frames += b"APIC" + syncsafe(len(body)) + b"\0\0" + body
+    song.write_bytes(raw[:6] + syncsafe(size + len(frames)) + frames + raw[10:])
+    result = json.loads(output(caller, "observe", song))
+    assert result["legacy"] == 90, result
+    song.unlink()
 
 
 def measure(root, caller):

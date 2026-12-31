@@ -404,6 +404,33 @@ bool hasBoundedFlacMarker(int fd, std::int64_t fileSize, int &ioError)
     return std::search(probe.begin(), end, flacMagic.begin(), flacMagic.end()) != end;
 }
 
+// Bytes that a leading ID3 tag and the FLAC metadata blocks say they hold, and
+// that the file can hold. Embedded artwork makes up nearly all of a large one.
+std::uint64_t declaredTagBytes(int fd, std::int64_t fileSize)
+{
+    std::int64_t pos = 0;
+    std::array<unsigned char, 10> id3{};
+    std::size_t got = 0;
+    int error = 0;
+    if (preadBounded(fd, id3.data(), id3.size(), 0, got, error) && got == id3.size()
+        && id3[0] == 'I' && id3[1] == 'D' && id3[2] == '3')
+        pos = 10 + ((id3[6] & 0x7f) << 21 | (id3[7] & 0x7f) << 14 | (id3[8] & 0x7f) << 7 | (id3[9] & 0x7f));
+
+    std::array<unsigned char, 4> block{};
+    const auto readBlock = [&] {
+        return preadBounded(fd, block.data(), block.size(), pos, got, error) && got == block.size();
+    };
+    if (readBlock() && block == std::array<unsigned char, 4>{'f', 'L', 'a', 'C'}) {
+        pos += 4;
+        constexpr int maxBlocks = 1024;
+        for (int i = 0; i < maxBlocks && pos < fileSize && readBlock(); ++i) {
+            pos += 4 + (block[1] << 16 | block[2] << 8 | block[3]);
+            if ((block[0] & 0x80) != 0) break;
+        }
+    }
+    return static_cast<std::uint64_t>(std::clamp<std::int64_t>(pos, 0, fileSize));
+}
+
 } // namespace
 
 std::string TagReader::currentScanFile()
@@ -481,7 +508,10 @@ std::optional<ScanReadWitness> TagReader::readObserved(const std::string &native
 
     // TagLib selects a parser from the original name, while the stream reads
     // the pinned descriptor directly under a bounded I/O and allocation budget.
-    constexpr std::uint64_t maxTagLibReadBytes = 24ull * 1024 * 1024;
+    // A tag may take its own size on top, so large artwork does not hide a song.
+    constexpr std::uint64_t maxDeclaredTagBytes = 128ull * 1024 * 1024;
+    const std::uint64_t maxTagLibReadBytes = 24ull * 1024 * 1024
+        + std::min(maxDeclaredTagBytes, declaredTagBytes(fd, before->signature.size));
     {
         const ActiveScanFile active(nativePath);
         BoundedFdStream stream(fd, nativePath, before->signature.size, maxTagLibReadBytes);
