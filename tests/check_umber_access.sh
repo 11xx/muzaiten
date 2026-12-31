@@ -51,7 +51,8 @@ for fixture in test_umber_access test_umber_access_actions test_umber_artwork te
                test_umber_reset_preset test_umber_page_retry test_umber_linked_files test_umber_skin_reset \
                test_umber_skin_names test_umber_skin_roundtrip test_umber_skin_sizes test_umber_confirm \
                test_umber_dialog_tables test_umber_genre_reset test_umber_link_roots test_umber_mpd_source \
-               test_umber_dialog_notice test_umber_radio_anchor test_umber_radio_batch test_umber_radio_weight; do
+               test_umber_dialog_notice test_umber_radio_anchor test_umber_radio_batch test_umber_radio_weight \
+               test_umber_recovery_folder; do
     cc -std=c11 -D_XOPEN_SOURCE=700 "${features[@]}" -Wall -Wextra -Werror \
         -o "$scratch/$fixture" "../tests/$fixture.c" "${desktop[@]}" "${libs[@]}"
     env -i HOME="$scratch/home" PATH="$PATH" LANG=C.UTF-8 TMPDIR="$scratch" \

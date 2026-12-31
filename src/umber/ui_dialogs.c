@@ -1335,9 +1335,12 @@ static void dlg_sync_drafts_from_ipc(mzt_dialog_state *d, const mzt_ipc_state *s
     if (d->active == MZT_DLG_RANKING) {
         (void)dlg_ranking_sync_from_ipc(d, st);
     }
-    if (d->active == MZT_DLG_CHECKPOINT_RESTORE && st->checkpoints_loaded &&
-        d->inputs[0].len == 0U && st->recovery_folder[0] != '\0') {
-        (void)p6_text_input_set_text(&d->inputs[0], st->recovery_folder);
+    if (d->active == MZT_DLG_CHECKPOINT_RESTORE && !d->ckpt_folder_loaded &&
+        st->checkpoints_loaded && st->recovery_folder[0] != '\0') {
+        d->ckpt_folder_loaded = true;
+        if (d->inputs[0].len == 0U) {
+            (void)p6_text_input_set_text(&d->inputs[0], st->recovery_folder);
+        }
     }
 }
 
@@ -1462,6 +1465,7 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
     d->rank_selected_idx = -1;
     d->ckpt_selected_idx = 0;
     d->ckpt_accept_prefix = false;
+    d->ckpt_folder_loaded = false;
     d->ckpt_drawn_id[0] = '\0';
     mzt_smooth_cancel(&d->smooth);
     dlg_hits_clear(d);
@@ -1577,6 +1581,7 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
     case MZT_DLG_CHECKPOINT_RESTORE:
         if (ipc != NULL) (void)mzt_ipc_checkpoints_list(ipc);
         if (st != NULL && st->recovery_folder[0] != '\0') {
+            d->ckpt_folder_loaded = true;
             (void)p6_text_input_set_text(&d->inputs[0], st->recovery_folder);
         }
         break;
