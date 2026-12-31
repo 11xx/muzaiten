@@ -1,5 +1,7 @@
 #include "search_core_fixture.h"
 
+#include "cli/SearchCli.h"
+
 #include <optional>
 #include <string>
 #include <utility>
@@ -12,12 +14,14 @@ public:
     NT_SUITE(StoredRatingsTest)
         NT_CASE(ratingMadeWhileSearchIsClosedIsFound)
         NT_CASE(ratingMadeWithoutNoticeIsFoundOnRefresh)
+        NT_CASE(commandLineSearchReadsStoredRatings)
         NT_CASE(ownRecordingOutranksTheObservedOne)
         NT_CASE(laterRatingOfAnotherFileWins)
     NT_END_SUITE()
 
     void ratingMadeWhileSearchIsClosedIsFound();
     void ratingMadeWithoutNoticeIsFoundOnRefresh();
+    void commandLineSearchReadsStoredRatings();
     void ownRecordingOutranksTheObservedOne();
     void laterRatingOfAnotherFileWins();
 };
@@ -64,6 +68,33 @@ void StoredRatingsTest::ratingMadeWithoutNoticeIsFoundOnRefresh()
     fixture.rate(fixture.aurora, 70);
     session.load();
     NT_COMPARE(session.find("rating:=70"), Titles{"Aurora"});
+}
+
+void StoredRatingsTest::commandLineSearchReadsStoredRatings()
+{
+    Fixture fixture;
+    fixture.open();
+    const auto ratingOf = [&](const std::string &path, bool refresh) -> std::optional<int> {
+        CatalogueRegistry::invalidate(fixture.indexPath());
+        Search::SearchIndex index;
+        const auto loaded = SearchCli::loadIndex(StoreGeneration::select().inputFile(fixture.libraryDb), index, refresh, fixture.core);
+        NT_VERIFY2(loaded.ok, loaded.error);
+        for (const auto &record : index.records()) {
+            if (record.path == path) return record.rating0To100;
+        }
+        return std::nullopt;
+    };
+    {
+        SearchSession session(fixture);
+        NT_VERIFY(session.waitForWrites(1));
+    }
+    fixture.rate(fixture.aurora, 90);
+    NT_COMPARE(ratingOf(fixture.aurora, false), std::optional<int>(90));
+    fixture.rate(fixture.aurora, 30);
+    NT_COMPARE(ratingOf(fixture.aurora, true), std::optional<int>(30));
+    NT_COMPARE(ratingOf(fixture.aurora, false), std::optional<int>(30));
+    fixture.rate(fixture.aurora, 70);
+    NT_COMPARE(ratingOf(fixture.aurora, false), std::optional<int>(70));
 }
 
 void StoredRatingsTest::ownRecordingOutranksTheObservedOne()
