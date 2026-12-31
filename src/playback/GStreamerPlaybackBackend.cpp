@@ -4,6 +4,7 @@
 #include "core/ThreadGuard.h"
 #include "native/Fs.h"
 #include "native/NetAddr.h"
+#include "native/NetworkActivity.h"
 #include "native/Url.h"
 #include "playback/AudioDeviceControl.h"
 #include "playback/GStreamerInit.h"
@@ -80,6 +81,8 @@ void configureNetworkSource(GstElement *, GstElement *source, gpointer)
         const std::string endpoint = muzaiten::native::formatHttpEndpoint(
             parsed->host, parsed->port >= 0 ? parsed->port : 80);
         g_object_set(source, "proxy", endpoint.c_str(), nullptr);
+    } else {
+        muzaiten::native::NetworkActivity::record(muzaiten::native::NetworkUse::Stream, parsed->host);
     }
 }
 

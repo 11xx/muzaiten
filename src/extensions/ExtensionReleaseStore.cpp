@@ -5,6 +5,7 @@
 #include "native/EventLoop.h"
 #include "native/Fs.h"
 #include "native/Json.h"
+#include "native/NetworkActivity.h"
 #include "native/Process.h"
 #include "native/ThreadPool.h"
 #include "native/Utf8.h"
@@ -540,6 +541,9 @@ void ExtensionReleaseStore::prepare(muzaiten::native::AliveToken owner, std::str
     const bool hasOwner = !owner.isEmpty();
     auto *ownerLoop = &muzaiten::native::EventLoop::requireCurrent();
 
+    // The worker's other operations read local files only.
+    if (operation == "check" || operation == "download")
+        muzaiten::native::NetworkActivity::record(muzaiten::native::NetworkUse::ExtensionRelease, "github.com");
     std::string stdinStr = muzaiten::native::dumpJson(req);
     std::string scriptStr(reinterpret_cast<const char *>(embedded.data()), embedded.size());
 

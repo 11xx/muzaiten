@@ -226,6 +226,15 @@ individual locations. A state-only override puts keybindings under
 `umber/` there unless you also set a configuration directory or combined
 root. The sound model has its own XDG cache. See [storage](data-safety.md#storage).
 
+## What contacts the network
+
+`muzaiten network` lists every reason for which the running player can
+contact another computer, what it sends, and the hosts it has contacted
+since it started. Add `--json` for exact totals. The list is kept in memory
+and holds host names only. An extension uses the network by itself, so the
+list shows that its helper ran, not what it contacted. Commands that work
+without the player, such as `authority resolve`, are not in the list.
+
 ## Diagnostics
 
 With the player closed, use `muzaiten gui --check-storage`. Exit 0 includes

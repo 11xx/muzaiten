@@ -596,6 +596,7 @@ void ListenBrainzScrobbler::validateToken(const std::string &destinationId, std:
 {
     if (!scrobbleCurrent(permit)) return;
     muzaiten::native::HttpRequest request;
+    request.use = muzaiten::native::NetworkUse::Scrobble;
     request.method = "GET";
     request.url = ListenBrainzUrl::validateTokenUrl(apiRoot);
     request.timeout = std::chrono::milliseconds(30000);
@@ -717,6 +718,7 @@ bool ListenBrainzScrobbler::submitPayload(const muzaiten::native::Json &payload,
     const std::string body = muzaiten::native::dumpJson(payload);
 
     muzaiten::native::HttpRequest request;
+    request.use = muzaiten::native::NetworkUse::Scrobble;
     request.method = "POST";
     request.url = ListenBrainzUrl::submitListensUrl(m_apiRoot);
     request.timeout = std::chrono::milliseconds(30000);

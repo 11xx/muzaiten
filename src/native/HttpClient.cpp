@@ -1,5 +1,6 @@
 #include "native/HttpClient.h"
 
+#include "native/NetAddr.h"
 #include "native/ScopeGuard.h"
 #include "native/Utf8.h"
 
@@ -333,6 +334,15 @@ struct HttpClient::Impl {
         tr.readSocket = CURL_SOCKET_BAD;
         tr.bodyOverflow = false;
         tr.errorBuf[0] = '\0';
+
+        const std::string host = parseOrigin(tr.currentUrl).host;
+        if (host != "localhost" && !isLoopbackIp(host)) {
+            if (tr.request.use == NetworkUse::Unstated) {
+                errOut = "request refused: no reason stated for leaving this computer";
+                return false;
+            }
+            NetworkActivity::record(tr.request.use, host, tr.currentBody.size());
+        }
 
         CURL *eh = ::curl_easy_init();
         if (eh == nullptr) {

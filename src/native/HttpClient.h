@@ -1,6 +1,7 @@
 #pragma once
 
 #include "native/EventLoop.h"
+#include "native/NetworkActivity.h"
 
 #include <chrono>
 #include <cstddef>
@@ -34,6 +35,8 @@ enum class ChunkAction {
 struct HttpRequest {
     std::string method = "GET";
     std::string url;
+    // Why this request leaves the computer. Required except for loopback.
+    NetworkUse use = NetworkUse::Unstated;
     std::vector<HttpHeader> headers;
     std::vector<uint8_t> body;
     std::chrono::milliseconds connectTimeout{10000};

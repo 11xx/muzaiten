@@ -731,6 +731,7 @@ private:
 
     muzaiten::native::Json handleCheckpointsList(const muzaiten::native::Json &args);
     muzaiten::native::Json handleCheckpointRestore(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleNetworkActivity();
     muzaiten::native::Json handleRecoveryFolderSet(const muzaiten::native::Json &args);
     muzaiten::native::Json handleLegacyAdoptionStatus();
     muzaiten::native::Json handleLegacyAdoptionRun(const muzaiten::native::Json &args);

@@ -1,5 +1,7 @@
 #include "mpd/MpdClient.h"
 
+#include "native/NetAddr.h"
+#include "native/NetworkActivity.h"
 #include "native/Utf8.h"
 
 #include <algorithm>
@@ -96,6 +98,8 @@ bool MpdClient::isReadOnlyCommand(std::string_view command)
 
 bool MpdClient::connectToServer(std::string_view host, std::uint16_t port, int timeoutMs, std::string *error)
 {
+    if (host != "localhost" && !host.starts_with('/') && !muzaiten::native::isLoopbackIp(host))
+        muzaiten::native::NetworkActivity::record(muzaiten::native::NetworkUse::MusicPlayerDaemon, host);
     if (!m_socket.connect(host, port, timeoutMs)) {
         if (error != nullptr) {
             *error = m_socket.lastErrorString();
