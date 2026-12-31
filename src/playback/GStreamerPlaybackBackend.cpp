@@ -36,6 +36,7 @@
 #include <utility>
 
 #include <fcntl.h>
+#include <sys/epoll.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -438,7 +439,8 @@ GStreamerPlaybackBackend::GStreamerPlaybackBackend(InitPolicy initPolicy, muzait
 
     const auto alive = aliveToken();
     // The poll timer only runs while the pipeline is live (see updateState);
-    // an idle player should not wake the process at 10 Hz.
+    // an idle player should not wake the process at 10 Hz. Pipeline messages
+    // wake the loop themselves, so no transport step waits for the next tick.
     m_pollTimer.setInterval(100);
     m_pollTimer.onTimeout([this, alive]() {
         if (alive) poll();
@@ -509,7 +511,7 @@ GStreamerPlaybackBackend::~GStreamerPlaybackBackend()
     assertRuntimeEntry();
     invalidateAlive();
     if (m_waitingForInit) GStreamerInit::cancelWait(aliveToken());
-    m_pollTimer.stop();
+    stopPolling();
     m_openingTimer.stop();
     m_transitionTimer.stop();
     m_seekWatchdog.stop();
@@ -751,7 +753,7 @@ void GStreamerPlaybackBackend::openPlaybin(const std::string &url, State target,
     gst_element_set_state(m_playbin, GST_STATE_READY);
     resetTimeline();
     if (!loadUri(uriForUrl(url), target, positionMs, preparedNextUri)) return;
-    m_pollTimer.start();
+    startPolling();
     if (m_serviceSource) stopReadAhead();
     else startReadAhead(url);
 }
@@ -976,7 +978,7 @@ void GStreamerPlaybackBackend::playDsd(const std::string &url, State targetState
     gst_element_set_state(m_playbin, targetState == State::Playing ? GST_STATE_PLAYING : GST_STATE_PAUSED);
     // As with playbin, the real transition (and any preroll failure) arrives over
     // the bus; the poll timer must be running to drain it.
-    m_pollTimer.start();
+    startPolling();
     startReadAhead(url);
 }
 
@@ -1087,7 +1089,7 @@ bool GStreamerPlaybackBackend::loadUri(const std::string &uri, State targetState
             m_callbacks->holdLocalPrepared.store(false, std::memory_order_release);
         }
         gst_element_set_state(m_playbin, targetState == State::Playing ? GST_STATE_PLAYING : GST_STATE_PAUSED);
-        m_pollTimer.start();
+        startPolling();
         return true;
     }
     applyStreamTarget();
@@ -1101,7 +1103,7 @@ bool GStreamerPlaybackBackend::loadUri(const std::string &uri, State targetState
         }
         gst_element_set_state(m_playbin, targetState == State::Playing ? GST_STATE_PLAYING : GST_STATE_PAUSED);
     }
-    m_pollTimer.start();
+    startPolling();
     return true;
 }
 
@@ -1832,7 +1834,7 @@ bool GStreamerPlaybackBackend::startAudioSkip(std::int64_t positionMs, bool allo
             } else {
                 m_seekWatchdog.start();
             }
-            m_pollTimer.start();
+            startPolling();
             if (m_positionMs != targetMs) {
                 m_positionMs = targetMs;
                 positionChanged(m_positionMs);
@@ -1919,7 +1921,7 @@ bool GStreamerPlaybackBackend::startAudioSkip(std::int64_t positionMs, bool allo
         m_seekWatchdog.start();
     }
     gst_element_set_state(m_playbin, targetState == State::Playing ? GST_STATE_PLAYING : GST_STATE_PAUSED);
-    m_pollTimer.start();
+    startPolling();
     if (m_positionMs != targetMs) {
         m_positionMs = targetMs;
         positionChanged(m_positionMs);
@@ -2476,7 +2478,7 @@ void GStreamerPlaybackBackend::clearSource(State finalState)
         invalidateGaplessAdvanceLocked();
     }
     if (finalState == State::Stopped) resetTimeline();
-    m_pollTimer.stop();
+    stopPolling();
     updateState(finalState);
     publishOutputStatus();
 }
@@ -2737,7 +2739,7 @@ bool GStreamerPlaybackBackend::issueSeek(std::int64_t positionMs)
         } else {
             m_seekWatchdog.start();
         }
-        m_pollTimer.start();
+        startPolling();
         // Rebase the published position to the target now: the UI tracks the
         // seek instantly instead of snapping back until the flush completes,
         // and a backward jump can never masquerade as the position reset the
@@ -3029,6 +3031,7 @@ void GStreamerPlaybackBackend::retirePipeline()
 {
     retireFetcher(std::move(m_drainingServiceFetcher));
     stopHostFetch();
+    unwatchBus();
     GstElement *previous = std::exchange(m_playbin, nullptr);
     if (previous == nullptr) {
         releaseAudioSink();
@@ -4110,6 +4113,49 @@ void GStreamerPlaybackBackend::poll()
     checkServiceProgress();
 }
 
+void GStreamerPlaybackBackend::startPolling()
+{
+    m_pollTimer.start();
+    watchBus();
+}
+
+void GStreamerPlaybackBackend::stopPolling()
+{
+    m_pollTimer.stop();
+    unwatchBus();
+}
+
+void GStreamerPlaybackBackend::watchBus()
+{
+    if (m_playbin == nullptr) {
+        unwatchBus();
+        return;
+    }
+    GstBus *bus = gst_element_get_bus(m_playbin);
+    if (bus == m_watchedBus) {
+        gst_object_unref(bus);
+        return;
+    }
+    unwatchBus();
+    GPollFD poll{};
+    gst_bus_get_pollfd(bus, &poll);
+    const auto alive = aliveToken();
+    // The timer still runs for the position, and covers a watch that cannot be added.
+    if (poll.fd >= 0 && m_loop->addFd(poll.fd, EPOLLIN, [this, alive](std::uint32_t) { if (alive) pollBus(); })) {
+        m_watchedBus = bus;
+        m_watchedBusFd = poll.fd;
+    } else {
+        gst_object_unref(bus);
+    }
+}
+
+void GStreamerPlaybackBackend::unwatchBus()
+{
+    if (m_watchedBus == nullptr) return;
+    m_loop->removeFd(std::exchange(m_watchedBusFd, -1));
+    gst_object_unref(std::exchange(m_watchedBus, nullptr));
+}
+
 void GStreamerPlaybackBackend::pollBus()
 {
     if (m_playbin == nullptr) {
@@ -4312,7 +4358,7 @@ void GStreamerPlaybackBackend::beginTargetTransition(State targetState, bool set
         publishObservedState(targetState);
         return;
     }
-    if (m_waitingForTargetState) m_pollTimer.start();
+    if (m_waitingForTargetState) startPolling();
     const bool needsPreroll = targetState == State::Playing && !m_serviceProgress.isValid();
     if (m_waitingForTargetState && (!m_serviceSource || needsPreroll))
         m_transitionTimer.start(m_serviceSource ? m_serviceOpenTimeoutMs : kTransitionTimeoutMs);
@@ -4703,9 +4749,9 @@ void GStreamerPlaybackBackend::updateState(State state)
     const bool watchingDelivery = m_serviceSource && m_serviceProgress.isValid() && m_targetState == State::Playing;
     if (m_state == State::Error || (m_state == State::Paused && !hasSource())
         || (m_state == State::Stopped && !watchingDelivery)) {
-        m_pollTimer.stop();
+        stopPolling();
     } else {
-        m_pollTimer.start();
+        startPolling();
     }
     stateChanged(m_state);
     publishOutputStatus();

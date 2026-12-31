@@ -284,6 +284,7 @@ public:
         NT_CASE(networkContinuationDripAndHold)
         NT_CASE(stalledHttpOpenPausesUntilExplicitPlay)
         NT_CASE(openDeadlineChecksPipelineWhenBusNotificationsAreMissing)
+        NT_CASE(transportDoesNotWaitForThePositionTimer)
         NT_DATA_CASE(repeatedServiceTransportRequest)
         NT_DATA_CASE(bufferingAfterServiceSeek)
         NT_CASE(terminalStallObserverCanPlayAnotherOccurrence)
@@ -533,6 +534,35 @@ public:
         NT_VERIFY(player.playbackStallReason().empty());
     }
 
+    void transportDoesNotWaitForThePositionTimer()
+    {
+        nt::TempDir dir;
+        const auto path = dir.filePathString("prompt.wav");
+        const auto after = dir.filePathString("prompt-after.wav");
+        NT_VERIFY(writeToneWav(path, 440.0, 30000));
+        NT_VERIFY(writeToneWav(after, 550.0, 400));
+        GStreamerPlaybackBackend backend;
+        // A tick this far away cannot help any of the steps below.
+        backend.m_pollTimer.setInterval(600000);
+        nt::SignalSpy finished(backend.finished);
+
+        backend.play(fileUrlStd(path));
+        NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
+        backend.seek(12000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(!backend.m_seekInFlight, 3000);
+        backend.pause();
+        NT_COMPARE(backend.state(), PlaybackBackend::State::Paused);
+        const auto held = backend.resumePosition();
+        NT_VERIFY(held >= 12000);
+        backend.resume();
+        NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
+        NT_TRY_COMPARE_WITH_TIMEOUT(backend.m_pendingSeekMs, std::int64_t{-1}, 3000);
+        NT_VERIFY(backend.position() >= held);
+
+        backend.play(fileUrlStd(after));
+        NT_TRY_COMPARE_WITH_TIMEOUT(finished.count(), std::size_t{1}, 4000);
+    }
+
     void openDeadlineChecksPipelineWhenBusNotificationsAreMissing()
     {
         nt::TempDir dir;
@@ -544,7 +574,7 @@ public:
         backend.setSourceIdentity(MediaRef{"example.native", "item"}.toUri(),
                                   url);
         backend.play(url);
-        backend.m_pollTimer.stop();
+        backend.stopPolling();
         GstState current = GST_STATE_NULL;
         gst_element_get_state(backend.m_playbin, &current, nullptr, 2 * GST_SECOND);
         NT_COMPARE(current, GST_STATE_PLAYING);

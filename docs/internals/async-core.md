@@ -10,6 +10,9 @@ their timers on one runtime thread. Their synchronous gapless decisions share
 that thread. MPRIS, IPC, radio and extension orchestration belong to the same
 runtime, independently of the window's lifetime.
 
+Pipeline messages wake that thread when they arrive. A 100 ms timer samples the
+position while a source is open.
+
 Umber exchanges snapshots and commands over [IPC v2](runtime-ipc.md).
 Queue edits check the revision, row, and occurrence ID. Every repeat has a
 distinct occurrence ID, even when two rows use the same media.
