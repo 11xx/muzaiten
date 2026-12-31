@@ -2137,7 +2137,12 @@ void GStreamerPlaybackBackend::resume()
     if (!m_deferredDsdUri.empty()) {
         // playDsd() checks the device again and defers once more if absent.
         const std::string uri = std::exchange(m_deferredDsdUri, std::string());
+        const std::int64_t resumeAt = m_positionMs;
         playDsd(uri, State::Playing);
+        if (resumeAt <= 0) return;
+        if (m_waitingStart) m_waitingStart->seekMs = resumeAt;
+        else if (!m_deferredDsdUri.empty()) resetTimeline(resumeAt);
+        else if (m_dsdActive) queuePositionRestore(resumeAt);
         return;
     }
     if (m_playbin == nullptr || !hasSource()) {
@@ -2497,6 +2502,11 @@ void GStreamerPlaybackBackend::seek(std::int64_t positionMs)
     noteTransportRequest();
     if (m_waitingStart) {
         m_waitingStart->seekMs = std::max<std::int64_t>(0, positionMs);
+        return;
+    }
+    if (!m_deferredDsdUri.empty()) {
+        // Nothing is open while the device is missing. resume() starts here.
+        resetTimeline(positionMs, m_durationMs);
         return;
     }
     if (m_playbin == nullptr) {

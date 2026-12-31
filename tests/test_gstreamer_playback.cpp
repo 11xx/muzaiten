@@ -355,6 +355,7 @@ public:
         NT_CASE(immediatePauseOnAboutToNeedNextDoesNotDeadlock)
         NT_CASE(nonServiceGaplessBoundaryNeverEmitsSpuriousSeek)
         NT_CASE(profileFlagsControlSoftVolumeAndReplayGain)
+        NT_CASE(dsdSongKeepsItsPlaceWhileTheDeviceIsMissing)
         NT_CASE(localRestoreSeekRoutesThroughIssueSeekAndCoalescesScrubs)
         NT_CASE(gstreamerInitUsesPrivateAudioPluginRegistry)
     NT_END_SUITE()
@@ -2947,6 +2948,50 @@ public:
         backend.setProfile(bitPerfect);
         NT_VERIFY(!backend.playbinSoftVolumeEnabled());
         NT_VERIFY(!backend.playbinReplayGainActive());
+    }
+
+    // A song is restored at its saved position before the card is switched on.
+    void dsdSongKeepsItsPlaceWhileTheDeviceIsMissing()
+    {
+        nt::TempDir dir;
+        const auto path = dir.filePathString("tone.dsf");
+        NT_VERIFY(writeSilentDsf(path, 10));
+        ::unsetenv("MUZAITEN_DEMO_SILENT_AUDIO");
+        const auto restore = muzaiten::native::makeScopeGuard([] {
+            ::setenv("MUZAITEN_DEMO_SILENT_AUDIO", "1", 1);
+        });
+        GStreamerPlaybackBackend backend;
+        if (!backend.dsdSupport().nativePassthrough) NT_SKIP("no native DSD plugins");
+        PlaybackProfile profile;
+        profile.mode = "bit-perfect";
+        profile.device = "null";
+        backend.setProfile(profile);
+        bool present = false;
+        backend.setDirectDeviceCheck([&present](const std::string &, const std::string &) {
+            return PlaybackBackend::DirectDevice{present, "null", "Test card"};
+        });
+        backend.setOutputMode(PlaybackBackend::OutputMode::NativeDsd, "null");
+        backend.loadPaused(fileUrlStd(path));
+        backend.seek(4'000);
+        NT_COMPARE(backend.resumePosition(), std::int64_t{4'000});
+
+        // Play while it is still missing, then the card appears.
+        backend.resume();
+        NT_COMPARE(backend.state(), PlaybackBackend::State::Buffering);
+        NT_COMPARE(backend.resumePosition(), std::int64_t{4'000});
+        std::vector<std::int64_t> positions;
+        backend.positionChanged.connect([&positions](std::int64_t position) { positions.push_back(position); });
+        nt::SignalSpy finished(backend.finished);
+        nt::SignalSpy errors(backend.errorOccurred);
+        present = true;
+        backend.retryDirectDevice();
+        NT_VERIFY(backend.m_dsdActive);
+        NT_COMPARE(backend.resumePosition(), std::int64_t{4'000});
+        NT_TRY_COMPARE(finished.count(), std::size_t{1});
+        NT_COMPARE(errors.count(), std::size_t{0});
+        NT_VERIFY(!positions.empty());
+        for (const auto position : positions) NT_VERIFY(position == 0 || position >= 4'000);
+        backend.stop();
     }
 
     void localRestoreSeekRoutesThroughIssueSeekAndCoalescesScrubs()
