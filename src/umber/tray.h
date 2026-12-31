@@ -26,6 +26,8 @@ typedef struct mzt_tray {
     bool status_set;
     bool status_active;
     bool tooltip_set;
+    bool asked_shown;
+    Uint64 asked_until;
     char last_heading[64];
     char last_detail[512];
 } mzt_tray;
@@ -35,6 +37,8 @@ mzt_tray mzt_tray_create(SDL_Window *window, bool enabled, bool owns_runtime);
 void mzt_tray_update(mzt_tray *tray, bool showing, bool always_visible, bool playing,
                      const char *artist, const char *title);
 void mzt_tray_set_owner(mzt_tray *tray, bool owns_runtime);
+/* Whether a tray shows the icon. May wait two seconds for a slow tray. */
+bool mzt_tray_shown(mzt_tray *tray);
 mzt_tray_action mzt_tray_poll(mzt_tray *tray, int *volume_delta);
 
 #endif
