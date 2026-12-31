@@ -2096,6 +2096,13 @@ void mzt_studio_bridge_sync(mzt_studio_bridge *b, const mzt_ui *ui, const mzt_re
 
 /* ==================== Action Queue Drain ==================== */
 
+static void stop_comparing(mzt_studio_bridge *b, mzt_ui *ui) {
+    if (!b->comparing) return;
+    b->comparing = false;
+    mzt_ui_set_theme_compare_base(ui, false);
+    if (b->has_compare_saved) restore_snapshot(ui, &b->compare_saved);
+}
+
 static bool parse_bool_val(const char *val) {
     return val != NULL &&
            (strcmp(val, "true") == 0 || strcmp(val, "1") == 0 || strcmp(val, "on") == 0);
@@ -2395,12 +2402,8 @@ bool mzt_studio_bridge_apply_actions(mzt_studio_bridge *b, mzt_ui *ui, mzt_rende
                     restore_snapshot(ui, &b->baseline);
                 }
                 mzt_ui_set_theme_compare_base(ui, true);
-            } else if (act.flag == 0 && b->comparing) {
-                b->comparing = false;
-                mzt_ui_set_theme_compare_base(ui, false);
-                if (b->has_compare_saved) {
-                    restore_snapshot(ui, &b->compare_saved);
-                }
+            } else if (act.flag == 0) {
+                stop_comparing(b, ui);
             }
             break;
         case UMBER_STUDIO_ACT_UNDO:
@@ -2424,6 +2427,8 @@ bool mzt_studio_bridge_apply_actions(mzt_studio_bridge *b, mzt_ui *ui, mzt_rende
         case UMBER_STUDIO_ACT_SAVE: {
             char err[160] = "";
             bool ok = false;
+            /* Compare shows the saved look. What gets saved is the edited one. */
+            stop_comparing(b, ui);
             if (strcmp(b->active_tab, "theme") == 0) {
                 ok = mzt_ui_save_skin_to_config(ui, err, sizeof(err));
                 if (ok) {
