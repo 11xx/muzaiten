@@ -3,6 +3,7 @@
 To measure tempo and energy and look for duplicate copies, choose
 **Library > Audio analysis > Analysis settings...**, pick **Analysis power**
 and choose **Start Analysis**. This part runs locally without an add-on.
+It needs `ffmpeg`, and stops with a message when `ffmpeg` cannot be run.
 
 The larger the library, the longer the scan. Choose **Background** if you're using the
 computer for other work. **Balanced** uses more CPU and **Turbo** can use

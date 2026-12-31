@@ -34,6 +34,7 @@ class IndexerScanTest final {
 public:
     NT_SUITE(IndexerScanTest)
         NT_CASE(generatedFixtureMatrixWritesSchemaV5Features)
+        NT_CASE(decoderThatCannotRunLeavesSongsPending)
         NT_CASE(groupIdsStayStableWhenLibraryGrows)
         NT_CASE(incrementalRegroupSplitsAndMergesAffectedGroup)
         NT_CASE(retaggedSongKeepsItsGroup)
@@ -62,6 +63,7 @@ public:
     NT_END_SUITE()
 
     void generatedFixtureMatrixWritesSchemaV5Features();
+    void decoderThatCannotRunLeavesSongsPending();
     void groupIdsStayStableWhenLibraryGrows();
     void incrementalRegroupSplitsAndMergesAffectedGroup();
     void retaggedSongKeepsItsGroup();
@@ -794,6 +796,45 @@ void IndexerScanTest::generatedFixtureMatrixWritesSchemaV5Features()
     NT_COMPARE(muzaiten::native::getInt(status, "featured_fresh"),
                muzaiten::native::getInt(status, "featured_groups"));
     NT_COMPARE(muzaiten::native::getInt(status, "featured_stale"), 0);
+}
+
+// Claim: with no working ffmpeg the run stops, names it and records nothing,
+// so the same songs are analyzed once it works.
+void IndexerScanTest::decoderThatCannotRunLeavesSongsPending()
+{
+    requireTool("ffmpeg");
+
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    const std::string tone = dir.filePathString("tone.wav");
+    ffmpeg({"-f", "lavfi", "-i", "sine=frequency=440:duration=10:sample_rate=44100", tone});
+    const std::string library = dir.filePathString("library.sqlite");
+    const std::string features = dir.filePathString("features.sqlite");
+    createLibrary(library, {tone});
+    const std::vector<std::string> arguments{
+        "refresh", "--library", library, "--features", features,
+        "--state", dir.filePathString("state.sqlite"), "--no-semantic", "--json"};
+
+    NT_VERIFY(dir.mkpath("absent"));
+    NT_VERIFY(dir.mkpath("broken"));
+    const std::string broken = dir.filePathString("broken/ffmpeg");
+    NT_VERIFY(nt::writeFile(broken, "#!/bin/sh\necho 'missing shared library' >&2\nexit 127\n"));
+    NT_COMPARE(::chmod(broken.c_str(), 0700), 0);
+    for (const std::string folder : {"absent", "broken"}) {
+        nt::ProcessSpec spec;
+        spec.executable = muzaitenIndexPath();
+        spec.args = arguments;
+        spec.args.insert(spec.args.begin(), "features");
+        spec.env = {{"PATH", dir.filePathString(folder)}};
+        const auto result = nt::runProcess(spec);
+        NT_COMPARE(result.exitCode, 4);
+        NT_VERIFY2(result.stderrData.contains("ffmpeg is needed to analyze songs"), result.stderrData);
+        NT_COMPARE(fileRowCount(features), 0);
+    }
+
+    const Json repaired = runIndexer(arguments);
+    NT_COMPARE(muzaiten::native::getInt(repaired, "scanned"), 1);
+    NT_COMPARE(muzaiten::native::getInt(repaired, "failed"), 0);
 }
 
 void IndexerScanTest::groupIdsStayStableWhenLibraryGrows()
