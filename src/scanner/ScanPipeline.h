@@ -106,7 +106,7 @@ private:
     std::shared_ptr<std::atomic_uint64_t> m_contentBudget;
     std::function<std::optional<Options::ObservePlacements>()> m_placementObserver;
     std::int64_t processPaths(const std::vector<std::string> &paths, std::int64_t enumerated, const std::string &phase);
-    bool acquireDelivery();
+    bool acquireDelivery(int limit = 1);
     bool drainDelivery();
 
     Mode m_mode = Mode::Scan;

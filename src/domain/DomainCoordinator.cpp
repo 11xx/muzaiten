@@ -226,8 +226,8 @@ std::size_t boundedBytes(const CoreCommand &command)
         boundedCoordinate(target.handle.file);
         return 1 + target.relativePath.size() + target.scan.generation.size() + target.handle.file.size();
     };
-    if (const auto *capture = std::get_if<CompleteFileCapture>(&command.body)) {
-        const auto &tags = capture->tags;
+    const auto fileBytes = [&](const CompleteFileCapture &capture) {
+        const auto &tags = capture.tags;
         constexpr std::size_t limit = 256 * 1024;
         if (!native::isValidUtf8(tags.path) || !native::isValidUtf8(tags.codec))
             detail::fail(CoreErrorCode::Rejected, "Malformed file capture text");
@@ -235,13 +235,23 @@ std::size_t boundedBytes(const CoreCommand &command)
             || tags.path.size() > 4096 || tags.codec.size() > 4096)
             detail::fail(CoreErrorCode::ResourceRefused, "File capture exceeds the admission limit");
         std::size_t contentBytes = 0;
-        if (const auto &proof = capture->content) {
+        if (const auto &proof = capture.content) {
             for (const auto &field : proof->description()) contentBytes += field.size();
             if (contentBytes > limit)
                 detail::fail(CoreErrorCode::ResourceRefused, "File proof description exceeds the admission limit");
         }
-        return contentBytes + captureBytes(capture->target) + tags.archive.size()
+        return contentBytes + captureBytes(capture.target) + tags.archive.size()
             + 2 * (tags.path.size() + tags.codec.size());
+    };
+    if (const auto *capture = std::get_if<CompleteFileCapture>(&command.body)) {
+        if (std::cmp_greater_equal(capture->others.size(), maxCaptureGroup))
+            detail::fail(CoreErrorCode::ResourceRefused, "File capture group exceeds the admission limit");
+        auto bytes = fileBytes(*capture);
+        for (const auto &other : capture->others) {
+            if (!other || !other->others.empty()) detail::fail(CoreErrorCode::Rejected, "Nested file capture group");
+            bytes += fileBytes(*other);
+        }
+        return bytes;
     }
     if (const auto *adHoc = std::get_if<AdmitAdHocLocalFile>(&command.body)) {
         detail::checkScanPath(adHoc->nativePath, true);

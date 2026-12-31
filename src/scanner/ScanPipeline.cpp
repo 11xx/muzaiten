@@ -125,9 +125,9 @@ void ScanPipeline::cancel()
     }
 }
 
-bool ScanPipeline::acquireDelivery()
+bool ScanPipeline::acquireDelivery(int limit)
 {
-    if (!m_options.delivery || m_options.delivery->acquire(m_cancel)) {
+    if (!m_options.delivery || m_options.delivery->acquire(m_cancel, limit)) {
         return true;
     }
     // A closed gate (cancel, receiver failure or teardown) ends the run like a
@@ -537,7 +537,7 @@ std::int64_t ScanPipeline::processFileReads(FileReadList &files, std::int64_t en
         const std::optional<muzaiten::domain::binding::RootIdentity> rootIdentity = content
             ? std::optional(content->root())
             : (witness ? muzaiten::domain::binding::FileContentProof::observeRoot(file, *witness) : std::nullopt);
-        if (!acquireDelivery()) break;
+        if (!acquireDelivery(muzaiten::domain::maxCaptureGroup)) break;
         fileReadReady(std::move(file), witness, witness ? std::move(track) : nullptr, content, rootIdentity);
         read += witness.has_value();
         ++processed;

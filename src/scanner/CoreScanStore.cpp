@@ -14,6 +14,7 @@
 #include <cerrno>
 #include <charconv>
 #include <fcntl.h>
+#include <iterator>
 #include <mutex>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -271,6 +272,7 @@ void CoreScanStore::cancelRun(std::uint64_t run)
             request.cancel();
         }
     }
+    dropCaptures(run);
     dropHeld(run);
     flushCommittedTracks(run);
 }
@@ -607,31 +609,69 @@ void CoreScanStore::admit(std::uint64_t run, const std::shared_ptr<ScanDelivery>
 {
     if (delivery->state().closed) { delivery->release(); return; }
     if (!witness) { defer(run, delivery, std::move(file.target)); return; }
-    CoreCommand command{commandId(), CompleteFileCapture{file.target, *witness,
-        muzaiten::scanner::fileTagCaptureFromTrack(*track), std::move(content), rootIdentity}, {}};
-    send(run, std::move(command),
-        [this, run, delivery, file = std::move(file), track = std::move(track)](auto outcome) {
-            if (outcome) {
-                ++m_counts[run].committed;
-                if (m_pendingCountKnown && m_pendingCount > 0) --m_pendingCount;
-                auto &batch = m_bufferedTracks[run];
-                batch.push_back(*track);
-                if (batch.size() >= 32) {
-                    flushCommittedTracks(run);
-                } else {
-                    scheduleTracksFlush();
-                }
-                delivery->release();
-                return;
-            }
-            if (outcome.error().code == CoreErrorCode::StaleRevision
-                || outcome.error().code == CoreErrorCode::ResourceRefused
-                || outcome.error().code == CoreErrorCode::Rejected) {
-                defer(run, delivery, std::move(file.target));
-                return;
-            }
-            refuse(run, delivery, errorText(outcome.error()));
-        });
+    m_captures.push_back({run, std::make_shared<const CompleteFileCapture>(CompleteFileCapture{std::move(file.target), *witness,
+        muzaiten::scanner::fileTagCaptureFromTrack(*track), std::move(content), rootIdentity}), std::move(track), delivery});
+    if (!m_capturing) sendCaptures();
+}
+
+// Songs that arrive while a group is being stored form the next group. A song
+// that arrives alone is stored at once.
+void CoreScanStore::sendCaptures()
+{
+    std::vector<Capture> group;
+    while (!m_captures.empty() && std::cmp_less(group.size(), maxCaptureGroup)) {
+        auto &next = m_captures.front();
+        if (!next.delivery->state().closed) {
+            if (!group.empty() && (next.run != group.front().run || next.alone || group.front().alone)) break;
+            group.push_back(std::move(next));
+        } else {
+            next.delivery->release();
+        }
+        m_captures.pop_front();
+    }
+    m_capturing = !group.empty();
+    if (group.empty()) return;
+
+    auto body = *group.front().body;
+    for (std::size_t i = 1; i < group.size(); ++i) body.others.push_back(group[i].body);
+    const auto run = group.front().run;
+    send(run, {commandId(), std::move(body), {}}, [this, run, group = std::move(group)](auto outcome) mutable {
+        const bool refused = !outcome && (outcome.error().code == CoreErrorCode::StaleRevision
+            || outcome.error().code == CoreErrorCode::ResourceRefused
+            || outcome.error().code == CoreErrorCode::Rejected);
+        if (outcome) {
+            for (const auto &capture : group) captured(capture);
+        } else if (refused && group.size() > 1) {
+            // Nothing of the group was stored. Find the song it was refused for.
+            for (auto &capture : group) capture.alone = true;
+            m_captures.insert(m_captures.begin(), std::make_move_iterator(group.begin()), std::make_move_iterator(group.end()));
+        } else if (refused) {
+            defer(run, group.front().delivery, group.front().body->target);
+        } else {
+            for (const auto &capture : group) refuse(run, capture.delivery, errorText(outcome.error()));
+        }
+        sendCaptures();
+    });
+}
+
+void CoreScanStore::captured(const Capture &capture)
+{
+    ++m_counts[capture.run].committed;
+    if (m_pendingCountKnown && m_pendingCount > 0) --m_pendingCount;
+    auto &batch = m_bufferedTracks[capture.run];
+    batch.push_back(*capture.track);
+    if (batch.size() >= 32) flushCommittedTracks(capture.run);
+    else scheduleTracksFlush();
+    capture.delivery->release();
+}
+
+void CoreScanStore::dropCaptures(std::optional<std::uint64_t> onlyRun)
+{
+    std::erase_if(m_captures, [&](const Capture &capture) {
+        if (onlyRun && capture.run != *onlyRun) return false;
+        capture.delivery->release();
+        return true;
+    });
 }
 
 void CoreScanStore::defer(std::uint64_t run, const std::shared_ptr<ScanDelivery> &delivery, FileCaptureTarget target)
@@ -867,6 +907,7 @@ void CoreScanStore::shutdown()
     m_tracksFlushTimer.stop();
     m_heldTimer.stop();
     m_bufferedTracks.clear();
+    dropCaptures();
     dropHeld();
     stopped();
 }

@@ -5656,7 +5656,10 @@ CoreResult<CoreCommandOutcome> CoreStore::execute(const CoreCommand &command,
         if (std::holds_alternative<AdmitObservationAnnotation>(command.body)) {
             if (auto hook = observationAnnotationCommitHook.load()) beforeCommit = *hook;
         }
-        if (capture) beforeCommit = [&] { verifyFileRead(db->sql, *capture, true); };
+        if (capture) beforeCommit = [&] {
+            verifyFileRead(db->sql, *capture, true);
+            for (const auto &other : capture->others) verifyFileRead(db->sql, *other, true);
+        };
         if (const auto *adHoc = std::get_if<AdmitAdHocLocalFile>(&command.body))
             beforeCommit = [adHoc] { detail::verifyAdHocDiskWitness(adHoc->nativePath, adHoc->witness, true); };
         if (placements && placements->enumeratedRoot)

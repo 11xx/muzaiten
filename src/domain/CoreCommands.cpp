@@ -4163,6 +4163,15 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         body = fingerprint(*placements);
     } else if (capture) {
         body = fingerprint(*capture);
+        if (!capture->others.empty()) {
+            CommandFingerprint group;
+            group.add(std::span<const std::uint8_t>(body));
+            for (const auto &other : capture->others) {
+                const auto file = fingerprint(*other);
+                group.add(std::span<const std::uint8_t>(file));
+            }
+            body = group.result(HashedAct::FileContent);
+        }
     } else if (defer) {
         CommandFingerprint hash;
         addTarget(hash, defer->target);
@@ -4424,6 +4433,20 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         commit.changedLocalFiles = std::move(written.changedLocalFiles);
     } else if (capture) {
         auto admitted = admitFileCapture(db, *capture, cancelled, commit);
+        for (const auto &other : capture->others) {
+            checkCancelled(cancelled);
+            CatalogueCommit next{};
+            admitFileCapture(db, *other, cancelled, next);
+            commit.frontier = next.frontier;
+            commit.changed |= next.changed;
+            const auto join = [](auto &to, auto &from) { std::ranges::move(from, std::back_inserter(to)); };
+            join(commit.invalidation.links, next.invalidation.links);
+            join(commit.invalidation.annotations, next.invalidation.annotations);
+            join(commit.invalidation.aliases, next.invalidation.aliases);
+            join(commit.invalidation.holdings, next.invalidation.holdings);
+            join(commit.changedListingInstances, next.changedListingInstances);
+            join(commit.changedLocalFiles, next.changedLocalFiles);
+        }
         outcome = {commit.frontier, true, false, {}};
         outcome.fileCapture = std::move(admitted);
     } else if (defer) {

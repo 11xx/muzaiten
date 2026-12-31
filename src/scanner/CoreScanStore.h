@@ -64,7 +64,19 @@ private:
         std::function<void()> barrier;
     };
 
+    // A song that was read and waits for the group in flight to be stored.
+    struct Capture {
+        std::uint64_t run = 0;
+        std::shared_ptr<const muzaiten::domain::CompleteFileCapture> body;
+        std::shared_ptr<const Track> track;
+        std::shared_ptr<ScanDelivery> delivery;
+        bool alone = false;
+    };
+
     void send(std::uint64_t run, muzaiten::domain::CoreCommand command, Reply reply);
+    void sendCaptures();
+    void captured(const Capture &capture);
+    void dropCaptures(std::optional<std::uint64_t> onlyRun = std::nullopt);
     bool admitted(Held &held);
     void retryHeld();
     void dropHeld(std::optional<std::uint64_t> onlyRun = std::nullopt);
@@ -101,6 +113,8 @@ private:
     std::unordered_map<std::string, std::optional<ScanFileChange>> m_revalidatedChanges;
     bool m_rootChanged = false;
     bool m_rootChangeUnavailable = false;
+    std::deque<Capture> m_captures;
+    bool m_capturing = false;
     std::uint64_t m_nextRequestToken = 0;
     std::unordered_map<std::uint64_t, std::unordered_map<std::uint64_t, Request>> m_inFlight;
     std::deque<Held> m_held;

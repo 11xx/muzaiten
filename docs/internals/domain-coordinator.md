@@ -242,6 +242,12 @@ The writer records the transaction's assigned file IDs and versions with
 its command receipt. An exact replay returns those original values
 even after the scan or placements have advanced.
 
+Songs that a scan reads while the writer is busy are stored together, up
+to 64 in one transaction. A group is stored as a whole or not at all. When
+it is refused, its songs are sent again one by one, so that a changed file
+does not hold back the others. Songs that were read but not stored stay
+pending.
+
 Core retains a current successful tag capture per assigned file.
 The capture stores its placement version, signature, assigned subjects,
 full property archive and current private evidence reference. Historical

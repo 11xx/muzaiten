@@ -66,5 +66,7 @@ struct PendingFileRead {
 
 enum class FilePlacementFilter { All, Pending };
 inline constexpr unsigned maxFilePlacementPage = 512;
+// Songs that one commit may store together.
+inline constexpr int maxCaptureGroup = 64;
 
 }
