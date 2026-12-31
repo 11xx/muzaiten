@@ -73,7 +73,8 @@ public:
     bool hasWitnesses();
     bool visitOriginal(const muzaiten::domain::CoreStore &core, std::string_view recording, std::string_view file,
         const std::optional<std::vector<std::string>> &roots,
-        const std::function<void(const muzaiten::domain::LocalDirectoryFile &)> &visit);
+        const std::function<void(const muzaiten::domain::LocalDirectoryFile &)> &visit,
+        muzaiten::domain::FileCheck check = muzaiten::domain::FileCheck::Live);
 
 private:
     void ensureOpened();

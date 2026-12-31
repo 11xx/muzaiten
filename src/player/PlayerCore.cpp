@@ -5152,6 +5152,21 @@ void PlayerCore::patchTracksFromMetadata(const std::vector<Track> &tracks)
     }
 }
 
+void PlayerCore::locateTracks(const std::vector<Track> &tracks)
+{
+    std::unordered_map<std::string_view, const Track *> located;
+    for (const Track &track : tracks)
+        if (track.localFile && !track.queueOccurrenceId.empty()) located.emplace(track.queueOccurrenceId, &track);
+    const bool changed = patchExtensionRows([&](Track &row) {
+        if (row.localFile || row.hasServiceSource()) return false;
+        const auto found = located.find(row.queueOccurrenceId);
+        if (found == located.end()) return false;
+        row = *found->second;
+        return true;
+    });
+    if (changed) prepareNext();
+}
+
 bool PlayerCore::updateExtensionArtwork(const ExtensionTrackOwnerKey &owner, const ExtensionArtworkUpdate &update)
 {
     if (!owner.valid()) return false;

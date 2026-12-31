@@ -19,10 +19,25 @@ inline std::optional<ScanReadWitness> scanPathWitness(const std::string &path)
     return scanReadWitness(info);
 }
 
+// A record carried from an older library names a size and a modification time,
+// without the native coordinates only a scan observes.
+inline bool scanWitnessCarried(const ScanReadWitness &stored) noexcept
+{
+    return stored.device == 0 && stored.inode == 0 && stored.ctimeSeconds == 0 && stored.ctimeNanoseconds == 0;
+}
+
+// Nanoseconds count wherever the record has them.
+inline bool scanSignatureMatchesRecord(const ScanFileSignature &record, const ScanFileSignature &live) noexcept
+{
+    return record.size == live.size && record.mtimeSeconds == live.mtimeSeconds
+        && (!record.mtimeNanoseconds || record.mtimeNanoseconds == live.mtimeNanoseconds);
+}
+
 // Compare a persisted ScanReadWitness against a live observation across mounts
 // or reboots. Same-operation TOCTOU checks continue to use exact operator==.
 inline bool scanWitnessMatchesPersisted(const ScanReadWitness &stored, const ScanReadWitness &live) noexcept
 {
+    if (scanWitnessCarried(stored)) return scanSignatureMatchesRecord(stored.signature, live.signature);
     return stored.signature == live.signature
         && stored.inode == live.inode
         && stored.ctimeSeconds == live.ctimeSeconds

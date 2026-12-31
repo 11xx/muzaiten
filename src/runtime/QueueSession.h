@@ -44,6 +44,8 @@ public:
     void setExtensionTrackHydrator(std::function<void(std::vector<Track> &)> hydrate,
                                    std::function<void()> onRestored = {});
     std::string corePlaybackPath(const Track &track) const;
+    // Finds the files of queue rows that Core could not place when it restored them.
+    void locateQueueFiles();
     static muzaiten::native::Json snapshotTrackToJson(const Track &track, bool core, bool includeListingIdentity = false);
     static Track snapshotTrackFromJson(const muzaiten::native::Json &object);
     static void hydrateListingIdentity(const muzaiten::domain::CoreStore &core,

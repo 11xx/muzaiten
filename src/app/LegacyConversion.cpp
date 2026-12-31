@@ -689,7 +689,11 @@ LegacyPreparedRecords Converter::run()
     }, CheckpointLimits{}.scratchBytes, scratch);
     const auto media = mediaDigest(assignments.db, request, stop, false);
     registry.commit();
-    return {std::move(stage), listener, origin, Json{
+    std::vector<std::string> enabledRoots;
+    Query roots(library, "SELECT path FROM scan_roots WHERE library_enabled=1 ORDER BY path");
+    while (roots.next())
+        if (auto path = localPath(roots.text(0)); !path.empty()) enabledRoots.push_back(std::move(path));
+    return {std::move(stage), listener, origin, std::move(enabledRoots), Json{
         {"source", source.preview()},
         {"source_generation", generation},
         {"reasons", counts},
@@ -1800,6 +1804,16 @@ void retainPlaybackWitnesses(const Capture &source, const LegacyPreparation &req
 
     const auto original = StorePaths::absolute(source.path(Store::Library));
     const Database library(original, false);
+    const auto corePath = state.parent_path().parent_path() / "core.sqlite";
+    // The seal around a new or resumed selection locks the pair and keeps it still.
+    const bool sealed = [&] {
+        sqlite3 *raw = nullptr;
+        const int opened = sqlite3_open_v2(corePath.c_str(), &raw, SQLITE_OPEN_READONLY, nullptr);
+        const std::unique_ptr<sqlite3, decltype(&sqlite3_close_v2)> probe(raw, sqlite3_close_v2);
+        return opened == SQLITE_OK
+            && sqlite3_exec(raw, "SELECT 1 FROM sqlite_master LIMIT 1", nullptr, nullptr, nullptr) == SQLITE_BUSY;
+    }();
+    const Database core(corePath, sealed ? DatabaseAccess::Immutable : DatabaseAccess::ReadOnly);
     struct StageGuard {
         int dir;
         const char *stage;
@@ -1847,6 +1861,10 @@ void retainPlaybackWitnesses(const Capture &source, const LegacyPreparation &req
         while (roots.next()) enabledRoots.insert(std::string(roots.text(0).data(), roots.text(0).size()));
         Query rows(library, R"(SELECT path,file_size,file_mtime,CAST(strftime('%s',scanned_at) AS INTEGER),duration_ms FROM tracks
             WHERE metadata_scanned=1 AND missing=0 AND COALESCE(scan_error,'')='' AND file_size>0)");
+        Query ids(registry, R"(SELECT f.id,r.id FROM assigned f JOIN assigned r ON r.coordinate=f.coordinate
+            WHERE f.kind='file' AND f.coordinate=?1 AND r.kind='recording')");
+        Query placed(core, R"(SELECT 1 FROM identity i JOIN ops_file_placement p ON p.file_rid=i.rid
+            WHERE i.public_id=?1)");
         while (rows.next()) {
             checkCancelled(options.stopped);
             const auto path = localPath(rows.text(0));
@@ -1859,13 +1877,18 @@ void retainPlaybackWitnesses(const Capture &source, const LegacyPreparation &req
                 }
             }
             if (!inLibrary) continue;
+            ids.reset();
+            ids.bindText(1, path);
+            if (!ids.next()) continue;
+            // Core compares a file it places with its record on use. Only a
+            // file that a scan placed under another identity needs a witness.
+            placed.reset();
+            placed.bindText(1, ids.text(0));
+            if (placed.next()) continue;
             const auto witness = directMediaWitness(path);
             // Native change time must precede the original scan's second. A replacement can preserve mtime.
             if (!witness || witness->signature.size != rows.integer(1) ||
                 witness->signature.mtimeSeconds != rows.integer(2) || witness->ctimeSeconds >= rows.integer(3)) continue;
-            Query ids(registry, R"(SELECT f.id,r.id FROM assigned f JOIN assigned r ON r.coordinate=f.coordinate
-                WHERE f.kind='file' AND f.coordinate=?1 AND r.kind='recording')", path);
-            if (!ids.next()) continue;
             write(output, "INSERT INTO witness VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
                 ids.text(0), ids.text(1), path, std::to_string(witness->device), std::to_string(witness->inode),
                 witness->signature.size, witness->signature.mtimeSeconds, witness->signature.mtimeNanoseconds,
@@ -1966,7 +1989,8 @@ bool PlaybackWitnesses::hasWitnesses()
 }
 
 bool PlaybackWitnesses::visitOriginal(const CoreStore &core, std::string_view recording, std::string_view file,
-    const std::optional<std::vector<std::string>> &roots, const std::function<void(const LocalDirectoryFile &)> &visit)
+    const std::optional<std::vector<std::string>> &roots, const std::function<void(const LocalDirectoryFile &)> &visit,
+    FileCheck check)
 {
     if (!roots || roots->empty() || !file.starts_with("file_") || !recording.starts_with("recording_")) return false;
     const auto result = storeResult([&] {
@@ -1983,7 +2007,7 @@ bool PlaybackWitnesses::visitOriginal(const CoreStore &core, std::string_view re
             const auto witness = storedFileWitness(*stmt, 1,
                 {stmt->integer(5), stmt->integer(6), static_cast<int>(stmt->integer(7))});
             if (!witness) return false;
-            const auto live = directMediaWitness(path);
+            const auto live = check == FileCheck::Recorded ? witness : directMediaWitness(path);
             if (!scanWitnessMatchesPersisted(*witness, live)) return false;
             const auto duration = stmt->integer(8);
             bool found = false;

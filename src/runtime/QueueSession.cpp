@@ -912,7 +912,7 @@ std::string selectCoreFile(const CoreStore &core, LegacySource::PlaybackWitnesse
     const std::shared_ptr<const SourceIndex> &index,
     const std::optional<std::vector<std::string>> &roots, const SourceOccurrence &occurrence,
     const SourcePreferences &preferences, Track *hydrated = nullptr,
-    SourceAvailability availability = {})
+    SourceAvailability availability = {}, FileCheck check = FileCheck::Live)
 {
     std::string selected;
     const auto project = [&](const LocalDirectoryFile &file) {
@@ -923,7 +923,7 @@ std::string selectCoreFile(const CoreStore &core, LegacySource::PlaybackWitnesse
     };
     if (availability.unavailableLocalFiles.empty() && occurrence.original
         && !occurrence.original->connection && !occurrence.pinnedRelease && bridge.hasWitnesses()
-        && bridge.visitOriginal(core, occurrence.recording, occurrence.original->id, roots, project)
+        && bridge.visitOriginal(core, occurrence.recording, occurrence.original->id, roots, project, check)
         && !selected.empty())
         return selected;
 
@@ -949,7 +949,7 @@ std::string selectCoreFile(const CoreStore &core, LegacySource::PlaybackWitnesse
                     if (adHoc->id != id || adHoc->path != local->locator) return;
                     project(*adHoc);
                 }
-            }, {});
+            }, {}, nullptr, check);
         if (resolved && !selected.empty()) return selected;
         availability.unavailableLocalFiles.insert(id);
     }
@@ -1099,6 +1099,7 @@ void readQueueListingIdentity(const CoreStore &core, const ServiceRoutingTable &
     }
 }
 
+// Lists rows as Core recorded them. Playback compares the one file it opens.
 std::vector<Track> hydrateQueueTracks(const CoreStore &core, LegacySource::PlaybackWitnesses &bridge,
     const std::shared_ptr<const SourceIndex> &index,
     const std::optional<std::vector<std::string>> &roots,
@@ -1140,7 +1141,8 @@ std::vector<Track> hydrateQueueTracks(const CoreStore &core, LegacySource::Playb
                         applyHydratedTrack(&track, selected, LocalCatalogue::projectLocalFile(file, selected).first);
                     }
                 };
-                if (bridge.visitOriginal(core, occurrence->recording, occurrence->original->id, roots, project)
+                if (bridge.visitOriginal(core, occurrence->recording, occurrence->original->id, roots, project,
+                        FileCheck::Recorded)
                     && !selected.empty()) {
                     resolvedOriginal = true;
                 }
@@ -1219,13 +1221,13 @@ std::vector<Track> hydrateQueueTracks(const CoreStore &core, LegacySource::Playb
                         LocalCatalogue::projectLocalFile(*adHoc, selected).first);
                     matched[idx] = true;
                 }
-            }, {});
+            }, {}, nullptr, FileCheck::Recorded);
         for (std::size_t i = 0; i < pending.size(); ++i) {
             if (matched[i]) continue;
             SourceAvailability fallbackAvailability;
             fallbackAvailability.unavailableLocalFiles.insert(pending[i].fileId);
             selectCoreFile(core, bridge, index, roots, pending[i].occurrence, preferences,
-                &tracks[pending[i].trackIndex], std::move(fallbackAvailability));
+                &tracks[pending[i].trackIndex], std::move(fallbackAvailability), FileCheck::Recorded);
         }
     }
 
@@ -2296,6 +2298,24 @@ void QueueSession::setCoreSourceDirectories(const std::vector<ScanRoot> &roots)
         snapshotsChanged();
         if (m_coreSnapshotsRequested) refreshCoreSnapshots();
     }
+}
+
+void QueueSession::locateQueueFiles()
+{
+    if (!m_core || !m_restored || std::ranges::none_of(m_player.queue(), [](const Track &track) {
+            return !track.localFile && !track.hasServiceSource();
+        }))
+        return;
+    m_hydratedSnapshots.clear();
+    m_hydratedSnapshotRevision.reset();
+    const auto core = CoreStore::open(m_core->ratingCorePath());
+    if (!core) return;
+    const auto current = core->currentQueue();
+    if (!current || !*current) return;
+    LegacySource::PlaybackWitnesses bridge(m_core->ratingCorePath());
+    const auto routing = m_serviceRouting ? m_serviceRouting() : ServiceRoutingTable::empty();
+    m_player.locateTracks(hydrateQueueTracks(*core, bridge, m_core->sourceIndex(), m_coreSourceRoots,
+        (*current)->occurrences, sourcePreferences(m_state), false, *routing));
 }
 
 std::string QueueSession::corePlaybackPath(const Track &track) const

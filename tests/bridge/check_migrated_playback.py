@@ -58,6 +58,41 @@ def use_real_media(case, *, unproven=False, differing=False):
     return path, stamp
 
 
+def without_placements(case, prepared):
+    """Model an adoption that placed no files and kept native playback witnesses."""
+    generation = case.data / "generations" / prepared["generation"]
+    with prep.connect(generation / "core.sqlite") as db, db:
+        carried = db.execute("""SELECT r.absolute_path||'/'||p.relative_path,i.public_id,c.recording
+            FROM ops_file_placement p JOIN ops_file_root r USING(root) JOIN identity i ON i.rid=p.file_rid
+            JOIN ops_file_capture c ON c.file_rid=p.file_rid WHERE c.observed_at=0""").fetchall()
+        assert carried
+        for table in ("ops_file_summary", "ops_binding_scan_recording", "ops_file_capture", "ops_file_placement",
+                      "ops_file_root"):
+            db.execute(f"DELETE FROM {table}")
+    with prep.connect(case.library) as db:
+        rows = {path: (int(scanned), duration) for path, scanned, duration in
+                db.execute("SELECT path,strftime('%s',scanned_at),duration_ms FROM tracks")}
+    with prep.connect(generation / "bridge-runtime/state/.legacy-playback.sqlite") as db, db:
+        for path, file, recording in carried:
+            stat, (scanned, duration) = Path(path).stat(), rows[path]
+            # Only a file unchanged since before the older scan proves itself.
+            if stat.st_ctime_ns // 10**9 < scanned:
+                db.execute("""INSERT INTO witness(file,recording,path,device,inode,bytes,mtime,mtime_ns,ctime,ctime_ns,
+                    duration) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                    (file, recording, path, str(stat.st_dev), str(stat.st_ino), stat.st_size,
+                     *divmod(stat.st_mtime_ns, 10**9), *divmod(stat.st_ctime_ns, 10**9), duration or 0))
+
+
+def scan_separately(case, prepared, exercise):
+    """Scan as such an adoption did, which gave every file an identity of its own."""
+    core = case.data / "generations" / prepared["generation"] / "core.sqlite"
+    with prep.connect(core) as db, db:
+        assert db.execute("UPDATE principal_trust SET basis='withheld' WHERE basis='predecessor'").rowcount == 1
+    exercise(case, "scan")
+    with prep.connect(core) as db, db:
+        db.execute("UPDATE principal_trust SET basis='predecessor' WHERE basis='withheld'")
+
+
 def replace_media(path, stamp):
     replacement = path.with_name("replacement.mp3")
     changed = bytearray(path.read_bytes())
@@ -93,7 +128,8 @@ def check_reviewed_relinks(exercise, *, differing):
 
         prepared = case.prepare("reviewed-relink")
         case.cutover("confirm")
-        exercise(case, "scan")
+        without_placements(case, prepared)
+        scan_separately(case, prepared, exercise)
         exercise(case, "blocked")
 
         generation = case.data / "generations" / prepared["generation"]
@@ -292,12 +328,13 @@ def check_identity_reconciliation(exercise):
 
         prepared = case.prepare("identity-reconcile")
         case.cutover("confirm")
+        without_placements(case, prepared)
         generation = case.data / "generations" / prepared["generation"]
         witness = generation / "bridge-runtime/state/.legacy-playback.sqlite"
         saved_witness = witness.read_bytes()
         # Scan without the witness file first so reconciliation can be exercised explicitly via CLI.
         witness.unlink()
-        exercise(case, "scan")
+        scan_separately(case, prepared, exercise)
         exercise(case, "blocked")
         witness.write_bytes(saved_witness)
         witness.chmod(0o600)
@@ -380,10 +417,12 @@ def check_reconciliation_fences_and_candidates(exercise):
 
         prepared = case.prepare("reconcile-fences")
         case.cutover("confirm")
+        without_placements(case, prepared)
         generation = case.data / "generations" / prepared["generation"]
         witness = generation / "bridge-runtime/state/.legacy-playback.sqlite"
         saved_witness = witness.read_bytes()
         witness.unlink()
+        scan_separately(case, prepared, exercise)
         exercise(case, "scan")
         witness.write_bytes(saved_witness)
         witness.chmod(0o600)
@@ -435,8 +474,9 @@ def run_case():
         # Model an already adopted store created before playback witnesses were retained.
         generation = case.data / "generations" / prepared["generation"]
         witness = generation / "bridge-runtime/state/.legacy-playback.sqlite"
+        without_placements(case, prepared)
         witness.rename(case.workspace / "initial-playback-proof.sqlite")
-        exercise(case, "scan")
+        scan_separately(case, prepared, exercise)
         exercise(case, "blocked")
         assert case.cutover("confirm")["replayed"]
         exercise(case, "play")
@@ -476,8 +516,9 @@ def run_case():
         case.cutover("confirm")
         generation = case.data / "generations" / prepared["generation"]
         witness = generation / "bridge-runtime/state/.legacy-playback.sqlite"
+        without_placements(case, prepared)
         replace_media(path, stamp)
-        exercise(case, "scan")
+        scan_separately(case, prepared, exercise)
         exercise(case, "blocked")
         reconcile = json.loads(case.run_cli(*case.command, "reconcile-identities", env=case.selected()).stdout)
         assert reconcile["linked"] == 0 and reconcile["skipped"] >= 1, reconcile

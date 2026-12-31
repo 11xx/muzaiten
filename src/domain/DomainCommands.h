@@ -319,6 +319,15 @@ struct ReconcileLegacyIdentities {
     std::int64_t at = 0;
 };
 
+// Offers the files of an adopted older library before a scan has read them.
+// Each placement and capture repeats what the older library recorded and is
+// marked as carried. Whoever uses such a file compares it with its record.
+struct CarryLegacyFiles {
+    static constexpr std::size_t maxBatchSize = 512;
+    std::vector<std::string> enabledRoots;
+    std::vector<std::string> evidence;
+};
+
 struct AdmitFileChromaprint {
     std::string file;
     ScanReadWitness witness;
@@ -443,7 +452,7 @@ struct CoreCommand {
     std::variant<AdmitCatalogue, SetOriginTrust, EditAnnotation, AdmitObservation, AdmitObservationAnnotation,
         BeginFileScan, UpdateFilePlacements, CompleteFileCapture, DeferFileCapture, ClearPendingFileCaptures, FinishFileScan, ApplyFileBindings, StageFileBindingRestore,
         EditLocalRating, ChangeRatingIntent, ResolveRatingDifference, SplitRatingBinding, PlaylistCommand, QueueCommand, EditRadioAnnotations,
-        ProposeListingLink, ReconcileLegacyIdentities, AdmitAdHocLocalFile, AdmitFileChromaprint, AdmitAudioMatch, ResolveAudioMatch,
+        ProposeListingLink, ReconcileLegacyIdentities, CarryLegacyFiles, AdmitAdHocLocalFile, AdmitFileChromaprint, AdmitAudioMatch, ResolveAudioMatch,
         AdmitAuthorityResolution, AdmitAcoustIdCandidates, AdmitArtworkObservation, AdmitArtworkObservations, AdmitListingChromaprint,
         ConvertExtensionObservations> body;
     std::optional<std::uint64_t> expectedFrontier;

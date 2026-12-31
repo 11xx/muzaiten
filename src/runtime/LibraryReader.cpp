@@ -1385,7 +1385,7 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                     if (!editions) acceptedKeys.insert(track.selectionKey());
                     if (!source.slot.empty()) acceptedSlots.insert(source.slot);
                     result.tracks.push_back(std::move(track));
-                }, /*allowNewerVersion=*/!editions));
+                }, /*allowNewerVersion=*/!editions, expected ? FileCheck::Live : FileCheck::Recorded));
         };
         if (matchingIndices && !matchingIndices->empty()) {
             for (const std::size_t idx : *matchingIndices) {
@@ -2541,7 +2541,7 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                     if (track.localCatalogue)
                         pendingRatings.push_back({result.tracks.size(), track.localCatalogue->recording});
                     result.tracks.push_back(std::move(track));
-                }, /*allowNewerVersion=*/true));
+                }, /*allowNewerVersion=*/true, FileCheck::Recorded));
         }
         applyPendingRatings(pendingRatings);
         return result;
@@ -3087,7 +3087,8 @@ void LibraryReader::corePlaylists(muzaiten::native::AliveToken context, Async::R
                             identity.recording = item.recordingId;
                             identity.observedRecording = std::string(file.recording);
                         };
-                        matchedOriginal = bridge->visitOriginal(core, entry.recording, entry.boundSource, roots, project)
+                        matchedOriginal = bridge->visitOriginal(core, entry.recording, entry.boundSource, roots, project,
+                                FileCheck::Recorded)
                             && track.localFile.has_value();
                     }
                     const std::size_t slotPos = resolvedSlots.size();
@@ -3136,7 +3137,7 @@ void LibraryReader::corePlaylists(muzaiten::native::AliveToken context, Async::R
                                 identity.recording = item.recordingId;
                                 identity.observedRecording = std::string(adHoc->recording);
                             }
-                        }, cancelled, &subjects), "core_playlists");
+                        }, cancelled, &subjects, FileCheck::Recorded), "core_playlists");
                 }
 
                 if (cancelled()) return;

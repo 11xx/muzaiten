@@ -442,7 +442,8 @@ struct ArtistAliasLookup {
     }
 };
 
-BrowseCredits browseCredits(const Value *value, CoreStore &core, ArtistAliasLookup &aliases)
+// A carried file names its artists without artist IDs.
+BrowseCredits browseCredits(const Value *value, CoreStore &core, ArtistAliasLookup &aliases, bool namesOnly = false)
 {
     BrowseCredits result;
     std::string join;
@@ -450,16 +451,20 @@ BrowseCredits browseCredits(const Value *value, CoreStore &core, ArtistAliasLook
         const auto nativeId = textMember(credit, "artist");
         const std::string id(nativeId);
         std::string name(textMember(credit, "name"));
-        if (id.empty()) continue;
-        if (name.empty()) {
-            const auto held = requireRead(core.find(nativeId));
-            if (held) name = std::string(textMember(musicdata::decodeRecord(held->body), "name"));
+        if (id.empty()) {
+            if (!namesOnly || name.empty()) continue;
+            result.entries.push_back({{}, {}, name});
+        } else {
+            if (name.empty()) {
+                const auto held = requireRead(core.find(nativeId));
+                if (held) name = std::string(textMember(musicdata::decodeRecord(held->body), "name"));
+            }
+            auto canonical = aliases.canonical(nativeId, id, core);
+            const std::string storedId = canonical == id ? canonical : id;
+            result.ids.push_back(storedId);
+            result.canonical.push_back(canonical);
+            result.entries.push_back({storedId, std::move(canonical), name});
         }
-        auto canonical = aliases.canonical(nativeId, id, core);
-        const std::string storedId = canonical == id ? canonical : id;
-        result.ids.push_back(storedId);
-        result.canonical.push_back(canonical);
-        result.entries.push_back({storedId, std::move(canonical), name});
         result.label += join + name;
         const auto *separator = musicdata::get<std::string>(member(credit, "join"));
         join = separator ? *separator : std::string("; ");
@@ -624,7 +629,7 @@ std::vector<SidebarGroup> splitCreditGroups(const BrowseCredits &credits, bool f
 template<class Fold>
 std::vector<SidebarGroup> combinedCreditGroups(const BrowseCredits &credits, bool foldUnaliased, const std::string &dir, Fold &&fold)
 {
-    if (credits.canonical.empty())
+    if (credits.entries.empty())
         return {{"core-unknown-artist", "Unknown artist", {}}};
     const std::string folded = foldUnaliased && credits.ids == credits.canonical ? fold(credits.label) : std::string{};
     const std::string key = !folded.empty()
@@ -832,6 +837,27 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
     Value prevObsReleaseFields;
     bool hasPrevObs = false;
     muzaiten::native::BinaryWriter obsCoordsBuf(512);
+    // While a scan runs, the unread files of an album stay with the ones it has
+    // read. A read file can state more about the release than the older library
+    // recorded, which gives the album another key. Two scanned albums under one
+    // name leave the unread files on their own.
+    std::optional<std::unordered_map<std::string, std::string>> scannedAlbums;
+    const auto scannedAlbum = [&](const std::string &dir, const std::string &title, const std::string &artist) {
+        const auto coordinate = [](const std::string &folder, const std::string &name, const std::string &label) {
+            return folder + '\0' + name + '\0' + label;
+        };
+        if (!scannedAlbums) {
+            scannedAlbums.emplace();
+            for (const auto &[key, album] : result.albums) {
+                if (!key.starts_with("core-obs-album/")) continue;
+                const auto [held, added] = scannedAlbums->try_emplace(coordinate(album.display.representativeDir,
+                    album.display.title, cachedFold(album.display.albumArtistName)), key);
+                if (!added) held->second.clear();
+            }
+        }
+        const auto held = scannedAlbums->find(coordinate(dir, title, artist));
+        return held == scannedAlbums->end() ? std::string{} : held->second;
+    };
     requireRead(core.visitLocalCatalogue(result.roots, [&](LocalCatalogueFile file) {
         if (!showPlaceholders && file.observedRecording.empty()) return;
         const auto path = representablePath(file.path);
@@ -854,6 +880,8 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
             const EditionSummary *edition = nullptr;
             std::optional<EditionSummary> openedEdition;
             EditionSummary::Slot slot;
+            slot.medium = file.medium;
+            slot.position = file.position;
             if (membership) {
                 const auto &source = membership->source;
                 if (membership->recording != file.observedRecording)
@@ -905,10 +933,11 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
                 return sameObservation ? member(file.releaseFields, name) : nullptr;
             };
             auto credits = edition ? edition->credits : BrowseCredits{};
-            if (credits.ids.empty()) credits = browseCredits(releaseField("credits"), core, aliases);
+            if (credits.entries.empty())
+                credits = browseCredits(releaseField("credits"), core, aliases, file.carried);
             identity.albumArtists = credits.ids;
-            if (credits.ids.empty() && sameObservation)
-                credits = browseCredits(member(file.performerFields, "credits"), core, aliases);
+            if (credits.entries.empty() && sameObservation)
+                credits = browseCredits(member(file.performerFields, "credits"), core, aliases, file.carried);
             const auto artistLabel = cachedFold(credits.label);
             const bool scannerObservation = sameObservation && (!edition || file.scannerEdition);
             const auto albumArtistGroups = splitCreditGroups(credits, scannerObservation, dir, cachedFold);
@@ -945,6 +974,10 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
                         }
                     }
                     identity.albumKey = "core-obs-album/" + muzaiten::native::sha256Hex(obsCoordsBuf.bytes());
+                    if (file.carried) {
+                        if (auto joined = scannedAlbum(dir, observedTitle, artistLabel); !joined.empty())
+                            identity.albumKey = std::move(joined);
+                    }
                     nextObsTitle = observedTitle;
                     nextObsArtist = artistLabel;
                     nextObsAlbumKey = identity.albumKey;
@@ -961,7 +994,7 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
                 groups = combinedCreditGroups(credits, scannerObservation, dir, cachedFold);
                 break;
             case BrowseGroupMode::TrackArtist: {
-                auto performers = browseCredits(member(file.performerFields, "credits"), core, aliases);
+                auto performers = browseCredits(member(file.performerFields, "credits"), core, aliases, file.carried);
                 if (performers.entries.empty()) performers = credits;
                 groups = splitCreditGroups(performers, true, dir, cachedFold);
                 break;

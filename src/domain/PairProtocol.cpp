@@ -3,6 +3,7 @@
 #include "domain/CoreSchema.h"
 #include "domain/PortableReadBarrier.h"
 
+#include "domain/FileCapturesSql.h"
 #include "domain/GenerationLease.h"
 #include "domain/CoreGraph.h"
 #include "domain/HistoryRecords.h"
@@ -961,10 +962,9 @@ void PairProtocol::verifyWritable(const HistoryPath &path, const PortableStop &s
     const Transaction historyWrite(sql(history));
 }
 
-std::size_t PairProtocol::enrichLegacyPlaylistMatches(const HistoryPath &path,
-    const std::shared_ptr<GenerationLease> &owner,
+void PairProtocol::writeLegacyPair(const HistoryPath &path, const std::shared_ptr<GenerationLease> &owner,
     const std::function<void(const CoreInstallation &, const HistoryInstallation &)> &checkOwners,
-    const std::function<std::size_t(const Database &)> &enrich, const PortableStop &stop)
+    const std::function<CatalogueCommit(const Database &)> &change, const PortableStop &stop)
 {
     checkCancelled(stop);
     auto core = checkedResult(CoreStore::open(path.corePath(), CoreOpen::WriteExisting, owner, true, stop));
@@ -973,24 +973,56 @@ std::size_t PairProtocol::enrichLegacyPlaylistMatches(const HistoryPath &path,
     checkOwners(installation, checkedResult(history.installation()));
     const HistoryCall useHistory = [&](auto use) { use(history); };
     start(core, useHistory);
-    if (!cut(core, history).complete()) recovery("Legacy matches require a settled Core and History pair");
+    if (!cut(core, history).complete()) recovery("Legacy records require a settled Core and History pair");
 
     const auto &db = sql(core);
-    std::size_t added;
+    bool changed;
     {
         Transaction tx(db);
-        added = enrich(db);
+        const auto commit = change(db);
+        changed = commit.changed;
         checkCancelled(stop);
-        if (added) {
+        if (changed) {
             recordStamp(db);
-            core.commitSources(tx, {readInstallation(db).frontier, true, {}, {}}, stop);
+            core.commitSources(tx, commit, stop);
         }
     }
-    if (added) recover(core, useHistory);
-    if (!cut(core, history).complete()) recovery("Legacy matches could not settle the paired cut");
+    if (changed) recover(core, useHistory);
+    if (!cut(core, history).complete()) recovery("Legacy records could not settle the paired cut");
     for (const auto *store : {&db, &sql(history)})
         store->check(sqlite3_wal_checkpoint_v2(store->get(), "main", SQLITE_CHECKPOINT_FULL, nullptr, nullptr));
+}
+
+std::size_t PairProtocol::enrichLegacyPlaylistMatches(const HistoryPath &path,
+    const std::shared_ptr<GenerationLease> &owner,
+    const std::function<void(const CoreInstallation &, const HistoryInstallation &)> &checkOwners,
+    const std::function<std::size_t(const Database &)> &enrich, const PortableStop &stop)
+{
+    std::size_t added = 0;
+    writeLegacyPair(path, owner, checkOwners, [&](const Database &db) {
+        added = enrich(db);
+        return CatalogueCommit{readInstallation(db).frontier, added != 0, {}, {}};
+    }, stop);
     return added;
+}
+
+void PairProtocol::carryLegacyFiles(const HistoryPath &path, const std::vector<std::string> &enabledRoots,
+    const PortableStop &stop)
+{
+    if (enabledRoots.empty()) return;
+    writeLegacyPair(path, GenerationLease::acquire(path.corePath(), true), [](const auto &, const auto &) {},
+        [&](const Database &db) {
+            CatalogueCommit commit{readInstallation(db).frontier, false, {}, {}};
+            const auto rows = detail::legacyFilesToCarry(db, enabledRoots, stop);
+            for (std::size_t first = 0; first < rows.size(); first += CarryLegacyFiles::maxBatchSize) {
+                const auto count = std::min(CarryLegacyFiles::maxBatchSize, rows.size() - first);
+                const auto batch = std::span(rows).subspan(first, count);
+                std::ranges::move(detail::carryLegacyFiles(db, {enabledRoots, {batch.begin(), batch.end()}}, stop),
+                    std::back_inserter(commit.changedLocalFiles));
+            }
+            commit.changed = !commit.changedLocalFiles.empty();
+            return commit;
+        }, stop);
 }
 
 void PairProtocol::restoreFresh(const HistoryPath &path, const PortableStage &stage, const OwnCheckpoint &choice,

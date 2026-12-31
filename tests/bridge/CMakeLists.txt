@@ -21,6 +21,12 @@ add_test(NAME test_legacy_settled
         "$<TARGET_FILE:muzaiten>" "${MUZAITEN_RUNTIME_SYMLINK}" "${MUZAITEN_MUSICDATA_CONTRACT}")
 set_tests_properties(test_legacy_settled PROPERTIES TIMEOUT 300 LABELS publication)
 
+add_test(NAME test_legacy_playable_at_once
+    COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_playable_at_once.py"
+        "$<TARGET_FILE:muzaiten>" "${MUZAITEN_RUNTIME_SYMLINK}")
+set_tests_properties(test_legacy_playable_at_once PROPERTIES TIMEOUT 180 LABELS publication
+    ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1")
+
 muzaiten_add_native_helper(
     TARGET test_legacy_delivery_authority
     LINK_TEST_RUNNER

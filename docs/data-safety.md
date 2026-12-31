@@ -20,6 +20,15 @@ menu offers **Sync current track**, **Sync artist** and **Sync all**.
 If a warning names a preserved original, keep it until you've checked
 both files.
 
+After a library from an older version is upgraded, you can play, rate and
+search its songs before the first scan. This needs the library folder to be
+enabled and the file to have the size and modification time that the older
+version recorded. A changed or missing file is skipped with a message. If its
+drive was offline, reconnect it and play the song. If the file changed or
+moved, scan the library. A rating you give before that scan stays in the
+library. To write it to the file afterwards, use **Review pending
+ratings...** and **Apply to file**.
+
 If a drive is offline, reconnect it and scan again. Missing playlist
 entries can become playable when a scan finds a suitable copy. Avoid
 removing entries just because a drive is unavailable.

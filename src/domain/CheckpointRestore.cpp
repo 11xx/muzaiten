@@ -4119,6 +4119,7 @@ CoreResult<native::Json> prepareLegacyPair(const LegacyPreparation &command,
         const auto path = checkedResult(HistoryPath::forFreshStaging(profileAt(root), generation));
         PairProtocol::restoreFresh(path, *converted.stage, {converted.listener, converted.origin}, stop);
         converted.stage.reset();
+        PairProtocol::carryLegacyFiles(path, converted.enabledRoots, stop);
         const auto [core, history] = reopen(path, false);
         native::Json receipt{
             {"schema", "muzaiten-legacy-preparation/2"},

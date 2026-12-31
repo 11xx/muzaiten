@@ -1,3 +1,4 @@
+#include "domain/FileCapturesSql.h"
 #include "domain/FilePlacementsSql.h"
 #include "domain/binding/BindingWriter.h"
 #include "domain/binding/FileContentProof.h"
@@ -6,9 +7,13 @@
 #include "musicdata/TypeId.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <charconv>
+#include <filesystem>
 #include <limits>
+#include <map>
 #include <set>
+#include <sys/stat.h>
 
 namespace muzaiten::domain::detail {
 namespace {
@@ -49,6 +54,72 @@ FilePlacementHandle assignPlacement(const Database &db, RowId root, std::string_
         root, path, db.inserted(), signature.size, signature.mtimeSeconds, signature.mtimeNanoseconds);
     return {file, 1};
 }
+
+// Carried files whose recorded place may be stale. A carried file no scan has
+// seen is the only placement without nanoseconds. A new path takes over such a
+// file when the recorded place is empty and size and time point to one file.
+// The read that follows still compares the audio.
+class MovedCarriedFiles {
+public:
+    explicit MovedCarriedFiles(const Database &db) : db(db) {}
+
+    std::optional<FilePlacementHandle> claim(RowId root, std::string_view path, const ScanFileSignature &signature)
+    {
+        if (!files) load();
+        const auto key = std::pair{signature.size, signature.mtimeSeconds};
+        std::vector<Files::iterator> gone;
+        const auto [first, last] = files->equal_range(key);
+        for (auto it = first; it != last; ++it)
+            if (vacated(it->second)) gone.push_back(it);
+        if (gone.size() > 1) {
+            const auto name = [](std::string_view place) { return place.substr(place.rfind('/') + 1); };
+            std::erase_if(gone, [&](const auto &it) { return name(it->second.relative) != name(path); });
+        }
+        if (gone.size() != 1) return {};
+        const auto file = gone.front()->second;
+        files->erase(gone.front());
+        const FilePlacementHandle handle{file.id, nextVersion(file.version)};
+        write(db, R"(UPDATE ops_file_placement SET root=?2,relative_path=?3,version=?4,byte_size=?5,mtime_seconds=?6,
+            mtime_nanoseconds=?7,present=1,pending=1 WHERE file_rid=?1)", file.row, root, path, handle.version,
+            signature.size, signature.mtimeSeconds, signature.mtimeNanoseconds);
+        write(db, "DELETE FROM ops_file_failure WHERE file_rid=?1", file.row);
+        write(db, "DELETE FROM ops_binding_loss WHERE file_rid=?1", file.row);
+        return handle;
+    }
+
+private:
+    struct File {
+        RowId row, version;
+        std::string id, root, relative;
+    };
+    using Files = std::multimap<std::pair<std::int64_t, std::int64_t>, File>;
+
+    void load()
+    {
+        files.emplace();
+        Query rows(db, R"(SELECT p.byte_size,p.mtime_seconds,p.file_rid,p.version,i.public_id,r.absolute_path,p.relative_path
+            FROM ops_file_placement p JOIN ops_file_capture c ON c.file_rid=p.file_rid
+            JOIN identity i ON i.rid=p.file_rid JOIN ops_file_root r ON r.root=p.root
+            WHERE p.mtime_nanoseconds IS NULL AND c.observed_at=0)");
+        while (rows.next())
+            files->emplace(std::pair{rows.integer(0), rows.integer(1)}, File{rows.integer(2), rows.integer(3),
+                std::string(rows.text(4)), std::string(rows.text(5)), std::string(rows.text(6))});
+    }
+
+    // An absent drive leaves its folder missing or empty, which says nothing about a move.
+    static bool vacated(const File &file)
+    {
+        struct stat info {};
+        const auto path = file.root + (file.root == "/" ? "" : "/") + file.relative;
+        if (lstat(path.c_str(), &info) == 0 || (errno != ENOENT && errno != ENOTDIR)) return false;
+        std::error_code error;
+        const std::filesystem::directory_iterator entries(file.root, error);
+        return !error && entries != std::filesystem::directory_iterator{};
+    }
+
+    const Database &db;
+    std::optional<Files> files;
+};
 
 void checkChange(const ScanFileChange &change)
 {
@@ -300,20 +371,30 @@ PlacementUpdate updateFilePlacements(const Database &db, const UpdateFilePlaceme
             fail(CoreErrorCode::StaleRevision, "Source directory changed during enumeration");
     }
 
+    const std::string rootPath(root.text(0));
     PlacementUpdate result;
     result.handles.reserve(command.files.size());
     std::set<std::string_view> paths;
+    MovedCarriedFiles moved(db);
     for (const auto &change : command.files) {
         if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "File placement command cancelled");
         checkChange(change);
         const auto &path = change.relativePath;
         if (!paths.emplace(path).second) fail(CoreErrorCode::Rejected, "Duplicate file placement in a batch");
-        const auto before = readFilePlacement(db, command.scan.root, path);
+        auto before = readFilePlacement(db, command.scan.root, path);
         if (before.has_value() != change.expectedVersion.has_value()
             || (before && before->handle.version != *change.expectedVersion))
             fail(CoreErrorCode::StaleRevision, "File placement version changed");
 
+        if (!before && carryLegacyFileAt(db, rootPath, rootPath + (rootPath == "/" ? "" : "/") + path))
+            before = readFilePlacement(db, command.scan.root, path);
         if (!before) {
+            if (auto handle = moved.claim(command.scan.root, path, *change.signature)) {
+                result.changedLocalFiles.push_back(handle->file);
+                result.handles.push_back(std::move(*handle));
+                result.changed = true;
+                continue;
+            }
             result.handles.push_back(assignPlacement(db, command.scan.root, path, *change.signature));
             result.changed = true;
             continue;

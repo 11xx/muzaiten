@@ -36,6 +36,7 @@
 #include "mpd/MpdCatalogueSql.h"
 #include "native/Fs.h"
 #include "scanner/DirectoryExclusion.h"
+#include "scanner/FileTagObservation.h"
 
 #include <algorithm>
 #include <array>
@@ -1424,9 +1425,11 @@ constexpr std::string_view availableRoot = R"(NOT EXISTS (
 constexpr std::string_view eligiblePlacement = R"(p.present=1 AND NOT EXISTS (
     SELECT 1 FROM ops_file_failure f WHERE f.file_rid=p.file_rid AND f.version=p.version))";
 
-constexpr std::string_view currentCapture = R"(c.file_rid=p.file_rid AND p.pending=0
-    AND c.byte_size=p.byte_size AND c.mtime_seconds=p.mtime_seconds
-    AND c.mtime_nanoseconds IS p.mtime_nanoseconds)";
+std::string currentCaptureJoin(int version)
+{
+    return std::string("c.file_rid=p.file_rid AND ")
+        + std::string(version == scannerSourceSchemaVersion ? unwitnessedCurrentCapture : currentCapture);
+}
 
 class DirectoryReadCancellation {
 public:
@@ -1601,13 +1604,14 @@ constexpr auto adHocFileColumns = R"(SELECT a.native_path,i.public_id,a.version,
     a.archive,a.archive_size,a.duration_ms,a.recording
     FROM identity i JOIN ops_adhoc_file a ON a.file_rid=i.rid )";
 
-bool visitAdHocFileRow(const Query &row, const std::function<void(const LocalDirectoryFile &)> &visit)
+bool visitAdHocFileRow(const Query &row, const std::function<void(const LocalDirectoryFile &)> &visit,
+    FileCheck check = FileCheck::Live)
 {
     const auto path = row.text(0);
-    const auto live = directDiskWitness(std::string(path));
-    if (!live) return false;
     const ScanFileSignature storedSig{row.integer(3), row.integer(4), static_cast<int>(row.integer(5))};
     const auto stored = storedFileWitness(row, 6, storedSig);
+    const auto live = check == FileCheck::Recorded ? stored : directDiskWitness(std::string(path));
+    if (!live) return false;
     if (!stored || !scanWitnessMatchesPersisted(*stored, *live)) return false;
     visit({path, row.text(1), row.integer(2), storedSig, false, *live,
         row.bytes(10), row.integer(11), row.integer(12), row.text(13), true});
@@ -1615,7 +1619,7 @@ bool visitAdHocFileRow(const Query &row, const std::function<void(const LocalDir
 }
 
 constexpr auto directoryFileColumns = R"(SELECT p.relative_path,i.public_id,p.version,p.byte_size,
-    p.mtime_seconds,p.mtime_nanoseconds,p.pending,c.archive,c.archive_size,c.comparable )";
+    p.mtime_seconds,p.mtime_nanoseconds,p.pending AND c.observed_at IS NOT 0,c.archive,c.archive_size,c.comparable )";
 
 struct DirectoryFileSql {
     std::string columns, captureJoin;
@@ -1629,22 +1633,18 @@ std::string directoryWitnessColumns(int version)
 
 DirectoryFileSql directoryFileSql(int version)
 {
-    auto columns = std::string(directoryFileColumns) + "," + directoryWitnessColumns(version) + ",c.recording ";
-    const std::string join(currentCapture);
-    if (version == scannerSourceSchemaVersion)
-        return {std::move(columns), join + " AND c.version=p.version"};
-    return {std::move(columns),
-        join + R"( AND (c.version=p.version OR EXISTS (
-            SELECT 1 FROM ops_binding_content prior WHERE prior.file_rid=c.file_rid
-            AND prior.version=c.version AND prior.file_device IS NOT NULL))
-            LEFT JOIN ops_binding_content w ON w.file_rid=c.file_rid AND w.version=c.version )"};
+    auto columns = std::string(directoryFileColumns) + "," + directoryWitnessColumns(version) + ",c.recording,c.observed_at=0 ";
+    auto join = currentCaptureJoin(version);
+    if (version != scannerSourceSchemaVersion)
+        join += " LEFT JOIN ops_binding_content w ON w.file_rid=c.file_rid AND w.version=c.version ";
+    return {std::move(columns), std::move(join)};
 }
 
-ScanReadWitness recordedFileWitness(const Query &row)
+ScanReadWitness recordedFileWitness(const Query &row, int signatureColumn = 3, int witnessColumn = 10)
 {
-    const ScanFileSignature signature{row.integer(3), row.integer(4),
-        row.null(5) ? std::nullopt : std::optional(static_cast<int>(row.integer(5)))};
-    if (const auto stored = storedFileWitness(row, 10, signature)) return *stored;
+    const ScanFileSignature signature{row.integer(signatureColumn), row.integer(signatureColumn + 1),
+        row.null(signatureColumn + 2) ? std::nullopt : std::optional(static_cast<int>(row.integer(signatureColumn + 2)))};
+    if (const auto stored = storedFileWitness(row, witnessColumn, signature)) return *stored;
     return ScanReadWitness{signature, 0, 0, 0, 0};
 }
 
@@ -1820,7 +1820,7 @@ CoreResult<bool> CoreStore::visitLocalDirectoryTree(std::string_view directory,
 }
 
 CoreResult<void> CoreStore::visitLocalFile(std::string_view path, const FilePlacementHandle &file,
-    const std::function<void(const LocalDirectoryFile &)> &visit, bool allowNewerVersion) const
+    const std::function<void(const LocalDirectoryFile &)> &visit, bool allowNewerVersion, FileCheck check) const
 {
     return storeResult([&] {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
@@ -1834,15 +1834,16 @@ CoreResult<void> CoreStore::visitLocalFile(std::string_view path, const FilePlac
             JOIN ops_file_root r ON r.root=p.root LEFT JOIN ops_file_capture c ON )" + fileSql.captureJoin
             + " WHERE i.public_id=?1" + std::string(versionPredicate) + std::string(eligiblePlacement)
             + " AND " + std::string(availableRoot), file.file, file.version);
-        if (row.next() && nativeFilePath(row.text(15), row.text(0)) == path) {
-            visitDirectoryFile(row, path, visit);
+        if (row.next() && nativeFilePath(row.text(16), row.text(0)) == path) {
+            visitDirectoryFile(row, path, visit,
+                check == FileCheck::Recorded ? std::optional(recordedFileWitness(row)) : std::nullopt);
             return;
         }
         if (db->version >= adHocFileSchemaVersion) {
             const auto adHocVersion = allowNewerVersion ? " AND a.version>=?2" : " AND a.version=?2";
             Query adHoc(db->sql, std::string(adHocFileColumns) + "WHERE i.public_id=?1" + adHocVersion
                 + " AND a.native_path=?3", file.file, file.version, path);
-            if (adHoc.next()) visitAdHocFileRow(adHoc, visit);
+            if (adHoc.next()) visitAdHocFileRow(adHoc, visit, check);
         }
     });
 }
@@ -1859,11 +1860,7 @@ CoreResult<void> CoreStore::visitLocalFileRatingArchives(std::span<const FilePla
         cancel.check();
         if (files.empty()) return;
 
-        const std::string captureJoin = db->version == scannerSourceSchemaVersion
-            ? std::string(currentCapture) + " AND c.version=p.version"
-            : std::string(currentCapture) + R"( AND (c.version=p.version OR EXISTS (
-                SELECT 1 FROM ops_binding_content prior WHERE prior.file_rid=c.file_rid
-                AND prior.version=c.version AND prior.file_device IS NOT NULL)))";
+        const std::string captureJoin = currentCaptureJoin(db->version);
         Query placement(db->sql, "SELECT c.file_rid,c.evidence FROM identity i JOIN ops_file_placement p ON p.file_rid=i.rid "
             "JOIN ops_file_root r ON r.root=p.root JOIN ops_file_capture c ON " + captureJoin
             + " WHERE i.public_id=?1 AND p.version>=?2 AND " + std::string(eligiblePlacement)
@@ -1943,11 +1940,7 @@ CoreResult<void> CoreStore::visitLocalFileRatings(std::span<const FilePlacementH
         if (files.empty()) return;
 
         const bool hasSummary = db->version >= fileSummarySchemaVersion;
-        const std::string captureJoin = db->version == scannerSourceSchemaVersion
-            ? std::string(currentCapture) + " AND c.version=p.version"
-            : std::string(currentCapture) + R"( AND (c.version=p.version OR EXISTS (
-                SELECT 1 FROM ops_binding_content prior WHERE prior.file_rid=c.file_rid
-                AND prior.version=c.version AND prior.file_device IS NOT NULL)))";
+        const std::string captureJoin = currentCaptureJoin(db->version);
         const std::string sql = hasSummary
             ? "SELECT c.file_rid,c.evidence,s.file_rating FROM identity i JOIN ops_file_placement p ON p.file_rid=i.rid "
               "JOIN ops_file_root r ON r.root=p.root JOIN ops_file_capture c ON " + captureJoin
@@ -2062,11 +2055,7 @@ CoreResult<void> CoreStore::visitLocalFileSummaries(const std::optional<std::vec
         const bool hasBinding = db->version > scannerSourceSchemaVersion;
         const bool hasSummaryTable = db->version >= fileSummarySchemaVersion;
         const bool hasRadioSummary = db->version >= fileSummaryRadioSchemaVersion;
-        const std::string captureJoin = !hasBinding
-            ? std::string(currentCapture) + " AND c.version=p.version"
-            : std::string(currentCapture) + R"( AND (c.version=p.version OR EXISTS (
-                SELECT 1 FROM ops_binding_content prior WHERE prior.file_rid=c.file_rid
-                AND prior.version=c.version AND prior.file_device IS NOT NULL)))";
+        const std::string captureJoin = currentCaptureJoin(db->version);
         const std::string witnessCols = hasBinding
             ? "w.file_device,w.file_inode,w.ctime_seconds,w.ctime_nanoseconds"
             : "NULL,NULL,NULL,NULL";
@@ -2094,7 +2083,7 @@ CoreResult<void> CoreStore::visitLocalFileSummaries(const std::optional<std::vec
         const std::string sql =
             "SELECT i.public_id,p.version,p.byte_size,p.mtime_seconds,p.mtime_nanoseconds,"
             "r.absolute_path,p.relative_path,c.file_rid,c.recording,"
-            + witnessCols + "," + summaryCols
+            + witnessCols + "," + summaryCols + ",c.observed_at=0"
             + " FROM ops_file_placement p JOIN identity i ON i.rid=p.file_rid "
               "JOIN ops_file_root r ON r.root=p.root JOIN ops_file_capture c ON " + captureJoin
             + witnessJoin + summaryJoin
@@ -2118,7 +2107,7 @@ CoreResult<void> CoreStore::visitLocalFileSummaries(const std::optional<std::vec
                 observed = storedFileWitness(rows, 9, signature);
             }
             if (!observed) {
-                observed = matchingFileWitness(rows, fullPath, 2, 9);
+                observed = rows.integer(37) ? recordedFileWitness(rows, 2, 9) : matchingFileWitness(rows, fullPath, 2, 9);
                 if (!observed) continue;
             }
 
@@ -2379,7 +2368,8 @@ CoreResult<void> CoreStore::visitCapturedLocalFile(std::string_view path, const 
             if (row.next() && !row.text(14).empty()) {
                 visitDirectoryFile(row, path, [&](const LocalDirectoryFile &file) {
                     if (expected && !scanWitnessMatchesPersisted(*expected, file.observed)) return;
-                    if (!scanWitnessMatchesPersisted(storedFileWitness(row, 10, file.observed.signature), file.observed)) return;
+                    if (!row.integer(15)
+                        && !scanWitnessMatchesPersisted(storedFileWitness(row, 10, file.observed.signature), file.observed)) return;
                     found = true;
                     visit(file);
                 }, observedLive);
@@ -2657,7 +2647,7 @@ CoreResult<std::string> CoreStore::resolvePlaylistRecording(std::string_view rec
             JOIN ops_file_root r ON r.root=p.root JOIN identity i ON i.rid=p.file_rid
             WHERE )" + std::string(eligiblePlacement) + " AND " + std::string(availableRoot);
         const auto visitCandidate = [&](const Query &row) {
-            const auto path = nativeFilePath(row.text(15), row.text(0));
+            const auto path = nativeFilePath(row.text(16), row.text(0));
             if (enabledRoots && std::ranges::none_of(*enabledRoots, [&](const auto &root) {
                 return path.starts_with(directoryPrefix(root));
             })) return false;
@@ -2861,7 +2851,7 @@ CoreResult<void> CoreStore::resolvePlaylistRecordings(std::span<const PlaylistRe
     const std::optional<std::vector<std::string>> &enabledRoots,
     const std::function<void(std::size_t index, std::string_view canonical,
         const LocalFileSummaryRow *summary, const LocalDirectoryFile *adHoc)> &visit,
-    const std::function<bool()> &cancelled, ResolvedSubjects *known) const
+    const std::function<bool()> &cancelled, ResolvedSubjects *known, FileCheck check) const
 {
     return storeResult([&] {
         if (!db || db->version < playlistSchemaVersion)
@@ -2886,11 +2876,7 @@ CoreResult<void> CoreStore::resolvePlaylistRecordings(std::span<const PlaylistRe
         const bool hasBinding = db->version > scannerSourceSchemaVersion;
         const bool hasSummaryTable = db->version >= fileSummarySchemaVersion;
         const bool hasRadioSummary = db->version >= fileSummaryRadioSchemaVersion;
-        const std::string captureJoin = !hasBinding
-            ? std::string(currentCapture) + " AND c.version=p.version"
-            : std::string(currentCapture) + R"( AND (c.version=p.version OR EXISTS (
-                SELECT 1 FROM ops_binding_content prior WHERE prior.file_rid=c.file_rid
-                AND prior.version=c.version AND prior.file_device IS NOT NULL)))";
+        const std::string captureJoin = currentCaptureJoin(db->version);
         const std::string witnessCols = hasBinding
             ? "w.file_device,w.file_inode,w.ctime_seconds,w.ctime_nanoseconds"
             : "NULL,NULL,NULL,NULL";
@@ -2963,7 +2949,8 @@ CoreResult<void> CoreStore::resolvePlaylistRecordings(std::span<const PlaylistRe
         const auto emitManagedRow = [&](std::string_view canonical, const Query &row) -> bool {
             const std::string fullPath = nativeFilePath(row.text(5), row.text(6));
             if (!inScope(fullPath)) return false;
-            const auto live = matchingFileWitness(row, fullPath, 2, 9);
+            const auto live = matchingFileWitness(row, fullPath, 2, 9,
+                check == FileCheck::Recorded ? std::optional(recordedFileWitness(row, 2, 9)) : std::nullopt);
             if (!live) return false;
 
             LocalFileSummaryRow out;
@@ -3161,7 +3148,7 @@ CoreResult<void> CoreStore::resolvePlaylistRecordings(std::span<const PlaylistRe
                                 return source.accepted.id == fileId
                                     && std::holds_alternative<LocalSourceAddress>(source.address);
                             }));
-                        if (allowed) hit = visitAdHocFileRow(*adHocById, emitAdHoc);
+                        if (allowed) hit = visitAdHocFileRow(*adHocById, emitAdHoc, check);
                     }
                     adHocById->reset();
                     return hit;
@@ -3188,7 +3175,7 @@ CoreResult<void> CoreStore::resolvePlaylistRecordings(std::span<const PlaylistRe
                     adHocByRecording->bindText(1, member);
                     while (adHocByRecording->next()) {
                         cancel.check();
-                        if (adHocByRecording->text(1) != boundSource && visitAdHocFileRow(*adHocByRecording, emitAdHoc)) {
+                        if (adHocByRecording->text(1) != boundSource && visitAdHocFileRow(*adHocByRecording, emitAdHoc, check)) {
                             matched = true;
                             break;
                         }
@@ -3235,6 +3222,16 @@ void visitBridgedTrackRows(const Database &db, std::string_view recording,
         if (const auto *columns = member(*value, "columns")) visit(*columns);
     }
 }
+}
+
+CoreResult<std::vector<std::string>> CoreStore::legacyFilesToCarry(std::span<const std::string> enabledRoots,
+    const std::function<bool()> &cancelled) const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < fileSummaryRadioSchemaVersion) return std::vector<std::string>{};
+        return detail::legacyFilesToCarry(db->sql, enabledRoots, cancelled);
+    });
 }
 
 CoreResult<void> CoreStore::visitBridgedLocalFiles(
@@ -3446,6 +3443,44 @@ private:
 };
 } // namespace
 
+namespace {
+
+// What a scan would observe in a file, from the tags an older library recorded.
+void describeCarriedFile(LocalCatalogueFile &file, musicdata::ByteView archive, std::int64_t archiveSize)
+{
+    using namespace musicdata;
+    file.carried = true;
+    FileTagCapture tags;
+    tags.path = file.path;
+    tags.channels = 1; // An observation needs a readable stream. Its parameters are not used here.
+    tags.archive.assign(archive.begin(), archive.end());
+    tags.archiveSize = archiveSize;
+    const auto observed = scanner::prepareFileObservation(tags);
+    if (!observed) return;
+    const auto withCredits = [](const Value &fields, const scanner::PreparedFileObservation::CreditList &list) {
+        auto result = decodeRecord(encodeRecord(fields));
+        Value::Array credits;
+        for (const auto &held : list.credits) {
+            auto credit = object();
+            setMember(credit, "name", stringValue(held.name));
+            if (held.join) setMember(credit, "join", stringValue(*held.join));
+            credits.push_back(std::move(credit));
+        }
+        if (!credits.empty() && !list.unusableNames) setMember(result, "credits", Value{std::move(credits)});
+        return result;
+    };
+    file.performerFields = withCredits(observed->recordingFields(), observed->performers());
+    const auto none = object();
+    const auto &release = observed->releaseFields();
+    file.releaseFields = withCredits(release ? *release : none, observed->albumArtists());
+    if (const auto &place = observed->releasePosition()) {
+        file.medium = static_cast<int>(place->medium);
+        file.position = static_cast<int>(place->track);
+    }
+}
+
+}
+
 CoreResult<void> CoreStore::visitLocalCatalogue(const std::optional<std::vector<std::string>> &enabledRoots,
     const std::function<void(LocalCatalogueFile)> &visit, const std::function<bool()> &cancelled,
     LocalCatalogueReadOptions options,
@@ -3505,16 +3540,13 @@ CoreResult<void> CoreStore::visitLocalCatalogue(const std::optional<std::vector<
         }, cancelled);
         cancel.check();
         memberships.sort();
-        const std::string captureJoin = db->version == scannerSourceSchemaVersion
-            ? std::string(currentCapture) + " AND c.version=p.version"
-            : std::string(currentCapture) + R"( AND (c.version=p.version OR EXISTS (
-                SELECT 1 FROM ops_binding_content prior WHERE prior.file_rid=c.file_rid
-                AND prior.version=c.version AND prior.file_device IS NOT NULL)))";
-        Query rows(sql, R"(SELECT r.absolute_path,p.relative_path,i.public_id,p.version,p.mtime_seconds,
-            c.recording,c.evidence,c.subject_evidence,i.rid,c.track FROM ops_file_root r
+        const std::string captureJoin = currentCaptureJoin(db->version);
+        const std::string select = R"(SELECT r.absolute_path,p.relative_path,i.public_id,p.version,p.mtime_seconds,
+            c.recording,c.evidence,c.subject_evidence,i.rid,c.track,c.observed_at=0,
+            CASE c.observed_at WHEN 0 THEN c.archive END,c.archive_size FROM ops_file_root r
             CROSS JOIN ops_file_placement p ON p.root=r.root
             JOIN identity i ON i.rid=p.file_rid LEFT JOIN ops_file_capture c ON )" + captureJoin
-            + " WHERE " + std::string(availableRoot) + " AND " + std::string(eligiblePlacement));
+            + " WHERE " + std::string(availableRoot) + " AND " + std::string(eligiblePlacement);
         Query record(sql, R"(SELECT r.body FROM identity i JOIN record r ON r.rid=i.rid WHERE i.public_id=?1)");
         const auto fields = [&](std::string_view evidence) {
             record.bindText(1, evidence);
@@ -3565,11 +3597,11 @@ CoreResult<void> CoreStore::visitLocalCatalogue(const std::optional<std::vector<
         }
         std::optional<Query> bare;
         std::unordered_map<std::string, bool> bareCache;
-        while (rows.next()) {
-            cancel.check();
+        std::vector<RowId> carried;
+        const auto visitRow = [&](const Query &rows) {
             const auto relPath = rows.text(1);
             auto path = nativeFilePath(rows.text(0), relPath);
-            if (!inScope(path) || excluded.isPlacementFileExcluded(path, relPath)) continue;
+            if (!inScope(path) || excluded.isPlacementFileExcluded(path, relPath)) return;
             LocalCatalogueFile file{std::move(path), std::string(rows.text(2)), std::string(rows.text(5)),
                 rows.integer(3), rows.integer(4), {}, {}, {}, {}, {}, false, {}};
             if (!rows.null(7)) {
@@ -3586,7 +3618,9 @@ CoreResult<void> CoreStore::visitLocalCatalogue(const std::optional<std::vector<
                         file.workFields = fields(asText(reference));
                     }
                 }
-                if (options.includeRecordingFields || options.includeWorkFields
+                if (rows.integer(10)) {
+                    describeCarriedFile(file, rows.bytes(11), rows.integer(12));
+                } else if (options.includeRecordingFields || options.includeWorkFields
                     || items(member(file.releaseFields, "credits")).empty()) {
                     record.bindText(1, rows.text(6));
                     auto body = record.next() ? decodeRecord(record.bytes(0)) : Value{};
@@ -3643,6 +3677,19 @@ CoreResult<void> CoreStore::visitLocalCatalogue(const std::optional<std::vector<
 
             }
             visit(std::move(file));
+        };
+        {
+            Query rows(sql, select);
+            while (rows.next()) {
+                cancel.check();
+                if (rows.integer(10)) carried.push_back(rows.integer(8));
+                else visitRow(rows);
+            }
+        }
+        for (const auto file : carried) {
+            cancel.check();
+            Query row(sql, select + " AND p.file_rid=?1", file);
+            if (row.next()) visitRow(row);
         }
     });
 }
@@ -3688,12 +3735,12 @@ CoreResult<LocalCatalogueFileLookup> CoreStore::visitLocalCatalogueFile(std::str
                 row.reset();
                 continue;
             }
-            if (row.integer(17) == 0) {
+            if (row.integer(18) == 0) {
                 return LocalCatalogueFileLookup::ManagedUnavailable;
             }
-            const RowId fileRid = row.integer(15);
+            const RowId fileRid = row.integer(16);
             const std::string filePublicId(row.text(1));
-            const bool hasSubjectEvidence = row.integer(16) != 0;
+            const bool hasSubjectEvidence = row.integer(17) != 0;
             bool matched = false;
             visitDirectoryFile(row, path, [&](const LocalDirectoryFile &capture) {
                 std::vector<LocalCatalogueFile::Membership> memberships;
@@ -3917,7 +3964,7 @@ CoreResult<std::optional<CoreStore::CurrentFileCapture>> CoreStore::currentFileC
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
         if (db->version < captureSchemaVersion) fail(CoreErrorCode::MigrationRequired, "File captures require a Core schema upgrade");
         Query row(db->sql, R"(SELECT c.version,c.byte_size,c.mtime_seconds,c.mtime_nanoseconds,c.recording,
-            c.evidence,c.track,c.archive,c.archive_size,c.subject_evidence FROM identity i JOIN ops_file_capture c ON c.file_rid=i.rid
+            c.evidence,c.track,c.archive,c.archive_size,c.subject_evidence,c.observed_at=0 FROM identity i JOIN ops_file_capture c ON c.file_rid=i.rid
             WHERE i.public_id=?1)", file);
         if (!row.next()) {
             if (db->version < adHocFileSchemaVersion) return {};
@@ -3949,6 +3996,10 @@ CoreResult<std::optional<CoreStore::CurrentFileCapture>> CoreStore::currentFileC
                 JOIN ops_binding_content w ON w.file_rid=i.rid AND w.version=?2 WHERE i.public_id=?1)",
                 file, result.version);
             if (witness.next()) result.witness = readNativeCapture(witness, 0, result.signature);
+        }
+        if (row.integer(10)) {
+            result.signature.mtimeNanoseconds.reset();
+            result.witness = ScanReadWitness{result.signature, 0, 0, 0, 0};
         }
         const auto ids = musicdata::decodeRecord(row.bytes(9));
         const auto *references = musicdata::get<musicdata::Value::Map>(&ids);

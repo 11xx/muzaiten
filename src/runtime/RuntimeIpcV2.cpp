@@ -1278,6 +1278,14 @@ void RuntimeIpcV2::wireSignals()
                 publishSkippedTrack(track, reason, code);
             }));
         m_nativeConns.push_back(m_core.m_player->trackUnresolvable.connectScoped(alive, [publishSkippedTrack](const Track &track) {
+            // A file recorded by an older library plays while it equals that record.
+            if (track.localFile && track.localFile->observed.signature.size > 0
+                && scanWitnessCarried(track.localFile->observed)) {
+                publishSkippedTrack(track, scanPathWitness(track.path)
+                    ? "The file changed after the older library recorded it. Scan the library to play it."
+                    : "The file is missing. Reconnect its drive, or scan the library if the file moved.", "unresolvable");
+                return;
+            }
             publishSkippedTrack(track, "Track path could not be resolved", "unresolvable");
         }));
         m_nativeConns.push_back(m_core.m_player->queueTracksChanged.connectScoped(alive, [this](const std::vector<int> &) {

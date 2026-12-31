@@ -352,6 +352,20 @@ std::size_t boundedBytes(const CoreCommand &command)
         if (proposal->evidence.empty() || proposal->evidence.size() > 16384)
             detail::fail(CoreErrorCode::ResourceRefused, "Link proposal evidence exceeds its limit");
         return 1 + proposal->evidence.size();
+    } else if (const auto *carry = std::get_if<CarryLegacyFiles>(&command.body)) {
+        if (carry->evidence.empty() || carry->evidence.size() > CarryLegacyFiles::maxBatchSize
+            || carry->enabledRoots.empty() || carry->enabledRoots.size() > maxBindingRoots)
+            detail::fail(CoreErrorCode::ResourceRefused, "The older library files exceed their batch limit");
+        std::size_t bytes = 1;
+        for (const auto &root : carry->enabledRoots) {
+            detail::checkScanPath(root, true);
+            bytes += root.size();
+        }
+        for (const auto &id : carry->evidence) {
+            boundedCoordinate(id);
+            bytes += id.size();
+        }
+        return bytes;
     } else if (const auto *reconcile = std::get_if<ReconcileLegacyIdentities>(&command.body)) {
         if (reconcile->links.empty() || reconcile->links.size() > CatalogueBatch::maxRecords
             || reconcile->enabledRoots.empty() || reconcile->enabledRoots.size() > maxBindingRoots)

@@ -264,8 +264,7 @@ The isolated pair retains ordered playlist and queue occurrences, queue
 cursors, imported-listen provenance, separate play events, rating context
 and radio flags. The selected catalogue carries the legacy scan, missing,
 and error states, dates, stated identifiers, and captured genre and media
-tags. Historical tracks require verified scanner placement before use for
-playback or analysis. Album ratings and aggregate playcount baselines
+tags. [Carried files](#carried-files) serve playback before a scan. Album ratings and aggregate playcount baselines
 remain private evidence. The facts reader shows their original keys and
 values alongside any same-spelling candidate editions. A candidate has
 no assigned album rating. Baselines remain separate from listen events.
@@ -399,12 +398,48 @@ databases and lineage registry. The JSON field `playlist_match_evidence_added`
 counts evidence records added by that run. Recovery adds only missing records
 and preserves playlist edits, order, removal history and playback witnesses.
 
-Confirmation retains playback evidence privately for previously scanned
-files in enabled legacy library roots. The native file must match the
-legacy size and modification time, and its change time must precede the
+### Carried files
+
+Preparation places every file that the legacy library scanned without an
+error and did not mark missing, under each enabled root. The placement holds
+the assigned legacy file and recording IDs, the recorded size and the
+modification time in whole seconds, which is the legacy resolution. It opens
+no media file, so an absent drive neither delays nor changes the result.
+
+A carried capture has `observed_at` 0 in `ops_file_capture`. Its evidence is
+the private library-row record, its archive is composed from the columns of
+that record, and it has no row in `ops_binding_content`. Core has read no
+content for it. Local move and restore previews, recording bindings, tag
+writes and content matches require a content row and ignore it.
+
+Browse, search, playlists, the queue and Radio list carried files from the
+record and open no file. Playback compares the size and the modification time
+of the one file it is about to open. A changed or missing file is refused with
+the reason, and serves again when it equals its record or a scan has read it.
+A failed walk of a root that still holds carried files does not mark the root
+unavailable.
+
+A scan reads every carried file once and replaces its capture under the same
+file and recording IDs. At a path without a placement it first looks for a
+carried legacy file of that path. It then looks for a single carried file with
+the same size and modification time whose recorded path is empty while its
+root is not. A changed file keeps its recording while the stated recording ID
+agrees or, without one, while the duration and stream parameters do. Another
+song at the path gets another recording. Browse keeps the unread files of an
+album beside the ones that the scan has read.
+
+Runtime start carries the files of an adoption that has none, and of a root
+enabled later, from the library-row evidence in Core. It skips a path that a
+scan placed and a file whose binding is disputed. The legacy databases,
+`confirm` and `recover-matches` are not needed for this.
+
+Confirmation also creates a private playback witness database. It holds a row
+for a previously scanned file whose legacy ID has no placement, which happens
+in an adoption that a scan gave separate file IDs. The native file must match
+the legacy size and modification time, and its change time must precede the
 recorded legacy scan. Repeating `confirm` on an active adoption can recover
-this evidence from the same reviewed cut. A current successful scan must
-also verify the file before a migrated occurrence can use it.
+these rows from the same reviewed cut. A successful scan must also verify such
+a file before a migrated occurrence can use it.
 
 Use the same arguments with `rollback` to restore the legacy selection.
 Edits made after adoption remain in the retained Core and History
@@ -422,8 +457,8 @@ returns ordinary startup to legacy. The installation retains its configured
 scan policy, view settings and extension credential namespace.
 
 The adopted runtime starts with its own library and settings databases.
-Isolated rehearsals keep the visible roots and wait for an explicit scan
-before qualifying media placement. Confirmed adoption retains the installation's
+Isolated rehearsals keep the visible roots and wait for an explicit scan.
+Confirmed adoption retains the installation's
 scrobbler destinations and follows its existing private credential routes.
 The shared installation ledger preserves acknowledgements across rollback
 and resume. `legacy-bridge facts` shows retained album ratings and aggregate
@@ -491,8 +526,9 @@ One runtime owns the delivery ledger through the kernel's lock on
 
 ### Review migrated local playback bindings
 
-Scan the enabled music roots in the adopted generation first. Close the
-player before confirming.
+This applies to an adoption whose scan gave files separate IDs. Scan the
+enabled music roots in the adopted generation first. Close the player before
+confirming.
 
 ```sh
 muzaiten legacy-bridge relink-preview

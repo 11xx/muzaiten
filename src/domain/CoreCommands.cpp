@@ -369,7 +369,7 @@ enum class HashedAct : std::uint8_t { Observation = 1, FileScan = 2, FilePlaceme
     FileRootCapture = 20, RootFilePlacements = 21, RootRereadPlacements = 22, ReconcileLegacyIdentities = 23, AdHocFile = 24,
     FileChromaprint = 25, AudioMatch = 26, ResolveAudioMatch = 27, AuthorityResolution = 28, AcoustIdCandidates = 29,
     ArtworkObservation = 30, ListingChromaprint = 31, ObservationAnnotation = 32, ClearPendingCaptures = 33,
-    ArtworkObservations = 34, ConvertExtensionObservations = 35 };
+    ArtworkObservations = 34, ConvertExtensionObservations = 35, CarryLegacyFiles = 36 };
 
 std::int64_t nowEpochMilliseconds()
 {
@@ -2207,17 +2207,12 @@ CoreCommandOutcome admitAdHocLocalFile(const Database &db, const AdmitAdHocLocal
     for (auto slash = allowManagedDedup ? nativeView.rfind('/') : nativeView.npos; slash != nativeView.npos;
          slash = slash ? nativeView.rfind('/', slash - 1) : nativeView.npos) {
         checkCancelled(cancelled);
-        Query managed(db, R"(SELECT i.public_id,p.version,p.byte_size,p.mtime_seconds,p.mtime_nanoseconds,
+        Query managed(db, std::string(R"(SELECT i.public_id,p.version,p.byte_size,p.mtime_seconds,p.mtime_nanoseconds,
             w.file_device,w.file_inode,w.ctime_seconds,w.ctime_nanoseconds,c.recording,c.evidence
             FROM ops_file_root r
             CROSS JOIN ops_file_placement p ON p.root=r.root
             JOIN identity i ON i.rid=p.file_rid
-            JOIN ops_file_capture c ON c.file_rid=p.file_rid AND p.pending=0
-                AND c.byte_size=p.byte_size AND c.mtime_seconds=p.mtime_seconds
-                AND c.mtime_nanoseconds IS p.mtime_nanoseconds
-                AND (c.version=p.version OR EXISTS (
-                    SELECT 1 FROM ops_binding_content prior WHERE prior.file_rid=c.file_rid
-                    AND prior.version=c.version AND prior.file_device IS NOT NULL))
+            JOIN ops_file_capture c ON c.file_rid=p.file_rid AND )") + std::string(currentCapture) + R"(
             LEFT JOIN ops_binding_content w ON w.file_rid=c.file_rid AND w.version=c.version
             WHERE r.absolute_path=?1 AND p.relative_path=?2 AND p.present=1
                 AND NOT EXISTS (SELECT 1 FROM ops_file_failure f WHERE f.file_rid=p.file_rid AND f.version=p.version)
@@ -4029,6 +4024,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
     const auto *restore = std::get_if<StageFileBindingRestore>(&command.body);
     const auto *proposeLink = std::get_if<ProposeListingLink>(&command.body);
     const auto *reconcile = std::get_if<ReconcileLegacyIdentities>(&command.body);
+    const auto *carry = std::get_if<CarryLegacyFiles>(&command.body);
     const auto *adHoc = std::get_if<AdmitAdHocLocalFile>(&command.body);
     const auto *chromaprint = std::get_if<AdmitFileChromaprint>(&command.body);
     const auto *audioMatch = std::get_if<AdmitAudioMatch>(&command.body);
@@ -4263,6 +4259,13 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
             hash.add(static_cast<std::uint64_t>(proof.witnessDurationMs));
         }
         body = hash.result(HashedAct::ReconcileLegacyIdentities);
+    } else if (carry) {
+        CommandFingerprint hash;
+        for (const auto *list : {&carry->enabledRoots, &carry->evidence}) {
+            hash.add(list->size());
+            for (const auto &item : *list) hash.add(std::string_view(item));
+        }
+        body = hash.result(HashedAct::CarryLegacyFiles);
     } else if (adHoc) {
         body = fingerprint(*adHoc);
     } else if (chromaprint) {
@@ -4444,6 +4447,9 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         outcome = proposeListingLink(db, *proposeLink, cancelled, commit);
     } else if (reconcile) {
         outcome = admitLegacyIdentityReconciliation(db, *reconcile, reconcileContext, cancelled, commit);
+    } else if (carry) {
+        commit.changedLocalFiles = carryLegacyFiles(db, *carry, cancelled);
+        outcome = {readInstallation(db).frontier, !commit.changedLocalFiles.empty(), false, {}};
     } else if (adHoc) {
         outcome = admitAdHocLocalFile(db, *adHoc, cancelled, commit);
     } else if (chromaprint) {
@@ -4483,7 +4489,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
             for (const auto &file : commit.changedLocalFiles) queueBindingFile(db, file);
     }
     outcome.catalogueChanged = observationChanged || capture || defer || commit.changedFileRoot
-        || ((placements || bindings || clearPending || convertObs) && outcome.changed)
+        || ((placements || bindings || clearPending || convertObs || carry) && outcome.changed)
         || ((radio || split || (batch && !ratingContextOnly) || trust || proposeLink || reconcile
             || audioMatch || resolveMatch || authorityRes || acoustIdCand || artworkObs || artworkObsBatch || listingFp) && commit.changed);
     const auto encoded = encodeOutcome(outcome);

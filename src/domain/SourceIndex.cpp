@@ -520,9 +520,9 @@ std::vector<IndexedSource> indexedSources(const Database &db, CoreView &view, st
         if (source.accepted.kind == RecordingSourceKind::File) {
             LocalSourceAddress address{std::string(textMember(*held, "locator"))};
             if (scannerManaged) {
-                Query placement(db, R"(SELECT p.present=1 AND p.pending=0 AND c.file_rid IS NOT NULL
+                Query placement(db, R"(SELECT p.present=1 AND c.file_rid IS NOT NULL
                     AND p.byte_size=c.byte_size AND p.mtime_seconds=c.mtime_seconds
-                    AND p.mtime_nanoseconds IS c.mtime_nanoseconds
+                    AND (c.observed_at=0 OR (p.pending=0 AND p.mtime_nanoseconds IS c.mtime_nanoseconds))
                     AND NOT EXISTS (SELECT 1 FROM ops_file_failure f WHERE f.file_rid=p.file_rid
                         AND f.version=p.version), r.absolute_path,p.relative_path,p.root
                     FROM identity i JOIN ops_file_placement p ON p.file_rid=i.rid
@@ -708,7 +708,7 @@ void visitSourceGroups(const Database &db, const std::function<void(IndexedRecor
 void visitManagedLocalSourceGroups(const Database &db, const std::function<void(IndexedRecordingSources)> &visit,
     const std::function<bool()> &cancelled)
 {
-    if (!Query(db, "SELECT 1 FROM ops_file_placement WHERE present=1 AND pending=0 LIMIT 1").next())
+    if (!Query(db, "SELECT 1 FROM ops_file_placement WHERE present=1 LIMIT 1").next())
         return;
     const bool hasSameAs = Query(db, "SELECT 1 FROM alias WHERE relation='same-as' LIMIT 1").next();
     // Resolve canonical source groups reachable from present captured local
@@ -720,11 +720,11 @@ void visitManagedLocalSourceGroups(const Database &db, const std::function<void(
             CROSS JOIN ops_file_placement p ON p.root=r.root
             CROSS JOIN link_key k ON k.from_rid=p.file_rid AND k.relation='file-of'
             CROSS JOIN ops_file_capture c ON c.file_rid=p.file_rid
-            WHERE p.present=1 AND p.pending=0
+            WHERE p.present=1 AND (p.pending=0 OR c.observed_at=0)
               AND k.state=3 AND k.to_rid IS NOT NULL
               AND c.byte_size=p.byte_size
               AND c.mtime_seconds=p.mtime_seconds
-              AND c.mtime_nanoseconds IS p.mtime_nanoseconds
+              AND (c.observed_at=0 OR c.mtime_nanoseconds IS p.mtime_nanoseconds)
               AND NOT EXISTS (SELECT 1 FROM ops_file_root_unavailable u WHERE u.root=r.root)
               AND NOT EXISTS (SELECT 1 FROM ops_file_failure f WHERE f.file_rid=p.file_rid AND f.version=p.version)
         ),
@@ -759,11 +759,11 @@ void visitManagedLocalSourceGroups(const Database &db, const std::function<void(
             CROSS JOIN ops_file_placement p ON p.root=r.root
             CROSS JOIN link_key k ON k.from_rid=p.file_rid AND k.relation='file-of'
             CROSS JOIN ops_file_capture c ON c.file_rid=p.file_rid
-            WHERE p.present=1 AND p.pending=0
+            WHERE p.present=1 AND (p.pending=0 OR c.observed_at=0)
               AND k.state=3 AND k.to_rid IS NOT NULL
               AND c.byte_size=p.byte_size
               AND c.mtime_seconds=p.mtime_seconds
-              AND c.mtime_nanoseconds IS p.mtime_nanoseconds
+              AND (c.observed_at=0 OR c.mtime_nanoseconds IS p.mtime_nanoseconds)
               AND NOT EXISTS (SELECT 1 FROM ops_file_root_unavailable u WHERE u.root=r.root)
               AND NOT EXISTS (SELECT 1 FROM ops_file_failure f WHERE f.file_rid=p.file_rid AND f.version=p.version)
         ),

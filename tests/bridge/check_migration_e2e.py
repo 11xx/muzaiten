@@ -80,8 +80,9 @@ def main() -> None:
         generation = case.data / "generations" / prepared["generation"]
         witness = generation / "bridge-runtime/state/.legacy-playback.sqlite"
         assert witness.is_file() and (witness.stat().st_mode & 0o777) == 0o600
+        migrated_playback.without_placements(case, prepared)
         witness.rename(case.workspace / "initial-playback-proof.sqlite")
-        exercise(case, "scan")
+        migrated_playback.scan_separately(case, prepared, exercise)
         exercise(case, "blocked")
         assert case.cutover("confirm")["replayed"]
         exercise(case, "play")
@@ -95,10 +96,11 @@ def main() -> None:
 
     with LegacyCutover().fixture() as case:
         path, stamp = migrated_playback.use_real_media(case)
-        case.prepare("substituted-inode-e2e")
+        prepared = case.prepare("substituted-inode-e2e")
         case.cutover("confirm")
+        migrated_playback.without_placements(case, prepared)
         migrated_playback.replace_media(path, stamp)
-        exercise(case, "scan")
+        migrated_playback.scan_separately(case, prepared, exercise)
         exercise(case, "blocked")
 
     # 4. History WAL startup recovery and future-version refusal on adopted generation.

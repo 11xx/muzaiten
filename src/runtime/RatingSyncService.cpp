@@ -317,7 +317,7 @@ std::shared_ptr<RatingSyncService::PreparedRating> RatingSyncService::prepareLoc
             return published && *published;
         }();
         if (current.file != attempt.held.id || !witnessCurrent)
-            return finish(std::unexpected(CoreError{CoreErrorCode::StaleRevision, "The selected file changed before the rating edit"}));
+            return finish(std::unexpected(CoreError{CoreErrorCode::StaleRevision, "This file changed since the library read it. Scan the library, then rate it."}));
         if (!attempt.recording.empty()) {
             const auto group = core->canonical(AliasRelation::SameAs, attempt.recording);
             if (!group) return finish(std::unexpected(group.error()));
@@ -350,7 +350,7 @@ void RatingSyncService::submitPreparedRating(std::shared_ptr<LocalRatingAttempt>
         return;
     }
     if (!prepared->result->selected || !hasCoreOwner()) {
-        reject("The selected file has no current accepted Core recording");
+        reject("The library has no current reading of this file. Scan the library, then rate it.");
         return;
     }
     const auto selected = std::make_shared<RatingSelection>(std::move(*prepared->result->selected));
@@ -697,7 +697,7 @@ void RatingSyncService::pumpFlushQueue()
                         }
                         if (!*capture || (*capture)->recording.empty()) {
                             recordFlushFailure(itemSubject, item.isPreference,
-                                "The selected file has no current accepted Core recording");
+                                "The library has no current reading of this file. Scan the library, then rate it.");
                             continue;
                         }
                         subject = (*capture)->recording;
@@ -710,7 +710,7 @@ void RatingSyncService::pumpFlushQueue()
                     }
                     if (!*sel) {
                         recordFlushFailure(itemSubject, item.isPreference,
-                            "The selected file has no current accepted Core recording");
+                            "The library has no current reading of this file. Scan the library, then rate it.");
                         continue;
                     }
                     subject = (*sel)->recording;

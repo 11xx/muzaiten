@@ -62,6 +62,22 @@ T checkedResult(CoreResult<T> result)
         return std::move(*result);
 }
 
+// ops_file_capture.observed_at of a capture carried from an older library.
+// Core has not read that file. The scan that reads it replaces the row.
+inline constexpr RowId carriedCapture = 0;
+
+// Whether capture c describes placement p. A carried capture keeps describing
+// its file until a scan has read it, while size and modification time agree.
+inline constexpr std::string_view currentCapture = R"((c.byte_size=p.byte_size AND c.mtime_seconds=p.mtime_seconds
+    AND (c.observed_at=0 OR (p.pending=0 AND c.mtime_nanoseconds IS p.mtime_nanoseconds
+        AND (c.version=p.version OR EXISTS (SELECT 1 FROM ops_binding_content prior
+            WHERE prior.file_rid=c.file_rid AND prior.version=c.version AND prior.file_device IS NOT NULL))))))";
+
+// The same rule for a schema without native witnesses.
+inline constexpr std::string_view unwitnessedCurrentCapture = R"((c.byte_size=p.byte_size
+    AND c.mtime_seconds=p.mtime_seconds AND p.pending=0 AND c.mtime_nanoseconds IS p.mtime_nanoseconds
+    AND c.version=p.version))";
+
 struct DiskHeader {
     unsigned application, version;
     bool empty = false;

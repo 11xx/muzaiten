@@ -52,10 +52,16 @@ struct PairProtocol {
     static void restoreFresh(const HistoryPath &path, const PortableStage &stage, const OwnCheckpoint &choice,
         const PortableStop &stop, std::shared_ptr<GenerationLease> *heldLease = nullptr);
     static void verifyWritable(const HistoryPath &path, const PortableStop &stop);
+    static void writeLegacyPair(const HistoryPath &path, const std::shared_ptr<GenerationLease> &owner,
+        const std::function<void(const CoreInstallation &, const HistoryInstallation &)> &checkOwners,
+        const std::function<CatalogueCommit(const Database &)> &change, const PortableStop &stop);
     static std::size_t enrichLegacyPlaylistMatches(const HistoryPath &path,
         const std::shared_ptr<GenerationLease> &owner,
         const std::function<void(const CoreInstallation &, const HistoryInstallation &)> &checkOwners,
         const std::function<std::size_t(const Database &)> &enrich, const PortableStop &stop);
+    // Places the files an adopted older library lists. See CarryLegacyFiles.
+    static void carryLegacyFiles(const HistoryPath &path, const std::vector<std::string> &enabledRoots,
+        const PortableStop &stop);
     static void restoreUsed(const HistoryPath &path, const PortableStage &stage, const OwnCheckpoint &choice,
         const PortableStop &stop, const std::function<void()> &onStageCreated = {},
         std::shared_ptr<GenerationLease> *heldLease = nullptr);

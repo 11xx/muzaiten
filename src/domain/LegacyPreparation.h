@@ -18,6 +18,8 @@ struct LegacyPreparation {
 struct LegacyPreparedRecords {
     std::unique_ptr<detail::PortableStage> stage;
     std::string listener, origin;
+    // Folders the older library plays from.
+    std::vector<std::string> enabledRoots;
     native::Json preview = native::Json::object();
 };
 

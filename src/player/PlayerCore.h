@@ -278,6 +278,8 @@ public:
     void clearAll(const std::string &actorId = {});
     void collapsePlayNext();
     void patchTracksFromMetadata(const std::vector<Track> &tracks);
+    // Fills queue rows that have no file yet, by occurrence.
+    void locateTracks(const std::vector<Track> &tracks);
     bool mergeExtensionTrackMetadata(const std::vector<Track> &updates, bool fresherLive = true);
     bool patchHydratedExtensionQueueRows(const std::vector<Track> &hydrated);
     bool updateExtensionArtwork(const ExtensionTrackOwnerKey &owner, const ExtensionArtworkUpdate &update);

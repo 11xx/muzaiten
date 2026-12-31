@@ -1347,7 +1347,7 @@ void AppCore::startLegacyIdentityReconciliation(int retriesLeft)
     if (m_state) {
         if (const auto cut = m_catalogueOwner->currentCut()) {
             const auto corePath = m_selectedHistory->corePath();
-            cleanStamp = std::format("{}|{}|{}", corePath.generationId().text(), std::to_string(cut->coreFrontier), joinStrings(rootKeys, "\x1f"));
+            cleanStamp = std::format("carried|{}|{}|{}", corePath.generationId().text(), std::to_string(cut->coreFrontier), joinStrings(rootKeys, "\x1f"));
             if (m_state->setting("startup.legacyIdentityCleanStamp") == cleanStamp) {
                 finishLegacyIdentityReconciliation();
                 return;
@@ -1358,20 +1358,29 @@ void AppCore::startLegacyIdentityReconciliation(int retriesLeft)
     m_legacyIdentityCancel = cancel;
     auto result = std::make_shared<CoreResult<LegacySource::LegacyIdentityReconciliationPlan>>(
         LegacySource::LegacyIdentityReconciliationPlan{});
+    auto carried = std::make_shared<std::vector<std::string>>();
     auto corePath = m_selectedHistory->corePath();
     if (m_legacyIdentityWorker.joinable()) m_legacyIdentityWorker.join();
     auto *loop = m_loop;
     const auto alive = m_alive.token();
     m_legacyIdentityWorker = std::jthread([this, loop, alive, corePath = std::move(corePath), roots = std::move(roots),
-                                           cancel, result, retriesLeft, cleanStamp]() mutable {
+                                           cancel, result, carried, retriesLeft, cleanStamp]() mutable {
         try {
-            *result = LegacySource::planLegacyIdentityReconciliation(
-                corePath, std::optional(roots), [cancel] { return cancel->load(std::memory_order_acquire); });
+            const std::function<bool()> stopped = [cancel] { return cancel->load(std::memory_order_acquire); };
+            if (const auto core = CoreStore::open(corePath))
+                if (auto rows = core->legacyFilesToCarry(roots, stopped)) *carried = std::move(*rows);
+            // Reconciliation follows once every file has its placement.
+            if (carried->empty())
+                *result = LegacySource::planLegacyIdentityReconciliation(corePath, std::optional(roots), stopped);
         } catch (...) {
             *result = std::unexpected(CoreError{CoreErrorCode::Storage, "Legacy identity reconciliation failed"});
         }
-        muzaiten::native::postGuarded(*loop, alive, [this, cancel, result, retriesLeft, cleanStamp] {
+        muzaiten::native::postGuarded(*loop, alive, [this, cancel, result, carried, roots, retriesLeft, cleanStamp] {
             if (m_legacyIdentityWorker.joinable()) m_legacyIdentityWorker.join();
+            if (!carried->empty()) {
+                carryLegacyFiles(roots, carried, 0, cancel);
+                return;
+            }
             if (m_shutdownStarted || m_libraryRootsUpdateDepth > 0
                 || cancel->load(std::memory_order_acquire) || !m_catalogueOwner
                 || !*result || (*result)->links.empty()) {
@@ -1393,6 +1402,43 @@ void AppCore::startLegacyIdentityReconciliation(int retriesLeft)
             submitLegacyIdentityReconciliationChunk(std::move(run));
         });
     });
+}
+
+void AppCore::carryLegacyFiles(std::vector<std::string> roots, std::shared_ptr<const std::vector<std::string>> rows,
+    std::size_t first, std::shared_ptr<std::atomic_bool> cancel)
+{
+    using namespace muzaiten::domain;
+    if (m_shutdownStarted || m_libraryRootsUpdateDepth > 0 || !m_catalogueOwner
+        || cancel->load(std::memory_order_acquire)) {
+        finishLegacyIdentityReconciliation();
+        return;
+    }
+    if (first >= rows->size()) {
+        if (m_legacyFilesCarried && m_queueSession) m_queueSession->locateQueueFiles();
+        m_legacyIdentityReconcilePending = m_legacyFilesCarried;
+        m_legacyFilesCarried = false;
+        finishLegacyIdentityReconciliation();
+        return;
+    }
+    const auto last = std::min(first + CarryLegacyFiles::maxBatchSize, rows->size());
+    CoreCommand command{muzaiten::native::randomUuidV4(),
+        CarryLegacyFiles{roots, {rows->begin() + static_cast<std::ptrdiff_t>(first),
+            rows->begin() + static_cast<std::ptrdiff_t>(last)}}, {}};
+    auto sent = m_catalogueOwner->submit(m_alive.token(), std::move(command),
+        [this, roots, rows, last, cancel](CoreResult<CoreCommandOutcome> outcome) mutable {
+            m_legacyIdentityRequest.reset();
+            if (!outcome) {
+                finishLegacyIdentityReconciliation();
+                return;
+            }
+            m_legacyFilesCarried |= outcome->changed;
+            carryLegacyFiles(std::move(roots), std::move(rows), last, std::move(cancel));
+        });
+    if (!sent) {
+        finishLegacyIdentityReconciliation();
+        return;
+    }
+    m_legacyIdentityRequest = std::move(*sent);
 }
 
 void AppCore::submitLegacyIdentityReconciliationChunk(std::shared_ptr<LegacyIdentityReconcileRun> run)

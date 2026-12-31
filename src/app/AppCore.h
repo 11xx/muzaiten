@@ -745,6 +745,7 @@ private:
     std::atomic<bool> m_legacyIdentityIdle{true};
     bool m_legacyIdentityReconciling = false;
     bool m_legacyIdentityReconcilePending = false;
+    bool m_legacyFilesCarried = false;
     int m_libraryRootsUpdateDepth = 0;
     std::atomic<bool> m_libraryRootsUpdating{false};
     std::shared_ptr<std::atomic_bool> m_legacyIdentityCancel;
@@ -752,6 +753,8 @@ private:
     std::jthread m_legacyIdentityWorker;
     std::function<void()> m_legacyIdentityDrained;
     void startLegacyIdentityReconciliation(int retriesLeft = 3);
+    void carryLegacyFiles(std::vector<std::string> roots, std::shared_ptr<const std::vector<std::string>> rows,
+        std::size_t first, std::shared_ptr<std::atomic_bool> cancel);
     void submitLegacyIdentityReconciliationChunk(std::shared_ptr<LegacyIdentityReconcileRun> run);
     void finishLegacyIdentityReconciliation();
 

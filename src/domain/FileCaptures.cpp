@@ -1,8 +1,10 @@
 #include "domain/FileCapturesSql.h"
 
+#include "core/MetadataBlob.h"
 #include "core/ScanReadWitness.h"
 #include "domain/CoreViewsInternal.h"
 #include "domain/FilePlacementsSql.h"
+#include "domain/LegacyConstants.h"
 #include "domain/binding/BindingWriter.h"
 #include "domain/binding/FileContentProof.h"
 #include "musicdata/ReaderRules.h"
@@ -11,6 +13,7 @@
 #include "scanner/FileTagObservation.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <limits>
 #include <map>
@@ -822,6 +825,29 @@ bool replacement(const Database &db, RowId file, const Query &old, const Complet
         && (oldTitle != newTitle || (oldMbid && !newMbid));
 }
 
+// A carried capture has no content proof. Its file is the recorded one while
+// path, size and modification time agree. After an edit or a move, the stated
+// recording and then the audio decide.
+bool carriedReplacement(const Database &db, const Query &old, const CompleteFileCapture &command,
+    std::string_view path, const Value &recording, const Value &comparison, const Value &stream)
+{
+    Query row(db, "SELECT r.body FROM identity i JOIN record r ON r.rid=i.rid WHERE i.public_id=?1", old.text(3));
+    const auto tags = row.next() ? carriedTags(decodeRecord(row.bytes(0))) : std::nullopt;
+    if (tags && tags->path == path && tags->size == command.tags.size && tags->modified == command.tags.modified)
+        return false;
+    if (const auto prepared = tags ? scanner::prepareFileObservation(*tags)
+            : std::unexpected(scanner::FileObservationError{scanner::FileObservationError::NotCompleted})) {
+        const auto before = recordingMbid(prepared->recordingFields()), now = recordingMbid(recording);
+        if (before && now) return *before != *now;
+    }
+    const auto *duration = get<std::uint64_t>(member(comparison, "duration"));
+    const auto measured = static_cast<std::uint64_t>(command.tags.duration);
+    if (duration && *duration && measured && std::max(*duration, measured) - std::min(*duration, measured) > 50)
+        return true;
+    const auto *prior = member(comparison, "stream");
+    return prior && differentStreams(*prior, stream);
+}
+
 Value::Array legacyCredits(const Database &db, const Value &references, std::string_view subject, std::string_view file)
 {
     const auto fields = capturedFields(db, references, subject, file);
@@ -966,7 +992,8 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
     const bool held = old.next();
     const auto priorComparison = held ? decodeRecord(old.bytes(6)) : object();
     auto stream = streamParameters(tags);
-    const bool sameArchive = held && std::ranges::equal(old.bytes(4), bytes(tags.archive))
+    const bool carried = held && old.integer(7) == carriedCapture;
+    const bool sameArchive = held && !carried && std::ranges::equal(old.bytes(4), bytes(tags.archive))
         && old.integer(5) == tags.archiveSize;
     const auto oldTrack = held && !old.null(2) ? std::optional<std::string_view>(old.text(2)) : std::nullopt;
     const bool reconciling = recordingPolicy == CaptureRecordingPolicy::Reconcile;
@@ -979,7 +1006,9 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
         && (!held || old.text(1) != reconcile->recording || oldTrack != targetTrack || postAuthCapture);
     const bool detached = held && (reconcileDiffers
         || (recordingPolicy == CaptureRecordingPolicy::Automatic
-            && replacement(db, file.rid, old, command, prepared->recordingFields(), priorComparison, stream, sameArchive)));
+            && (carried
+                ? carriedReplacement(db, old, command, file.path, prepared->recordingFields(), priorComparison, stream)
+                : replacement(db, file.rid, old, command, prepared->recordingFields(), priorComparison, stream, sameArchive))));
     const bool retained = held && !detached;
     auto oldAssignments = held ? decodeRecord(old.bytes(0)) : object();
     auto retractedRecordings = loadRetractedRecordings(oldAssignments);
@@ -1213,6 +1242,11 @@ void deferFileCapture(const Database &db, const DeferFileCapture &command)
     const auto &target = command.target;
     const auto file = locate(db, target);
     const auto version = settle(db, file.rid, target.handle.version);
+    // A failed read says nothing against a carried file that equals its record.
+    if (Query(db, R"(SELECT 1 FROM ops_file_capture c JOIN ops_file_placement p ON p.file_rid=c.file_rid
+            WHERE c.file_rid=?1 AND c.observed_at=0 AND c.byte_size=p.byte_size AND c.mtime_seconds=p.mtime_seconds)",
+            file.rid).next())
+        return;
     write(db, R"(INSERT INTO ops_file_failure VALUES(?1,?2)
         ON CONFLICT(file_rid) DO UPDATE SET version=excluded.version)", file.rid, version);
     write(db, "INSERT OR IGNORE INTO ops_binding_failed VALUES(?1,?2)", file.rid, target.scan.root);
@@ -1238,12 +1272,234 @@ std::optional<RowId> finishFileScan(const Database &db, const FinishFileScan &co
         write(db, "DELETE FROM ops_file_root_unavailable WHERE root=?1", command.scan.root);
         break;
     case ScanRootAvailability::Unavailable:
-        write(db, "INSERT OR IGNORE INTO ops_file_root_unavailable VALUES(?1)", command.scan.root);
+        // Carried files are compared with their storage on use, so they serve
+        // again as soon as the folder is back.
+        write(db, R"(INSERT OR IGNORE INTO ops_file_root_unavailable SELECT ?1 WHERE NOT EXISTS (
+            SELECT 1 FROM ops_file_placement p JOIN ops_file_capture c ON c.file_rid=p.file_rid
+            WHERE p.root=?1 AND p.present=1 AND c.observed_at=0))", command.scan.root);
         break;
     default:
         fail(CoreErrorCode::Rejected, "Invalid scan root availability");
     }
     return sqlite3_changes(db.get()) ? std::optional(command.scan.root) : std::nullopt;
+}
+
+namespace {
+
+struct LegacyFile {
+    RowId file = 0, binding = 0;
+    std::string fileId, recording, root, relative;
+    FileTagCapture tags;
+};
+
+// The deepest enabled root that contains the path.
+std::string_view enabledRoot(std::span<const std::string> roots, std::string_view path)
+{
+    std::string_view best;
+    for (const auto &root : roots)
+        if (root.size() > best.size() && path.starts_with(root == "/" ? root : root + '/')) best = root;
+    return best;
+}
+
+bool placedAt(const Database &db, std::string_view path)
+{
+    for (auto slash = path.rfind('/'); slash != path.npos; slash = slash ? path.rfind('/', slash - 1) : path.npos) {
+        if (Query(db, R"(SELECT 1 FROM ops_file_root r JOIN ops_file_placement p ON p.root=r.root
+                WHERE r.absolute_path=?1 AND p.relative_path=?2)",
+                path.substr(0, slash ? slash : 1), path.substr(slash + 1)).next())
+            return true;
+    }
+    return false;
+}
+
+std::optional<LegacyFile> legacyFile(const Database &db, std::span<const std::string> roots, const Value &evidence)
+{
+    const auto *columns = member(member(evidence, "value"), "columns");
+    const auto path = columns ? textMember(*columns, "path") : std::string_view{};
+    const auto root = enabledRoot(roots, path);
+    if (root.empty() || path.size() > maxScanPathBytes || placedAt(db, path)) return {};
+    auto tags = carriedTags(evidence);
+    if (!tags) return {};
+    LegacyFile result;
+    result.root = root;
+    result.relative = tags->path.substr(root.size() + (root == "/" ? 0 : 1));
+    result.recording = textMember(evidence, "subject");
+    checkScanPath(result.relative, false);
+    const auto recording = identityRow(db, result.recording);
+    if (!recording) return {};
+    // An undisputed adoption leaves one accepted head on the file and recording.
+    Query held(db, R"(SELECT k.from_rid,i.public_id,h.rid,l.state FROM link_key k
+        JOIN ops_file_locator at ON at.file_rid=k.from_rid AND at.native_path=?2
+        JOIN identity i ON i.rid=k.from_rid
+        JOIN link_head h ON h.k=k.k JOIN link l ON l.rid=h.rid
+        WHERE k.to_rid=?1 AND k.relation='file-of' AND k.state=3 AND k.negative=0
+          AND NOT EXISTS (SELECT 1 FROM ops_file_placement p WHERE p.file_rid=k.from_rid)
+          AND NOT EXISTS (SELECT 1 FROM ops_binding_restore b WHERE b.file_rid=k.from_rid)
+          AND NOT EXISTS (SELECT 1 FROM ops_adhoc_file a WHERE a.native_path=?2) LIMIT 2)", *recording, tags->path);
+    if (!held.next() || held.text(3) != "accepted") return {};
+    result.file = held.integer(0);
+    result.fileId = held.text(1);
+    result.binding = held.integer(2);
+    if (held.next()) return {};
+    if (Query(db, R"(SELECT 1 FROM link_key WHERE from_rid=?1 AND relation='file-of' AND to_rid<>?2
+            AND state IN (3,4))", result.file, *recording).next())
+        return {};
+    result.tags = std::move(*tags);
+    return result;
+}
+
+RowId placeRoot(const Database &db, const std::string &root)
+{
+    if (const auto held = findFileRoot(db, root)) return held->root;
+    write(db, "INSERT INTO ops_file_root(absolute_path,epoch) VALUES(?1,1)", root);
+    return db.inserted();
+}
+
+void placeLegacyFile(const Database &db, const LegacyFile &file, std::string_view evidence)
+{
+    const auto &tags = file.tags;
+    write(db, R"(INSERT INTO ops_file_placement(root,relative_path,file_rid,version,
+        byte_size,mtime_seconds,mtime_nanoseconds,present,pending) VALUES(?1,?2,?3,1,?4,?5,NULL,1,0))",
+        placeRoot(db, file.root), file.relative, file.file, tags.size, tags.modified);
+    auto assignments = object();
+    setMember(assignments, "recording", stringValue(file.recording));
+    auto comparable = object();
+    setMember(comparable, "duration", Value{static_cast<std::uint64_t>(tags.duration)});
+    setMember(comparable, "stream", streamParameters(tags));
+    auto subjects = object();
+    setMember(subjects, file.recording, stringValue(evidence));
+    const auto assigned = encodeRecord(assignments), comparison = encodeRecord(comparable),
+        references = encodeRecord(subjects);
+    write(db, "INSERT INTO ops_file_capture VALUES(?1,1,?2,?3,0,?4,NULL,?5,?6,?7,?8,?9,?10,?11)",
+        file.file, tags.size, tags.modified, file.recording, ByteView(assigned), evidence,
+        bytes(tags.archive), tags.archiveSize, ByteView(comparison), ByteView(references), carriedCapture);
+    upsertFileSummary(db, file.file, 1, tags.path, tags.duration, bytes(tags.archive), tags.archiveSize);
+    // A scan that finds another song in this file withdraws the adopted link.
+    keepRecordingRevision(db, file.file, publicId(db, file.binding));
+}
+
+}
+
+std::optional<FileTagCapture> carriedTags(const Value &evidence)
+{
+    const auto *value = member(evidence, "value");
+    const auto *columns = value && textMember(*value, "table") == "library.tracks" ? member(*value, "columns") : nullptr;
+    if (!columns) return {};
+    const auto number = [&](std::string_view key) -> std::int64_t {
+        const auto *item = get<std::uint64_t>(member(*columns, key));
+        return item && *item <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())
+            ? static_cast<std::int64_t>(*item) : 0;
+    };
+    const auto small = [&](std::string_view key) {
+        return static_cast<int>(std::min<std::int64_t>(number(key), std::numeric_limits<int>::max()));
+    };
+    FileTagCapture tags;
+    tags.path = textMember(*columns, "path");
+    tags.codec = textMember(*columns, "codec");
+    tags.size = number("file_size");
+    tags.duration = number("duration_ms");
+    tags.bitrate = small("bitrate_kbps");
+    tags.sampleRate = small("sample_rate_hz");
+    tags.channels = small("channels");
+    tags.bitDepth = small("bit_depth");
+    const auto *modified = get<std::uint64_t>(member(*columns, "file_mtime"));
+    if (!modified || *modified > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())
+        || !tags.path.starts_with('/') || tags.size <= 0 || number("metadata_scanned") != 1
+        || number("missing") != 0 || !textMember(*columns, "scan_error").empty())
+        return {};
+    tags.modified = static_cast<std::int64_t>(*modified);
+
+    MetadataBlob::FullMetadata metadata;
+    metadata.bitrateKbps = tags.bitrate;
+    metadata.sampleRateHz = tags.sampleRate;
+    metadata.channels = tags.channels;
+    metadata.bitDepth = tags.bitDepth;
+    metadata.codec = tags.codec;
+    // The older library fills an absent name with one of these labels.
+    const auto unknown = [](std::string_view text) { return text == "[unknown artist]" || text == "[unknown album]"; };
+    for (const auto &[key, tag] : {std::pair{"title", "TITLE"}, {"artist_name", "ARTIST"}, {"album_title", "ALBUM"},
+             {"album_artist_name", "ALBUMARTIST"}, {"date", "DATE"}, {"original_date", "ORIGINALDATE"},
+             {"musicbrainz_recording_id", "MUSICBRAINZ_TRACKID"}, {"musicbrainz_release_id", "MUSICBRAINZ_ALBUMID"},
+             {"musicbrainz_track_id", "MUSICBRAINZ_RELEASETRACKID"},
+             {"musicbrainz_release_group_id", "MUSICBRAINZ_RELEASEGROUPID"}}) {
+        const auto text = textMember(*columns, key);
+        if (!text.empty() && !unknown(text)) metadata.tags[tag].emplace_back(text);
+    }
+    for (const auto &[key, tag] : {std::pair{"track_number", "TRACKNUMBER"}, {"disc_number", "DISCNUMBER"}})
+        if (const auto position = number(key)) metadata.tags[tag].push_back(std::to_string(position));
+    for (const auto &[key, tag] : {std::pair{"genre_tags", "GENRE"}, {"media_tags", "MEDIA"}})
+        for (const auto &item : items(member(*columns, key)))
+            if (const auto text = asText(item); !text.empty()) metadata.tags[tag].emplace_back(text);
+    if (const auto *rating = get<std::uint64_t>(member(*columns, "rating_0_100")); rating && *rating <= 100) {
+        metadata.tags["RATING"] = {std::to_string(*rating)};
+        if (MetadataBlob::summarizeCaptured(metadata, {}).rating0To100 != static_cast<int>(*rating))
+            metadata.tags.erase("RATING");
+    }
+    auto archive = MetadataBlob::encode(metadata);
+    tags.archive = std::move(archive.data);
+    tags.archiveSize = archive.rawSize;
+    if (tags.archive.empty()) return {};
+    return tags;
+}
+
+std::vector<std::string> legacyFilesToCarry(const Database &db, std::span<const std::string> enabledRoots,
+    const std::function<bool()> &cancelled)
+{
+    std::vector<std::string> result;
+    if (enabledRoots.empty()) return result;
+    Query rows(db, R"(SELECT i.public_id,r.body FROM principal_trust t
+        JOIN evidence e ON e.origin_rid=t.origin_rid AND e.kind=?1
+        JOIN identity i ON i.rid=e.rid JOIN record r ON r.rid=e.rid
+        WHERE t.basis='predecessor' AND NOT EXISTS (
+            SELECT 1 FROM link_key k JOIN ops_file_placement p ON p.file_rid=k.from_rid
+            WHERE k.to_rid=e.subject_rid AND k.relation='file-of' AND k.state=3))", legacyLibraryRowKind);
+    while (rows.next()) {
+        if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Reading older library files was cancelled");
+        if (legacyFile(db, enabledRoots, decodeRecord(rows.bytes(1)))) result.emplace_back(rows.text(0));
+    }
+    return result;
+}
+
+std::vector<std::string> carryLegacyFiles(const Database &db, const CarryLegacyFiles &command,
+    const std::function<bool()> &cancelled)
+{
+    if (command.evidence.size() > CarryLegacyFiles::maxBatchSize)
+        fail(CoreErrorCode::ResourceRefused, "Too many older library files in one batch");
+    for (const auto &root : command.enabledRoots) checkScanPath(root, true);
+    std::vector<std::string> placed;
+    for (const auto &id : command.evidence) {
+        if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Carrying older library files was cancelled");
+        Query row(db, R"(SELECT r.body FROM identity i JOIN evidence e ON e.rid=i.rid JOIN record r ON r.rid=e.rid
+            JOIN principal_trust t ON t.origin_rid=e.origin_rid AND t.basis='predecessor'
+            WHERE i.public_id=?1 AND e.kind=?2)", id, legacyLibraryRowKind);
+        if (!row.next()) fail(CoreErrorCode::Rejected, "Only an adopted older library can carry its files");
+        const auto file = legacyFile(db, command.enabledRoots, decodeRecord(row.bytes(0)));
+        if (!file) continue;
+        placeLegacyFile(db, *file, id);
+        write(db, "DELETE FROM ops_file_root_unavailable WHERE root IN (SELECT root FROM ops_file_root WHERE absolute_path=?1)",
+            file->root);
+        placed.push_back(file->fileId);
+    }
+    return placed;
+}
+
+bool carryLegacyFileAt(const Database &db, std::string_view root, std::string_view path)
+{
+    Query rows(db, R"(SELECT i.public_id,r.body FROM ops_file_locator at
+        JOIN link_key k ON k.from_rid=at.file_rid AND k.relation='file-of' AND k.state=3
+        JOIN evidence e ON e.subject_rid=k.to_rid AND e.kind=?2
+        JOIN principal_trust t ON t.origin_rid=e.origin_rid AND t.basis='predecessor'
+        JOIN identity i ON i.rid=e.rid JOIN record r ON r.rid=e.rid
+        WHERE at.native_path=?1 AND NOT EXISTS (SELECT 1 FROM ops_file_placement p WHERE p.file_rid=at.file_rid))",
+        path, legacyLibraryRowKind);
+    const std::array roots{std::string(root)};
+    while (rows.next()) {
+        const auto file = legacyFile(db, roots, decodeRecord(rows.bytes(1)));
+        if (!file || file->tags.path != path) continue;
+        placeLegacyFile(db, *file, rows.text(0));
+        return true;
+    }
+    return false;
 }
 
 }

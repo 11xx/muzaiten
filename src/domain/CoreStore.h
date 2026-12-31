@@ -331,11 +331,14 @@ struct CoreQueueDocument {
     std::vector<CorePlaylistOccurrence> occurrences;
 };
 
+// Live compares each file with its storage and leaves out one that has changed
+// or vanished. Recorded reports files as the catalogue recorded them and never
+// touches their storage.
+enum class FileCheck { Live, Recorded };
+
 struct LocalDirectoryVisitor {
     std::function<void(std::string_view)> directory;
     std::function<void(const LocalDirectoryFile &)> file;
-    // Reports files as the catalogue recorded them. The visit then never touches
-    // their storage, and a file that has since changed or vanished is included.
     bool recordedOnly = false;
 };
 
@@ -364,6 +367,10 @@ struct LocalCatalogueFile {
     bool scannerEdition = false;
     musicdata::Value observedReleaseLayout = {};
     std::vector<std::string> tagComposers = {};
+    // Carried from an older library and not read by a scan yet. The credits
+    // name artists without artist IDs, and the position is the recorded one.
+    bool carried = false;
+    int medium = 0, position = 0;
 };
 
 struct LocalCatalogueReadOptions {
@@ -478,7 +485,8 @@ public:
         const std::function<void(std::string_view path)> &visit, const std::function<bool()> &cancelled = {},
         const std::vector<std::string> *excludedDirectories = nullptr) const;
     CoreResult<void> visitLocalFile(std::string_view path, const FilePlacementHandle &file,
-        const std::function<void(const LocalDirectoryFile &)> &visit, bool allowNewerVersion = false) const;
+        const std::function<void(const LocalDirectoryFile &)> &visit, bool allowNewerVersion = false,
+        FileCheck check = FileCheck::Live) const;
     CoreResult<void> visitLocalFileRatingArchives(std::span<const FilePlacementHandle> files,
         const std::function<void(std::size_t index, musicdata::ByteView archive, std::int64_t archiveSize)> &visit,
         const std::function<bool()> &cancelled = {}) const;
@@ -530,6 +538,7 @@ public:
         const std::function<void(const LocalDirectoryFile &)> &visit,
         const std::optional<ScanReadWitness> &observedLive = {}) const;
 
+    // Carried files come last.
     CoreResult<void> visitLocalCatalogue(const std::optional<std::vector<std::string>> &enabledRoots,
         const std::function<void(LocalCatalogueFile)> &visit, const std::function<bool()> &cancelled,
         LocalCatalogueReadOptions options = {},
@@ -538,6 +547,10 @@ public:
         const std::optional<std::vector<std::string>> &enabledRoots,
         const std::function<void(const LocalDirectoryFile &,
                                  const std::vector<LocalCatalogueFile::Membership> &)> &visit) const;
+    // Evidence IDs of older library rows whose files Core can offer before a
+    // scan reads them. See CarryLegacyFiles.
+    CoreResult<std::vector<std::string>> legacyFilesToCarry(std::span<const std::string> enabledRoots,
+        const std::function<bool()> &cancelled = {}) const;
     CoreResult<void> visitBridgedLocalFiles(
         const std::function<void(std::string_view file, std::string_view locator, std::string_view recording,
             const musicdata::Value &columns)> &visit) const;
@@ -661,7 +674,8 @@ public:
         const std::optional<std::vector<std::string>> &enabledRoots,
         const std::function<void(std::size_t index, std::string_view canonical,
             const LocalFileSummaryRow *summary, const LocalDirectoryFile *adHoc)> &visit,
-        const std::function<bool()> &cancelled = {}, ResolvedSubjects *known = nullptr) const;
+        const std::function<bool()> &cancelled = {}, ResolvedSubjects *known = nullptr,
+        FileCheck check = FileCheck::Live) const;
     CoreResult<bool> fileBindingWorkReady(const ApplyFileBindings &policy) const;
     CoreResult<bool> isRatingPublicationSuccessor(std::string_view fileId,
         const ScanReadWitness &heldWitness, const ScanReadWitness &liveWitness) const;

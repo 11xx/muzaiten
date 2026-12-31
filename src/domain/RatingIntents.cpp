@@ -90,14 +90,19 @@ struct FileContext {
             c.version,c.recording,c.evidence,c.archive,c.archive_size,
             NOT EXISTS(SELECT 1 FROM ops_file_root_unavailable u WHERE u.root=root.root),
             w.file_device,w.file_inode,w.ctime_seconds,w.ctime_nanoseconds,
-            c.byte_size,c.mtime_seconds,c.mtime_nanoseconds,w.whole,c.track
+            c.byte_size,c.mtime_seconds,c.mtime_nanoseconds,w.whole,c.track,
+            c.observed_at=0 AND c.byte_size=p.byte_size AND c.mtime_seconds=p.mtime_seconds
             FROM ops_file_placement p JOIN ops_file_root root ON root.root=p.root
             LEFT JOIN ops_file_capture c ON c.file_rid=p.file_rid
             LEFT JOIN ops_binding_content w ON w.file_rid=c.file_rid AND w.version=c.version
             WHERE p.file_rid=?1)", file), found(row.next()) {}
 
     bool present() const { return found && row.integer(1) && row.integer(10); }
-    bool captured() const { return present() && !row.integer(2) && row.integer(0) == row.integer(5); }
+    // A carried capture stands for its file until a scan reads it.
+    bool captured() const
+    {
+        return present() && (row.integer(20) || (!row.integer(2) && row.integer(0) == row.integer(5)));
+    }
     RowId version() const { return row.integer(0); }
     std::string_view recording() const { return row.text(6); }
     std::optional<std::string_view> track() const
@@ -109,6 +114,14 @@ struct FileContext {
     {
         if (!found || row.null(17)) return {};
         return readNativeCapture(row, 11, {row.integer(15), row.integer(16), static_cast<int>(row.integer(17))});
+    }
+
+    // What a selection compares with the live file. A carried file has its
+    // recorded size and time, and a tag write still requires native().
+    std::optional<ScanReadWitness> recorded() const
+    {
+        if (!found || !row.integer(20)) return native();
+        return ScanReadWitness{{row.integer(15), row.integer(16), std::nullopt}, 0, 0, 0, 0};
     }
 
     Bytes witness() const
@@ -973,7 +986,7 @@ void checkLocalRatingSelection(const Database &db, const RatingSelection &select
     if (!file) staleClaim();
     FileContext capture(db, *file);
     if (!capture.captured() || capture.version() != selected.version
-        || (selected.selectedSource && (!scanWitnessMatchesPersisted(capture.native(), *selected.selectedSource)
+        || (selected.selectedSource && (!scanWitnessMatchesPersisted(capture.recorded(), *selected.selectedSource)
             || scanPathWitness(capture.path()) != selected.selectedSource)))
         staleClaim();
     CoreView view(db, {{}, cancelled});
@@ -1006,7 +1019,7 @@ std::optional<RatingSelection> selectFileRating(const Database &db, std::string_
         if (source == files.end() || bindingState(db, view, fileRow, *source, recordings, capture, inherited.has_value()) != State::Pending)
             return {};
         return RatingSelection{readInstallation(db).listener, std::string(subject),
-            std::string(file.text(1)), capture.version(), observeFileRating(capture.metadata(view.budget)).value, capture.native()};
+            std::string(file.text(1)), capture.version(), observeFileRating(capture.metadata(view.budget)).value, capture.recorded()};
     }
     return {};
 }

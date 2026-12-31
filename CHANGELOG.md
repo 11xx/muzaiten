@@ -1154,6 +1154,12 @@
 
 ### Fixed
 
+- After an older library is upgraded, its songs can be browsed, searched,
+  played, rated, liked, disliked and used for Radio and playlists before the
+  first scan. A song whose file changed or is missing is skipped with a message
+  that says what to do. Songs on a drive that was offline during the upgrade
+  play as soon as it is back. The next scan keeps their ratings, playlists and
+  history.
 - Building from source works with the headers of glibc 2.44.
 - Radio's hover card says **Radio pick** once, and Search counts one match as
   "1 match".
