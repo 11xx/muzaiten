@@ -266,11 +266,22 @@ int pendingFileCount(const Database &db)
     return static_cast<int>(std::clamp<RowId>(row.integer(0), 0, std::numeric_limits<int>::max()));
 }
 
-bool clearPendingFileCaptures(const Database &db, const std::function<bool()> &cancelled)
+bool clearPendingFileCaptures(const Database &db, std::vector<std::string> &playable,
+    const std::function<bool()> &cancelled)
 {
     if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Clear pending file captures cancelled");
-    write(db, "UPDATE ops_file_placement SET pending=0 WHERE present=1 AND pending=1");
-    return sqlite3_changes(db.get()) > 0;
+    Query page(db, R"(SELECT p.file_rid,i.public_id,c.byte_size=p.byte_size AND c.mtime_seconds=p.mtime_seconds
+            AND c.mtime_nanoseconds IS p.mtime_nanoseconds
+        FROM ops_file_placement p JOIN identity i ON i.rid=p.file_rid
+        LEFT JOIN ops_file_capture c ON c.file_rid=p.file_rid
+        WHERE p.present=1 AND p.pending=1 ORDER BY p.root,p.relative_path LIMIT ?1)", RowId(maxFilePlacementPage));
+    std::vector<RowId> files;
+    while (page.next()) {
+        files.push_back(page.integer(0));
+        if (page.integer(2)) playable.emplace_back(page.text(1));
+    }
+    for (const auto file : files) write(db, "UPDATE ops_file_placement SET pending=0 WHERE file_rid=?1", file);
+    return !files.empty();
 }
 
 void verifyPlacementRoot(const Database &db, const UpdateFilePlacements &command)

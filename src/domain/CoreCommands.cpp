@@ -4432,7 +4432,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         commit.changedLocalFiles.push_back(defer->target.handle.file);
         outcome = {readInstallation(db).frontier, true, false, {}};
     } else if (clearPending) {
-        const bool changed = clearPendingFileCaptures(db, cancelled);
+        const bool changed = clearPendingFileCaptures(db, commit.changedLocalFiles, cancelled);
         outcome = {readInstallation(db).frontier, changed, false, {}};
     } else if (finish) {
         commit.changedFileRoot = finishFileScan(db, *finish);

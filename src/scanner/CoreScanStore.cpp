@@ -214,10 +214,26 @@ void CoreScanStore::clearPendingFill(std::function<void(bool ok, std::string err
         if (done) done(false, "Selected scanner owner is unavailable");
         return;
     }
+    m_pendingCountKnown = false;
+    clearPendingPage(++m_discard, std::move(done));
+}
+
+void CoreScanStore::clearPendingPage(std::uint64_t discard, std::function<void(bool ok, std::string error)> done)
+{
     auto submitted = m_owner->submit(m_alive.token(), {commandId(), ClearPendingFileCaptures{}, {}},
-        [this, done = std::move(done)](CoreResult<CoreCommandOutcome> outcome) mutable {
+        [this, discard, done](CoreResult<CoreCommandOutcome> outcome) {
             if (!outcome) {
                 if (done) done(false, errorText(outcome.error()));
+                return;
+            }
+            if (outcome->changed) {
+                if (discard != m_discard) {
+                    if (done) done(true, {});
+                } else if (!hasOwner() || m_stopped) {
+                    if (done) done(false, "Selected scanner owner is unavailable");
+                } else {
+                    clearPendingPage(discard, done);
+                }
                 return;
             }
             m_pendingCount = 0;
@@ -286,6 +302,7 @@ std::expected<std::unordered_map<std::string, TrackFingerprint>, std::string> Co
 void CoreScanStore::configurePipeline(ScanPipeline *pipeline, const Run &run,
     const std::shared_ptr<ScanDelivery> &delivery)
 {
+    if (run.kind == Kind::Directory) ++m_discard;
     auto &previous = run.kind == Kind::Directory ? m_previousScan : m_previousFill;
     m_counts.erase(std::exchange(previous, run.id));
     m_counts[run.id] = CaptureCounts{};

@@ -83,6 +83,7 @@ private:
     void settleBindingsAtCut(std::uint64_t run, int remainingRetries, std::function<void()> done);
     void finishBindingPass(bool emitNotices, bool hadError, std::string errorMsg, bool changeLimited, bool pending,
                            std::function<void()> done);
+    void clearPendingPage(std::uint64_t discard, std::function<void(bool ok, std::string error)> done);
     void scheduleTracksFlush();
     void flushCommittedTracks(std::optional<std::uint64_t> onlyRun = std::nullopt);
     bool enabled(std::string_view rule) const;
@@ -110,6 +111,8 @@ private:
     muzaiten::native::NativeTimer m_heldTimer;
     mutable int m_pendingCount = 0;
     mutable bool m_pendingCountKnown = false;
+    // The current discard. A new directory scan ends it, because it asks for reads.
+    std::uint64_t m_discard = 0;
     bool m_bindingInFlight = false;
     bool m_bindingPending = false;
     std::uint64_t m_pendingBindingRun = 0;

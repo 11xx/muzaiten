@@ -17,7 +17,10 @@ std::optional<FilePlacement> readFilePlacement(const Database &db, RowId root, s
 std::vector<PendingFileRead> pendingFileReads(const Database &db, std::string_view directory, unsigned limit);
 std::optional<PendingFileRead> pendingFileRead(const Database &db, std::string_view absolutePath);
 int pendingFileCount(const Database &db);
-bool clearPendingFileCaptures(const Database &db, const std::function<bool()> &cancelled);
+// Clears one page of pending reads. False when none were left. Adds the files that
+// are playable again, because their capture still matches.
+bool clearPendingFileCaptures(const Database &db, std::vector<std::string> &playable,
+    const std::function<bool()> &cancelled);
 struct PlacementUpdate {
     bool changed = false;
     std::vector<FilePlacementHandle> handles;
