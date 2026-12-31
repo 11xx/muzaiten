@@ -1282,6 +1282,11 @@ add_test(NAME test_lastfm_build_inputs
     COMMAND ${Python3_EXECUTABLE} -IB ${CMAKE_CURRENT_SOURCE_DIR}/test_lastfm_build_inputs.py)
 set_tests_properties(test_lastfm_build_inputs PROPERTIES TIMEOUT 120)
 
+add_test(NAME test_arch_packages
+    COMMAND ${Python3_EXECUTABLE} -IB ${CMAKE_CURRENT_SOURCE_DIR}/test_arch_packages.py
+            $<TARGET_FILE:muzaiten> $<TARGET_FILE:muzaiten-umber> $<TARGET_FILE:muzaiten-artwork-signer>
+            $<TARGET_FILE:muzaiten-audio-verify>)
+
 add_test(NAME test_han_notices
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_han_notices.py)
 
@@ -1401,7 +1406,7 @@ muzaiten_add_native_test(
 
 add_subdirectory(p4)
 
-set_tests_properties(test_version test_cli_version test_han_notices test_arch_provider_gate
+set_tests_properties(test_version test_cli_version test_han_notices test_arch_provider_gate test_arch_packages
     test_gui_launcher test_storage_cli test_runtime_timing test_umber_boot test_umber_control test_front_command
     test_lastfm_build_credentials test_lastfm_build_inputs
     PROPERTIES LABELS publication)
