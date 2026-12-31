@@ -8,6 +8,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <vector>
 
@@ -77,8 +78,9 @@ namespace muzaiten::native {
 // PID/app/hostname/machine-id/boot-id record). On the same host, an unheld lock
 // whose boot ID differs or whose PID is dead, zombie, owned by another user, or
 // reused by a different executable is treated as stale immediately. When
-// staleLockTimeMs == 0, time-based expiry for incomplete or foreign-host locks
-// is disabled.
+// staleLockTimeMs == 0, time-based expiry for foreign-host locks is disabled. An
+// empty or incomplete record that nobody holds always expires, after 30 seconds
+// unless staleLockTimeMs sets another age.
 class LockFile {
 public:
     explicit LockFile(std::filesystem::path path);
@@ -95,6 +97,9 @@ public:
     [[nodiscard]] bool isLocked() const noexcept { return fd_ >= 0; }
 
 private:
+    static constexpr int kUnfinishedRecordMs = 30000;
+
+    [[nodiscard]] bool unfinishedRecordExpired(const struct stat &st) const noexcept;
     bool tryRemoveStaleLock();
 
     std::filesystem::path path_;

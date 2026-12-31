@@ -781,6 +781,15 @@ LockFile &LockFile::operator=(LockFile &&other) noexcept
     return *this;
 }
 
+// An empty or partial record names no owner, so it cannot protect one on another
+// computer. A starter writes its record right after creating the file, so one
+// that is still unfinished later was left by a program that was killed.
+bool LockFile::unfinishedRecordExpired(const struct stat &st) const noexcept
+{
+    const int limitMs = staleLockTimeMs_ > 0 ? staleLockTimeMs_ : kUnfinishedRecordMs;
+    return std::difftime(std::time(nullptr), st.st_mtime) * 1000.0 > static_cast<double>(limitMs);
+}
+
 bool LockFile::tryRemoveStaleLock()
 {
     const int fd = ::open(path_.c_str(), O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
@@ -816,17 +825,11 @@ bool LockFile::tryRemoveStaleLock()
                             stale = true;
                         }
                     }
-                } else if (staleLockTimeMs_ > 0) {
-                    const double ageSec = std::difftime(std::time(nullptr), st.st_mtime);
-                    if (ageSec * 1000.0 > static_cast<double>(staleLockTimeMs_)) {
-                        stale = true;
-                    }
+                } else {
+                    stale = unfinishedRecordExpired(st);
                 }
-            } else if (n == 0 && staleLockTimeMs_ > 0) {
-                const double ageSec = std::difftime(std::time(nullptr), st.st_mtime);
-                if (ageSec * 1000.0 > static_cast<double>(staleLockTimeMs_)) {
-                    stale = true;
-                }
+            } else if (n == 0) {
+                stale = unfinishedRecordExpired(st);
             }
             if (stale && sameFileNode(path_, st) && ::unlink(path_.c_str()) == 0) {
                 removed = true;
