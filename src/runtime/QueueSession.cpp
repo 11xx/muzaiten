@@ -2953,13 +2953,19 @@ void QueueSession::restoreSnapshot(const Json &snapshot, const std::string &snap
     if (m_extensionTrackHydrator) m_extensionTrackHydrator(tracks);
     pushCurrentQueueToBacklog(std::string());
     Json root = loadQueueSnapshotsRoot();
-    removeQueueSnapshotFromRoot(&root, snapshotKey);
-    saveQueueSnapshotsRoot(root);
+    Json saved = nj::getArrayOrEmpty(root, "saved");
+    // A queue saved by name stays in the list. The restored copy gets its own
+    // identity, so saving that copy later cannot be mistaken for the original.
+    const bool named = removeQueueSnapshotFromArray(&saved, nj::getString(snapshot, "id"));
+    if (!named) {
+        removeQueueSnapshotFromRoot(&root, snapshotKey);
+        saveQueueSnapshotsRoot(root);
+    }
     std::int64_t sourcePlaylistId = 0;
     if (const Json *v = nj::findField(snapshot, "sourcePlaylistId")) {
         sourcePlaylistId = v->is_string() ? parseInt64Or(nj::getStringOr(*v), 0) : nj::getInt64Or(*v, 0);
     }
-    setQueueIdentity(nj::getString(snapshot, "id"),
+    setQueueIdentity(named ? newQueueIdentity() : nj::getString(snapshot, "id"),
                      nj::getString(snapshot, "sourceKind"),
                      sourcePlaylistId,
                      nj::getString(snapshot, "sourceName"));

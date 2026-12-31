@@ -485,6 +485,11 @@ foreach(playback_test test_observed_draft test_observed_playback)
 endforeach()
 
 muzaiten_add_native_test(
+    TARGET test_saved_queue_named
+    SOURCES test_saved_queue_named.cpp
+    LIBS testlib::runtime
+)
+muzaiten_add_native_test(
     TARGET test_queue_playlist_diff
     SOURCES test_queue_playlist_diff.cpp
     LIBS testlib::runtime
