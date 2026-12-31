@@ -10443,6 +10443,13 @@ static int first_visible_row(const mzt_ui *ui) {
     return ui->vis_row_count ? ui->vis_rows[0].global_index : -1;
 }
 
+/* A song highlighted with the arrow keys is already selected, so the first
+ * mark keeps it. Later marks toggle. */
+static void search_mark(mzt_ui *ui, int row) {
+    if (ui->selected_row_count == 1 && mzt_sel_contains(ui, row)) return;
+    mzt_sel_toggle(ui, row);
+}
+
 static bool handle_search_view_nav_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod,
                                        mzt_ipc *ipc, SDL_Window *win) {
     if (ui == NULL || ui->view != MZT_VIEW_SEARCH) return false;
@@ -10489,7 +10496,7 @@ static bool handle_search_view_nav_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod m
     const int start = selected ? (ui->focused_row >= 0 ? ui->focused_row : ui->selected_row) : first_visible_row(ui);
     if (key == SDLK_TAB && !ctrl && !alt) {
         if (start >= 0 && start < total) {
-            mzt_sel_toggle(ui, start);
+            search_mark(ui, start);
             int next = (start + 1 < total) ? (start + 1) : start;
             ui->focused_row = next;
             ui->selected_row = next;
@@ -10499,7 +10506,7 @@ static bool handle_search_view_nav_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod m
     }
     if (ctrl && key == SDLK_SPACE) {
         if (start >= 0 && start < total) {
-            mzt_sel_toggle(ui, start);
+            search_mark(ui, start);
         }
         return true;
     }
