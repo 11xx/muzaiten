@@ -685,6 +685,10 @@ public:
     CoreResult<std::map<std::string, ActiveRating, std::less<>>> allActiveRatings(std::string_view listener,
         const ActiveRatingPolicy &selection = {}, const CoreViewOptions &options = {},
         std::string_view subjectKind = {}) const;
+    // Album ratings that a conversion kept from the legacy library, by album
+    // artist and album title.
+    using LegacyAlbumRatings = std::map<std::pair<std::string, std::string>, unsigned>;
+    CoreResult<LegacyAlbumRatings> legacyAlbumRatings() const;
     struct ActiveRadioFlags {
         std::set<std::string, std::less<>> neverRadio;
         std::set<std::string, std::less<>> noLearn;
