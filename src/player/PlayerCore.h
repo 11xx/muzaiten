@@ -212,6 +212,7 @@ public:
     void armStopAfterCompletions(int count);
     // Stop after the last song of the current album, or of the queue. The songs
     // that remain are counted again whenever the queue or the position changes.
+    // Repeat One waits meanwhile.
     void armStopAfterAlbum();
     void armStopAfterQueueEnd();
     void cancelStopAfter();
@@ -580,6 +581,7 @@ private:
     void armStopAfterScope(StopAfterScope scope, std::vector<std::string> album);
     // Songs to play until the scope ends, with the current one. Zero when the
     // listener has left the album.
+    bool repeatsSong() const;
     int stopAfterScopeRemaining() const;
     void recountStopAfter();
     void stageExistingAutoNext(const AutoNext &next);

@@ -995,7 +995,7 @@ void PlayerCore::startDeeperPrefetch(int depth)
 {
     if (m_deeperBlocked || !m_mediaResolver || depth > 3 || m_preparedSource.url.empty()
         || m_preparedNext.index != m_queueIndex + 1 || m_shuffleMode != ShuffleMode::Off
-        || m_repeatMode == RepeatMode::One || m_queueIndex + depth >= std::ssize(m_queue)) return;
+        || repeatsSong() || m_queueIndex + depth >= std::ssize(m_queue)) return;
     const Track track = m_queue.at(m_queueIndex + depth);
     if (!track.hasServiceSource()) return;
     if (const auto key = serviceSourceKey(track); key && m_sourceBreaker.isOpen(*key, monotonicNowMs())) return;
@@ -1152,7 +1152,7 @@ bool PlayerCore::preparedSourceNeedsRefresh(bool armed) const
         || m_preparedRefreshRequest || m_prepareResolveRequest
         || !m_currentFirstAudioRendered || !m_mediaResolver
         || m_preparedOpeningKey.empty() || m_preparedSource.url.empty()
-        || m_stopAfterMode != StopAfterMode::None || m_repeatMode == RepeatMode::One
+        || m_stopAfterMode != StopAfterMode::None || repeatsSong()
         || row < 0 || row >= std::ssize(m_queue) || m_preparedNext.radioPick || !m_preparedNext.injected.path.empty()
         || m_preparedSourceGeneration != m_prepareNextGeneration || m_preparedLeaseInvalidated
         || !m_preparedContext || *m_preparedContext != decisionContext()) {
@@ -1345,7 +1345,7 @@ bool PlayerCore::serviceHandoffEligible() const
 {
     const int row = m_preparedNext.index;
     if (!m_currentFirstAudioRendered || !m_mediaResolver || m_preparedOpeningKey.empty()
-        || m_stopAfterMode != StopAfterMode::None || m_repeatMode == RepeatMode::One
+        || m_stopAfterMode != StopAfterMode::None || repeatsSong()
         || row < 0 || row >= std::ssize(m_queue) || m_preparedNext.radioPick || !m_preparedNext.injected.path.empty()
         || m_preparedSourceGeneration != m_prepareNextGeneration || m_preparedLeaseInvalidated
         || !m_preparedContext || *m_preparedContext != decisionContext()) return false;
@@ -1397,7 +1397,7 @@ void PlayerCore::maybeArmServiceHandoff()
                 return;
             }
             if (!m_preparedOpeningKey.empty() && m_backend->canArmServiceHandoff()
-                && m_stopAfterMode == StopAfterMode::None && m_repeatMode != RepeatMode::One
+                && m_stopAfterMode == StopAfterMode::None && !repeatsSong()
                 && !m_preparedLeaseInvalidated && m_preparedSourceGeneration == m_prepareNextGeneration
                 && m_preparedContext && *m_preparedContext == decisionContext()
                 && !m_backend->preparedServiceOpeningUsable(toStd(m_preparedSource.url), toStd(m_preparedOpeningKey))) {
@@ -3585,6 +3585,13 @@ void PlayerCore::armStopAfterScope(StopAfterScope scope, std::vector<std::string
     prepareNext();
     m_preservePreparedNextForStopAfter = false;
     stopAfterChanged();
+}
+
+// A stop after the album or the queue needs its other songs to be heard, so
+// Repeat One waits until that stop is reached or given up.
+bool PlayerCore::repeatsSong() const
+{
+    return m_repeatMode == RepeatMode::One && m_stopAfterScope == StopAfterScope::Count;
 }
 
 int PlayerCore::stopAfterScopeRemaining() const
@@ -6247,7 +6254,7 @@ void PlayerCore::prepareNext()
         m_backend->prepareNext({});
         return;
     }
-    if (m_queueIndex < 0 || m_queueIndex >= std::ssize(m_queue) || m_repeatMode == RepeatMode::One) {
+    if (m_queueIndex < 0 || m_queueIndex >= std::ssize(m_queue) || repeatsSong()) {
         const auto pending = std::exchange(m_prepareResolveRequest, 0);
         if (m_mediaResolver && pending) m_mediaResolver->cancel(pending);
         releasePreparedLease();
@@ -7688,7 +7695,7 @@ void PlayerCore::onPreparedTrackStarted()
     std::optional<PreResolvedAutoNext> resolvedMismatch;
     bool keepPrepared = occurrenceUsable && contextMatches;
     if (!keepPrepared && occurrenceUsable && !contextMatches
-        && m_repeatMode != RepeatMode::One && !stopAfterThisTrack) {
+        && !repeatsSong() && !stopAfterThisTrack) {
         // When mode or provider state changed after preloading, reconcile the
         // effective successor once: keep the armed gapless handoff if the exact
         // same usable occurrence still governs, otherwise bind the fallback to
@@ -7874,7 +7881,7 @@ void PlayerCore::finishCurrentTrack(std::optional<PreResolvedAutoNext> preResolv
         && consumeNaturalCompletion();
     if (triggered) {
         AutoNext next = m_preparedNext;
-        if (m_repeatMode == RepeatMode::One) {
+        if (repeatsSong()) {
             next = {m_queueIndex, {}};
         }
         disarmStopAfter(/*restoreGaplessPreparation=*/false);
@@ -7887,7 +7894,7 @@ void PlayerCore::finishCurrentTrack(std::optional<PreResolvedAutoNext> preResolv
         stopAfterTriggered();
         return;
     }
-    if (m_repeatMode == RepeatMode::One) {
+    if (repeatsSong()) {
         // Re-play the current track from the top.
         playAt(m_queueIndex, true, false, false, /*userInitiated=*/false);
         return;
