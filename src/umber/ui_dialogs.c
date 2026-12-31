@@ -1392,12 +1392,12 @@ static void dlg_sync_drafts_from_ipc(mzt_dialog_state *d, const mzt_ipc_state *s
             d->combo.open = false;
         }
     }
-    if (d->active == MZT_DLG_CHECKPOINT_RESTORE && !d->ckpt_folder_loaded &&
-        st->checkpoints_loaded && st->recovery_folder[0] != '\0') {
-        d->ckpt_folder_loaded = true;
-        if (d->inputs[0].len == 0U) {
-            (void)p6_text_input_set_text(&d->inputs[0], st->recovery_folder);
-        }
+    if (d->active == MZT_DLG_CHECKPOINT_RESTORE && st->recovery_folder[0] != '\0' &&
+        strcmp(d->ckpt_folder_filled, st->recovery_folder) != 0) {
+        /* The field follows the folder in use until something else was typed. */
+        const bool untouched = strcmp(p6_text_input_text(&d->inputs[0]), d->ckpt_folder_filled) == 0;
+        cat_copy(d->ckpt_folder_filled, sizeof(d->ckpt_folder_filled), st->recovery_folder);
+        if (untouched) (void)p6_text_input_set_text(&d->inputs[0], st->recovery_folder);
     }
 }
 
@@ -1522,7 +1522,7 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
     d->rank_selected_idx = -1;
     d->ckpt_selected_idx = 0;
     d->ckpt_accept_prefix = false;
-    d->ckpt_folder_loaded = false;
+    d->ckpt_folder_filled[0] = '\0';
     d->ckpt_drawn_id[0] = '\0';
     mzt_smooth_cancel(&d->smooth);
     dlg_hits_clear(d);
@@ -1639,10 +1639,6 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
         if (ipc != NULL) {
             (void)mzt_ipc_checkpoints_list(ipc);
             (void)mzt_ipc_older_library_status(ipc);
-        }
-        if (st != NULL && st->recovery_folder[0] != '\0') {
-            d->ckpt_folder_loaded = true;
-            (void)p6_text_input_set_text(&d->inputs[0], st->recovery_folder);
         }
         break;
     case MZT_DLG_LEGACY_ADOPTION:

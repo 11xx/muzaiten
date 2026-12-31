@@ -213,6 +213,31 @@ static void test_finished_copy_is_listed(fixture *fx) {
     CHECK(asked_again(fx) == NULL);
 }
 
+/* Another window chooses a folder. The status names the folder that it is about,
+ * and the field follows until something was typed into it. */
+static void test_status_names_its_folder(fixture *fx) {
+    const mzt_ipc_state *st = mzt_ipc_get_state(fx->ipc);
+    mzt_dialogs_open(fx->ui, MZT_DLG_CHECKPOINT_RESTORE, fx->ipc, NULL);
+    reply(fx, last_request(fx, "checkpoints-list"), "\"recovery_folder\":\"\",\"checkpoints\":[]");
+    draw(fx);
+    event(fx, STATUS("/drive-a", "\"current\":true"));
+    CHECK(strcmp(st->recovery_folder, "/drive-a") == 0);
+    reply(fx, last_request(fx, "checkpoints-list"),
+          "\"recovery_folder\":\"/drive-a\"," STATUS("/drive-a", "\"current\":true") ",\"checkpoints\":[]");
+    CHECK(shows(fx, "Folder: /drive-a"));
+    CHECK(strcmp(folder(fx), "/drive-a") == 0);
+
+    event(fx, STATUS("/drive-b", "\"current\":true"));
+    CHECK(shows(fx, "Current work protected") && shows(fx, "Folder: /drive-b"));
+    CHECK(strcmp(folder(fx), "/drive-b") == 0);
+
+    CHECK(p6_text_input_set_text(&fx->ui->dlg.inputs[0], "/draft"));
+    event(fx, STATUS("/drive-c", "\"current\":true,\"newer\":true"));
+    CHECK(shows(fx, "Folder: /drive-c") && shows(fx, "Newer work is unprotected"));
+    CHECK(strcmp(folder(fx), "/draft") == 0);
+    mzt_dialogs_close(fx->ui, NULL);
+}
+
 int main(void) {
     mzt_paths paths = {0};
     CHECK(getenv("MUZAITEN_STATE_ROOT") != NULL && mzt_paths_resolve(&(mzt_paths_cli){0}, &paths));
@@ -239,6 +264,7 @@ int main(void) {
     test_library_without_copies(&fx);
     test_page_shows_one_folder(&fx);
     test_finished_copy_is_listed(&fx);
+    test_status_names_its_folder(&fx);
 
     mzt_ipc_destroy(fx.ipc);
     close(fx.peer);

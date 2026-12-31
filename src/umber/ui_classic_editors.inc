@@ -686,7 +686,19 @@ static uint32_t dlg_emit_ckpt_folder_card(mzt_ui *ui, const mzt_ipc_state *ipc, 
     *io_y += 22.0f;
 
     bool show_status = status != NULL && status->known;
-    float status_h = show_status ? (status->newer ? 48.0f : 38.0f) : 0.0f;
+    /* The field below can hold another folder, so the status names its own. */
+    const char *notes[2] = {NULL, NULL};
+    uint32_t note_colours[2] = {0U, 0U};
+    size_t note_count = 0U;
+    if (show_status && ipc->recovery_folder[0] != '\0') {
+        note_colours[note_count] = th->text_secondary;
+        notes[note_count++] = mzt_arena_printf(ui, "Folder: %s", ipc->recovery_folder);
+    }
+    if (show_status && status->newer) {
+        note_colours[note_count] = th->status_warn;
+        notes[note_count++] = "Newer work is unprotected";
+    }
+    float status_h = show_status ? (note_count > 0U ? 32.0f + 16.0f * (float)note_count : 38.0f) : 0.0f;
     float err0_h = status != NULL ? dlg_ckpt_measure_error_h(ui, status->error, bw - 36.0f) : 0.0f;
     float err1_h = status != NULL ? dlg_ckpt_measure_error_h(ui, status->discovery_error, bw - 36.0f) : 0.0f;
     float dir_h = 54.0f;
@@ -716,13 +728,13 @@ static uint32_t dlg_emit_ckpt_folder_card(mzt_ui *ui, const mzt_ipc_state *ipc, 
 
         float tx = bx + 44.0f;
         float tw = bw - 56.0f;
-        gishur_box l1 = dlg_ed_box(tx, ry + (status->newer ? 6.0f : 10.0f), tw, 18.0f);
+        gishur_box l1 = dlg_ed_box(tx, ry + (note_count > 0U ? 6.0f : 10.0f), tw, 18.0f);
         mzt_emit_text(ui, elem++, &l1, mzt_arena_ellipsize(ui, freshness, tw, STYLE_SMALL_BOLD),
                       STYLE_SMALL_BOLD, th->text_primary, false, false, bclip);
-        if (status->newer) {
-            gishur_box l2 = dlg_ed_box(tx, ry + 25.0f, tw, 16.0f);
-            mzt_emit_text(ui, elem++, &l2, mzt_arena_ellipsize(ui, "Newer work is unprotected", tw, STYLE_CAPTION),
-                          STYLE_CAPTION, th->status_warn, false, false, bclip);
+        for (size_t i = 0U; i < note_count; ++i) {
+            gishur_box note = dlg_ed_box(tx, ry + 25.0f + 16.0f * (float)i, tw, 16.0f);
+            mzt_emit_text(ui, elem++, &note, mzt_arena_ellipsize(ui, notes[i], tw, STYLE_CAPTION),
+                          STYLE_CAPTION, note_colours[i], false, false, bclip);
         }
         ry += status_h;
     }

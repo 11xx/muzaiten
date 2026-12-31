@@ -7957,7 +7957,9 @@ static void show_recovery_folder(mzt_ipc *c, const char *folder) {
 static void apply_recovery_event(mzt_ipc *c, const mzt_json *status) {
     mzt_ipc_state *s = &c->st;
     const char *folder = mzt_json_str(mzt_json_get(status, "folder"), NULL);
-    if (folder != NULL && s->recovery_folder[0] != '\0' && strcmp(folder, s->recovery_folder) != 0) {
+    /* Before the page was opened there is nothing to replace. */
+    const bool listed = s->checkpoints_loaded || s->recovery_folder[0] != '\0';
+    if (folder != NULL && listed && strcmp(folder, s->recovery_folder) != 0) {
         show_recovery_folder(c, folder);
     }
     apply_recovery_status(&s->recovery_status, status);

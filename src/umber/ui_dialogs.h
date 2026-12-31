@@ -396,7 +396,7 @@ typedef struct mzt_dialog_state {
     int ti_field_size[6];
     int ckpt_selected_idx;
     bool ckpt_accept_prefix;
-    bool ckpt_folder_loaded; /* The saved folder fills the field once per opening. */
+    char ckpt_folder_filled[PATH_MAX]; /* What the page last put into the field, or would have. */
     char ckpt_drawn_id[128];
     uint64_t ckpt_seen_rev;
     bool link_add_open;
