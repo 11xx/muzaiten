@@ -10360,20 +10360,28 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
             } else if (!mzt_ipc_scrobbler_remove(ipc, d->confirm_scrobbler.id)) {
                 mzt_ui_set_notice_ex(ui, "Could not send the scrobbler removal request.", true, false, 5000);
             }
-        } else if (ipc != NULL && st != NULL && st->connection_generation == d->confirm_connection) {
-            if (d->confirm_action == MZT_CONFIRM_CLEAR_QUEUE) {
-                (void)mzt_ipc_queue_clear(ipc);
-            } else if (d->confirm_action == MZT_CONFIRM_DELETE_PLAYLIST) {
-                (void)mzt_ipc_playlist_delete(ipc, d->confirm_id, d->workflow_key);
-            } else if (d->confirm_action == MZT_CONFIRM_DELETE_SELECTION) {
-                for (size_t i = 0; i < d->confirm_count; ++i) {
-                    const mzt_confirm_playlist *entry = &d->confirm_items[i];
-                    if (entry->snapshot) (void)mzt_ipc_snapshot_remove(ipc, entry->key);
-                    else (void)mzt_ipc_playlist_delete(ipc, entry->id, entry->key);
+        } else {
+            bool sent = false;
+            if (ipc != NULL && st != NULL && st->connection_generation == d->confirm_connection) {
+                if (d->confirm_action == MZT_CONFIRM_CLEAR_QUEUE) {
+                    sent = mzt_ipc_queue_clear(ipc);
+                } else if (d->confirm_action == MZT_CONFIRM_DELETE_PLAYLIST) {
+                    sent = mzt_ipc_playlist_delete(ipc, d->confirm_id, d->workflow_key);
+                } else if (d->confirm_action == MZT_CONFIRM_DELETE_SELECTION) {
+                    sent = true;
+                    for (size_t i = 0; i < d->confirm_count; ++i) {
+                        const mzt_confirm_playlist *entry = &d->confirm_items[i];
+                        if (!(entry->snapshot ? mzt_ipc_snapshot_remove(ipc, entry->key)
+                                              : mzt_ipc_playlist_delete(ipc, entry->id, entry->key))) sent = false;
+                    }
+                    if (sent) mzt_pl_sb_sel_clear(ui);
+                } else {
+                    sent = mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_ACTION, "library-remove-missing", "{}");
                 }
-                mzt_pl_sb_sel_clear(ui);
-            } else {
-                (void)mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_ACTION, "library-remove-missing", "{}");
+            }
+            if (!sent) {
+                mzt_ui_set_notice_ex(ui, "The player connection changed. Check the result and try again.",
+                                     true, false, 5000);
             }
         }
         mzt_dialogs_close(ui, win);
