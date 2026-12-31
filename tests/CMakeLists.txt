@@ -1022,6 +1022,9 @@ add_test(NAME test_store_generation
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_store_generation.py
             "${MUZAITEN_RUNTIME_SYMLINK}" $<TARGET_FILE:muzaiten> $<TARGET_FILE:muzaiten>
 )
+add_test(NAME test_toolchain_fingerprint
+    COMMAND ${Python3_EXECUTABLE} -IB ${CMAKE_CURRENT_SOURCE_DIR}/test_toolchain_fingerprint.py ${CMAKE_COMMAND})
+set_tests_properties(test_toolchain_fingerprint PROPERTIES TIMEOUT 120)
 add_test(NAME test_playlist_converter
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_playlist_converter.py
             ${CMAKE_SOURCE_DIR}/tools/playlist-import/muzaiten-import)
