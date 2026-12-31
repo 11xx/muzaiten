@@ -27,6 +27,11 @@ class ListenHistoryStore;
 class RadioSession;
 namespace muzaiten::domain { class HistoryPath; class HistoryStore; }
 
+// Whether artist and title say which song a file holds. The scanner fills in
+// "[unknown artist]" and the file name for a file without tags, and every
+// album has a "01".
+bool textIdentifiesSong(std::string_view artist);
+
 // The library, analysis and listening-history reads that turn a radio request
 // into a session's inputs. Borrows its stores, so every call runs on the thread
 // that owns them: AppCore's own stores on the runtime thread, or a worker's
