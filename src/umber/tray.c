@@ -1,4 +1,5 @@
 #include "tray.h"
+#include "p6/p6_utf8.h"
 
 #include <png.h>
 #include <stdio.h>
@@ -65,6 +66,23 @@ void mzt_tray_set_owner(mzt_tray *tray, bool owns_runtime) {
     if (tray->item) set_menu(tray, tray->showing);
 }
 
+/* Player text can end inside a character, and the bus refuses malformed text
+ * together with every other property. Append the whole characters that fit. */
+static void append_text(char *out, size_t cap, const char *text) {
+    size_t used = strlen(out), len = strlen(text), next;
+    uint32_t cp;
+    for (size_t i = 0; i < len; i = next) {
+        if (!p6_utf8_decode_next(text, len, i, &cp, &next)) {
+            next = i + 1;
+            continue;
+        }
+        if (next - i >= cap - used) break;
+        memcpy(out + used, text + i, next - i);
+        used += next - i;
+    }
+    out[used] = '\0';
+}
+
 void mzt_tray_update(mzt_tray *tray, bool showing, bool always_visible, bool playing,
                      const char *artist, const char *title) {
     if (!tray || !tray->item) return;
@@ -80,8 +98,11 @@ void mzt_tray_update(mzt_tray *tray, bool showing, bool always_visible, bool pla
     char detail[512] = "";
     if (title && title[0]) {
         heading = playing ? "muzaiten (Playing)" : "muzaiten (Paused)";
-        if (artist && artist[0]) snprintf(detail, sizeof(detail), "%s - %s", artist, title);
-        else snprintf(detail, sizeof(detail), "%s", title);
+        if (artist && artist[0]) {
+            append_text(detail, sizeof(detail), artist);
+            append_text(detail, sizeof(detail), " - ");
+        }
+        append_text(detail, sizeof(detail), title);
     }
     if (!tray->tooltip_set || strcmp(tray->last_heading, heading) != 0 ||
         strcmp(tray->last_detail, detail) != 0) {
