@@ -129,6 +129,7 @@ private:
     // A scan with unobserved paths cannot hand them to an automatic fill.
     bool m_pauseFill = false;
     bool m_completedRoot = false;
+    std::vector<std::string> m_incompleteRoots;
     bool m_persistedFillPaused = false;
     bool m_settling = false;
     bool m_continueFill = false;

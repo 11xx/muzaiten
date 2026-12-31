@@ -172,10 +172,12 @@ public:
     std::expected<std::unordered_map<std::string, TrackFingerprint>, std::string> trackFingerprints(const std::string &rootPrefix = {}) const;
     // Paths of enumerated-only placeholder rows (metadata_scanned=0) awaiting a tag
     // read, optionally scoped to one directory and/or capped, for the lazy fill.
-    std::vector<std::string> enumeratedOnlyPaths(const std::string &parentDir = {}, int limit = 0) const;
+    std::vector<std::string> enumeratedOnlyPaths(const std::string &parentDir = {}, int limit = 0,
+        const std::vector<std::string> &excludedRoots = {}) const;
     // Count of the pending metadata-fill backlog (metadata_scanned=0), one indexed
     // COUNT, for progress display and "queued for fill" messages.
     int enumeratedOnlyCount() const;
+    int userRatingCount() const;
     // When true, the artist/album/track browse also includes path-guessed
     // placeholders (metadata_scanned=0 with a guessed album_artist_name); off keeps
     // the browse real-data only. Drives the "show guessed metadata" setting.

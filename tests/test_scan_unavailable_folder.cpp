@@ -59,7 +59,16 @@ private:
             track.title = "02-file-name";
             track.fileSize = fileSize64(waiting);
             track.fileMtime = fileMtimeSecs(waiting);
-            NT_VERIFY(library.insertEnumeratedPlaceholders({track}));
+            // More songs wait on the drive than one round of tag reading takes.
+            std::vector<Track> waitingSongs{track};
+            for (int i = 0; i < 600; ++i) {
+                Track more = track;
+                more.filename = std::to_string(1000 + i) + ".wav";
+                more.title = std::to_string(1000 + i);
+                more.path = joinPath(track.parentDir, more.filename);
+                waitingSongs.push_back(std::move(more));
+            }
+            NT_VERIFY(library.insertEnumeratedPlaceholders(waitingSongs));
         }
         const std::string unmounted = drive + "-unmounted";
         std::filesystem::rename(drive, unmounted);

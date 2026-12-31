@@ -1788,7 +1788,8 @@ bool Database::insertEnumeratedPlaceholdersInTransaction(const std::vector<Track
     return true;
 }
 
-std::vector<std::string> Database::enumeratedOnlyPaths(const std::string &parentDir, int limit) const
+std::vector<std::string> Database::enumeratedOnlyPaths(const std::string &parentDir, int limit,
+    const std::vector<std::string> &excludedRoots) const
 {
     MUZAITEN_ASSERT_NOT_GUI("Database::enumeratedOnlyPaths");
     std::vector<std::string> paths;
@@ -1799,18 +1800,34 @@ std::vector<std::string> Database::enumeratedOnlyPaths(const std::string &parent
     if (hasScanRoots(m_db)) {
         sql += " AND " + enabledLibraryRootPredicate("t", enabledLibraryRoots());
     }
+    for (std::size_t i = 0; i < excludedRoots.size(); ++i) {
+        sql += " AND substr(t.path, 1, length(?)) <> ?";
+    }
     if (limit > 0) {
         sql += " LIMIT " + std::to_string(limit);
     }
     auto query = SqlUtil::prepare(m_db, sql);
     if (!query) return paths;
+    int bind = 1;
     if (!parentDir.empty()) {
-        SqlUtil::bindText(*query, 1, parentDir);
+        SqlUtil::bindText(*query, bind++, parentDir);
+    }
+    for (const std::string &root : excludedRoots) {
+        const std::string prefix = root.ends_with('/') ? root : root + '/';
+        SqlUtil::bindText(*query, bind++, prefix);
+        SqlUtil::bindText(*query, bind++, prefix);
     }
     while (SqlUtil::step(*query)) {
         paths.push_back(SqlUtil::columnString(*query, 0));
     }
     return paths;
+}
+
+int Database::userRatingCount() const
+{
+    MUZAITEN_ASSERT_NOT_GUI("Database::userRatingCount");
+    auto query = SqlUtil::prepare(m_db, "SELECT COUNT(*) FROM user_track_ratings WHERE rating_0_100 IS NOT NULL");
+    return query && SqlUtil::step(*query) ? query->columnInt(0) : 0;
 }
 
 int Database::enumeratedOnlyCount() const

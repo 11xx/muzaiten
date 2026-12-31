@@ -39,7 +39,9 @@ public:
     [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
 
     virtual std::vector<ScanRoot> enabledRoots() const = 0;
-    virtual std::vector<std::string> pendingPaths(const std::string &directory, int limit) const = 0;
+    // Paths under the excluded roots do not count towards the limit.
+    virtual std::vector<std::string> pendingPaths(const std::string &directory, int limit,
+        const std::vector<std::string> &excludedRoots) const = 0;
     virtual int pendingCount() const = 0;
     virtual void clearPendingFill(std::function<void(bool ok, std::string error)> done) { if (done) done(true, {}); }
     // Called on the producer thread. Open any thread-local reader there.

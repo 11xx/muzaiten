@@ -345,6 +345,17 @@ CapturedSummary summarizeCaptured(const FullMetadata &capture, std::string_view 
         int parsed = 0;
         return parseStrictInt(first, parsed) ? parsed : 0;
     };
+    // ID3 and MP4 hold the total in the same field as the number, as in "3/12".
+    const auto totalPart = [&](std::initializer_list<std::string_view> totals,
+                               std::initializer_list<std::string_view> numbers) -> int {
+        if (const int total = firstInt(totals)) return total;
+        const std::string value = firstOf(numbers);
+        const std::size_t slash = value.find('/');
+        int parsed = 0;
+        return slash != std::string::npos
+                && parseStrictInt(muzaiten::native::trim(std::string_view(value).substr(slash + 1)), parsed)
+            ? parsed : 0;
+    };
     const auto sortName = [&](std::string_view primaryKey, std::string_view latinKey) -> std::string {
         const std::string primary = firstOf({primaryKey});
         const std::string latin = firstOf({latinKey});
@@ -405,9 +416,9 @@ CapturedSummary summarizeCaptured(const FullMetadata &capture, std::string_view 
     }
 
     out.trackNumber = firstTrackPart({"TRACKNUMBER", "TRACK"});
-    out.trackTotal = firstInt({"TRACKTOTAL", "TOTALTRACKS"});
+    out.trackTotal = totalPart({"TRACKTOTAL", "TOTALTRACKS"}, {"TRACKNUMBER", "TRACK"});
     out.discNumber = firstTrackPart({"DISCNUMBER", "DISC"});
-    out.discTotal = firstInt({"DISCTOTAL", "TOTALDISCS"});
+    out.discTotal = totalPart({"DISCTOTAL", "TOTALDISCS"}, {"DISCNUMBER", "DISC"});
     out.originalDate = firstOf({"ORIGINALDATE", "ORIGINALYEAR"});
 
     out.mbArtistId = firstOf({"MUSICBRAINZ_ARTISTID"});

@@ -133,6 +133,12 @@ void ScanService::endSessionIfIdle()
     if (m_stopping) m_store->shutdown();
 }
 
+static bool covers(const std::string &parent, const std::string &path)
+{
+    return path.starts_with(parent) && (path.size() == parent.size()
+        || (!parent.empty() && parent.back() == '/') || path[parent.size()] == '/');
+}
+
 void ScanService::scanEnabledSourceDirectories(bool force)
 {
     scanSourceRoots(m_store->enabledRoots(), force);
@@ -142,10 +148,6 @@ void ScanService::scanSourceRoots(std::vector<ScanRoot> roots, bool force)
 {
     if (m_stopping || m_scanActive) { notice("A scan is already running", 5000); return; }
     m_pendingRoots.clear();
-    const auto covers = [](const std::string &parent, const std::string &path) {
-        return path.starts_with(parent) && (path.size() == parent.size()
-            || (!parent.empty() && parent.back() == '/') || path[parent.size()] == '/');
-    };
     for (auto &root : roots) {
         if (muzaiten::native::trimUnicode(root.path).empty() || isExtensionMedia(root.path)) continue;
         root.path = cleanAbsolutePath(root.path);
@@ -253,7 +255,12 @@ void ScanService::scanDirectory(const std::string &root, int rootId)
                 }
                 m_store->whenCommitted([this, run, enumerated, indexed, skipped, wasStopped] {
                     if (wasStopped) m_pauseFill = true;
-                    else if (m_incomplete.empty()) m_completedRoot = true;
+                    else if (m_incomplete.empty()) {
+                        m_completedRoot = true;
+                        std::erase_if(m_incompleteRoots, [&](const std::string &root) { return covers(run.rootPath, root); });
+                    } else if (!std::ranges::contains(m_incompleteRoots, run.rootPath)) {
+                        m_incompleteRoots.push_back(run.rootPath);
+                    }
                     m_store->settleBindings(run.id, !wasStopped && scanError().empty() && m_incomplete.empty(),
                         [this, run, enumerated, indexed, skipped, wasStopped] {
                             const auto committed = m_store->ownsFilePlacements() ? m_store->committedCaptures(run.id) : indexed;
@@ -269,7 +276,7 @@ void ScanService::scanDirectory(const std::string &root, int rootId)
                                 m_force = false;
                                 // An unavailable folder does not hold back the others. Core settles
                                 // a song it cannot open, so there the songs of a missing drive wait.
-                                if (m_completedRoot && !wasStopped && !m_store->ownsFilePlacements())
+                                if (m_completedRoot && !wasStopped && !m_persistedFillPaused && !m_store->ownsFilePlacements())
                                     m_pauseFill = false;
                                 pumpMetadataFill();
                             }
@@ -372,10 +379,10 @@ void ScanService::pumpMetadataFill()
     }
     std::vector<std::string> paths;
     if (!m_priorityDirectory.empty()) {
-        paths = m_store->pendingPaths(m_priorityDirectory, 256);
+        paths = m_store->pendingPaths(m_priorityDirectory, 256, m_incompleteRoots);
         if (paths.empty()) m_priorityDirectory.clear();
     }
-    if (paths.empty()) paths = m_store->pendingPaths({}, 512);
+    if (paths.empty()) paths = m_store->pendingPaths({}, 512, m_incompleteRoots);
     if (paths.empty()) { endSessionIfIdle(); return; }
     startMetadataFill(paths);
 }
@@ -489,7 +496,7 @@ void ScanService::finishFill(std::int64_t enumerated, std::int64_t indexed, std:
     setSettling(false);
     const std::string error = m_fillError.empty() ? std::string() : std::format("Metadata fill stopped: {}", m_fillError);
     const bool drained = request.empty() && error.empty() && (m_store->ownsFilePlacements()
-        ? !canceled && enumerated == 0 : m_store->pendingPaths({}, 1).empty());
+        ? !canceled && enumerated == 0 : m_store->pendingPaths({}, 1, {}).empty());
     const auto deferred = m_store->deferredCaptures(m_fillRun);
     m_deferredInSession += deferred;
     finished({enumerated, indexed, skipped, canceled, true, false, error, drained, deferred, request});

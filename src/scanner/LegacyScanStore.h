@@ -15,7 +15,8 @@ public:
     ~LegacyScanStore() override;
 
     std::vector<ScanRoot> enabledRoots() const override;
-    std::vector<std::string> pendingPaths(const std::string &directory, int limit) const override;
+    std::vector<std::string> pendingPaths(const std::string &directory, int limit,
+        const std::vector<std::string> &excludedRoots) const override;
     int pendingCount() const override;
     void clearPendingFill(std::function<void(bool ok, std::string error)> done) override;
     std::expected<std::unordered_map<std::string, TrackFingerprint>, std::string> fingerprints(
