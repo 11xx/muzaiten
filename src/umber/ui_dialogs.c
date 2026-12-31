@@ -12474,11 +12474,11 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         if (ipc != NULL) (void)mzt_ipc_ext_vault_lock(ipc);
         return true;
     case DACT_SCROB_DISCONNECT:
+        if (d->scrob_request != MZT_SCROB_REQUEST_NONE) return true;
         if (ipc != NULL && d->scrob_edit_mode && d->scrob_edit_id[0] != '\0') {
             char id[580], args[640];
             bool sent = mzt_json_quote(d->scrob_edit_id, id, sizeof(id));
             if (sent) {
-        if (d->scrob_request != MZT_SCROB_REQUEST_NONE) return true;
                 /* The player removes the Last.fm account name itself and refuses other fields here. */
                 snprintf(args, sizeof(args), "{\"id\":%s%s,\"disconnect\":true}", id,
                          dlg_scrobble_is_lastfm(d) ? "" : ",\"username\":\"\"");
