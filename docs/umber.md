@@ -11,6 +11,13 @@ to your library. After adding music on disk, choose **Library > Scan
 enabled source directories**. For a slower scan that reads tags again
 even on unchanged files, use **Library > Force full rescan**.
 
+Songs in one folder with the same album title form one album, even when
+their dates or labels differ. Disc folders such as `CD1` and `CD2`, or
+`Album (Disc 1)` and `Album (Disc 2)`, are joined when the disc numbers in
+the tags agree with them. Without an album artist in the tags, an album
+belongs to its artist when every song is theirs, with or without guests, and
+otherwise to Various Artists.
+
 If your music is on an MPD server, **Library > MPD source...** imports
 its catalogue. Set the host, port and music directory so muzaiten can
 find the files locally.
