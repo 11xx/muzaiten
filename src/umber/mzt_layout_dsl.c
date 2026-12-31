@@ -1043,7 +1043,7 @@ bool mzt_layout_dsl_parse(mzt_layout_config *cfg, const char *src, size_t len,
             int def_idx = mzt_col_table_find_key(&column_defaults, cs->key);
             const mzt_col_spec *def = def_idx >= 0 ? &column_defaults.cols[def_idx] : NULL;
             ccopy(cs->label, sizeof(cs->label), def != NULL ? def->label : clabel);
-            cs->right_align = ralign;
+            cs->right_align = def != NULL ? def->right_align : ralign;
             cs->min_width = def != NULL ? def->min_width : def_min;
             cs->baseline_width = def_min > 80.0f ? def_min : 80.0f;
             cs->priority = MZT_COL_NORMAL;
