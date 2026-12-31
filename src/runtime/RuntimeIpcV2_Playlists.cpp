@@ -2155,9 +2155,8 @@ Json RuntimeIpcV2::handleQueuePlaylistSync(const Json &args, const std::string &
         const std::vector<PlaylistItem> items = m_core.m_playlistDb->items(playlistId);
         std::vector<std::string> paths;
         paths.reserve(items.size());
-        for (const PlaylistItem &it : items) {
-            if (!it.trackPath.empty()) paths.push_back(it.trackPath);
-        }
+        // One entry per row, so that a row without a file keeps its place below.
+        for (const PlaylistItem &it : items) paths.push_back(it.trackPath);
         const std::vector<Track> resolved = m_core.m_database != nullptr
             ? m_core.m_database->tracksForPaths(paths)
             : std::vector<Track>{};
