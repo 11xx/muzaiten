@@ -2054,14 +2054,12 @@ Json RuntimeIpcV2::handleQueuePlaylistSync(const Json &args, const std::string &
                         }
                     };
 
-                    auto runAppend = [this, state, playlistCore, runReorder]() mutable {
-                        if (state->newInputs.empty()) {
+                    auto runRemove = [this, state, playlistCore, runReorder]() mutable {
+                        if (state->toRemove.empty()) {
                             runReorder();
                             return;
                         }
-                        AppendPlaylistOccurrences cmd;
-                        cmd.playlist = playlistCore;
-                        cmd.occurrences = std::move(state->newInputs);
+                        RemovePlaylistOccurrences cmd{playlistCore, std::move(state->toRemove)};
                         const auto cmdId = mintUuidString();
                         const auto sent = m_core.m_catalogueOwner->submit(
                             m_alive.token(), CoreCommand{cmdId, PlaylistCommand{std::move(cmd)}, {}},
@@ -2070,12 +2068,6 @@ Json RuntimeIpcV2::handleQueuePlaylistSync(const Json &args, const std::string &
                                     if (*state->reply) (*state->reply)(makeError(out.error().detail));
                                     return;
                                 }
-                                std::size_t cursor = 0;
-                                for (const int slot : state->newTrackIndices) {
-                                    if (cursor < out->occurrenceIds.size() && slot >= 0 && static_cast<std::size_t>(slot) < state->resolvedOrder.size()) {
-                                        state->resolvedOrder[slot] = out->occurrenceIds[cursor++];
-                                    }
-                                }
                                 runReorder();
                             });
                         if (!sent && *state->reply) {
@@ -2083,23 +2075,33 @@ Json RuntimeIpcV2::handleQueuePlaylistSync(const Json &args, const std::string &
                         }
                     };
 
-                    if (!state->toRemove.empty()) {
-                        RemovePlaylistOccurrences cmd{playlistCore, std::move(state->toRemove)};
-                        const auto cmdId = mintUuidString();
-                        const auto sent = m_core.m_catalogueOwner->submit(
-                            m_alive.token(), CoreCommand{cmdId, PlaylistCommand{std::move(cmd)}, {}},
-                            [state, runAppend](CoreResult<CoreCommandOutcome> out) mutable {
-                                if (!out) {
-                                    if (*state->reply) (*state->reply)(makeError(out.error().detail));
-                                    return;
+                    // The queue's new songs go in before anything comes out. The store can
+                    // refuse them, and the playlist then still holds every song it had.
+                    if (state->newInputs.empty()) {
+                        runRemove();
+                        return;
+                    }
+                    AppendPlaylistOccurrences cmd;
+                    cmd.playlist = playlistCore;
+                    cmd.occurrences = std::move(state->newInputs);
+                    const auto cmdId = mintUuidString();
+                    const auto sent = m_core.m_catalogueOwner->submit(
+                        m_alive.token(), CoreCommand{cmdId, PlaylistCommand{std::move(cmd)}, {}},
+                        [state, runRemove](CoreResult<CoreCommandOutcome> out) mutable {
+                            if (!out) {
+                                if (*state->reply) (*state->reply)(makeError(out.error().detail));
+                                return;
+                            }
+                            std::size_t cursor = 0;
+                            for (const int slot : state->newTrackIndices) {
+                                if (cursor < out->occurrenceIds.size() && slot >= 0 && static_cast<std::size_t>(slot) < state->resolvedOrder.size()) {
+                                    state->resolvedOrder[slot] = out->occurrenceIds[cursor++];
                                 }
-                                runAppend();
-                            });
-                        if (!sent && *state->reply) {
-                            (*state->reply)(makeError(sent.error().detail));
-                        }
-                    } else {
-                        runAppend();
+                            }
+                            runRemove();
+                        });
+                    if (!sent && *state->reply) {
+                        (*state->reply)(makeError(sent.error().detail));
                     }
                 };
 
