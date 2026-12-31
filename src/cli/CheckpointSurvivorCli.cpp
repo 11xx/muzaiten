@@ -42,8 +42,15 @@ bool installSurvivorCancellation()
     return ::sigprocmask(SIG_UNBLOCK, &unblock, nullptr) == 0;
 }
 
+bool jsonErrors = false;
+
 int cliFail(const std::string &message, int code = 1)
 {
+    if (jsonErrors) {
+        const muzaiten::native::Json payload{{"ok", false}, {"error", message}};
+        std::puts(muzaiten::native::dumpJsonSafe(payload).c_str());
+        return code;
+    }
     std::fprintf(stderr, "muzaiten: %s\n", message.c_str());
     return code;
 }
@@ -80,8 +87,9 @@ std::optional<std::size_t> parseNonNegativeCount(std::string_view text)
 
 } // namespace
 
-int runCheckpointSurvivor(const std::vector<std::string> &args, const fs::path &checkpointDir)
+int runCheckpointSurvivor(const std::vector<std::string> &args, const fs::path &checkpointDir, bool json)
 {
+    jsonErrors = json;
     if (args.size() < 8) {
         return cliFail(
             "Use checkpoint survivor with a checkpoint directory, lineage, exact tip choice and survivor database path");

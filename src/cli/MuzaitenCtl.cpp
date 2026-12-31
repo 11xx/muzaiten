@@ -685,9 +685,19 @@ std::string trackLine(const Json &track)
     return line;
 }
 
-int fail(const std::string &message)
+// Set once --json is known, before any command can fail.
+bool jsonErrors = false;
+
+int failPlain(const std::string &message)
 {
     std::fprintf(stderr, "muzaiten: %s\n", (message).c_str());
+    return 1;
+}
+
+int fail(const std::string &message)
+{
+    if (!jsonErrors) return failPlain(message);
+    std::puts(nj::dumpJsonSafe(Json{{"ok", false}, {"error", message}}).c_str());
     return 1;
 }
 
@@ -1489,15 +1499,16 @@ int runRadioTaste(std::vector<std::string> arguments)
     muzaiten::core::ConsoleWriter out(stdout);
     out << preview;
     out.flush();
+    // The preview is the result on stdout, so later errors stay on stderr.
     muzaiten::core::ConsoleWriter diagnostics(stderr);
     diagnostics << TasteProfiles::contentsDescription() << '\n';
     diagnostics.flush();
     if (exporting) {
         if (!dryRun && !TasteProfiles::write(files.front(), preview, replace, &error)) {
-            return fail(error);
+            return failPlain(error);
         }
     } else if (!TasteProfiles::importProfile(name, profile, replace, dryRun, &error)) {
-        return fail(error);
+        return failPlain(error);
     }
     diagnostics << (dryRun ? "Preview only; no file or seed saved.\n"
                           : exporting ? "Taste file saved locally.\n" : "Taste seed imported; selection is unchanged.\n");
@@ -2361,7 +2372,7 @@ int runFeaturesStatus(std::vector<std::string> arguments, bool json)
         if (json) {
             out << nj::dumpJson(featureStatusJson(path, true, false, {}, -1, message)) << '\n';
         }
-        return fail(std::format("{} at {}", message, path));
+        return failPlain(std::format("{} at {}", message, path));
     }
 
     const FeatureStore::Status status = store.status();
@@ -3015,7 +3026,7 @@ int runCheckpoint(const std::vector<std::string> &args)
     const auto verb = vecValue(args, 0);
     const auto directory = std::filesystem::path(vecValue(args, 1));
     if (verb == "restore") return runCheckpointRestore(args, directory);
-    if (verb == "survivor") return runCheckpointSurvivor(args, directory);
+    if (verb == "survivor") return runCheckpointSurvivor(args, directory, jsonErrors);
     if (verb == "preview") return runCheckpointPreview(args, directory);
     if (verb == "activate") return runCheckpointActivate(args, directory);
     if ((verb == "discover" && args.size() == 2)
@@ -3985,6 +3996,7 @@ int main(int argc, char **argv) try
     }
 
     const bool json = removeAll(arguments, "--json") > 0;
+    jsonErrors = json;
     if (arguments.empty() || arguments.front() == "--help" || arguments.front() == "-h") {
         printUsage();
         return arguments.empty() ? 1 : 0;
