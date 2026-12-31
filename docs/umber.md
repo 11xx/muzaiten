@@ -14,6 +14,8 @@ even on unchanged files, use **Library > Force full rescan**.
 DSDIFF songs (`.dff` and `.dsdiff`) are listed in the library but do not
 play. When one comes up in the queue, a notice gives the reason and the
 next song starts.
+**Library > Show guessed metadata while scanning** lists songs before
+their tags are read, with names taken from their folders.
 
 If your music is on an MPD server, **Library > MPD source...** imports
 its catalogue. Set the host, port and music directory so muzaiten can
