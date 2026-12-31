@@ -3214,6 +3214,15 @@ void PlayerCore::next()
     }
 }
 
+bool PlayerCore::rowCanStart(int index) const
+{
+    if (index < 0 || index >= std::ssize(m_queue)) return false;
+    const Track &row = m_queue.at(index);
+    if (!row.hasServiceSource()) return !resolvePath(row).empty();
+    const auto key = serviceSourceKey(row);
+    return !key || !m_sourceBreaker.isOpen(*key, monotonicNowMs());
+}
+
 void PlayerCore::previous()
 {
     disarmServiceHandoff("skip");
@@ -3221,6 +3230,13 @@ void PlayerCore::previous()
     m_routeWait.reset();
     if (m_queue.empty()) {
         return;
+    }
+    // A row that cannot start would hand over to the row after it, which is the
+    // song the listener wants to leave.
+    if (m_shuffleMode != ShuffleMode::Off) {
+        const auto playable = std::find_if(m_shuffleHistory.rbegin(), m_shuffleHistory.rend(),
+                                           [this](int row) { return rowCanStart(row); });
+        if (playable != m_shuffleHistory.rend()) m_shuffleHistory.erase(playable.base(), m_shuffleHistory.end());
     }
     if (m_shuffleMode != ShuffleMode::Off && !m_shuffleHistory.empty()) {
         const int previousIndex = std::clamp(m_shuffleHistory.back(), 0, static_cast<int>(m_queue.size()) - 1);
@@ -3242,7 +3258,13 @@ void PlayerCore::previous()
     // region is [queueIndex+1, insertIndex), so a stale insertIndex from the
     // row we're leaving would spuriously badge that row as "play next".
     // Collapse it exactly like playShuffleJump does for the retrace path.
-    const int index = std::max(0, m_queueIndex - 1);
+    int index = std::max(0, m_queueIndex - 1);
+    for (int row = index; row >= 0; --row) {
+        if (rowCanStart(row)) {
+            index = row;
+            break;
+        }
+    }
     if (blockServiceStart(m_queue.at(index), {true, false, false, attempt}, ResolvePurpose::Play,
                           false, true, RouteWait::Kind::PreviousLinear))
         return;
