@@ -124,6 +124,7 @@ public:
         NT_CASE(delayedIpcStartSucceedsBeyondDefaultCliTimeout)
         NT_CASE(disconnectedOrTimedOutIpcStartNeverReplacesQueue)
         NT_CASE(expandedNeighborCandidatePathsFindsTwoHopNeighborsAndPrefersSonicPool)
+        NT_CASE(seedWithUnreadableOriginalDateUsesReleaseYear)
         NT_CASE(artistRadioPreparationAndRestoreShareMultiRecordingCentroidAndFallbacks)
         NT_CASE(mixFindsTheOneFavoriteInALargeLibrary)
     NT_END_SUITE()
@@ -1111,6 +1112,25 @@ public:
         NT_VERIFY(pool.size() >= 2);
         NT_COMPARE(pool.at(0).path, hop1.path);
         NT_COMPARE(pool.at(1).path, hop2.path);
+    }
+
+    // Claim: the song Radio starts from takes its year from the release date
+    // when the original date holds no year, as the candidates do.
+    void seedWithUnreadableOriginalDateUsesReleaseYear()
+    {
+        const RadioSources sources(nullptr, nullptr, static_cast<const ListenHistoryStore *>(nullptr));
+        const auto yearOf = [&](const char *originalDate, const char *date) {
+            Track seed;
+            seed.path = "/music/seed.flac";
+            seed.originalDate = originalDate;
+            seed.date = date;
+            return sources.seedCandidate(seed, {}, {}).year;
+        };
+        NT_COMPARE(yearOf("1972-05-01", "2004"), 1972);
+        NT_COMPARE(yearOf("ca. 1972", "2004"), 2004);
+        NT_COMPARE(yearOf("0000", "2004-02"), 2004);
+        NT_COMPARE(yearOf("72", "2004"), 2004);
+        NT_COMPARE(yearOf("0000", "unknown"), 0);
     }
 
     // Claim: prepareArtistRadio and prepareRestoredRadio both build the same
