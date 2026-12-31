@@ -83,11 +83,11 @@ PlaybackStateKeeper::PlaybackStateKeeper(PlayerCore &player, PlaybackBackend &ba
             && m_resume->occurrenceId == track.queueOccurrenceId) return;
         invalidateResume();
     }));
-    m_nativeConns.push_back(m_player.currentTrackChanged.connectScoped(alive, [this, alive](const Track &track, bool) {
+    m_nativeConns.push_back(m_player.currentTrackChanged.connectScoped(alive, [this, alive](const Track &track, bool newPlay) {
         schedule();
         if (!m_resume) return;
         if (m_resume->phase != ResumePhase::PendingStart) {
-            if (!resumeOccurrenceStillActive()) invalidateResume();
+            if (newPlay || !resumeOccurrenceStillActive()) invalidateResume();
             return;
         }
         if (m_resume->generation != m_resumeGeneration || m_resume->path != track.path
@@ -258,6 +258,18 @@ void PlaybackStateKeeper::restore()
 
 void PlaybackStateKeeper::invalidateResume() { ++m_resumeGeneration; m_resume.reset(); }
 
+void PlaybackStateKeeper::seek(const std::function<void()> &perform)
+{
+    const bool settling = m_resume && m_resume->phase == ResumePhase::Settling
+        && m_resume->transportRequests.value_or(m_backend.transportRequests()) == m_backend.transportRequests();
+    if (!settling) invalidateResume();
+    perform();
+    if (!settling || !m_resume) return;
+    m_resume->positionMs = std::max<std::int64_t>(0, m_backend.resumePosition());
+    m_resume->positioned = true;
+    m_resume->transportRequests = m_backend.transportRequests();
+}
+
 bool PlaybackStateKeeper::resumeOccurrenceStillActive() const
 {
     if (!m_resume) return false;
@@ -299,15 +311,15 @@ void PlaybackStateKeeper::resumeAtWithListenState(int queueIndex, std::int64_t p
     m_issuingResume = false;
 }
 
-void PlaybackStateKeeper::settleResume(const ResumeIntent &intent)
+void PlaybackStateKeeper::settleResume(ResumeIntent &intent)
 {
-    const std::uint64_t requests = m_backend.transportRequests();
+    intent.transportRequests = m_backend.transportRequests();
     const std::uint64_t generation = intent.generation;
     const auto alive = m_alive.token();
-    m_loop->scheduleAfter(std::chrono::milliseconds(std::max(0, intent.settleDelayMs)), [this, alive, generation, requests] {
+    m_loop->scheduleAfter(std::chrono::milliseconds(std::max(0, intent.settleDelayMs)), [this, alive, generation] {
         if (!alive.alive()) return;
         if (!m_resume || m_resume->generation != generation || generation != m_resumeGeneration) return;
-        if (requests != m_backend.transportRequests() || !resumeOccurrenceStillActive()) {
+        if (m_resume->transportRequests != m_backend.transportRequests() || !resumeOccurrenceStillActive()) {
             m_resume.reset();
             return;
         }

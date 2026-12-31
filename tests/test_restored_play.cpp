@@ -1,0 +1,228 @@
+// A play that goes on after a restart keeps what the listener did and heard
+// before it, and only time that sounded counts towards a listen.
+#include "app/AppCore.h"
+#include "db/SettingsStore.h"
+#include "native/Json.h"
+#include "native_test/NativeRuntimeFixture.h"
+#include "native_test/NativeTest.h"
+#include "native_test/NativeTestSupport.h"
+#include "player/PlayerCore.h"
+#include "runtime/PlaybackStateKeeper.h"
+#include "scrobble/ListenTracker.h"
+
+#include <chrono>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace nj = muzaiten::native;
+using Kind = CoreCommand::Kind;
+
+namespace {
+
+// Reports a state only when it changes, as the real output does.
+class Output final : public PlaybackBackend {
+public:
+    explicit Output(bool isMissing) : missing(isMissing) {}
+
+    void setProfile(const PlaybackProfile &) override {}
+    void setStartPosition(std::int64_t value) override { startAt = value; }
+    void play(const std::string &url) override { load(url); resume(); }
+    void loadPaused(const std::string &url) override { load(url); pause(); }
+    void prepareNext(const std::string &) override {}
+    void pause() override { enter(State::Paused); }
+    void resume() override { enter(missing ? State::Buffering : State::Playing); }
+    void stop() override
+    {
+        noteTransportRequest();
+        source.clear();
+        enter(State::Stopped);
+    }
+    void seek(std::int64_t value) override
+    {
+        noteTransportRequest();
+        ++seeks;
+        at = value;
+    }
+    void setVolume(double) override {}
+    State state() const override { return current; }
+    bool hasSource() const override { return !source.empty(); }
+    std::int64_t position() const override { return at; }
+    std::int64_t duration() const override { return 600'000; }
+
+    void comesBack()
+    {
+        missing = false;
+        enter(State::Playing);
+    }
+
+    bool missing;
+    std::size_t seeks = 0;
+
+private:
+    void load(const std::string &url)
+    {
+        noteTransportRequest();
+        source = url;
+        at = std::exchange(startAt, 0);
+    }
+    void enter(State next)
+    {
+        if (current == next) return;
+        current = next;
+        stateChanged(next);
+    }
+
+    std::string source;
+    State current = State::Stopped;
+    std::int64_t at = 0;
+    std::int64_t startAt = 0;
+};
+
+std::int64_t nowMs()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+} // namespace
+
+class RestoredPlayTest final {
+public:
+    NT_SUITE(RestoredPlayTest)
+        NT_CASE(aSeekDuringTheRestoreKeepsTheListen)
+    NT_END_SUITE()
+
+    void init()
+    {
+        m_root = std::make_unique<nt::TempDir>("muzaiten-restored-play-");
+        NT_VERIFY(m_root->isValid());
+        m_env = std::make_unique<nt::ScopedEnv>("MUZAITEN_STATE_ROOT", m_root->pathString());
+    }
+
+    void cleanup()
+    {
+        stop();
+        m_env.reset();
+        m_root.reset();
+    }
+
+    void aSeekDuringTheRestoreKeepsTheListen()
+    {
+        for (const Kind kind : {Kind::Seek, Kind::SeekRelative}) {
+            start();
+            queueSongs();
+            resume(10'000, true, 2);
+            command(kind, 90'000);
+            const std::int64_t target = kind == Kind::Seek ? 90'000 : 100'000;
+            NT_TRY_COMPARE(m_output->position(), target);
+            const std::size_t seeks = m_output->seeks;
+            NT_COMPARE(savedState().first, std::string("playing"));
+            NT_COMPARE(savedState().second, target);
+            NT_TRY_VERIFY_WITH_TIMEOUT(tracker().isListenReached(), 8000);
+            // Settling leaves the newer place alone.
+            NT_COMPARE(m_output->position(), target);
+            NT_COMPARE(m_output->seeks, seeks);
+            stop();
+        }
+    }
+
+private:
+    void start(bool missing = false)
+    {
+        m_runtime = std::make_unique<nt::RuntimeFixture>(
+            [this, missing] { return m_output = new Output(missing); });
+        NT_VERIFY2(m_runtime->start(), m_runtime->startupError());
+    }
+
+    void stop()
+    {
+        if (m_runtime) NT_VERIFY(m_runtime->shutdown());
+        m_runtime.reset();
+        m_output = nullptr;
+    }
+
+    AppCore &core() { return m_runtime->core(); }
+    ListenTracker &tracker() { return *core().listenTracker(); }
+
+    std::string songPath(const std::string &name) const { return m_root->filePathString(name + ".flac"); }
+
+    void queueSongs()
+    {
+        std::vector<Track> songs;
+        for (const char *name : {"one", "two"}) {
+            Track song;
+            song.path = songPath(name);
+            NT_VERIFY(nt::writeFile(song.path, "song"));
+            song.title = name;
+            song.artistName = "Artist";
+            song.durationMs = 600'000;
+            songs.push_back(song);
+        }
+        core().player()->resetQueue(songs);
+        NT_COMPARE(core().player()->queue().size(), std::size_t{2});
+    }
+
+    // The settle delay leaves the test time to act before it ends.
+    void resume(std::int64_t position, bool playing, int seconds)
+    {
+        core().playbackStateKeeper()->resumeAt(0, position, playing, 1000,
+            ListenTracker::ResumeState{.alreadyReached = false, .policy = ListenTracker::Policy{100, seconds}});
+        NT_WAIT(50);
+        NT_VERIFY(!tracker().hasCurrentTrack());
+    }
+
+    void command(Kind kind, std::int64_t number = 0)
+    {
+        CoreCommand command{.kind = kind};
+        command.number = number;
+        m_runtime->client().post(command);
+        NT_VERIFY(m_runtime->drain());
+    }
+
+    std::pair<std::string, std::int64_t> savedState()
+    {
+        core().playbackStateKeeper()->save(true);
+        const auto saved = nj::parseJson(core().settings()->setting("playback.state"));
+        if (!saved) return {};
+        return {nj::getString(*saved, "state"), std::stoll(nj::getString(*saved, "positionMs", "-1"))};
+    }
+
+    // Plays for a while under a rule of three seconds, pauses, jumps and quits.
+    std::int64_t hearPauseAndSeek(int forMs, std::int64_t position)
+    {
+        start();
+        queueSongs();
+        NT_VERIFY(tracker().setThreshold(100, 3));
+        const std::int64_t began = nowMs();
+        core().player()->playAt(0);
+        NT_WAIT(forMs);
+        command(Kind::Pause);
+        const std::int64_t heard = nowMs() - began;
+        command(Kind::Seek, position);
+        NT_VERIFY(!tracker().isListenReached());
+        stop();
+        return heard;
+    }
+
+    std::int64_t hearUntilReached()
+    {
+        start();
+        NT_TRY_VERIFY(tracker().hasCurrentTrack());
+        NT_VERIFY(!tracker().isListenReached());
+        nt::SignalSpy reached(tracker().listenReached);
+        const std::int64_t began = nowMs();
+        command(Kind::Play);
+        NT_VERIFY(nt::waitFor([&] { return reached.count() == 1; }, 8000));
+        return nowMs() - began;
+    }
+
+    std::unique_ptr<nt::TempDir> m_root;
+    std::unique_ptr<nt::ScopedEnv> m_env;
+    std::unique_ptr<nt::RuntimeFixture> m_runtime;
+    Output *m_output = nullptr;
+};
+
+NT_MAIN(RestoredPlayTest)

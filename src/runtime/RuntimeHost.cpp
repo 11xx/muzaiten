@@ -576,11 +576,14 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
     // transport resume intact.
     switch (command.kind) {
     case Kind::Stop:
-    case Kind::Next: case Kind::Previous: case Kind::Seek: case Kind::SeekRelative:
+    case Kind::Next: case Kind::Previous:
     case Kind::PlayAt: case Kind::AppendAndPlay: case Kind::ClearAll:
     case Kind::ReplaceAndPlay: case Kind::ReplaceQueueAbsolute:
         output->invalidatePendingTransport();
         core.playbackStateKeeper()->invalidateResume();
+        break;
+    case Kind::Seek: case Kind::SeekRelative:
+        output->invalidatePendingTransport();
         break;
     case Kind::ResetQueue:
         if (!derivedReset) {
@@ -598,8 +601,10 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
     case Kind::Stop: player->stop(); break;
     case Kind::Next: player->next(); break;
     case Kind::Previous: player->previous(); break;
-    case Kind::Seek: player->seekTo(command.number); break;
-    case Kind::SeekRelative: player->seekRelative(command.number); break;
+    case Kind::Seek:
+        core.playbackStateKeeper()->seek([&] { player->seekTo(command.number); }); break;
+    case Kind::SeekRelative:
+        core.playbackStateKeeper()->seek([&] { player->seekRelative(command.number); }); break;
     case Kind::SetVolume: player->setVolume(command.real); break;
     case Kind::SetRepeatMode: player->setRepeatMode(static_cast<RepeatMode>(command.number)); break;
     case Kind::SetShuffleMode: player->setShuffleMode(static_cast<ShuffleMode>(command.number)); break;

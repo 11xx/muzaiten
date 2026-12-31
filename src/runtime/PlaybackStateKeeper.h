@@ -7,6 +7,7 @@
 #include "native/Signal.h"
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -39,6 +40,9 @@ public:
     void resumeAt(int queueIndex, std::int64_t positionMs, bool playing, int settleDelayMs = 250,
                   std::optional<ListenTracker::ResumeState> listenState = std::nullopt);
     void invalidateResume();
+    // Runs a seek the listener asked for. A song that is still being restored
+    // goes on from there, and stays the same play.
+    void seek(const std::function<void()> &perform);
     void shutdown();
     void setResumeSettings(bool savePosition, bool restoreState);
     bool savePositionEnabled() const { return m_savePosition; }
@@ -71,11 +75,12 @@ private:
         std::optional<ListenTracker::ResumeState> listenState;
         // The start itself carried the position, so settling must not seek again.
         bool positioned = false;
+        std::optional<std::uint64_t> transportRequests;
     };
     void resumeAtWithListenState(int queueIndex, std::int64_t positionMs, bool playing, int settleDelayMs,
                                  std::optional<ListenTracker::ResumeState> listenState);
     bool resumeOccurrenceStillActive() const;
-    void settleResume(const ResumeIntent &intent);
+    void settleResume(ResumeIntent &intent);
     std::optional<ResumeIntent> m_resume;
     std::optional<ListenTracker::ResumeState> m_settledListenState;
     std::string m_settledListenTrack;

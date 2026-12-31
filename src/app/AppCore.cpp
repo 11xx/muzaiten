@@ -2536,11 +2536,13 @@ void AppCore::setupMprisWiring()
         externalTransport(); m_player->stop();
     }));
     m_mprisConns.push_back(m_mpris->playRequested.connectScoped(alive, [this] { m_player->play(); }));
-    m_mprisConns.push_back(m_mpris->seekRequested.connectScoped(alive, [this, externalTransport](std::int64_t position) {
-        externalTransport(); m_player->seekTo(position);
+    m_mprisConns.push_back(m_mpris->seekRequested.connectScoped(alive, [this](std::int64_t position) {
+        m_output->invalidatePendingTransport();
+        m_playbackStateKeeper->seek([&] { m_player->seekTo(position); });
     }));
-    m_mprisConns.push_back(m_mpris->relativeSeekRequested.connectScoped(alive, [this, externalTransport](std::int64_t offset) {
-        externalTransport(); m_player->seekRelative(offset);
+    m_mprisConns.push_back(m_mpris->relativeSeekRequested.connectScoped(alive, [this](std::int64_t offset) {
+        m_output->invalidatePendingTransport();
+        m_playbackStateKeeper->seek([&] { m_player->seekRelative(offset); });
     }));
     m_mprisConns.push_back(m_mpris->volumeRequested.connectScoped(
         alive, [this](double vol) { m_player->setVolume(vol); }));
