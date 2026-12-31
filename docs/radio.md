@@ -32,7 +32,8 @@ more unfamiliar music. For just this session, try **Radio > Adventurous
 sets how many can be left when it starts looking for more. If your next
 song takes a while to appear, raise the threshold.
 
-Radio uses genre, year, ratings and listening history. For a closer match,
+Radio uses genre, year, ratings and listening history. One or two stars make
+a song less likely than no rating at all. For a closer match,
 run [sound analysis](semantic-analysis.md). When both songs have compatible
 measurements and sound comparisons, Radio uses tempo, energy and sound
 similarity in place of genre tags. With incomplete analysis it falls back
