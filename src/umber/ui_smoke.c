@@ -379,7 +379,7 @@ static size_t smoke_peer_drain_and_ack(int fd, mzt_ipc *ipc, char *out, size_t c
         if (round_bytes == 0U) break;
         for (int i = 0; i < lines; ++i) {
             static const char ack[] = "{\"ok\":true}\n";
-            (void)write(fd, ack, sizeof(ack) - 1U);
+            if (write(fd, ack, sizeof(ack) - 1U) < 0) return total_len;
         }
         if (ipc != NULL && lines > 0) {
             for (int i = 0; i < 6; ++i) {

@@ -13,6 +13,8 @@ compile at `-O1 -g1` (honoring `MUZAITEN_FULL_DEBUG_INFO=ON`), and reuse a
 shared C++26 test precompiled header (`muzaiten_test_pch`) when
 `MUZAITEN_PCH=ON`. Product desktop checks exercise Umber through the launcher.
 
+A machine without the build dependencies can use [the pinned toolchain](../../tools/cloud/README.md).
+
 Run `make test` from the source checkout. It builds the multicall launcher
 (CLI, runtime and features), the Umber desktop and native fixtures, then runs the witnesses
 serially. The build embeds its Git version in one compiled object shared by the version-reporting binaries. Compilation is a preparation step. A failed build stops verification.

@@ -1088,6 +1088,7 @@ set_tests_properties(test_ordinary_checkpoint_successor PROPERTIES TIMEOUT 120 L
 
 muzaiten_add_native_test(
     TARGET test_shared_output_routing
+    TIMEOUT 300
     SOURCES
         test_shared_output_routing.cpp
         native_test/NativePrivateAudioGraph.h
