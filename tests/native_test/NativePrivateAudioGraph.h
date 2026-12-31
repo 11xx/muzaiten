@@ -19,6 +19,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -44,6 +45,26 @@ public:
         }
         daemons_.clear();
         envGuards_.clear();
+    }
+
+    // The configuration that belongs to an installed tool. It sits beside the
+    // tool's own prefix, which is not /usr on every system.
+    static std::optional<std::filesystem::path> findConfig(std::string_view tool, std::string_view relative)
+    {
+        std::vector<std::filesystem::path> bases;
+        if (const auto program = nt::findExecutable(tool)) {
+            const std::filesystem::path path(*program);
+            std::error_code error;
+            for (const auto &location : {path, std::filesystem::canonical(path, error)}) {
+                if (!location.empty()) bases.push_back(location.parent_path().parent_path() / "share");
+            }
+        }
+        bases.insert(bases.end(), {"/usr/share", "/usr/local/share", "/etc"});
+        for (const auto &base : bases) {
+            const auto source = base / std::filesystem::path(relative);
+            if (nt::fileExists(source)) return source;
+        }
+        return std::nullopt;
     }
 
     // Start the graph. Returns false with *reason set when the tooling is
@@ -72,11 +93,11 @@ public:
             return fail("could not create config directory");
         }
         for (const char *name : {"pipewire.conf", "pipewire-pulse.conf", "client.conf"}) {
-            if (!copyConfig(std::string("pipewire/") + name, config / name)) {
+            if (!copyConfig("pipewire", std::string("pipewire/") + name, config / name)) {
                 return fail(std::string("PipeWire configuration ") + name + " not found");
             }
         }
-        if (!copyConfig("wireplumber/wireplumber.conf", config / "wireplumber.conf")) {
+        if (!copyConfig("wireplumber", "wireplumber/wireplumber.conf", config / "wireplumber.conf")) {
             return fail("WirePlumber configuration not found");
         }
 
@@ -371,15 +392,10 @@ private:
         return false;
     }
 
-    static bool copyConfig(std::string_view relative, const std::filesystem::path &destination)
+    static bool copyConfig(std::string_view tool, std::string_view relative, const std::filesystem::path &destination)
     {
-        for (const char *base : {"/usr/share/", "/usr/local/share/", "/etc/"}) {
-            const std::filesystem::path source = std::filesystem::path(base) / std::filesystem::path(relative);
-            if (nt::fileExists(source)) {
-                return nt::copyFile(source, destination, true);
-            }
-        }
-        return false;
+        const auto source = findConfig(tool, relative);
+        return source.has_value() && nt::copyFile(*source, destination, true);
     }
 
     void launch(std::string_view program, const std::vector<std::string> &arguments)
