@@ -17,6 +17,11 @@ void RuntimeIpcV2Test::umberActorsAcrossDedupExpiry()
     RuntimeHost runtime(RuntimeHost::Mode::Inline);
     runtime.setClock([&] { return clock; });
     runtime.start(StoreGeneration::select());
+    const auto drainRuntime = nt::makeScopeGuard([&] {
+        runtime.shutdown();
+        if (!nt::waitFor([&] { return runtime.isDrained(); }, 5000))
+            NT_RECORD_FAILURE("Inline runtime failed to drain");
+    });
     NT_TRY_VERIFY(runtime.isReady());
 
     JsonIpcClient first, second;
@@ -255,6 +260,11 @@ void RuntimeIpcV2Test::queueAvailabilityAndPlayNext()
     setEnvStr("MUZAITEN_STATE_ROOT", (fx.stateRoot));
     RuntimeHost runtime(RuntimeHost::Mode::Inline);
     runtime.start(StoreGeneration::select());
+    const auto drainRuntime = nt::makeScopeGuard([&] {
+        runtime.shutdown();
+        if (!nt::waitFor([&] { return runtime.isDrained(); }, 5000))
+            NT_RECORD_FAILURE("Inline runtime failed to drain");
+    });
     NT_TRY_VERIFY(runtime.isReady());
     auto *player = runtime.inlineRuntime()->player();
 
@@ -376,6 +386,11 @@ void RuntimeIpcV2Test::playbackSpectrum()
     auto *backend = new SpectrumBackend;
     RuntimeHost runtime(RuntimeHost::Mode::Inline, [backend] { return backend; });
     runtime.start(StoreGeneration::select());
+    const auto drainRuntime = nt::makeScopeGuard([&] {
+        runtime.shutdown();
+        if (!nt::waitFor([&] { return runtime.isDrained(); }, 5000))
+            NT_RECORD_FAILURE("Inline runtime failed to drain");
+    });
     NT_TRY_VERIFY(runtime.isReady());
     JsonIpcClient client;
     NT_VERIFY(client.connectTo(fx.socketPath));
@@ -445,6 +460,11 @@ void RuntimeIpcV2Test::occurrenceStallAndSkipNotice()
     setEnvStr("MUZAITEN_STATE_ROOT", (fx.stateRoot));
     RuntimeHost runtime(RuntimeHost::Mode::Inline);
     runtime.start(StoreGeneration::select());
+    const auto drainRuntime = nt::makeScopeGuard([&] {
+        runtime.shutdown();
+        if (!nt::waitFor([&] { return runtime.isDrained(); }, 5000))
+            NT_RECORD_FAILURE("Inline runtime failed to drain");
+    });
     NT_TRY_VERIFY(runtime.isReady());
     auto *player = runtime.inlineRuntime()->player();
 
