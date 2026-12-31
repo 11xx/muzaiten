@@ -153,7 +153,7 @@ Use a test-enabled build for the launcher, storage, desktop control and startup 
 
 ```sh
 make build BUILD_TESTING=ON
-tools/test-session build ctest --test-dir build --no-tests=error -R '^test_(gui_launcher|storage_cli|umber_control|umber_boot)$' --output-on-failure
+tools/test-session build ctest --test-dir build --no-tests=error -R '^test_(gui_launcher|storage_cli|umber_(control|boot|activation|desktop|text_optics))$' --output-on-failure
 ```
 
 The [startup probe](diagnostics.md#time-a-desktop-launch) reports runtime readiness

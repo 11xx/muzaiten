@@ -299,6 +299,13 @@ add_test(NAME test_s1_manifest_service_validation COMMAND test_extension_host ma
 add_test(NAME test_extension_settings_host COMMAND test_extension_host manifestSettingsValidation extensionSettingsPersistenceUpgradeAndRestart)
 add_test(NAME test_stream_gateway_fixture COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/extension_conformance/stream_gateway_cases.py")
+add_test(NAME test_extension_protocol_registry COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/extension_conformance/test_registry_and_codegen.py")
+set_tests_properties(test_extension_protocol_registry PROPERTIES
+    TIMEOUT 120 ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
+add_test(NAME test_extension_protocol_runner COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/extension_conformance/test_runner.py")
+set_tests_properties(test_extension_protocol_runner PROPERTIES TIMEOUT 120)
 add_test(NAME test_stream_host_conformance COMMAND test_extension_leases_reporting speculativeCapacityAndPushback)
 set_tests_properties(test_stream_host_conformance PROPERTIES
     ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1;MUZAITEN_E1B_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_e1b_fixture.py;MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py;MUZAITEN_SECRETS_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_secrets_fixture.py")
@@ -1002,6 +1009,16 @@ add_test(NAME test_umber_control COMMAND ${umber_display} "${Python3_EXECUTABLE}
 add_test(NAME test_umber_link COMMAND ${umber_display} "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/check_umber_link.py" "$<TARGET_FILE:muzaiten>")
 set_tests_properties(test_umber_link PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 240)
+# These start their own display and session bus.
+add_test(NAME test_umber_activation COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_umber_activation.py"
+    "$<TARGET_FILE:muzaiten-umber>" "${MUZAITEN_RUNTIME_SYMLINK}")
+add_test(NAME test_umber_desktop COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_umber_desktop.py" "$<TARGET_FILE:muzaiten-umber>")
+set_tests_properties(test_umber_activation test_umber_desktop PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+add_test(NAME test_umber_text_optics COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_umber_text_optics.py" "$<TARGET_FILE:muzaiten-umber>")
+set_tests_properties(test_umber_text_optics PROPERTIES TIMEOUT 120)
 add_test(NAME test_umber_boot COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/check_umber_boot.py" "$<TARGET_FILE:muzaiten>")
 add_test(NAME test_cli_version
