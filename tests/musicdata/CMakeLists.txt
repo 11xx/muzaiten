@@ -70,6 +70,12 @@ add_test(NAME test_musicdata_adapter_write
             "$<TARGET_FILE:mdm-conform>" "$<TARGET_FILE:test_musicdata_codec>"
             "$<TARGET_FILE:test_musicdata_adapter_control>")
 
+add_executable(test_musicdata_link_fallback test_link_fallback.cpp)
+set_target_properties(test_musicdata_link_fallback PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+target_link_libraries(test_musicdata_link_fallback PRIVATE testlib::musicdata PkgConfig::GLIB)
+target_compile_options(test_musicdata_link_fallback PRIVATE ${MUZAITEN_TEST_CXX_OPT_FLAGS})
+add_test(NAME test_musicdata_link_fallback COMMAND test_musicdata_link_fallback)
+
 set_tests_properties(test_musicdata_reader test_musicdata_contract_pin PROPERTIES LABELS publication)
 
 # RLIMIT_AS caps conflict with ASan virtual shadow memory reservation.
