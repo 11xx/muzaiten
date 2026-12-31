@@ -12,6 +12,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include "db/AsyncStoreWorker.h"
 #include "native/Crypto.h"
 #include "native/Utf8.h"
 #include "native/Json.h"
@@ -2884,7 +2885,23 @@ Json RuntimeIpcV2::handleLibraryTrackDetails(const Json &args)
         return std::nullopt;
     };
 
-    const auto buildExtensionReply = [this, &buildBundleJson](const Track &extTrack) -> Json {
+    // The play history is read on the library reader's worker, because its table
+    // can need rebuilding after a play. Details are sent without it if it fails.
+    const auto sendWithPlays = [this, buildBundleJson](std::shared_ptr<muzaiten::native::AliveGuard> ctx,
+                                   Track track, DetailBundle bundle, std::function<void(Json)> send) {
+        ensureLibraryReader()->read(ctx->token(), 1,
+            [track = std::move(track)](LibraryReader::Stores &stores) { return stores.trackPlays(track); },
+            [ctx, buildBundleJson, bundle = std::move(bundle), send = std::move(send)](
+                Async::Result<LibraryReader::Stores::TrackPlays> res) mutable {
+                if (res.ok() && res.value) {
+                    bundle.listenCount = res.value->count;
+                    bundle.lastPlayedSecs = res.value->lastPlayedAtSecs;
+                }
+                send(buildBundleJson(bundle));
+            });
+    };
+
+    const auto buildExtensionReply = [this, &sendWithPlays](const Track &extTrack) -> Json {
         DetailBundle bundle;
         bundle.origin = "extension";
         bundle.track = extTrack;
@@ -2933,14 +2950,16 @@ Json RuntimeIpcV2::handleLibraryTrackDetails(const Json &args)
         const std::string bundlePathQ = bundle.track.path;
         bundle.neverRadio = m_core.trackFlag(bundlePathQ, "never_radio");
         bundle.noLearn = m_core.trackFlag(bundlePathQ, "no_learn");
-        if (m_core.m_listenHistory != nullptr) {
-            const auto affinities = m_core.m_listenHistory->trackAffinities();
-            if (const auto it = affinities.find(bundle.track.path); it != affinities.end()) {
-                bundle.listenCount = std::max(it->second.listenCount, it->second.playEvents);
-                bundle.lastPlayedSecs = it->second.lastPlayedAtSecs;
-            }
+        auto deferred = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+        if (!deferred) {
+            if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return Json::object();
+            return makeError("Deferred IPC reply is unavailable");
         }
-        return buildBundleJson(bundle);
+        auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(deferred));
+        sendWithPlays(std::make_shared<muzaiten::native::AliveGuard>(), extTrack, std::move(bundle), [sharedReply](Json json) {
+            if (*sharedReply) (*sharedReply)(std::move(json));
+        });
+        return Json::object();
     };
 
     Track resolved;
@@ -3154,10 +3173,17 @@ Json RuntimeIpcV2::handleLibraryTrackDetails(const Json &args)
                         outcome.bundle.track.path, Database::TrackFlag::NeverRadio);
                     outcome.bundle.noLearn = stores.library.trackFlag(
                         outcome.bundle.track.path, Database::TrackFlag::NoLearn);
-                    const auto affinities = stores.history.trackAffinities();
-                    if (const auto it = affinities.find(outcome.bundle.track.path); it != affinities.end()) {
-                        outcome.bundle.listenCount = std::max(it->second.listenCount, it->second.playEvents);
-                        outcome.bundle.lastPlayedSecs = it->second.lastPlayedAtSecs;
+                    Track played = outcome.bundle.track;
+                    if (queued) {
+                        played.localFile = queued->localFile;
+                        played.localCatalogue = queued->localCatalogue;
+                    }
+                    try {
+                        const auto plays = stores.trackPlays(played);
+                        outcome.bundle.listenCount = plays.count;
+                        outcome.bundle.lastPlayedSecs = plays.lastPlayedAtSecs;
+                    } catch (const AsyncStoreRejection &) {
+                        // The file's own details stand without the history.
                     }
                     return outcome;
                 },
@@ -3203,7 +3229,7 @@ Json RuntimeIpcV2::handleLibraryTrackDetails(const Json &args)
     auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
     if (reader->readsLocalCatalogue() && resolved.localFile) {
         reader->localFileDetails(ctx->token(), resolved,
-            [this, ctx, resolved, sendBundle = std::move(sendBundle)](Async::Result<LibraryReader::LocalFileDetails> res) mutable {
+            [this, ctx, resolved, sharedReply, sendWithPlays](Async::Result<LibraryReader::LocalFileDetails> res) {
                 DetailBundle bundle;
                 bundle.origin = "library";
                 bundle.track = resolved;
@@ -3217,14 +3243,9 @@ Json RuntimeIpcV2::handleLibraryTrackDetails(const Json &args)
                 const std::string bundlePathQ = bundle.track.path;
                 bundle.neverRadio = m_core.trackFlag(bundlePathQ, "never_radio");
                 bundle.noLearn = m_core.trackFlag(bundlePathQ, "no_learn");
-                if (m_core.m_listenHistory != nullptr) {
-                    const auto affinities = m_core.m_listenHistory->trackAffinities();
-                    if (const auto it = affinities.find(bundle.track.path); it != affinities.end()) {
-                        bundle.listenCount = std::max(it->second.listenCount, it->second.playEvents);
-                        bundle.lastPlayedSecs = it->second.lastPlayedAtSecs;
-                    }
-                }
-                sendBundle(std::move(bundle));
+                sendWithPlays(ctx, resolved, std::move(bundle), [sharedReply](Json json) {
+                    if (*sharedReply) (*sharedReply)(std::move(json));
+                });
             });
         return Json::object();
     }
@@ -3245,11 +3266,9 @@ Json RuntimeIpcV2::handleLibraryTrackDetails(const Json &args)
             }
             bundle.neverRadio = stores.library.trackFlag(bundle.track.path, Database::TrackFlag::NeverRadio);
             bundle.noLearn = stores.library.trackFlag(bundle.track.path, Database::TrackFlag::NoLearn);
-            const auto affinities = stores.history.trackAffinities();
-            if (const auto it = affinities.find(bundle.track.path); it != affinities.end()) {
-                bundle.listenCount = std::max(it->second.listenCount, it->second.playEvents);
-                bundle.lastPlayedSecs = it->second.lastPlayedAtSecs;
-            }
+            const auto plays = stores.trackPlays(bundle.track);
+            bundle.listenCount = plays.count;
+            bundle.lastPlayedSecs = plays.lastPlayedAtSecs;
             return bundle;
         },
         [ctx, sendBundle = std::move(sendBundle), sharedReply](Async::Result<DetailBundle> res) mutable {

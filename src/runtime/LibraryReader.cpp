@@ -34,6 +34,7 @@
 #include "native/ScopeGuard.h"
 #include "native/Utf8.h"
 #include "projections/CatalogueCompiler.h"
+#include "projections/HistoryAffinityProjection.h"
 #include "reco/SelectedRadioLibrary.h"
 #include "scanner/DirectoryExclusion.h"
 #include "scrobble/ListenHistoryStore.h"
@@ -2756,6 +2757,43 @@ auto readCoreStore(LibraryReader::CoreCache *cache, const CorePath &path, Call c
     auto core = requireRead(CoreStore::open(path));
     return call(core);
 }
+}
+
+LibraryReader::Stores::TrackPlays LibraryReader::Stores::trackPlays(const Track &track) const
+{
+    if (!selectedHistory) {
+        const auto rows = history.trackAffinities();
+        const auto it = rows.find(track.path);
+        if (it == rows.end()) return {};
+        return {std::max(it->second.listenCount, it->second.playEvents), it->second.lastPlayedAtSecs};
+    }
+    using namespace muzaiten::projections;
+    return readCoreStore(coreCache, selectedHistory->corePath(), [&](const CoreStore &core) -> TrackPlays {
+        const auto compiled = openOrCompileHistoryAffinity(*selectedHistory, core, nullptr, cancelled);
+        if (!compiled.ok) {
+            throw AsyncStoreRejection(compiled.error.empty() ? "Listen history could not be read" : compiled.error);
+        }
+        AffinityTrackTarget target;
+        target.path = track.path;
+        if (track.localFile) target.fileId = track.localFile->id;
+        const auto canonical = [&](const std::string &recording) {
+            return recording.empty() ? recording : requireRead(core.canonicalRecordings({&recording, 1})).front();
+        };
+        if (track.localCatalogue) {
+            target.canonicalRecording = canonical(track.localCatalogue->recording);
+            target.observedCanonicalRecording = canonical(track.localCatalogue->observedRecording);
+        }
+        // Plays reach the delta and history.sqlite together, so a table compiled
+        // just now already holds what the delta would add.
+        const auto delta = compiled.fromCache
+            ? HistoryAffinityRegistry::deltaFor(historyAffinityProjectionPath(*selectedHistory)) : nullptr;
+        const auto rows = compiled.snapshot
+            ? compiled.snapshot->resolveForLibrary({&target, 1}, {}, delta.get())
+            : resolveHistoryAffinityFallback(*compiled.fallback, {&target, 1}, {}, delta.get());
+        const auto it = rows.find(track.path);
+        if (it == rows.end()) return {};
+        return {std::max(it->second.listenCount, it->second.playEvents), it->second.lastPlayedAtSecs};
+    });
 }
 
 std::int64_t LibraryReader::Stores::mpdSourceId() const
