@@ -1283,13 +1283,14 @@ public:
         const std::string historyPath = temp.filePathString("history.sqlite");
 
         // Newest first, as the service returns them.
-        std::vector<Json> history;
+        std::vector<Json> history{providerRow("newer", collisionTime + 5)};
         for (int n = 0; n < 150; ++n) {
             history.push_back(providerRow("same-" + std::to_string(n), collisionTime));
         }
         history.push_back(providerRow("older", collisionTime - 5));
 
         int listenRequests = 0;
+        int storedAtLargePage = 0;
         nt::TestTcpServer server;
         std::vector<std::shared_ptr<nt::TestSocket>> sockets;
         NT_VERIFY(server.listen());
@@ -1308,6 +1309,10 @@ public:
                 } else if (const auto at = input->find("/listens?count="); at != std::string::npos) {
                     ++listenRequests;
                     const std::size_t limit = static_cast<std::size_t>(std::atoi(input->c_str() + at + 15));
+                    if (limit > 100) {
+                        ListenHistoryStore stored(historyPath, ListenHistoryStore::Access::ReadOnly);
+                        storedAtLargePage = stored.importedListenCount(ListenHistoryStore::ListenBrainz);
+                    }
                     const std::int64_t cursor = extractMaxTs(input->substr(0, input->find('\r')));
                     Json rows = Json::array();
                     for (const Json &row : history) {
@@ -1332,9 +1337,11 @@ public:
         NT_TRY_VERIFY_WITH_TIMEOUT(finishedSpy.count() + failedSpy.count() == 1, 15000);
         NT_VERIFY2(failedSpy.count() == 0, failedSpy.count() == 0 ? std::string() : failedSpy.arg<1>(0));
         ListenHistoryStore store(historyPath);
-        NT_COMPARE(store.importedListenCount(ListenHistoryStore::ListenBrainz), 151);
+        NT_COMPARE(store.importedListenCount(ListenHistoryStore::ListenBrainz), 152);
         // One stuck page, the same page at full size, and the empty last page.
         NT_COMPARE(listenRequests, 4);
+        // The stuck page is stored before the larger request is sent.
+        NT_COMPARE(storedAtLargePage, 101);
     }
 };
 
