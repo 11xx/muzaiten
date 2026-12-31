@@ -164,7 +164,8 @@ Drop `--dry-run` to write after checking the preview. Close the player
 before changing weights or profiles. Importing saves a profile without selecting it.
 Learned weights require `--allow-learned` on export. Taste export requires
 `--opt-in` even for a preview. Add `--decades` to include eras. Use
-`--replace` only to overwrite a file or a named profile or seed.
+`--replace` only to overwrite a file or a named profile or seed. An export
+never replaces a link.
 
 List or delete saved seeds with `radio-taste list` or `radio-taste remove
 Evening`. Use `muzaiten start-taste-radio Evening` with a running player.
