@@ -1404,6 +1404,12 @@ void GStreamerPlaybackBackend::sampleOpening(const std::shared_ptr<HostStreamSes
         ? info.representation.contentLength : static_cast<std::int64_t>(stats.bytesPerSecond * 10.0);
     const std::int64_t bytes = std::clamp<std::int64_t>(desired,
                                            16 * 1024, m_openings.budgetBytes());
+    // This runs ten times a second for as long as a stream is open. Copy only
+    // while the opening still grows.
+    if (m_openings.holds(info.openingKey, std::min(bytes, stats.windowEnd), info.leaseId)) {
+        m_openings.promote(info.openingKey, priority);
+        return;
+    }
     auto opening = session->snapshotOpening(bytes);
     if (!opening.empty()) {
         m_openings.put(info.openingKey, std::move(opening), info.extensionId,
