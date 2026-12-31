@@ -570,7 +570,7 @@ class LegacyReturnEdits(unittest.TestCase):
 
     def test_combined_settings(self):
         with installation() as case:
-            held = {"id": "mine", "name": "Mine", "backend": "gstreamer", "mode": "bit-perfect", "sink": "alsasink",
+            held = {"id": "mine", "name": "Mine", "backend": "gstreamer", "mode": "bit-perfect", "sink": "alsa",
                     "device": "hw:7", "softwareVolume": False, "readAheadMb": 64, "openingCacheMb": 9}
             ranking = {"rules": [], "excludes": [{"glob": "*/Old/*", "scope": "path"}]}
             exclusions = [{"kind": "artist", "value": "Older"}]
@@ -582,6 +582,10 @@ class LegacyReturnEdits(unittest.TestCase):
                 scan(request, case.music)
                 ok(request("audio-profile-set", read_ahead_mb=128))
                 ok(request("taste-profile-exclude", kind="artist", value="Newer"))
+            # Back to a default, and without what the older library excludes.
+            with prep.connect(case.folder / "bridge-runtime/data/library.sqlite") as db, db:
+                db.execute("UPDATE app_settings SET value=json_set(value,'$.openingCacheMb',32) WHERE key='playback.profile'")
+                db.execute("""UPDATE app_settings SET value='[{"kind":"artist","value":"Newer"}]' WHERE key='taste.exclusions'""")
             report = case.go_back()
             found = {key: json.loads(value) for key, value in rows(case.live("library"), "SELECT key,value FROM app_settings"
                      " WHERE key IN ('playback.profile','search.ranking','taste.exclusions')")}
@@ -589,7 +593,7 @@ class LegacyReturnEdits(unittest.TestCase):
             self.assertEqual(found["search.ranking"], ranking)
             self.assertCountEqual(found["taste.exclusions"], [*exclusions, {"kind": "artist", "value": "Newer"}])
             self.assertEqual(report["stays"]["settings_at_their_default"]["names"].count("taste.exclusions"), 1)
-            self.assertIn("playback.profile sink", report["stays"]["settings_at_their_default"]["names"])
+            self.assertIn("playback.profile openingCacheMb", report["stays"]["settings_at_their_default"]["names"])
 
     def test_forgotten_imports(self):
         with installation() as case:
