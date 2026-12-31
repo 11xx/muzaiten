@@ -88,6 +88,9 @@ public:
     // Standalone tools can open database inputs explicitly named on their CLI.
     StoreFile inputFile(std::string path) const { return StoreFile(std::move(path)); }
     std::string features(bool create = true) const;
+    // Analysis writes its tables into the file it is given, so a path that
+    // names another store of this profile is refused.
+    void checkFeaturesFile(const std::string &path) const;
     std::string artwork(bool create = true) const;
     const AppPaths::Profile &profile() const { return m_profile; }
     const AppPaths::Profile &runtimeProfile() const { return m_bridgeRuntime ? *m_bridgeRuntime : m_profile; }

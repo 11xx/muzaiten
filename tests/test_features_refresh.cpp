@@ -46,6 +46,7 @@ public:
         NT_CASE(incrementalRegroupSplitsAndMergesAffectedGroup)
         NT_CASE(retaggedSongKeepsItsGroup)
         NT_CASE(forceMeasuresKnownSongsAgain)
+        NT_CASE(unknownSchemaIsRefusedUntouched)
         NT_CASE(contentGroupLookupIsIndexed)
         NT_CASE(powerOptionsReportEffectiveJobs)
         NT_CASE(cancelPersistsCompletedRowsAndRerunSkipsThem)
@@ -95,6 +96,7 @@ public:
     void schemaV3StoreUpgradesInPlaceKeepingFeatureRows();
     void interruptedSemanticMigrationResumesWithoutDuplicateRows();
     void providerStatusAllowsSlowModelInspection();
+    void unknownSchemaIsRefusedUntouched();
     void searchTextIsNeverAnOption();
     void forcedRefreshCopiesWithoutTouchingAudio();
     void orphanedFileFeatureRowsAreSwept();
@@ -1255,12 +1257,53 @@ void IndexerScanTest::forceMeasuresKnownSongsAgain()
     NT_COMPARE(muzaiten::native::getInt(runIndexer(arguments), "scanned"), 0);
 
     arguments.push_back("--force");
+    // Results stay until new ones replace them, so a run that measures nothing loses none.
+    {
+        NT_VERIFY(dir.mkpath("absent"));
+        nt::ProcessSpec spec;
+        spec.executable = muzaitenIndexPath();
+        spec.args = arguments;
+        spec.args.insert(spec.args.begin(), "features");
+        spec.args.push_back("--no-semantic");
+        spec.env = {{"PATH", dir.filePathString("absent")}};
+        NT_VERIFY(nt::runProcess(spec).exitCode != 0);
+        auto db = openReadOnly(features);
+        NT_VERIFY(db.has_value());
+        NT_COMPARE(featureRows(*db).size(), measured.size());
+    }
     const Json forced = runIndexer(arguments);
     NT_COMPARE(muzaiten::native::getInt(forced, "scanned"), 2);
     NT_COMPARE(muzaiten::native::getInt(forced, "skipped"), 0);
     auto db = openReadOnly(features);
     NT_VERIFY(db.has_value());
     NT_COMPARE(featureRows(*db), measured);
+}
+
+void IndexerScanTest::unknownSchemaIsRefusedUntouched()
+{
+    for (const std::string version : {"999", "99999999999999999999", "five"}) {
+        nt::TempDir dir;
+        NT_VERIFY(dir.isValid());
+        const std::string library = dir.filePathString("library.sqlite");
+        const std::string features = dir.filePathString("features.sqlite");
+        createLibrary(library, {});
+        {
+            auto db = muzaiten::native::SqliteDb::open(features);
+            NT_VERIFY(db.has_value());
+            std::string error;
+            NT_VERIFY2(execSql(*db, "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)", &error), error);
+            NT_VERIFY2(execSql(*db, "INSERT INTO meta VALUES('schema_version', '" + version + "')", &error), error);
+        }
+        const auto before = muzaiten::native::readFileText(features);
+        nt::ProcessSpec spec;
+        spec.executable = muzaitenIndexPath();
+        spec.args = {"features", "refresh", "--library", library, "--features", features,
+                     "--state", dir.filePathString("state.sqlite"), "--no-semantic", "--json"};
+        const auto result = nt::runProcess(spec);
+        NT_VERIFY2(result.exitCode == 4, version + ": " + result.stderrData);
+        NT_VERIFY2(muzaiten::native::readFileText(features) == before, version);
+        NT_VERIFY2(!nt::fileExists(features + "-wal"), version);
+    }
 }
 
 void IndexerScanTest::contentGroupLookupIsIndexed()
