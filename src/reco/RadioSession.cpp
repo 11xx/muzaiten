@@ -1282,7 +1282,9 @@ std::vector<Track> RadioSession::nextTracks(int count, const std::unordered_set<
         TrackScorer::SeedContext context = m_contextMode == ContextMode::MovingContext
             ? movingContext(assignedAnchor)
             : permanentMultiContext(assignedAnchor, batchArtists);
-        context.recentArtistsFolded = throttled;
+        // Songs by these artists never reach the window, so scoring need not
+        // compare the artists of every candidate.
+        context.recentArtistsFolded.clear();
         context.tasteProfile = m_tasteProfileName.empty() ? nullptr : &m_tasteProfile;
         context.tasteProfileName = m_tasteProfileName;
 
@@ -1298,9 +1300,6 @@ std::vector<Track> RadioSession::nextTracks(int count, const std::unordered_set<
                 && (m_usedSongKeys.contains(candidate.songKey)
                     || excludedSongKeys.contains(candidate.songKey)
                     || failedSongKeys.contains(candidate.songKey))) {
-                continue;
-            }
-            if (!candidate.artistFolded.empty() && FoldKey::artistsOverlap(candidate.artistFolded, throttled)) {
                 continue;
             }
             if (lookupCount(m_albumCounts, candidate.albumKey) >= kAlbumCap) {
@@ -1323,6 +1322,10 @@ std::vector<Track> RadioSession::nextTracks(int count, const std::unordered_set<
                 ScoredEntry next = std::move(scored.back());
                 scored.pop_back();
                 if (!next.second->songKey.empty() && failedSongKeys.contains(next.second->songKey)) {
+                    continue;
+                }
+                if (!next.second->artistFolded.empty()
+                    && FoldKey::artistsOverlap(next.second->artistFolded, throttled)) {
                     continue;
                 }
                 topWindow.push_back(std::move(next));
