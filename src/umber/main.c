@@ -2271,12 +2271,7 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
                 if (tact == MZT_TRAY_ACT_NONE) {
                     tact = mzt_tray_poll(&tray, &vol_delta);
                 }
-                if (vol_delta != 0) {
-                    double nv = st->volume_percent + (double)vol_delta;
-                    if (nv < 0.0) nv = 0.0;
-                    if (nv > 100.0) nv = 100.0;
-                    (void)mzt_ipc_volume(ipc, nv);
-                }
+                mzt_tray_scroll(&tray, ipc, vol_delta, mzt_now_ms());
                 if (tact == MZT_TRAY_ACT_NONE) {
                     break;
                 }

@@ -1,5 +1,6 @@
 #include "tray.h"
 #include "p6/p6_utf8.h"
+#include "ui_internal.h"
 
 #include <png.h>
 #include <stdio.h>
@@ -189,6 +190,19 @@ bool mzt_tray_shown(mzt_tray *tray) {
     return tray->asked_shown;
 }
 
+double mzt_tray_volume(mzt_tray *tray, double reported, int delta, double now_ms) {
+    double from = now_ms < tray->volume_until_ms ? tray->volume : reported;
+    tray->volume = SDL_clamp(from + (double)delta, 0.0, 100.0);
+    tray->volume_until_ms = now_ms + 500.0;
+    return tray->volume;
+}
+
+void mzt_tray_scroll(mzt_tray *tray, mzt_ipc *ipc, int delta, double now_ms) {
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    if (delta == 0 || !mzt_ui_shows_player_volume(st)) return;
+    (void)mzt_ipc_volume(ipc, mzt_tray_volume(tray, st->volume_percent, delta, now_ms));
+}
+
 mzt_tray_action mzt_tray_poll(mzt_tray *tray, int *volume_delta) {
     if (volume_delta) *volume_delta = 0;
     if (!tray || !tray->item) return MZT_TRAY_ACT_NONE;
@@ -204,7 +218,8 @@ mzt_tray_action mzt_tray_poll(mzt_tray *tray, int *volume_delta) {
                 return MZT_TRAY_ACT_DETACH_QUIT;
             break;
         case USH_TRAY_EVENT_SCROLL:
-            if (volume_delta && event.scroll_delta != 0) *volume_delta += event.scroll_delta > 0 ? 5 : -5;
+            if (volume_delta && !event.scroll_horizontal && event.scroll_delta != 0)
+                *volume_delta += event.scroll_delta > 0 ? 5 : -5;
             break;
         case USH_TRAY_EVENT_NONE: break;
         }
