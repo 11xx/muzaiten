@@ -39,6 +39,7 @@
 #include "features/QueryVectorCache.h"
 #include "features/QualityRank.h"
 #include "ipc/IpcSocket.h"
+#include "cli/CallCli.h"
 #include "cli/DesktopControlCli.h"
 #include "reco/GenreCuration.h"
 #include "reco/RadioProfile.h"
@@ -394,6 +395,8 @@ void printUsage()
         "  rate clear              remove the user rating\n"
         "  queue [--offset N] [--limit N] [--around-current]\n"
         "                          list the queue or a viewport slice (current row marked with >)\n"
+        "  call [--read-only] COMMAND [JSON|-]  send any player command and print the JSON reply\n"
+        "  call --list             list the commands that read or change the player\n"
         "  runtime start|status|stop  start, inspect, or cleanly stop the standalone runtime\n"
         "  telemetry-query status|enable|disable|artwork [--missing] [--limit N] [--view queue|current] [--json]\n"
         "                          inspect or toggle debug telemetry and explain artwork resolution\n"
@@ -4000,6 +4003,7 @@ int main(int argc, char **argv) try
         || command == "quit" || command == "playback-timing"
         || command == "navigate" || command == "ui-state")
         return runDesktopControlCli(command, arguments, json);
+    if (command == "call") return runCall(std::move(arguments));
     if (command == "import") return runPortableImport(arguments, json);
     if (command == "export") return runPortableExport(arguments, json);
     if (command == "matches") return runPortableMatches(arguments, json, false);
@@ -4142,6 +4146,7 @@ int main(int argc, char **argv) try
             args["input"] = std::move(input);
         } else return fail("Unknown extensions verb");
         command = "extensions-" + verb;
+        arguments.clear();
     }
     if (command == "extensions-log") {
         if (arguments.size() != 1) return fail("extensions-log needs an extension ID");
@@ -4152,6 +4157,7 @@ int main(int argc, char **argv) try
         if (arguments.size() != 2) return fail("play-extension needs an extension ID and item ID");
         args["extension"] = arguments[0];
         args["item"] = arguments[1];
+        arguments.clear();
     }
     bool runtimeStopWait = false;
     int runtimeStopTimeoutMs = 15000;
@@ -4666,6 +4672,9 @@ int main(int argc, char **argv) try
         } else {
             return fail("telemetry-query subcommand must be status, enable, disable, or artwork");
         }
+    } else if (!arguments.empty() && !command.starts_with('-')) {
+        return fail(std::format("{} takes no \"{}\" here. Pass values with muzaiten call {} JSON", command,
+                                arguments.front(), command));
     }
 
     const auto generation = StoreGeneration::process();

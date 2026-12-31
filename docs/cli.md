@@ -101,6 +101,24 @@ Confirm a new key with `--confirm-key FINGERPRINT` after verifying it.
 `extensions auto-update ID on` for signed updates when idle.
 `extensions invoke ID ACTION` runs a declared action.
 
+### Any other command
+
+`muzaiten call` sends any command of the [player's own
+interface](internals/runtime-ipc.md) and prints the reply as one line of
+JSON. It exits with 0 only when the reply says `"ok": true`.
+
+```sh
+muzaiten call --list
+muzaiten call history-list '{"limit": 5}'
+muzaiten call playlist-create '{"name": "Evening"}'
+echo '{"paths": ["/music/song.flac"]}' | muzaiten call enqueue -
+```
+
+`--list` names the commands that read or change music, playback and
+playlists. With `--read-only`, the player refuses every command that would
+change something. `--timeout MS` sets how long to wait, 30000 by default.
+The replies belong to the player's interface and can gain fields.
+
 ## Control an open window
 
 ```sh

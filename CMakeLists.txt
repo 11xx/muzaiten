@@ -1251,6 +1251,7 @@ muzaiten_require_qt_free(muzaiten_cli "")
 add_executable(muzaiten
     src/app/RuntimeMain.cpp
     src/cli/StorageCheck.cpp
+    src/cli/CallCli.cpp
     src/cli/DesktopControlCli.cpp
     src/cli/ForceQuit.cpp
     src/cli/MuzaitenCtl.cpp
