@@ -1096,6 +1096,9 @@ set_tests_properties(test_umber_link PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL T
 add_test(NAME test_umber_slow_tray COMMAND ${umber_display} "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/check_umber_slow_tray.py" "$<TARGET_FILE:muzaiten>")
 set_tests_properties(test_umber_slow_tray PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 240)
+add_test(NAME test_umber_idle COMMAND ${umber_display} "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_umber_idle.py" "$<TARGET_FILE:muzaiten-umber>")
+set_tests_properties(test_umber_idle PROPERTIES RUN_SERIAL TRUE)
 add_test(NAME test_umber_boot COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/check_umber_boot.py" "$<TARGET_FILE:muzaiten>")
 add_test(NAME test_cli_version
