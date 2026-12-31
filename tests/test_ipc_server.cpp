@@ -190,6 +190,7 @@ public:
         NT_CASE(rejectsOversizedCompleteRequest)
         NT_CASE(deferredReplyKeepsRequestOrder)
         NT_CASE(deferredReplyNotifiesOnClientDisconnect)
+        NT_CASE(deferredReplyReachesClientThatClosedItsSendingSide)
         NT_CASE(multiplexedRequestsBypassHeadOfLineBlockingAndPreserveFifo)
         NT_CASE(headOfLineLargeReplySucceedsWhileOutOfOrderAndBackloggedEvict)
         NT_CASE(refusedDeferReplyReturnsEmptyCallable)
@@ -217,6 +218,7 @@ public:
     void rejectsOversizedCompleteRequest();
     void deferredReplyKeepsRequestOrder();
     void deferredReplyNotifiesOnClientDisconnect();
+    void deferredReplyReachesClientThatClosedItsSendingSide();
     void multiplexedRequestsBypassHeadOfLineBlockingAndPreserveFifo();
     void headOfLineLargeReplySucceedsWhileOutOfOrderAndBackloggedEvict();
     void refusedDeferReplyReturnsEmptyCallable();
@@ -569,6 +571,38 @@ void IpcServerTest::deferredReplyNotifiesOnClientDisconnect()
         NT_WAIT(50);
         NT_COMPARE(disconnects, 0);
     }
+}
+
+void IpcServerTest::deferredReplyReachesClientThatClosedItsSendingSide()
+{
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    NT_VERIFY(fd >= 0);
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    NT_VERIFY(m_path.size() < sizeof(address.sun_path));
+    std::memcpy(address.sun_path, m_path.c_str(), m_path.size() + 1);
+    NT_COMPARE(::connect(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)), 0);
+    nt::TestSocket socket;
+    socket.adoptFd(fd);
+
+    // What `printf ... | socat - UNIX-CONNECT:...` does.
+    socket.write(R"({"command":"later"})" "\n" R"({"command":"echo","args":{"n":2}})" "\n");
+    socket.flush();
+    NT_COMPARE(::shutdown(fd, SHUT_WR), 0);
+    NT_VERIFY(nt::waitFor([&] { return static_cast<bool>(m_deferred); }, 2000));
+    (void)nt::waitFor([] { return false; }, 50);
+    m_deferred(Json{{"answered", "later"}});
+
+    std::string data;
+    NT_VERIFY(nt::waitFor([&] {
+        data += socket.readAll();
+        return countChar(data, '\n') >= 2;
+    }, 2000));
+    const auto lines = splitByNewline(data);
+    NT_COMPARE(muzaiten::native::getString(parseObj(lines[0]), "answered"), std::string("later"));
+    NT_VERIFY(muzaiten::native::getBool(parseObj(lines[1]), "ok"));
+    // With everything answered, the server closes its side too.
+    NT_VERIFY(nt::waitFor([&] { return m_server->connectedClientCount() == 0; }, 2000));
 }
 
 void IpcServerTest::multiplexedRequestsBypassHeadOfLineBlockingAndPreserveFifo()
