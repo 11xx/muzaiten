@@ -1171,6 +1171,8 @@
 
 ### Fixed
 
+- The player starts right away after it was killed in the first moment of an
+  earlier start. An empty lock file refused every start for about 30 seconds.
 - After an older library is upgraded, its songs can be browsed, searched,
   played, rated, liked, disliked and used for Radio and playlists before the
   first scan. A song whose file is found changed or missing when its turn is
