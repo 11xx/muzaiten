@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 typedef enum dsl_ctx_kind {
@@ -1365,6 +1366,12 @@ bool mzt_atomic_write_file(const char *path, const void *data, size_t len,
         if (err != NULL && err_cap > 0U) snprintf(err, err_cap, "invalid file path");
         return false;
     }
+
+    /* Settings are often links into a folder kept under version control. Write the file
+     * behind the link, because a rename onto the link would replace it. */
+    char target[PATH_MAX];
+    struct stat st;
+    if (lstat(path, &st) == 0 && S_ISLNK(st.st_mode) && realpath(path, target) != NULL) path = target;
 
     const char *slash = strrchr(path, '/');
     if (slash != NULL && slash > path) {
