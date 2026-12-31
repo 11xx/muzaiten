@@ -1,0 +1,710 @@
+#!/usr/bin/env python3
+"""Let MPD clients control a running muzaiten.
+
+Speaks the MPD protocol on one side and the player's own local connection on
+the other. Listens on this computer only, unless a password file is given.
+"""
+
+import argparse
+import asyncio
+import hmac
+import ipaddress
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+VERSION = "0.23.0"
+PAGE = 5000
+CHUNK = 8192
+TAGS = {"artist": "artist", "albumartist": "album_artist", "album": "album", "title": "title",
+        "track": "track_number", "disc": "disc_number", "date": "date", "genre": "genre"}
+NAMES = {"artist": "Artist", "albumartist": "AlbumArtist", "album": "Album", "title": "Title",
+         "track": "Track", "disc": "Disc", "date": "Date", "genre": "Genre"}
+UNKNOWN = {"[unknown artist]", "[unknown album]", "Unknown artist", "Unknown release"}
+
+
+class Refusal(Exception):
+    """An answer that MPD writes as ACK."""
+
+    def __init__(self, message, code=2):
+        super().__init__(message)
+        self.code = code
+
+
+class Player:
+    """One connection for commands and one that listens for changes."""
+
+    def __init__(self, socket_path):
+        self.path = socket_path
+        self.lock = asyncio.Lock()
+        self.stream = None
+        self.status = {}
+        self.versions = {"player": 0, "mixer": 0, "options": 0, "playlist": 0, "database": 0, "stored_playlist": 0}
+        self.changed = asyncio.Condition()
+        self.ids = {}
+        self.songs = None
+
+    async def ask(self, command, **args):
+        async with self.lock:
+            for attempt in (0, 1):
+                try:
+                    if self.stream is None:
+                        self.stream = await asyncio.open_unix_connection(self.path, limit=256 * 1024 * 1024)
+                    reader, writer = self.stream
+                    writer.write(json.dumps({"command": command, "args": args}).encode() + b"\n")
+                    await writer.drain()
+                    line = await reader.readline()
+                    if not line:
+                        raise ConnectionError("the player closed")
+                    break
+                except (OSError, ConnectionError) as error:
+                    self.stream = None
+                    if attempt:
+                        raise Refusal("muzaiten is not running", 52) from error
+        reply = json.loads(line)
+        if not reply.get("ok"):
+            raise Refusal(reply.get("error", "refused"), 50 if reply.get("code") == "not-found" else 2)
+        return reply
+
+    async def follow(self):
+        """Turn the player's changes into MPD's names for them."""
+        while True:
+            try:
+                reader, writer = await asyncio.open_unix_connection(self.path, limit=256 * 1024 * 1024)
+
+                def send(command, writer=writer, **args):
+                    writer.write(json.dumps({"command": command, "args": args}).encode() + b"\n")
+
+                send("subscribe", domains=["playback", "queue", "library", "playlists"])
+                send("sync", offset=0, limit=1)
+                while line := await reader.readline():
+                    message = json.loads(line)
+                    if message.get("type") == "rebase-required":
+                        send("sync", offset=0, limit=1)
+                    if message.get("type") == "delta":
+                        send("ack", revision=message.get("revision", 0))
+                        if message.get("domain") == "library":
+                            self.songs = None
+                            await self.announce({"database"})
+                        elif message.get("domain") == "playlists":
+                            await self.announce({"stored_playlist"})
+                    if message.get("status"):
+                        await self.announce(self.differences(message["status"]))
+            except OSError:
+                pass
+            await asyncio.sleep(3)
+
+    def differences(self, status):
+        def parts(value):
+            playback, timebase = value.get("playback", {}), value.get("timebase", {})
+            return {"player": (playback.get("state"), value.get("queue", {}).get("current_index"),
+                               value.get("play_instance_id"), json.dumps(timebase, sort_keys=True)),
+                    "mixer": playback.get("volume"),
+                    "options": (playback.get("repeat"), playback.get("shuffle")),
+                    "playlist": value.get("queue_revision")}
+        old, new = parts(self.status), parts(status)
+        self.status = status
+        return {name for name in new if new[name] != old[name]}
+
+    async def announce(self, names):
+        if names:
+            async with self.changed:
+                for name in names:
+                    self.versions[name] += 1
+                self.changed.notify_all()
+
+    def number(self, occurrence):
+        """MPD wants a number where the player has a name for a place in the queue."""
+        return self.ids.setdefault(occurrence, len(self.ids) + 1)
+
+    async def library(self):
+        if self.songs is None:
+            songs, offset = [], 0
+            while True:
+                page = await self.ask("library-tracks", offset=offset, limit=PAGE)
+                songs += page["tracks"]
+                offset += len(page["tracks"])
+                if not page["has_more"] or not page["tracks"]:
+                    break
+            songs.sort(key=lambda song: song["path"])
+            self.songs = songs
+        return self.songs
+
+
+def words(line):
+    """Split one command as MPD does: quotes with backslash escapes."""
+    found, at = [], 0
+    while at < len(line):
+        if line[at] in " \t":
+            at += 1
+            continue
+        word, quoted = [], line[at] == '"'
+        at += quoted
+        while at < len(line) and (line[at] != '"' if quoted else line[at] not in " \t"):
+            if quoted and line[at] == "\\" and at + 1 < len(line):
+                at += 1
+            word.append(line[at])
+            at += 1
+        if quoted:
+            if at >= len(line):
+                raise Refusal("Missing closing '\"'", 5)
+            at += 1
+        found.append("".join(word))
+    return found
+
+
+def uri(path):
+    return path.lstrip("/") if path.startswith("/") else path
+
+
+def file_of(name):
+    return "/" + uri(name)
+
+
+def song_lines(row):
+    lines = [f"file: {uri(row['path'])}"]
+    for tag, key in TAGS.items():
+        value = row.get(key)
+        if value and value not in UNKNOWN:
+            lines += [f"{NAMES[tag]}: {part}" for part in (str(value).split("; ") if tag == "genre" else [value])]
+    seconds = row.get("duration_ms", 0) / 1000
+    return lines + [f"Time: {round(seconds)}", f"duration: {seconds:.3f}"]
+
+
+def span(word, count):
+    start, _, end = word.partition(":")
+    try:
+        first = int(start)
+        last = first + 1 if not _ else int(end) if end else count
+    except ValueError as error:
+        raise Refusal("Integer or range expected") from error
+    if first < 0 or first > last or first > count:
+        raise Refusal("Bad song index")
+    return range(first, min(last, count))
+
+
+def matcher(words_, exact):
+    """Build a test from `TYPE WHAT ...` pairs or a filter expression."""
+    pairs = []
+    if words_ and words_[0].startswith("("):
+        for clause in words_[0].strip("()").split(") AND ("):
+            tag, _, rest = clause.partition(" ")
+            operator, _, value = rest.partition(" ")
+            value = value.strip()[1:-1].replace("\\'", "'").replace('\\"', '"').replace("\\\\", "\\")
+            if tag == "base":
+                value = rest.strip("'\"")
+            elif operator not in ("==", "contains", "!="):
+                raise Refusal("This filter is not supported")
+            pairs.append((tag.lower(), "==" if operator == "==" and exact else operator, value))
+    else:
+        if len(words_) % 2:
+            raise Refusal("Incorrect arguments")
+        pairs = [(tag.lower(), "==" if exact else "contains", value) for tag, value in zip(words_[::2], words_[1::2])]
+    for tag, _, _ in pairs:
+        if tag not in TAGS and tag not in ("any", "file", "base"):
+            raise Refusal(f"Unknown filter type: {tag}")
+
+    def values(row, tag):
+        if tag == "file":
+            return [uri(row["path"])]
+        names = TAGS.values() if tag == "any" else [TAGS[tag]]
+        return [str(row.get(name) or "") for name in names]
+
+    def test(row):
+        for tag, operator, value in pairs:
+            if tag == "base":
+                if not (row["path"] + "/").startswith(file_of(value).rstrip("/") + "/"):
+                    return False
+                continue
+            have = values(row, tag)
+            if have[0] in UNKNOWN:
+                have = [""]
+            if operator == "==":
+                hit = value in have
+            elif operator == "!=":
+                hit = value not in have
+            else:
+                hit = any(value.casefold() in item.casefold() for item in have)
+            if not hit:
+                return False
+        return True
+    return test
+
+
+class Client:
+    def __init__(self, player, reader, writer, password):
+        self.player, self.reader, self.writer, self.password = player, reader, writer, password
+        self.allowed = not password
+        self.seen = dict(player.versions)
+
+    async def run(self):
+        self.writer.write(f"OK MPD {VERSION}\n".encode())
+        batch, marked = None, False
+        while line := await self.reader.readline():
+            text = line.decode("utf-8", "replace").rstrip("\r\n")
+            # Commands are lowercase. Anything else ends the connection, as in MPD, so
+            # that a web page can't hide commands in a request to this address.
+            if not "a" <= text[:1] <= "z":
+                return
+            if text in ("command_list_begin", "command_list_ok_begin"):
+                batch, marked = [], text == "command_list_ok_begin"
+                continue
+            if batch is not None and text != "command_list_end":
+                batch.append(text)
+                if len(batch) > 10000:
+                    return
+                continue
+            commands, batch = ([text], None) if batch is None else (batch, None)
+            out = []
+            for position, command in enumerate(commands):
+                name = ""
+                try:
+                    parts = words(command)
+                    name = parts[0] if parts else ""
+                    if name == "close":
+                        return
+                    answer = await self.handle(name, parts[1:])
+                    if isinstance(answer, bytes):
+                        out.append(answer)
+                    else:
+                        out += [f"{row}\n".replace("\r", " ").encode() for row in answer or ()]
+                    if marked:
+                        out.append(b"list_OK\n")
+                except Refusal as refusal:
+                    out.append(f"ACK [{refusal.code}@{position}] {{{name}}} {refusal}\n".encode())
+                    break
+                except (IndexError, ValueError, KeyError, TypeError):
+                    out.append(f"ACK [2@{position}] {{{name}}} Incorrect arguments\n".encode())
+                    break
+            else:
+                out.append(b"OK\n")
+            marked = False
+            self.writer.write(b"".join(out))
+            await self.writer.drain()
+
+    async def handle(self, name, args):
+        if not self.allowed and name not in ("password", "ping", "commands", "notcommands"):
+            raise Refusal(f"you don't have permission for \"{name}\"", 4)
+        method = getattr(self, "do_" + name, None)
+        if method is None:
+            raise Refusal(f'unknown command "{name}"', 5)
+        return await method(*args)
+
+    # Connection
+    async def do_ping(self):
+        return []
+
+    async def do_password(self, word):
+        if not self.password or not hmac.compare_digest(word.encode(), self.password.encode()):
+            raise Refusal("incorrect password", 3)
+        self.allowed = True
+
+    async def do_commands(self):
+        return [f"command: {name[3:]}" for name in sorted(dir(self)) if name.startswith("do_")]
+
+    async def do_notcommands(self):
+        return []
+
+    async def do_tagtypes(self, *_):
+        return [] if _ else [f"tagtype: {name}" for name in NAMES.values()]
+
+    async def do_urlhandlers(self):
+        return []
+
+    async def do_decoders(self):
+        return []
+
+    async def do_binarylimit(self, _):
+        return []
+
+    async def do_idle(self, *names):
+        wanted = set(names) or set(self.player.versions)
+
+        def news():
+            return [name for name, version in self.player.versions.items()
+                    if name in wanted and version != self.seen[name]]
+
+        async def wait():
+            async with self.player.changed:
+                await self.player.changed.wait_for(news)
+
+        # `noidle` is the only thing that a waiting client may send.
+        waiting, reading = asyncio.create_task(wait()), asyncio.create_task(self.reader.readline())
+        done, _ = await asyncio.wait({waiting, reading}, return_when=asyncio.FIRST_COMPLETED)
+        waiting.cancel()
+        if reading in done:
+            if reading.result().strip() != b"noidle":
+                raise ConnectionError("a waiting client sent something else")
+        else:
+            self.reader = Joined(reading, self.reader)
+        found = news()
+        for name in found:
+            self.seen[name] = self.player.versions[name]
+        return [f"changed: {name}" for name in found]
+
+    async def do_noidle(self):
+        return []
+
+    # State
+    async def do_status(self):
+        status = await self.player.ask("status")
+        playback, queue = status["playback"], status["queue"]
+        state = {"playing": "play", "buffering": "play", "loading": "play", "paused": "pause"}.get(playback["state"], "stop")
+        repeat, shuffle = playback.get("repeat", "off"), playback.get("shuffle", "off")
+        rows = [f"volume: {round(playback.get('volume', 100))}", f"repeat: {int(repeat != 'off')}",
+                f"random: {int(shuffle != 'off')}", f"single: {int(repeat == 'one')}", "consume: 0",
+                f"playlist: {status['queue_revision']}", f"playlistlength: {queue['count']}", f"state: {state}"]
+        index = queue["current_index"]
+        if index >= 0:
+            page = (await self.player.ask("queue-slice", offset=index, limit=2))["tracks"]
+            rows += [f"song: {index}", f"songid: {self.player.number(page[0]['occurrence_id'])}"] if page else []
+            if len(page) > 1:
+                rows += [f"nextsong: {index + 1}", f"nextsongid: {self.player.number(page[1]['occurrence_id'])}"]
+        if state != "stop":
+            elapsed, duration = playback.get("elapsed", 0), playback.get("duration", 0)
+            audio = status.get("audio", {})
+            rows += [f"time: {int(elapsed)}:{round(duration)}", f"elapsed: {elapsed:.3f}", f"duration: {duration:.3f}",
+                     f"bitrate: {audio.get('bitrate_kbps', 0)}"]
+            if audio.get("sample_rate_hz"):
+                rows.append(f"audio: {audio['sample_rate_hz']}:{audio.get('bit_depth') or 'f'}:{audio.get('channels', 2)}")
+        if playback.get("error"):
+            rows.append(f"error: {playback['error']}")
+        return rows
+
+    async def do_stats(self):
+        songs = await self.player.library()
+        return [f"artists: {len({song.get('artist') for song in songs})}",
+                f"albums: {len({(song.get('album_artist'), song.get('album')) for song in songs})}",
+                f"songs: {len(songs)}", "uptime: 0", "playtime: 0", "db_update: 0",
+                f"db_playtime: {sum(song.get('duration_ms', 0) for song in songs) // 1000}"]
+
+    async def do_outputs(self):
+        return ["outputid: 0", "outputname: muzaiten", "plugin: muzaiten", "outputenabled: 1"]
+
+    async def do_replay_gain_status(self):
+        return ["replay_gain_mode: off"]
+
+    async def do_getvol(self):
+        return [f"volume: {round((await self.player.ask('status'))['playback'].get('volume', 100))}"]
+
+    # Queue
+    async def queue(self, offset=0, limit=0):
+        slice_ = await self.player.ask("queue-slice", offset=offset, **({"limit": limit} if limit else {}))
+        return slice_["tracks"]
+
+    def row(self, position, track):
+        return song_lines(track) + [f"Pos: {position}", f"Id: {self.player.number(track['occurrence_id'])}"]
+
+    async def place(self, number):
+        for position, track in enumerate(await self.all_rows()):
+            if self.player.number(track["occurrence_id"]) == int(number):
+                return position, track
+        raise Refusal("No such song", 50)
+
+    async def all_rows(self):
+        return (await self.player.ask("queue"))["tracks"]
+
+    async def do_currentsong(self):
+        index = (await self.player.ask("status"))["queue"]["current_index"]
+        tracks = await self.queue(index, 1) if index >= 0 else []
+        return self.row(index, tracks[0]) if tracks else []
+
+    async def do_playlistinfo(self, where=None):
+        tracks = await self.all_rows()
+        return [line for position in (span(where, len(tracks)) if where else range(len(tracks)))
+                for line in self.row(position, tracks[position])]
+
+    async def do_playlistid(self, number=None):
+        return self.row(*await self.place(number)) if number else await self.do_playlistinfo()
+
+    async def do_plchanges(self, _version, where=None):
+        return await self.do_playlistinfo(where)
+
+    async def do_plchangesposid(self, _version, _where=None):
+        return [line for position, track in enumerate(await self.all_rows())
+                for line in (f"cpos: {position}", f"Id: {self.player.number(track['occurrence_id'])}")]
+
+    async def paths(self, name):
+        path = file_of(name).rstrip("/")
+        known = [song["path"] for song in await self.player.library()
+                 if not path or song["path"] == path or song["path"].startswith(path + "/")]
+        if not known:
+            raise Refusal("No such directory", 50)
+        return known
+
+    async def do_add(self, name, position=None):
+        await self.insert(await self.paths(name), position)
+
+    async def do_addid(self, name, position=None):
+        paths = await self.paths(name)
+        if len(paths) != 1:
+            raise Refusal("Not a song", 50)
+        at = await self.insert(paths, position)
+        return [f"Id: {self.player.number((await self.queue(at, 1))[0]['occurrence_id'])}"]
+
+    async def insert(self, paths, position):
+        if position is None:
+            at = (await self.player.ask("status"))["queue"]["count"]
+            await self.player.ask("enqueue", paths=paths)
+            return at
+        at = int(position)
+        await self.player.ask("queue-insert", paths=paths, destination=at)
+        return at
+
+    async def do_clear(self):
+        await self.player.ask("queue-clear")
+
+    async def do_delete(self, where):
+        tracks = await self.all_rows()
+        rows = [tracks[position]["occurrence_id"] for position in span(where, len(tracks))]
+        if not rows:
+            raise Refusal("Bad song index")
+        await self.player.ask("queue-remove", occurrences=rows)
+
+    async def do_deleteid(self, number):
+        await self.player.ask("queue-remove", occurrences=[(await self.place(number))[1]["occurrence_id"]])
+
+    async def do_move(self, where, to):
+        tracks = await self.all_rows()
+        moving = span(where, len(tracks))
+        destination = int(to) + (len(moving) if int(to) > moving.start else 0)
+        await self.player.ask("queue-move", rows=list(moving), destination=destination)
+
+    async def do_moveid(self, number, to):
+        await self.do_move(str((await self.place(number))[0]), to)
+
+    # Transport
+    async def do_play(self, position=None):
+        if position in (None, "-1"):
+            await self.player.ask("play")
+        else:
+            await self.player.ask("queue-jump", index=int(position))
+
+    async def do_playid(self, number=None):
+        await self.do_play(None if number in (None, "-1") else (await self.place(number))[0])
+
+    async def do_pause(self, state=None):
+        await self.player.ask({"1": "pause", "0": "play"}.get(state, "play-pause"))
+
+    async def do_stop(self):
+        await self.player.ask("stop")
+
+    async def do_next(self):
+        await self.player.ask("next")
+
+    async def do_previous(self):
+        await self.player.ask("prev")
+
+    async def do_seekcur(self, where):
+        await self.player.ask("seek", **({"offset_ms": float(where) * 1000} if where[0] in "+-" else {"ms": float(where) * 1000}))
+
+    async def do_seek(self, position, where):
+        if (await self.player.ask("status"))["queue"]["current_index"] != int(position):
+            await self.do_play(position)
+        await self.do_seekcur(where)
+
+    async def do_seekid(self, number, where):
+        await self.do_seek((await self.place(number))[0], where)
+
+    async def do_setvol(self, level):
+        await self.player.ask("volume", percent=int(level))
+
+    async def do_volume(self, change):
+        await self.player.ask("volume", delta_percent=int(change))
+
+    async def do_repeat(self, on):
+        await self.player.ask("repeat", mode="all" if int(on) else "off")
+
+    async def do_single(self, on):
+        mode = (await self.player.ask("status"))["playback"].get("repeat", "off")
+        if on != "0" or mode == "one":
+            await self.player.ask("repeat", mode="one" if on != "0" else "all")
+
+    async def do_random(self, on):
+        await self.player.ask("shuffle", mode="queue" if int(on) else "off")
+
+    # Library
+    async def do_lsinfo(self, name=""):
+        path = file_of(name).rstrip("/")
+        if not path:
+            roots = (await self.player.ask("library-roots-list"))["roots"]
+            return [f"directory: {uri(root['path'])}" for root in roots] + await self.do_listplaylists()
+        folders, songs = set(), []
+        for song in await self.player.library():
+            if not song["path"].startswith(path + "/"):
+                continue
+            rest = song["path"][len(path) + 1:]
+            if "/" in rest:
+                folders.add(rest.split("/", 1)[0])
+            else:
+                songs += song_lines(song)
+        if not folders and not songs:
+            return song_lines(await self.known(name))
+        return [f"directory: {uri(path)}/{folder}" for folder in sorted(folders)] + songs
+
+    async def known(self, name):
+        for song in await self.player.library():
+            if song["path"] == file_of(name):
+                return song
+        raise Refusal("No such directory", 50)
+
+    async def do_listall(self, name=""):
+        return [f"file: {uri(path)}" for path in await self.paths(name)]
+
+    async def do_listallinfo(self, name=""):
+        wanted = set(await self.paths(name))
+        return [line for song in await self.player.library() if song["path"] in wanted for line in song_lines(song)]
+
+    async def found(self, args, exact):
+        args, window = list(args), None
+        while len(args) >= 2 and args[-2] in ("window", "sort"):
+            if args[-2] == "window":
+                window = args[-1]
+            del args[-2:]
+        test = matcher(args, exact)
+        songs = [song for song in await self.player.library() if test(song)]
+        return [songs[at] for at in span(window, len(songs))] if window else songs
+
+    async def do_find(self, *args):
+        return [line for song in await self.found(args, True) for line in song_lines(song)]
+
+    async def do_search(self, *args):
+        return [line for song in await self.found(args, False) for line in song_lines(song)]
+
+    async def do_findadd(self, *args):
+        if songs := await self.found(args, True):
+            await self.player.ask("enqueue", paths=[song["path"] for song in songs])
+
+    async def do_searchadd(self, *args):
+        if songs := await self.found(args, False):
+            await self.player.ask("enqueue", paths=[song["path"] for song in songs])
+
+    async def do_count(self, *args):
+        songs = await self.found(args, True)
+        return [f"songs: {len(songs)}", f"playtime: {sum(song.get('duration_ms', 0) for song in songs) // 1000}"]
+
+    async def do_list(self, tag, *args):
+        tag, args, groups = tag.lower(), list(args), []
+        if tag != "file" and tag not in TAGS:
+            raise Refusal(f"Unknown tag type: {tag}")
+        while len(args) >= 2 and args[-2] == "group":
+            groups.insert(0, args[-1].lower())
+            del args[-2:]
+        if tag == "album" and len(args) == 1 and not args[0].startswith("("):
+            args = ["artist", args[0]]
+        order = [*groups, tag]
+        rows = set()
+        for song in await self.found(args, True):
+            rows.add(tuple("" if song.get(TAGS.get(name, "path")) in UNKNOWN else str(song.get(TAGS.get(name, "path")) or "")
+                           for name in order))
+        lines, before = [], [None] * len(order)
+        for row in sorted(rows):
+            for at, value in enumerate(row):
+                if at == len(order) - 1 or row[:at + 1] != tuple(before[:at + 1]):
+                    lines.append(f"{NAMES.get(order[at], 'file')}: {uri(value) if order[at] == 'file' else value}")
+            before = list(row)
+        return lines
+
+    async def do_albumart(self, name, offset):
+        path = file_of(name)
+        # Only songs that the player offers, so that a client can't probe other files.
+        if not any(song["path"] == path for songs in (await self.player.library(), await self.all_rows()) for song in songs):
+            raise Refusal("No file exists", 50)
+        cover = await self.player.ask("artwork-resolve", path=path, size=512)
+        if not cover.get("path"):
+            raise Refusal("No file exists", 50)
+        image, at = Path(cover["path"]).read_bytes(), int(offset)
+        part = image[at:at + CHUNK] if 0 <= at <= len(image) else b""
+        return (f"size: {len(image)}\ntype: {cover['mime']}\nbinary: {len(part)}\n".encode() + part + b"\n")
+
+    do_readpicture = do_albumart
+
+    async def do_update(self, *_):
+        await self.player.ask("library-scan-start")
+        return ["updating_db: 1"]
+
+    # Playlists
+    async def playlists(self):
+        return (await self.player.ask("playlists-list"))["playlists"]
+
+    async def playlist(self, name):
+        for playlist in await self.playlists():
+            if playlist["name"] == name:
+                key = {"core_id": playlist["core_id"]} if playlist.get("core_id") else {"id": playlist["id"]}
+                return key, [
+                    item["track"] for item in (await self.player.ask("playlist-tracks", limit=1_000_000, **key))["items"]
+                    if item["track"].get("path")]
+        raise Refusal("No such playlist", 50)
+
+    async def do_listplaylists(self):
+        return [f"playlist: {playlist['name']}" for playlist in await self.playlists()]
+
+    async def do_listplaylist(self, name, *_):
+        return [f"file: {uri(track['path'])}" for track in (await self.playlist(name))[1]]
+
+    async def do_listplaylistinfo(self, name, *_):
+        return [line for track in (await self.playlist(name))[1] for line in song_lines(track)]
+
+    async def do_load(self, name, *_):
+        await self.player.ask("playlist-enqueue", **(await self.playlist(name))[0])
+
+
+class Joined:
+    """A reader whose next line is already being waited for."""
+
+    def __init__(self, first, rest):
+        self.first, self.rest = first, rest
+
+    async def readline(self):
+        if self.first is not None:
+            first, self.first = self.first, None
+            return await first
+        return await self.rest.readline()
+
+
+async def serve(options):
+    socket_path = options.player or json.loads(subprocess.run(
+        [options.muzaiten, "runtime", "status", "--json"], capture_output=True, text=True, check=True).stdout)["runtime_socket"]
+    password = Path(options.password_file).read_text().strip() if options.password_file else ""
+    player = Player(socket_path)
+
+    async def connected(reader, writer):
+        try:
+            await Client(player, reader, writer, password).run()
+        except (ConnectionError, ValueError):
+            pass
+        finally:
+            writer.close()
+
+    if options.listen.startswith("/"):
+        old = os.umask(0o177)
+        server = await asyncio.start_unix_server(connected, options.listen)
+        os.umask(old)
+    else:
+        host, _, port = options.listen.rpartition(":")
+        if not ipaddress.ip_address(host.strip("[]")).is_loopback and not password:
+            sys.exit("muzaiten-mpd: other computers can reach this address, so it needs --password-file")
+        server = await asyncio.start_server(connected, host.strip("[]"), int(port))
+    print(f"muzaiten-mpd: listening on {options.listen}", flush=True)
+    async with server:
+        await asyncio.gather(player.follow(), server.serve_forever())
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--listen", default="127.0.0.1:6600", help="HOST:PORT or a socket path (%(default)s)")
+    parser.add_argument("--password-file", help="file with the password that clients must send")
+    parser.add_argument("--player", help="the player's socket, found through muzaiten by default")
+    parser.add_argument("--muzaiten", default="muzaiten", help=argparse.SUPPRESS)
+    try:
+        asyncio.run(serve(parser.parse_args()))
+    except KeyboardInterrupt:
+        pass
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+        sys.exit(f"muzaiten-mpd: {error}")
+
+
+if __name__ == "__main__":
+    main()
