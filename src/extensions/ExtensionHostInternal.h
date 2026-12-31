@@ -472,7 +472,11 @@ public:
     bool shutdownStarting = false, shutdownDraining = false, refreshPending = false, outboxClosed = false, outboxClosing = false;
     bool correlationsDrained = true, shutdownStorageClean = true;
     std::map<std::string, std::string> approvedPaths;
-    std::string startupStorageError, storageError;
+    std::string startupStorageError, storageError, storageNotice;
+    bool storageCheckRunning = false;
+    int storageCheckFailures = 0;
+    std::int64_t nextStorageCheckMs = 0;
+    std::optional<std::int64_t> storageRecoveredMs;
     bool reportStorageStarted = false;
     bool checkingFingerprints = false;
     muzaiten::native::NativeTimer maintenance, shutdownTimer, wakeTimer;
@@ -558,6 +562,8 @@ public:
     void appendReport(const PlaybackSessionEvent &event, MediaResolver::AdmissionDone done);
     void dispatchNextReportAppend(const std::string &id);
     void recoverStorageHealth();
+    void checkStorage();
+    std::int64_t storageRetryDelayMs(int failures) const;
     bool registerLease(const MediaLease &lease);
     std::optional<std::uint64_t> beginRead(const PlayableSource &source, bool speculative);
     void endRead(const std::string &extensionId, std::uint64_t reservation);

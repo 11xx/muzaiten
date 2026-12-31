@@ -1059,6 +1059,8 @@ upstream delivery uncertainty:
 
 - A failed local outbox append or unhealthy outbox blocks admission of new
   reportable service playback with `storage_unavailable` until storage recovers.
+  The host retries a queued append, or checks the outbox with a write that
+  changes no report, at intervals that grow to 15 seconds.
 - Upstream outages or helper crashes never stop active playback; unacknowledged
   rows remain safely in the local outbox for at-least-once idempotent retry.
 - Disabling an extension rejects new provider work, cancels queued consumers,

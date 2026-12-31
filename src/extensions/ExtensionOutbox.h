@@ -98,6 +98,8 @@ public:
     void pendingForConnection(std::string extension, std::string connectionId, bool allowLegacy, std::int64_t after, int limit,
                               std::function<void(std::vector<ExtensionOutboxEvent>, std::string)> done);
     void acknowledge(std::string extension, std::vector<std::int64_t> delivered, Completion done);
+    // Commits a write that changes no report, to learn whether reports can be saved.
+    void checkWritable(Completion done);
     void backlogs(std::function<void(std::vector<ExtensionBacklog>, std::string)> done);
     void manageReports(ExtensionReportGroup group, ExtensionConnectionRef current, std::size_t connections,
                        ExtensionReportAction action, Completion done);
