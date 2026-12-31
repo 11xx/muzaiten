@@ -346,6 +346,7 @@ public:
         NT_CASE(shortSuccessorCannotCancelPendingHandoff)
         NT_CASE(lateStopSuppressionCancelsConsumedSuccessor)
         NT_CASE(gaplessHandoffsCommitEverySuccessorAtZero)
+        NT_CASE(startingASongOverDropsItsFingerprint)
         NT_CASE(pipelineRebuildInvalidatesArmedHandoff)
         NT_CASE(pauseDuringArmedHandoffResumesTheAudibleTrack)
         NT_DATA_CASE(cancelledHandoffErrorCannotRestartPreroll)
@@ -2211,6 +2212,29 @@ public:
         NT_COMPARE(errors.count(), std::size_t{0});
         NT_COMPARE(positionsAtAdvance, std::vector<std::int64_t>({0, 0}));
         NT_COMPARE(backend.state(), PlaybackBackend::State::Stopped);
+    }
+
+    // A fingerprint covers the opening as it is heard once. Going back to the
+    // beginning would put the first seconds in twice.
+    void startingASongOverDropsItsFingerprint()
+    {
+        nt::TempDir dir;
+        const std::string path = dir.filePathString("tone.wav");
+        NT_VERIFY(writeToneWav(path, 440.0, 6000));
+        GStreamerPlaybackBackend backend;
+        backend.setPlaybackFingerprintTarget("ext://example.fingerprint/one");
+        backend.play(fileUrlStd(path));
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() > 500, 5000);
+        NT_VERIFY(backend.m_fpArmed.load());
+        backend.seek(0);
+        NT_VERIFY(!backend.m_fpArmed.load());
+        NT_VERIFY(backend.m_fpTargetUri.empty());
+        backend.stop();
+
+        // Nothing was heard yet, so the capture has a clean beginning.
+        backend.setPlaybackFingerprintTarget("ext://example.fingerprint/two");
+        backend.seek(0);
+        NT_VERIFY(backend.m_fpArmed.load());
     }
 
     void pipelineRebuildInvalidatesArmedHandoff()

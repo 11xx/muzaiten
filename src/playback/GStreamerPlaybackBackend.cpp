@@ -2256,6 +2256,13 @@ void GStreamerPlaybackBackend::disarmFingerprintCapture()
     m_fpChannels = 0;
 }
 
+bool GStreamerPlaybackBackend::fingerprintHasAudio()
+{
+    if (!m_fpArmed.load(std::memory_order_acquire)) return false;
+    const std::scoped_lock locker(m_fpMutex);
+    return m_fp.active() && m_fp.capturedSeconds() > 0.0;
+}
+
 void GStreamerPlaybackBackend::handleSinkCapsForFingerprint(GstEvent *capsEvent)
 {
     if (!m_fpArmed.load(std::memory_order_acquire) || capsEvent == nullptr) return;
@@ -2498,7 +2505,7 @@ void GStreamerPlaybackBackend::seek(std::int64_t positionMs)
     serviceHandoffInterrupted("seek");
     assertRuntimeEntry();
     if (m_callbacks) m_callbacks->analysis.suspend();
-    if (positionMs > 0) disarmFingerprintCapture();
+    if (positionMs > 0 || fingerprintHasAudio()) disarmFingerprintCapture();
     noteTransportRequest();
     if (m_waitingStart) {
         m_waitingStart->seekMs = std::max<std::int64_t>(0, positionMs);
