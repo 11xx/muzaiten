@@ -131,6 +131,7 @@ public:
         NT_CASE(rollsOverSixteenSegmentsAndCleansScratch)
         NT_CASE(keepsNoNamedScratchWhileCopying)
         NT_CASE(uiConfigSnapshotRoundTripAndStaleCleanup)
+        NT_CASE(uiConfigWritesOnlyChangedFiles)
         NT_CASE(uiConfigRestoreDetectsCorruptionWithoutOverwriting)
         NT_CASE(uiConfigRejectsSymlinksTraversalAndNonRegular)
         NT_CASE(uiConfigEmptyAndAbsentDirectoriesSucceed)
@@ -150,6 +151,7 @@ public:
     void rollsOverSixteenSegmentsAndCleansScratch();
     void keepsNoNamedScratchWhileCopying();
     void uiConfigSnapshotRoundTripAndStaleCleanup();
+    void uiConfigWritesOnlyChangedFiles();
     void uiConfigRestoreDetectsCorruptionWithoutOverwriting();
     void uiConfigRejectsSymlinksTraversalAndNonRegular();
     void uiConfigEmptyAndAbsentDirectoriesSucceed();
@@ -811,6 +813,47 @@ void RecoveryDirectoryTest::uiConfigSnapshotRoundTripAndStaleCleanup()
     NT_COMPARE(liveFiles.size(), std::size_t{1});
     NT_COMPARE(muzaiten::native::getString(liveFiles.at(0), "rel"), std::string("config/layouts/live.layout"));
     NT_COMPARE(muzaiten::native::getString(liveFiles.at(0), "sha256"), nt::sha256Hex(livePayload));
+}
+
+// A snapshot follows every checkpoint on the runtime thread, so a file that
+// already holds the current settings is not written and synced again.
+void RecoveryDirectoryTest::uiConfigWritesOnlyChangedFiles()
+{
+    const auto area = m_root / "ui-config-unchanged";
+    NT_VERIFY(mkpath(area));
+    const auto source = makeTestProfile(area / "source");
+    const std::string recoveryDir = (area / "recovery").string();
+    NT_COMPARE(::mkdir(recoveryDir.c_str(), 0700U), 0);
+    NT_VERIFY(writeFileBytes(source.config + "/muzaiten.conf", "first\n"));
+    NT_VERIFY(writeFileBytes(source.config + "/layouts/mine.layout", "layout\n"));
+
+    const std::string uiRoot = recoveryDir + "/ui-config";
+    const auto inodeOf = [](const std::string &path) {
+        struct stat st {};
+        return ::lstat(path.c_str(), &st) == 0 ? st.st_ino : ino_t{0};
+    };
+    const std::vector<std::string> files{uiRoot + "/config/muzaiten.conf", uiRoot + "/config/layouts/mine.layout",
+        uiRoot + "/manifest.json"};
+    // An open descriptor keeps each inode number in use after a replacement.
+    const auto snapshot = [&] {
+        std::string err;
+        NT_VERIFY2(RecoveryFolder::snapshotUiConfig(source, recoveryDir, &err), err);
+        std::vector<ino_t> inodes;
+        for (const auto &file : files) {
+            NT_VERIFY(::open(file.c_str(), O_RDONLY | O_CLOEXEC) >= 0);
+            inodes.push_back(inodeOf(file));
+        }
+        return inodes;
+    };
+    const auto first = snapshot();
+    NT_VERIFY(first == snapshot());
+
+    NT_VERIFY(writeFileBytes(source.config + "/muzaiten.conf", "second\n"));
+    const auto changed = snapshot();
+    NT_VERIFY(changed.at(0) != first.at(0));
+    NT_COMPARE(changed.at(1), first.at(1));
+    NT_VERIFY(changed.at(2) != first.at(2));
+    NT_COMPARE(readFileBytesStr(files.at(0)), std::string("second\n"));
 }
 
 // Tampering with any snapshot file or manifest entry must fail verification
