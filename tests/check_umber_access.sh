@@ -47,7 +47,8 @@ for fixture in test_umber_access test_umber_access_actions test_umber_artwork te
                test_umber_scrobbler_test_result test_umber_second_start test_umber_missed_changes \
                test_umber_column_restart test_umber_extension_growth test_umber_extension_prefs \
                test_umber_layout_flush test_umber_history_refresh test_umber_refused_files test_umber_reconnect \
-               test_umber_library_selection test_umber_long_artists test_umber_preset_hash test_umber_preset_trial; do
+               test_umber_library_selection test_umber_long_artists test_umber_preset_hash test_umber_preset_trial \
+               test_umber_reset_preset; do
     cc -std=c11 -D_XOPEN_SOURCE=700 "${features[@]}" -Wall -Wextra -Werror \
         -o "$scratch/$fixture" "../tests/$fixture.c" "${desktop[@]}" "${libs[@]}"
     env -i HOME="$scratch/home" PATH="$PATH" LANG=C.UTF-8 TMPDIR="$scratch" \
