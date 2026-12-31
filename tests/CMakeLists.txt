@@ -1088,6 +1088,8 @@ add_test(NAME test_storage_cli COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/check_storage_cli.py" "$<TARGET_FILE:muzaiten>")
 add_test(NAME test_runtime_timing COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/check_runtime_timing.py" "$<TARGET_FILE:muzaiten>")
+add_test(NAME test_umber_window_state COMMAND ${umber_display} "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_umber_window_state.py" "$<TARGET_FILE:muzaiten-umber>")
 add_test(NAME test_umber_control COMMAND ${umber_display} "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/check_umber_control.py" "$<TARGET_FILE:muzaiten>")
 add_test(NAME test_umber_link COMMAND ${umber_display} "${Python3_EXECUTABLE}" -IB
