@@ -331,6 +331,25 @@ std::string sourceIdentity(const std::string &path, const struct stat &st)
     return muzaiten::fs_identity::stableVolumeToken(dev, fsid) + sourceIdentitySuffix(st);
 }
 
+// Fixing a file's permissions does not touch its folder, so a folder with such
+// an image must be looked at again.
+bool hasUnreadableImage(const std::string &dirPath)
+{
+    DIR *d = ::opendir(dirPath.c_str());
+    if (!d) return false;
+    bool found = false;
+    while (!found) {
+        const struct dirent *ent = ::readdir(d);
+        if (ent == nullptr) break;
+        if (!isSupportedImageExtension(fileExtensionLower(ent->d_name))) continue;
+        const std::string full = joinPath(dirPath, ent->d_name);
+        struct stat st{};
+        found = ::stat(full.c_str(), &st) == 0 && S_ISREG(st.st_mode) && ::access(full.c_str(), R_OK) != 0;
+    }
+    ::closedir(d);
+    return found;
+}
+
 std::string directoryIdentity(const std::string &path, const struct stat &st)
 {
     return std::to_string(statMtimeNs(st)) + ":" + sourceIdentity(path, st);
@@ -1476,6 +1495,7 @@ std::string ArtworkStore::resolveFolderArtPath(
         ++stats_.folderProbeCount;
     }
     auto [resolvedPath, subdirsDigest] = probeFolderArtOnDisk(dirPath, watch);
+    if (resolvedPath.empty() && hasUnreadableImage(dirPath)) return {};
     {
         std::scoped_lock lock(dbMutex_);
         upsertFolderProbeLocked(dirPath, dirMtimeNs, prefix + subdirsDigest, resolvedPath, nowEpochSeconds());
@@ -1843,7 +1863,8 @@ void ArtworkStore::readLocalSource(const Job &job, const std::string &dir, Resol
     const bool dirPresent = hasDir && ::stat(dir.c_str(), &dSt) == 0 && S_ISDIR(dSt.st_mode);
     const bool fileOk = !hasFile || (filePresent && ::access(job.filePath.c_str(), R_OK) == 0);
     const bool dirOk = !hasDir || (dirPresent && ::access(dir.c_str(), R_OK | X_OK) == 0);
-    const bool definitive = (filePresent || dirPresent) && fileOk && dirOk;
+    const bool definitive = (filePresent || dirPresent) && fileOk && dirOk
+        && !(hasDir && hasUnreadableImage(dir));
 
     out = {};
     out.status = definitive ? ResolveStatus::DefinitiveMissing : ResolveStatus::TransientMissing;
