@@ -12,6 +12,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -62,6 +63,9 @@ public:
     using PlaylistLinks = std::unordered_map<std::string, std::string>; // Queue occurrence to backing playlist occurrence.
     const PlaylistLinks &playlistLinks() const { return m_playlistLinks; }
     void setPlaylistLinks(PlaylistLinks links);
+    // Entries of the backing playlist that had no song to load into the queue. A save keeps them.
+    const std::set<std::string> &playlistLeftOut() const { return m_playlistLeftOut; }
+    void setPlaylistLeftOut(std::set<std::string> entries);
     // What Core was last given for each song of the current queue, by queue
     // occurrence. A save encodes and looks up only the songs that changed.
     struct SavedCoreRows {
@@ -96,6 +100,7 @@ public:
         std::string sourcePlaylistCoreId;
         PlaylistSyncMode playlistSyncMode = PlaylistSyncMode::Staged;
         PlaylistLinks playlistLinks;
+        std::set<std::string> playlistLeftOut;
         std::vector<Track> basePlaylistTracks;
         std::unordered_set<std::string> ephemeralOccurrenceIds;
         std::unordered_set<std::string> explicitEphemeralIds;
@@ -270,6 +275,7 @@ private:
     PlaylistSyncMode m_playlistSyncMode = PlaylistSyncMode::Staged;
     Async::Revision m_playlistRevision = 1;
     PlaylistLinks m_playlistLinks;
+    std::set<std::string> m_playlistLeftOut;
     bool m_playlistSaving = false;
     std::vector<Track> m_basePlaylistTracks;
     std::unordered_set<std::string> m_ephemeralOccurrenceIds;

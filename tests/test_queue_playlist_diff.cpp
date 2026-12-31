@@ -82,6 +82,7 @@ public:
         NT_CASE(ephemeralPlayNextAndRadioDetoursAreExcludedByDefaultAndPromotable)
         NT_CASE(queueSessionDefaultsToStagedAndAppliesRevisionsAndForks)
         NT_CASE(aFailedReadOfThePlaylistSavesNothing)
+        NT_CASE(entriesThatNeverWereInTheQueueStay)
     NT_END_SUITE()
 
     void identicalListsProduceEmptyDiff()
@@ -285,6 +286,29 @@ public:
         NT_COMPARE(titles(), std::string("AB"));
         NT_VERIFY(session.applyTracksToBackingPlaylist(edited, "Save again"));
         NT_COMPARE(titles(), std::string("ABC"));
+    }
+
+    void entriesThatNeverWereInTheQueueStay()
+    {
+        const std::vector<Track> base{makeTrack("A", "a"), makeTrack("M", "m"), makeTrack("B", "b")};
+        const auto diff = computeQueuePlaylistDiff(base, {base[0]}, {}, -1, -1, false, true, {"m"});
+        NT_COMPARE(diff.removedCount, 1);
+        NT_COMPARE(diff.hunks.front().occurrenceId, std::string("b"));
+        NT_COMPARE(diff.hunks.front().baseIndex, 2);
+        // An entry that is in the queue after all counts like the others.
+        NT_VERIFY(computeQueuePlaylistDiff(base, base, {}, -1, -1, false, true, {"m"}).isEmpty());
+
+        const auto kept = [](const std::string &order, const std::string &stored) {
+            const auto out = keepEntriesLeftOut(std::vector<char>(order.begin(), order.end()),
+                std::vector<char>(stored.begin(), stored.end()), [](char entry) { return entry >= 'm'; });
+            return std::string(out.begin(), out.end());
+        };
+        NT_COMPARE(kept("ba", "amb"), std::string("bam"));
+        NT_COMPARE(kept("ab", "mnab"), std::string("mnab"));
+        NT_COMPARE(kept("b", "amnbo"), std::string("mnbo"));
+        NT_COMPARE(kept("xb", "bm"), std::string("xbm"));
+        NT_COMPARE(kept("mab", "amb"), std::string("mab"));
+        NT_COMPARE(kept("", "amb"), std::string("m"));
     }
 };
 

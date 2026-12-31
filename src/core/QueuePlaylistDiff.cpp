@@ -145,7 +145,8 @@ QueuePlaylistDiffResult computeQueuePlaylistDiff(const std::vector<Track> &baseP
                                                  const std::unordered_set<std::string> &ephemeralOccurrenceIds,
                                                  int playNextBegin,
                                                  int playNextEnd,
-                                                 bool includeEphemeral, bool exactOccurrences)
+                                                 bool includeEphemeral, bool exactOccurrences,
+                                                 const std::unordered_set<std::string> &leftOut)
 {
     QueuePlaylistDiffResult result;
     auto &baseToLive = result.baseToLive;
@@ -165,7 +166,7 @@ QueuePlaylistDiffResult computeQueuePlaylistDiff(const std::vector<Track> &baseP
 
     // 1. Removed entries (in base order).
     for (std::size_t i = 0; i < basePlaylist.size(); ++i) {
-        if (baseToLive[i] >= 0) {
+        if (baseToLive[i] >= 0 || leftOut.contains(basePlaylist[i].queueOccurrenceId)) {
             continue;
         }
         QueuePlaylistDiffHunk hunk;

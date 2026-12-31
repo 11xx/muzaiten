@@ -57,6 +57,9 @@ file name stay, and so do approximate matches.
 Each import creates a playlist, even if the name matches one you have.
 To fix a match, highlight the song and press **e**. Pick an available
 candidate or search the library. Missing songs keep their titles and notes.
+A missing song never enters the queue. Saving the queue over the playlist
+keeps it after the song it followed, even if its file is back by then. To
+take it out, remove it in the playlist.
 
 ## Portable files
 
