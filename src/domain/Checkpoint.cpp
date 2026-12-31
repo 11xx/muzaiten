@@ -1245,7 +1245,10 @@ void writeCheckpoint(Publication &work, const PairedCut &cut, const std::functio
     }
     const auto priorVerify = Clock::now() - verifyStart;
     const bool compact = work.mode == CheckpointMode::Compact;
-    const bool rollover = work.mode == CheckpointMode::Rollover && prior && prior->segments.size() == maxSegments;
+    // A chain whose queue hints are too large to restore is replaced by a new
+    // root, because every later point would keep the segment that holds them.
+    const bool rollover = work.mode == CheckpointMode::Rollover && prior
+        && (prior->segments.size() == maxSegments || inventory.previousHintsExceedRestore());
     if (compact && !prior) fail(CoreErrorCode::Unopened, "There is no published checkpoint to compact");
     if (compact) {
         // Compaction preserves the published cut and takes its installation's
@@ -1304,7 +1307,8 @@ void writeCheckpoint(Publication &work, const PairedCut &cut, const std::functio
         // against the exact retained ancestor prefix it names, including
         // private passage closure.
         inventory.snapshotPriorAncestors();
-        for (std::size_t prefix = 0; prefix < maxSegments - 1; ++prefix) {
+        const auto longest = prior->segments.size() == maxSegments ? maxSegments - 2 : prior->segments.size();
+        for (std::size_t prefix = 0; prefix <= longest; ++prefix) {
             cancel(stop);
             next.segments.assign(prior->segments.begin(), prior->segments.begin() + prefix);
             inventory.resetPrevious();
