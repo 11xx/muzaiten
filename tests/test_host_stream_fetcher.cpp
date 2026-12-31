@@ -323,6 +323,7 @@ public:
         NT_CASE(openingCacheBudgetPriorityAndPurge)
         NT_CASE(preparedSequentialReaderIsAdopted)
         NT_CASE(closedSequentialReaderIsNotAdopted)
+        NT_DATA_CASE(closedRangedReaderIsAdoptedWithItsLastPart)
         NT_CASE(rangedOpeningCacheJoinsOnlyMatchingValidator)
         NT_CASE(nextTrackUsesPreparedOpeningWithoutAnotherResolve)
         NT_DATA_CASE(bootPrefetchIsConsumedOrReleasedByPlay)
@@ -509,6 +510,63 @@ public:
         backend.play(url);
         NT_TRY_VERIFY_WITH_TIMEOUT(requests >= 2, 3000);
         backend.stop();
+    }
+
+    // The connection can end before the buffer has room for the last part. The
+    // song is complete then, unless the connection broke early.
+    void closedRangedReaderIsAdoptedWithItsLastPart_data()
+    {
+        nt::addRow("complete", true);
+        nt::addRow("cut-short", false);
+    }
+
+    void closedRangedReaderIsAdoptedWithItsLastPart()
+    {
+        const auto complete = nt::fetch<bool>();
+        const std::string wav = makeToneWavBytes(440.0, 13000);
+        OwnedTcpServer server;
+        NT_VERIFY(server.listen());
+        int requests = 0;
+        server.onNewConnection([&] {
+            auto *socket = server.nextPendingConnection();
+            socket->onReadyRead([&, socket] {
+                if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
+                (void)socket->readAll();
+                // A repeated request for the missing end gets no answer.
+                if (++requests > 1 && !complete) return;
+                socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nETag: \"v1\"\r\nContent-Length: "
+                              + std::to_string(wav.size()) + "\r\nConnection: close\r\n\r\n"
+                              + wav.substr(0, complete ? wav.size() : wav.size() - 1000));
+                socket->disconnectFromHost();
+            });
+        });
+        GStreamerPlaybackBackend backend;
+        backend.setStreamFetcherModeOverride(StreamFetcherMode::Host);
+        backend.setServiceSourceCheck([](const std::string &) { return true; });
+        const std::string url = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/ranged";
+        PlaybackBackend::ServiceStreamInfo info;
+        info.deliveryKind = "loopback-gateway";
+        info.openingKey = "ranged-reader";
+        info.extensionId = "example.fetcher";
+        info.bitrateKbps = 128;
+        info.durationMs = 13000;
+        info.representation.mode = StreamRepresentation::Mode::Ranged;
+        info.representation.contentLength = static_cast<std::int64_t>(wav.size());
+        info.representation.etag = "\"v1\"";
+        backend.prepareServiceOpening(url, info, false);
+        NT_TRY_COMPARE_WITH_TIMEOUT(requests, 1, 3000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.serviceOpeningCacheBytes() > 100000, 3000);
+        NT_WAIT(500);
+        NT_COMPARE(backend.preparedServiceOpeningUsable(url), complete);
+        if (!complete) return;
+
+        nt::SignalSpy finished(backend.finished);
+        backend.setSourceIdentity(MediaRef{"example.fetcher", "ranged"}.toUri(), url);
+        backend.setServiceStreamInfo(url, info);
+        backend.play(url);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() >= 100, 2500);
+        NT_TRY_COMPARE_WITH_TIMEOUT(finished.count(), std::size_t{1}, 16000);
+        NT_COMPARE(requests, 1);
     }
 
     void rangedOpeningCacheJoinsOnlyMatchingValidator()
