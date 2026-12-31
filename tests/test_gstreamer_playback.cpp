@@ -318,6 +318,7 @@ public:
         NT_DATA_CASE(cancelledHandoffErrorCannotRestartPreroll)
         NT_CASE(playerCorePresentsEveryTrackOnceInAudibleOrder)
         NT_CASE(playNextDuringArmedHandoffChangesTheAudibleSuccessor)
+        NT_CASE(damagedSongsDoNotEndPlayback)
         NT_CASE(hostStreamFetcherContract)
         NT_CASE(retiringPrerollingPipelineDoesNotDeadlock)
         NT_CASE(immediatePauseOnAboutToNeedNextDoesNotDeadlock)
@@ -2268,6 +2269,42 @@ public:
         NT_COMPARE(presented, (std::vector<std::string>{tracks.at(0).path, tracks.at(1).path, tracks.at(2).path}));
         NT_COMPARE(positionsAtPresentation, std::vector<std::int64_t>({0, 0, 0}));
         NT_COMPARE(finished, (std::vector<std::string>{tracks.at(0).path, tracks.at(1).path, tracks.at(2).path}));
+    }
+
+    void damagedSongsDoNotEndPlayback()
+    {
+        nt::TempDir dir;
+        NT_VERIFY(dir.isValid());
+        std::vector<Track> tracks;
+        const auto add = [&](const std::string &name, int durationMs) {
+            Track track;
+            track.path = dir.filePathString(name);
+            track.title = name;
+            const bool ok = durationMs > 0 ? writeToneWav(track.path, 440.0, durationMs)
+                                           : nt::writeFile(track.path, std::string(4096, 'x'));
+            tracks.push_back(track);
+            return ok;
+        };
+        NT_VERIFY(add("opening.wav", 1500));
+        NT_VERIFY(add("noise.flac", 0));
+        NT_VERIFY(add("empty-inside.mp3", 0));
+        NT_VERIFY(add("closing.wav", 600));
+
+        auto *backend = new GStreamerPlaybackBackend;
+        PlayerCore player(backend);
+        player.resetQueue(tracks);
+        std::vector<std::string> finished, skipped;
+        player.trackFinished.connect([&](const Track &track) { finished.push_back(track.title); });
+        player.trackStartSkipped.connect([&](const Track &track, const std::string &, const std::string &) {
+            skipped.push_back(track.title);
+        });
+        player.playAt(0);
+        NT_TRY_COMPARE_WITH_TIMEOUT(player.queueIndex(), 3, 12000);
+        NT_TRY_COMPARE_WITH_TIMEOUT(backend->state(), PlaybackBackend::State::Stopped, 5000);
+        // The song before a damaged one ends by itself, and each notice names
+        // the file that is damaged.
+        NT_COMPARE(finished, (std::vector<std::string>{"opening.wav", "closing.wav"}));
+        NT_COMPARE(skipped, (std::vector<std::string>{"noise.flac", "empty-inside.mp3"}));
     }
 
     void playNextDuringArmedHandoffChangesTheAudibleSuccessor()

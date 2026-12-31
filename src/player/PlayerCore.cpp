@@ -359,7 +359,7 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, muzaiten::native::EventLoop *lo
             m_playInstanceMonotonicAtMs = monotonicNowMs();
         }
     }));
-    m_internalConns.push_back(m_backend->errorOccurred.connectScoped(alive, [this](const std::string &errorStd, PlaybackBackend::OutputFailure) {
+    m_internalConns.push_back(m_backend->errorOccurred.connectScoped(alive, [this](const std::string &errorStd, PlaybackBackend::OutputFailure output) {
         clearServiceArtworkSource();
         const std::string error = std::string(errorStd);
         const std::string lastCode = m_backend->lastErrorCode();
@@ -379,6 +379,8 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, muzaiten::native::EventLoop *lo
             publishTimebaseSnapshot(m_playInstancePositionMs, 0.0);
         }
         playbackStallChanged();
+        if (generation == m_startGeneration && output == PlaybackBackend::OutputFailure::None)
+            skipBrokenSong(code, error);
     }));
     m_internalConns.push_back(m_backend->serviceDeliveryStalled.connectScoped(alive, [this](bool started) {
         cancelMediaResolution();
@@ -1857,6 +1859,7 @@ void PlayerCore::resumeCurrentAfterOutputSwitch(int index, std::int64_t position
     const std::string url = localFileUrl(playbackPath);
     m_activeSource = localSource(url);
     m_backend->setSourceIdentity(toStd(track.path), toStd(url));
+    m_playRequested = playing;
     if (playing) m_backend->play(toStd(url));
     else m_backend->loadPaused(toStd(url));
     if (positionMs > 0) m_backend->seek(positionMs);
@@ -2009,6 +2012,7 @@ void PlayerCore::startAt(int index, ServiceStart start, bool explicitJump, bool 
     cancelMediaResolution();
     m_startUserInitiated = userInitiated;
     if (userInitiated) m_resolutionFailures = 0;
+    if (userInitiated || explicitJump) m_brokenSongsInARow = 0;
     if (userInitiated || explicitJump) m_failureStreakAnchorOccurrenceId.clear();
 
     // A user may move on while the status-bar takeover question is visible. The
@@ -2869,6 +2873,7 @@ void PlayerCore::startResolvedTrack(Track track, PlayableSource source, bool not
             makeServiceStreamInfo(m_currentTrack, m_activeSource, restoredPositionMs > 0));
     }
     m_startInProgress = true;
+    m_playRequested = !startPaused;
     if (startPaused) {
         m_backend->loadPaused(toStd(m_activeSource.url));
     } else {
@@ -2977,6 +2982,30 @@ bool PlayerCore::setPendingDsdResumePosition(std::int64_t positionMs, bool seekO
     m_pendingDsdTakeover.resumePositionMs = std::max<std::int64_t>(0, positionMs);
     m_pendingDsdTakeover.seekOnResolve = seekOnResolve;
     return true;
+}
+
+void PlayerCore::skipBrokenSong(const std::string &code, const std::string &reason)
+{
+    // Only a local file that is damaged or gone is passed over. An output that
+    // failed would fail for the next song too, and services have their own
+    // recovery.
+    if (!m_playRequested || m_currentTrack.path.empty() || m_currentTrack.hasServiceSource()
+        || (code != "decode_error" && code != "source_open_failed")) {
+        return;
+    }
+    // A run of failures points at the folder or the decoder, not at one song.
+    // Stay on the error then, rather than run through the whole queue.
+    if (++m_brokenSongsInARow > kMaxBrokenSongsInARow) return;
+    // The backend is still reporting this failure. Move on once every observer
+    // has seen it, unless something else was started in the meantime.
+    muzaiten::native::postGuarded(*m_loop, m_alive.token(),
+        [this, generation = m_startGeneration, command = m_playbackCommandGeneration, broken = m_currentTrack, code, reason] {
+        if (generation != m_startGeneration || command != m_playbackCommandGeneration || !m_playRequested
+            || currentOccurrenceId() != broken.queueOccurrenceId) return;
+        trackStartSkipped(broken, reason, code);
+        if (generation != m_startGeneration || command != m_playbackCommandGeneration) return;
+        skipCurrentTrack(broken.path);
+    });
 }
 
 void PlayerCore::skipCurrentTrack(const std::string &excludePath)
@@ -3217,6 +3246,7 @@ void PlayerCore::pause()
     if (m_pendingServiceResume) m_pendingServiceResume->playing = false;
     if (m_pendingServiceStart) m_pendingServiceStart->startPaused = true;
     if (m_routeWait) m_routeWait->start.startPaused = true;
+    m_playRequested = false;
     m_backend->pause();
 }
 
@@ -3229,6 +3259,7 @@ void PlayerCore::resumeActiveSource()
     }
     m_pausedAtMs = 0;
     consumePendingStagedStart();
+    m_playRequested = true;
     m_backend->resume();
 }
 
@@ -7384,6 +7415,7 @@ void PlayerCore::stageExistingAutoNext(const AutoNext &next)
             m_activeSource = localSource(localFileUrl(candidatePath));
             m_activePlaybackDetachedByReset = false;
             m_sessionTracker->stage(candidate, m_activeSource, false, ++m_playbackSessionGeneration);
+            m_playRequested = false;
             m_backend->loadPaused(toStd(m_activeSource.url));
             prepareNext();
         }
@@ -7456,6 +7488,7 @@ void PlayerCore::onPreparedTrackStarted()
     const std::uint64_t queueResetGenBefore = m_queueResetGeneration;
     const std::string expectedOccurrenceId = m_preparedOccurrenceId;
     const std::uint64_t providerRevBefore = m_providerRevision;
+    m_brokenSongsInARow = 0;
     if (!m_currentTrack.path.empty()) {
         trackFinished(m_currentTrack);
     }
@@ -7581,6 +7614,7 @@ void PlayerCore::finishCurrentTrack(std::optional<PreResolvedAutoNext> preResolv
     // The backend reported the current track played out to its natural end.
     const std::uint64_t playbackGenBefore = m_playbackCommandGeneration;
     const std::uint64_t queueResetGenBefore = m_queueResetGeneration;
+    if (endReason == PlaybackSessionEvent::EndReason::Natural) m_brokenSongsInARow = 0;
     if (emitFinishedSignal && !m_currentTrack.path.empty()) {
         trackFinished(m_currentTrack);
     }
