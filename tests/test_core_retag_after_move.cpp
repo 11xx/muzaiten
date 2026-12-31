@@ -267,6 +267,7 @@ public:
         NT_CASE(movedSongsAreListedOnce)
         NT_CASE(usedRecordingStaysListed)
         NT_CASE(olderStoreListsMovedSongsOnce)
+        NT_CASE(newTrackNumberKeepsOneRow)
         NT_CASE(foldersShowTheRatingOfAMovedSong)
     NT_END_SUITE()
 
@@ -279,6 +280,7 @@ public:
     void movedSongsAreListedOnce();
     void usedRecordingStaysListed();
     void olderStoreListsMovedSongsOnce();
+    void newTrackNumberKeepsOneRow();
     void foldersShowTheRatingOfAMovedSong();
 
 private:
@@ -485,6 +487,35 @@ void CoreRetagAfterMoveTest::usedRecordingStaysListed()
             NT_VERIFY(std::ranges::any_of(later, [&](const auto &row) { return row.contains(recording); }));
         NT_VERIFY(library.fixture.shutdown());
     }
+}
+
+// A new track number gives the file another track beside its moved one.
+void CoreRetagAfterMoveTest::newTrackNumberKeepsOneRow()
+{
+    Library library;
+    const auto first = library.root / "first.flac", second = library.root / "second.flac",
+               third = library.root / "third.flac";
+    NT_VERIFY(writeSong(first));
+    NT_VERIFY(library.start() && library.scan());
+    const auto song = library.recording(first);
+    NT_VERIFY(library.rate(song, 60));
+    fs::rename(first, second);
+    NT_VERIFY(library.scan());
+    const auto expected = [&](const std::string &name, int position) {
+        return std::vector{std::format("{} {} Invented Song|Invented Album|Invented Band|2024|1.{}|60", name, song, position)};
+    };
+    NT_COMPARE(library.rows(), expected("second.flac", 1));
+    for (const int position : {2, 3}) {
+        NT_VERIFY(setTag(second, "TRACKNUMBER", std::to_string(position).c_str()));
+        NT_VERIFY(library.scan());
+        NT_COMPARE(library.rows(), expected("second.flac", position));
+        NT_VERIFY(library.refreshed);
+    }
+    fs::rename(second, third);
+    NT_VERIFY(library.scan());
+    NT_COMPARE(library.rows(), expected("third.flac", 3));
+    NT_COMPARE(library.rated(third), song);
+    NT_VERIFY(library.fixture.shutdown());
 }
 
 // Files reads a folder without the stored list.

@@ -1557,6 +1557,27 @@ CoreCommandOutcome stageBindingRestore(const Database &db, const StageFileBindin
     return {current.frontier, !proof->sources().empty(), false, {}};
 }
 
+// Whether a scan found the file at both tracks with the same disc number.
+bool sameDisc(const Database &db, RowId file, std::string_view left, std::string_view right)
+{
+    Query capture(db, "SELECT assignments FROM ops_file_capture WHERE file_rid=?1", file);
+    if (!capture.next()) return false;
+    const auto assignments = decodeRecord(capture.bytes(0));
+    const auto *slots = get<Value::Map>(&assignments);
+    if (!slots) return false;
+    constexpr std::string_view track = "track/";
+    std::set<std::string_view> discs[2];
+    for (const auto &[key, value] : *slots) {
+        const auto *name = get<std::string>(&key), *id = get<std::string>(&value);
+        if (!name || !id || !name->starts_with(track)) continue;
+        const auto place = std::string_view(*name).substr(track.size());
+        const auto disc = place.substr(0, place.find('/'));
+        if (*id == left) discs[0].insert(disc);
+        if (*id == right) discs[1].insert(disc);
+    }
+    return discs[0].size() == 1 && discs[0] == discs[1];
+}
+
 bool provisionalScannerRecording(const Database &db, RowId former, std::string_view recordingId,
     std::optional<std::string_view> captureTrack)
 {
@@ -1592,9 +1613,15 @@ bool provisionalScannerRecording(const Database &db, RowId former, std::string_v
             if (!Query(db, "SELECT 1 FROM ops_binding_revision WHERE revision=?1 AND rule=?2",
                     headRid, fileTagRule).next())
                 return false;
-        } else if (relation == "plays-recording" && toRid == *recordingRid && captureTrackRid
-                && fromRid == *captureTrackRid) {
-            if (!scannerPlaysRecordingHead(db, *writerOriginRid, formerId, *captureTrackRid, keyId, headRid))
+        } else if (relation == "plays-recording" && toRid == *recordingRid) {
+            // A new track number gives the file another track. The one that the scan
+            // gave it before still plays the recording. The same sound on another
+            // disc can be another song.
+            if (!captureTrackRid) return false;
+            if (fromRid == *captureTrackRid
+                    ? !scannerPlaysRecordingHead(db, *writerOriginRid, formerId, fromRid, keyId, headRid)
+                    : !sameDisc(db, former, *captureTrack, publicId(db, fromRid))
+                        || !provisionalScannerTrack(db, former, publicId(db, fromRid), recordingId))
                 return false;
         } else {
             return false;

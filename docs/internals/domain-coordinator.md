@@ -236,7 +236,9 @@ track. The checked move also binds it to the recording and track of the song it
 was before. While the move holds, the source groups leave out the file's own
 recording and track, so each file has one row. This applies only when nothing
 but the scan stands behind them: a rating, an identifier, a playlist place or a
-listen in the paired History keeps them listed. When the file is replaced, the
+listen in the paired History keeps them listed. A track that a scan gave the
+file under an earlier track number of the same disc counts as part of the scan.
+When the file is replaced, the
 proof of the move no longer matches and the same commit lists the file's own
 recording. A track that only scans know takes its title, credits, dates and
 position from the tags of the present file. The upgrade to Core schema 35 adds
