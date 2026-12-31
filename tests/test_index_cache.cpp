@@ -1,7 +1,6 @@
 #include "NativeTest.h"
 #include "NativeTestSupport.h"
 #include "native/BinaryStream.h"
-#include "native/Utf8.h"
 #include "search/IndexCache.h"
 
 #include <cstddef>
@@ -19,6 +18,7 @@ public:
         NT_CASE(stagedWritePublishesOnlyWhenAccepted)
         NT_CASE(canceledPreparationPreservesPublishedCache)
         NT_DATA_CASE(roundTrip)
+        NT_CASE(namesThatAreNotUtf8SurviveTheCache)
         NT_CASE(largeRecordsSplitBySize)
         NT_CASE(recordsSplitBeforeOverflow)
         NT_CASE(oversizedHeaderStringRejected)
@@ -95,7 +95,7 @@ private:
         return count;
     }
 
-    static bool skipQDataStreamString(muzaiten::native::BinaryReader &r)
+    static bool skipString(muzaiten::native::BinaryReader &r)
     {
         std::uint32_t byteLen = 0;
         if (!r.readBe32(byteLen)) return false;
@@ -103,17 +103,10 @@ private:
         return r.skip(byteLen);
     }
 
-    static void writeQDataStreamString(muzaiten::native::BinaryWriter &w, std::string_view utf8)
+    static void writeString(muzaiten::native::BinaryWriter &w, std::string_view utf8)
     {
-        if (utf8.empty()) {
-            w.writeBe32(0);
-            return;
-        }
-        const std::u16string wide = muzaiten::native::utf8ToUtf16Lossy(utf8);
-        w.writeBe32(static_cast<std::uint32_t>(wide.size() * 2U));
-        for (const char16_t ch : wide) {
-            w.writeBe16(static_cast<std::uint16_t>(ch));
-        }
+        w.writeBe32(static_cast<std::uint32_t>(utf8.size()));
+        w.writeBytes(utf8);
     }
 
     static bool readHeader(muzaiten::native::BinaryReader &r)
@@ -124,13 +117,13 @@ private:
             && r.readBe32(version)
             && r.readBe64(fold)
             && r.readBe32(schema)
-            && skipQDataStreamString(r) // id
-            && skipQDataStreamString(r) // dbPath
+            && skipString(r) // id
+            && skipString(r) // dbPath
             && r.readBe64(revision)
-            && skipQDataStreamString(r) // contentToken
-            && skipQDataStreamString(r) // generation
-            && skipQDataStreamString(r) // origin
-            && skipQDataStreamString(r) // scope
+            && skipString(r) // contentToken
+            && skipString(r) // generation
+            && skipString(r) // origin
+            && skipString(r) // scope
             && r.readBe64(catalogueRevision);
     }
 
@@ -254,6 +247,28 @@ public:
         }
     }
 
+    void namesThatAreNotUtf8SurviveTheCache()
+    {
+        nt::TempDir dir;
+        NT_VERIFY(dir.isValid());
+        const std::string path = dir.filePathString("names.cache");
+        CacheSignature sig = signature();
+        sig.databasePath = "/isolated/caf\xe9/library.sqlite";
+        SearchRecord latin1 = record(0);
+        latin1.filename = "caf\xe9.flac";
+        latin1.path = "/music/" + latin1.filename;
+        SearchRecord unicode = record(1);
+        unicode.title = "caf\u00e9 \U0001d11e";
+        NT_VERIFY(IndexCache::write(path, sig, {latin1, unicode}));
+        const auto loaded = IndexCache::read(path);
+        NT_VERIFY(loaded.ok);
+        NT_VERIFY(loaded.signature == sig);
+        NT_COMPARE(loaded.records.size(), std::size_t{2});
+        NT_VERIFY(loaded.records[0].path == latin1.path);
+        NT_VERIFY(loaded.records[0].filename == latin1.filename);
+        NT_COMPARE(loaded.records[1].title, unicode.title);
+    }
+
     // Large records close a chunk by size before the record count is reached,
     // so no chunk grows toward the reader's per-chunk limit.
     void largeRecordsSplitBySize()
@@ -270,7 +285,7 @@ public:
             original.push_back(std::move(r));
         }
         NT_VERIFY(IndexCache::write(pathStd, signature(), original));
-        // Each record serializes to about 12 MB, so the first chunk must close
+        // Each record serializes to about 6 MB, so the first chunk must close
         // after one record although the default count limit is far higher.
         const auto data = bytes(path);
         muzaiten::native::BinaryReader r(data);
@@ -297,8 +312,8 @@ public:
         const std::string pathStd = path.string();
         const IndexCache::ChunkLimits limits{4096, 100'000, 100'000};
         std::vector<SearchRecord> records{record(0), record(1)};
-        records[0].title = std::string(20'000, 'a');
-        records[1].title = std::string(35'000, 'b');
+        records[0].title = std::string(40'000, 'a');
+        records[1].title = std::string(70'000, 'b');
         NT_VERIFY(IndexCache::write(pathStd, signature(), records, limits));
         const std::vector<std::uint64_t> sizes = chunkRawSizes(path);
         NT_COMPARE(sizes.size(), std::size_t{2});
@@ -309,7 +324,7 @@ public:
         for (std::size_t i = 0; i < records.size(); ++i) equal(loaded.records[i], records[i]);
 
         records.push_back(record(2));
-        records.back().title = std::string(60'000, 'c');
+        records.back().title = std::string(120'000, 'c');
         NT_VERIFY(!IndexCache::write(pathStd, signature(), records, limits));
     }
 
@@ -321,7 +336,7 @@ public:
         const std::filesystem::path path = dir.filePath("header.cache");
         const std::string pathStd = path.string();
         CacheSignature sig = signature();
-        sig.databaseId = std::string(40'000, 'x');
+        sig.databaseId = std::string(70'000, 'x');
         NT_VERIFY(!IndexCache::write(pathStd, sig, {record(0)}));
 
         muzaiten::native::BinaryWriter out;
@@ -329,8 +344,8 @@ public:
         out.writeBe32(sig.formatVersion);
         out.writeBe64(sig.foldVersion);
         out.writeBe32(static_cast<std::uint32_t>(sig.schemaVersion));
-        writeQDataStreamString(out, sig.databaseId);
-        writeQDataStreamString(out, sig.databasePath);
+        writeString(out, sig.databaseId);
+        writeString(out, sig.databasePath);
         out.writeBe64(static_cast<std::uint64_t>(sig.contentRevision));
         out.writeBe64(0);
         out.writeBe32(0);
