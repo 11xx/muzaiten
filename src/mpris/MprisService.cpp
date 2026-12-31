@@ -812,7 +812,8 @@ bool MprisService::canPlay() const
 
 bool MprisService::canPause() const
 {
-    return m_state == PlaybackBackend::State::Playing || m_state == PlaybackBackend::State::Buffering;
+    // A property of the song, not of the moment: true while it is paused, too.
+    return playbackStatus() != "Stopped";
 }
 
 bool MprisService::canSeek() const
