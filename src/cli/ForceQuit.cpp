@@ -19,9 +19,9 @@
 #include <poll.h>
 #include <stdexcept>
 #include <sys/file.h>
-#include <sys/pidfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #include <vector>
 
@@ -66,7 +66,7 @@ struct Process {
     pid_t pid;
     const char *role;
     fs::path proc = fs::path("/proc") / std::to_string(pid);
-    int fd = ::pidfd_open(pid, 0);
+    int fd = static_cast<int>(::syscall(SYS_pidfd_open, pid, 0u));
     struct stat exe{};
     std::string start;
     bool stopped = false;
@@ -103,7 +103,7 @@ struct Process {
         if (exited() || (sig == SIGCONT && !stopped)) return;
         const bool verified = verify();
         if (verified && sig == SIGCONT && !stopped) return;
-        if (!verified || ::pidfd_send_signal(fd, sig, nullptr, 0) != 0) {
+        if (!verified || ::syscall(SYS_pidfd_send_signal, fd, sig, nullptr, 0u) != 0) {
             if (exited()) return;
             throw std::runtime_error("Could not safely signal a profile process");
         }
