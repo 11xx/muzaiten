@@ -1,0 +1,224 @@
+#include "app/StoreGeneration.h"
+#include "core/ScanRoot.h"
+#include "db/Database.h"
+#include "domain/CoreStore.h"
+#include "domain/DomainCommands.h"
+#include "domain/DomainCoordinator.h"
+#include "domain/HistoryStore.h"
+#include "musicdata/TypeId.h"
+
+#define private public
+#include "app/AppCore.h"
+#undef private
+
+#include "native_test/NativeRuntimeFixture.h"
+#include "native_test/NativeTest.h"
+#include "native_test/NativeTestSupport.h"
+#include "runtime/CoreClient.h"
+#include "runtime/ScanService.h"
+
+#include <taglib/fileref.h>
+#include <taglib/tpropertymap.h>
+
+#include <array>
+#include <filesystem>
+#include <optional>
+#include <sqlite3.h>
+#include <string>
+#include <sys/stat.h>
+#include <vector>
+
+namespace domain = muzaiten::domain;
+namespace fs = std::filesystem;
+
+namespace {
+
+bool writeSong(const fs::path &path)
+{
+    if (!nt::runProcess("ffmpeg", {"-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=0.4",
+            "-ac", "2", path.string()}, 15000).ok())
+        return false;
+    TagLib::FileRef file(path.c_str(), false);
+    TagLib::PropertyMap tags;
+    for (const auto &[key, value] : {std::pair{"TITLE", "Invented Song"}, {"ARTIST", "Invented Band"},
+             {"ALBUMARTIST", "Invented Band"}, {"ALBUM", "Invented Album"}, {"DATE", "2024"},
+             {"DISCNUMBER", "1"}, {"TRACKNUMBER", "1"}})
+        tags.insert(key, TagLib::String(value));
+    return !file.isNull() && file.file()->setProperties(tags).isEmpty() && file.file()->save();
+}
+
+bool setTag(const fs::path &path, const char *key, const char *value)
+{
+    TagLib::FileRef file(path.c_str(), false);
+    if (file.isNull()) return false;
+    auto tags = file.file()->properties();
+    tags.replace(key, TagLib::StringList{TagLib::String(value)});
+    return file.file()->setProperties(tags).isEmpty() && file.file()->save();
+}
+
+bool initializePair(const AppPaths::Profile &profile, const domain::GenerationId &generation)
+{
+    for (const auto &path : {profile.data, profile.state, profile.cache, profile.config}) {
+        fs::create_directories(path);
+        ::chmod(path.c_str(), 0700);
+    }
+    const auto path = domain::HistoryPath::checked(profile, generation);
+    if (!path) return false;
+    std::optional<domain::CoreResult<void>> ready;
+    domain::DomainCoordinator owner(*path, domain::DomainOpen::InitializePair, [&](auto value) { ready = std::move(value); });
+    if (!nt::waitFor([&] { return ready.has_value(); }, 10000) || !ready->has_value()) return false;
+    bool stopped = false;
+    owner.close([&] { stopped = true; });
+    return nt::waitFor([&] { return stopped; }, 10000);
+}
+
+class Library {
+public:
+    Library() : stateEnv("MUZAITEN_STATE_ROOT", state.pathString()), generation(domain::GenerationId::mint())
+    {
+        const auto profile = StoreGeneration::select().profile();
+        ready = initializePair(profile, generation);
+        database = profile.data + "/generations/" + generation.text() + "/core.sqlite";
+        const auto pair = domain::HistoryPath::checked(profile, generation);
+        if (pair) corePath = pair->corePath();
+        root = media.filePath("Music");
+        fs::create_directories(root);
+    }
+
+    bool start()
+    {
+        if (!ready || !fixture.start({}, 10000, &generation)) return false;
+        ScanRoot source;
+        source.path = root.string();
+        source.name = "Music";
+        source.scanEnabled = source.libraryEnabled = true;
+        return fixture.core().database()->saveScanRoot(source);
+    }
+
+    bool scan()
+    {
+        bool finished = false, succeeded = false;
+        auto connection = fixture.client().scanFinished.connectScoped([&](const ScanOutcome &outcome) {
+            if (outcome.background) return;
+            finished = true;
+            succeeded = outcome.error.empty() && !outcome.canceled;
+        });
+        fixture.core().scanService()->startScan(root.string());
+        return nt::waitFor([&] { return finished; }, 60000) && succeeded
+            && nt::waitFor([&] { return fixture.core().scanService()->idle(); }, 60000);
+    }
+
+    // The recording that the file at a path was first captured as.
+    std::string recording(const fs::path &path) const
+    {
+        return text("SELECT c.recording FROM ops_file_capture c JOIN ops_file_placement p USING(file_rid)"
+                    " WHERE p.relative_path=?1", fs::relative(path, root).string());
+    }
+
+    // The files that are on disk and belong to the recording.
+    std::string presentFile(const std::string &recording) const
+    {
+        return text("SELECT group_concat(p.relative_path) FROM link_key k JOIN ops_file_placement p ON p.file_rid=k.from_rid"
+                    " WHERE k.relation='file-of' AND k.state=3 AND p.present=1 AND k.to_term=?1", recording);
+    }
+
+    // The recording that a rating of the file at a path belongs to.
+    std::string rated(const fs::path &path) const
+    {
+        const auto store = domain::CoreStore::open(*corePath);
+        if (!store) return {};
+        const auto selection = store->ratingSelection(path.string());
+        return selection && *selection ? (*selection)->recording : std::string();
+    }
+
+    std::string text(const char *sql, const std::string &argument = {}) const
+    {
+        sqlite3 *db = nullptr;
+        sqlite3_stmt *row = nullptr;
+        std::string result;
+        if (sqlite3_open_v2(database.c_str(), &db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK
+            && sqlite3_prepare_v2(db, sql, -1, &row, nullptr) == SQLITE_OK) {
+            if (!argument.empty())
+                sqlite3_bind_text(row, 1, argument.data(), static_cast<int>(argument.size()), SQLITE_TRANSIENT);
+            if (sqlite3_step(row) == SQLITE_ROW && sqlite3_column_type(row, 0) != SQLITE_NULL)
+                result = reinterpret_cast<const char *>(sqlite3_column_text(row, 0));
+        }
+        sqlite3_finalize(row);
+        sqlite3_close(db);
+        return result;
+    }
+
+    nt::TempDir state, media;
+    nt::ScopedEnv stateEnv;
+    domain::GenerationId generation;
+    bool ready = false;
+    std::string database;
+    std::optional<domain::CorePath> corePath;
+    fs::path root;
+    nt::RuntimeFixture fixture;
+};
+
+}
+
+
+class CoreRetagAfterMoveTest final {
+public:
+    NT_SUITE(CoreRetagAfterMoveTest)
+        NT_CASE(flacKeepsItsRating)
+        NT_CASE(mp3KeepsItsRating)
+        NT_CASE(replacedSongLosesTheMove)
+    NT_END_SUITE()
+
+    void flacKeepsItsRating() { editMovedSong(".flac"); }
+    void mp3KeepsItsRating() { editMovedSong(".mp3"); }
+    void replacedSongLosesTheMove();
+
+private:
+    void editMovedSong(const std::string &extension);
+};
+
+void CoreRetagAfterMoveTest::editMovedSong(const std::string &extension)
+{
+    Library library;
+    const auto first = library.root / ("first" + extension), second = library.root / ("second" + extension),
+               third = library.root / ("third" + extension);
+    NT_VERIFY(writeSong(first));
+    NT_VERIFY(library.start() && library.scan());
+    const auto recording = library.recording(first);
+    NT_VERIFY(!recording.empty());
+    fs::rename(first, second);
+    NT_VERIFY(library.scan());
+    NT_COMPARE(library.rated(second), recording);
+
+    NT_VERIFY(setTag(second, "GENRE", "Folk"));
+    NT_VERIFY(library.scan());
+    NT_COMPARE(library.rated(second), recording);
+
+    fs::rename(second, third);
+    NT_VERIFY(library.scan());
+    NT_COMPARE(library.rated(third), recording);
+    NT_COMPARE(library.presentFile(recording), "third" + extension);
+    NT_VERIFY(library.fixture.shutdown());
+}
+
+// Another song under the name of a moved one does not take over its recording.
+void CoreRetagAfterMoveTest::replacedSongLosesTheMove()
+{
+    Library library;
+    const auto first = library.root / "first.mp3", second = library.root / "second.mp3";
+    NT_VERIFY(writeSong(first));
+    NT_VERIFY(library.start() && library.scan());
+    const auto recording = library.recording(first);
+    fs::rename(first, second);
+    NT_VERIFY(library.scan());
+    NT_COMPARE(library.rated(second), recording);
+
+    const fs::path other = library.media.filePath("other.mp3");
+    NT_VERIFY(writeSong(other) && setTag(other, "TITLE", "Another Song") && setTag(other, "TRACKNUMBER", "7"));
+    fs::rename(other, second);
+    NT_VERIFY(library.scan());
+    NT_VERIFY(library.rated(second) != recording);
+    NT_VERIFY(library.fixture.shutdown());
+}
+
+NT_MAIN(CoreRetagAfterMoveTest)

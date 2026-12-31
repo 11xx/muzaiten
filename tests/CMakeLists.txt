@@ -1425,6 +1425,13 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_core_retag_after_move
+    SOURCES test_core_retag_after_move.cpp
+    LIBS testlib::runtime testlib::domain PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET}
+    TIMEOUT 120
+)
+
+muzaiten_add_native_test(
     TARGET test_radio_jit
     SOURCES test_radio_jit.cpp
     LIBS testlib::runtime

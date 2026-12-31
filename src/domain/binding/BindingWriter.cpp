@@ -1791,6 +1791,23 @@ void saveBindingContent(const Database &db, RowId file, RowId version, const Com
     if (newContentKey) enqueueContentKey(db, *newContentKey);
 }
 
+void advanceBindingMoves(const Database &db, RowId file, std::string_view priorEvidence, std::string_view evidence)
+{
+    // Settling a published rating looks for the move under the capture that the
+    // rating was authorized for, and advances it itself.
+    if (Query(db, R"(SELECT 1 FROM ops_rating_intent i JOIN ops_rating_publication p ON p.intent=i.intent
+            WHERE i.file_rid=?1 AND p.settled=0 LIMIT 1)", file).next())
+        return;
+    write(db, hasTable(db, "ops_binding_audio_proof")
+        ? R"(UPDATE ops_binding_source SET capture_evidence=?3,
+            digest=COALESCE((SELECT w.whole FROM ops_binding_content w WHERE w.file_rid=?1),
+                (SELECT ap.audio_basis||':'||ap.audio_digest FROM ops_binding_audio_proof ap WHERE ap.file_rid=?1),digest)
+            WHERE file_rid=?1 AND capture_evidence=?2 AND rule=?4)"
+        : R"(UPDATE ops_binding_source SET capture_evidence=?3,
+            digest=COALESCE((SELECT w.whole FROM ops_binding_content w WHERE w.file_rid=?1),digest)
+            WHERE file_rid=?1 AND capture_evidence=?2 AND rule=?4)", file, priorEvidence, evidence, localMoveRule);
+}
+
 void recordBindingWalk(const Database &db, const FinishFileScan &command)
 {
     if (!command.succeeded || !command.walk) {
