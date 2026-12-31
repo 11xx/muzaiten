@@ -100,6 +100,10 @@ private:
         std::int64_t deadline = 0;
         Reply done;
     };
+    struct OutputLimits {
+        std::size_t line;
+        std::size_t buffered;
+    };
     struct RunState;
     muzaiten::native::EventLoop *m_loop = nullptr;
     muzaiten::native::AliveGuard m_alive;
@@ -119,6 +123,7 @@ private:
     void readTimingOutput(std::string_view bytes);
     void drainPendingStdout();
     void handleStdoutChunk(std::string chunk);
+    OutputLimits outputLimits() const;
     void handleProcessExited();
     std::unordered_map<std::int64_t, Pending> m_pending;
     std::deque<DeferredRequest> m_deferredResourceConsumed;
@@ -129,6 +134,7 @@ private:
     std::int64_t m_lastIncoming = 0;
     std::unordered_map<std::int64_t, std::int64_t> m_tombstones;
     std::unordered_map<std::int64_t, std::int64_t> m_cancelOutstanding;
+    std::unordered_set<std::int64_t> m_canceledBulk;
     std::unordered_map<std::int64_t, muzaiten::native::Json> m_abandonedMedia;
     std::int64_t m_nextId = 0, m_helloDeadline = 0;
     std::int64_t m_processGroupId = 0;
