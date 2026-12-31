@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import threading
 import sqlite3
 import subprocess
@@ -1326,6 +1327,15 @@ def test_download_removes_what_a_killed_download_left_behind(
     killed.communicate()
     leftovers = [path for path in cache.iterdir() if path.name.startswith(".")]
     assert len(leftovers) == 1
+    # A directory with a similar name belongs to somebody else.
+    kept = tmp_path / "kept"
+    backup = cache / f".{model.ARTIFACT_DIRNAME}-download-backup"
+    backup.mkdir()
+    model.download_artifacts("https://example.invalid", opener=_bundle_opener(payloads, []))
+    assert backup.is_dir()
+    backup.rename(kept)
+    assert [path.name for path in cache.iterdir()] == [model.ARTIFACT_DIRNAME]
+    shutil.rmtree(cache / model.ARTIFACT_DIRNAME)
 
     running = start("wait")
     assert running.stdout is not None
