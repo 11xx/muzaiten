@@ -5297,6 +5297,7 @@ void RuntimeIpcV2::replyWithCheckpointsList(const std::string &folderOverride, I
                         {"generation", generation},
                         {"digest", digestHex},
                         {"segment_count", static_cast<int>(point.manifest.segments.size())},
+                        {"omitted_segments", static_cast<int>(point.unrecoveredSuffix.size())},
                         {"lineage", Json{
                             {"installation", installation},
                             {"core_origin", coreOrigin},

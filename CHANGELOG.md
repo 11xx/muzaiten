@@ -262,6 +262,9 @@
 - **Recovery & checkpoints...** names the folder that its status is about. When
   another window chose a folder, the page showed the status of the new one beside
   the name of the old one.
+- **Recovery & checkpoints...** restores a good earlier point although a later part
+  of the copies is damaged. It says how many parts are left out and asks you to
+  agree. The restore was refused without a way to agree to it.
 - Recovery copies go on after a recovery folder did not answer for a moment, and
   no sleep or change of the clock makes the wait for the next copy longer.
 - On the older storage, a finished listen that cannot be saved at once, because

@@ -656,6 +656,8 @@ typedef struct mzt_checkpoint_entry {
     char core_origin[128];
     char history_origin[128];
     int segment_count;
+    int omitted_segments; /* Later parts of the copies that this point leaves out. */
+    bool partial;         /* A restore needs the consent of the listener. */
     int64_t created_at;
     int track_count;
     int playlist_count;

@@ -798,8 +798,8 @@ static uint32_t dlg_emit_ckpt_points_card(mzt_ui *ui, const mzt_ipc_state *ipc, 
             : (ce->timestamp[0] != '\0' ? ce->timestamp : ce->id);
     }
 
-    bool is_prefix = ce != NULL && strcmp(ce->kind, "prefix") == 0;
-    float p_card_h = 38.0f + (has_points ? 98.0f : 38.0f) + (is_prefix ? 34.0f : 0.0f);
+    bool is_partial = ce != NULL && ce->partial;
+    float p_card_h = 38.0f + (has_points ? 98.0f : 38.0f) + (is_partial ? 34.0f : 0.0f);
     gishur_box pcard = dlg_ed_box(bx, *io_y, bw, p_card_h);
     dlg_ed_card(ui, elem++, &pcard, th->border_subtle, bclip);
     float ry = *io_y;
@@ -842,15 +842,19 @@ static uint32_t dlg_emit_ckpt_points_card(mzt_ui *ui, const mzt_ipc_state *ipc, 
         ry += 65.0f;
     }
 
-    if (is_prefix) {
+    if (is_partial) {
+        const char *consent = ce->omitted_segments > 1
+            ? mzt_arena_printf(ui, "Restore without the last %d parts of the copies", ce->omitted_segments)
+            : ce->omitted_segments == 1 ? "Restore without the last part of the copies"
+            : "Restore only the verified prefix";
         mzt_emit_fill_xywh(ui, elem, bx + 1.0f, ry, bw - 2.0f, 34.0f, 0.0f, dlg_ed_warning_bg(th), bclip);
         mzt_emit_fill_xywh(ui, elem, bx + 1.0f, ry, bw - 2.0f, 1.0f, 0.0f, th->border_subtle, bclip);
         gishur_box prefix = dlg_ed_box(bx + 10.0f, ry + 5.0f, bw - 20.0f, 24.0f);
         bool prefix_hov = mzt_point_in_box(ui->mouse_x, ui->mouse_y, &prefix);
-        mzt_emit_adwaita_checkbox_row(ui, elem++, &prefix, "Restore only the verified prefix",
+        mzt_emit_adwaita_checkbox_row(ui, elem++, &prefix, consent,
                                       d->ckpt_accept_prefix, prefix_hov, bclip);
         (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &prefix, DACT_CKPT_PREFIX, 0, 0,
-                                    "Restore only the verified prefix", d->ckpt_accept_prefix, true);
+                                    consent, d->ckpt_accept_prefix, true);
     }
 
     *io_y += p_card_h;

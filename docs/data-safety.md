@@ -243,8 +243,11 @@ new copies. The copies in the old folder stay as they are and can be restored.
 Select a point and leave **Destination directory** blank to **Verify
 selected**. To restore, enter a new directory name under a private parent
 outside the archive and active profile. **Verify only** checks the choice.
-**Restore selected** creates a separate copy. If only part of the archive
-is usable, check which later changes you'll lose before accepting.
+**Restore selected** creates a separate copy. Each copy in the archive can add a
+part to the earlier ones. When the selected point leaves out later parts, because
+they are damaged or because you chose an earlier point, the page says how many.
+Tick **Restore without the last part of the copies** to agree to lose the changes
+in them.
 
 The restored copy has no files until you add your music folders and scan
 them. Ratings, likes, plays and playlist entries return to a file at the

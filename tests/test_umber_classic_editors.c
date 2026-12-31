@@ -561,6 +561,38 @@ static void test_checkpoint_restore_editor(void) {
     mzt_dialogs_close(ui, NULL);
 }
 
+static bool button_enabled(const char *label) {
+    for (int i = 0; i < ui->dlg.hit_count; ++i) {
+        const mzt_dlg_hit *hit = &ui->dlg.hits[i];
+        if (hit->control == MZT_DHIT_BTN && strcmp(hit->label, label) == 0) return hit->kind != MZT_DHIT_NONE;
+    }
+    CHECK(!"the button is on the page");
+    return false;
+}
+
+/* A point that verifies whole can still leave out later copies. The page counts
+ * them, and restores the point once the listener agrees. */
+static void test_checkpoint_restore_without_later_parts(void) {
+    umber_frame frame;
+    char wire[8192];
+    mzt_dialogs_open(ui, MZT_DLG_CHECKPOINT_RESTORE, ipc, NULL);
+    reply_id(drain_command("checkpoints-list", NULL, 0U),
+             "\"recovery_folder\":\"/tests/recovery\",\"checkpoints\":["
+             "{\"id\":\"pt-1\",\"label\":\"Kept point\",\"path\":\"/tests/recovery\",\"kind\":\"retained\","
+             "\"segment_count\":2,\"omitted_segments\":1}]");
+    CHECK(p6_text_input_set_text(&ui->dlg.inputs[1], "/tests/out"));
+    build_and_check(1280, 800, &frame, true);
+    CHECK(frame_has_text(&frame, "Restore without the last part of the copies"));
+    CHECK(!button_enabled("Restore selected") && button_enabled("Verify only"));
+    click_hit(MZT_DHIT_TOGGLE, "Restore without the last part of the copies");
+    build_and_check(1280, 800, &frame, true);
+    CHECK(button_enabled("Restore selected"));
+    click_hit(MZT_DHIT_BTN, "Restore selected");
+    CHECK(drain_command("checkpoint-restore", wire, sizeof(wire)) != 0U);
+    CHECK(strstr(wire, "\"accept_prefix\":true") != NULL);
+    mzt_dialogs_close(ui, NULL);
+}
+
 static void test_keybindings_queue_edits(void) {
     umber_frame frame;
     char fmt[128];
@@ -767,6 +799,7 @@ int main(void) {
     test_source_dirs_editor();
     test_ranking_editor();
     test_checkpoint_restore_editor();
+    test_checkpoint_restore_without_later_parts();
     test_keybindings_editor();
 
     mzt_access_destroy(accessibility);

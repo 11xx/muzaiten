@@ -1,6 +1,7 @@
-"""What the recovery page is told about a folder of copies."""
+"""What the recovery page is told about a folder of copies, and what it can restore from it."""
 
 from contextlib import contextmanager
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -19,8 +20,15 @@ class RecoveryPage(unittest.TestCase):
         self.env, self.root, self.socket = base.isolated_env(self.trial)
         self.env["MUZAITEN_STORE_GENERATION"] = "core"
         self.root.chmod(0o700)
-        self.archive = self.trial / "archive"
-        self.archive.mkdir(mode=0o700)
+        self.vault, self.archive = self.trial / "restored", self.trial / "archive"
+        for folder in (self.vault, self.archive):
+            folder.mkdir(mode=0o700)
+
+    def cli(self, *arguments):
+        result = subprocess.run([str(part) for part in (base.CTL, *arguments)], env=self.env,
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, (arguments, result.stdout, result.stderr))
+        return json.loads(result.stdout) if result.stdout.startswith("{") else {}
 
     @contextmanager
     def runtime(self, **changes):
@@ -39,6 +47,16 @@ class RecoveryPage(unittest.TestCase):
                     process.terminate()
                     process.wait(timeout=10)
 
+    def copies(self, count):
+        """A chain of copies, each with a change of its own."""
+        with self.runtime():
+            pass
+        saved = []
+        for number in range(count):
+            self.cli("genre-alias", "set", f"late {number}", "folk")
+            saved.append(self.cli("checkpoint", "advance", self.archive))
+        return saved
+
     def test_a_search_that_finds_damage_withdraws_the_claim(self):
         with self.runtime(LD_PRELOAD=str(NO_WATCHES)) as page:
             page.ask("recovery-folder-set", path=str(self.archive))
@@ -56,6 +74,21 @@ class RecoveryPage(unittest.TestCase):
                 self.assertFalse(status()["busy"])
             self.assertEqual(status()["failures"], 1)
             self.assertIn("damaged, missing or changed", status()["error"])
+
+    def test_an_earlier_point_is_restored_without_a_damaged_later_part(self):
+        saved = self.copies(3)
+        tip = saved[-1]["segments"][-1]["generation"]
+        segment, = self.archive.rglob(tip + ".mlb")
+        segment.unlink()
+        with self.runtime() as page:
+            point, = page.ask("checkpoints-list", path=str(self.archive))["checkpoints"]
+            self.assertEqual((point["kind"], point["generation"]), ("retained", saved[1]["segments"][-1]["generation"]))
+            self.assertEqual(point.get("omitted_segments"), 1)
+            choice = dict(id=point["id"], path=point["path"], destination=str(self.vault / "copy"))
+            self.assertIn("omits", page.ask("checkpoint-restore", ok=False, **choice)["error"])
+            self.assertFalse((self.vault / "copy").exists())
+            self.assertTrue(page.ask("checkpoint-restore", accept_prefix=True, **choice)["restored"])
+            self.assertTrue((self.vault / "copy/data/generations/selected.cbor").is_file())
 
 
 if __name__ == "__main__":

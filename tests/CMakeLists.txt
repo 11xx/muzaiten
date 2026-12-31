@@ -1538,7 +1538,8 @@ foreach(part NewLibrary NewOrdinaryLibrary Refusals OrdinaryRefusals Interrupted
         ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1")
 endforeach()
 add_library(test_no_watches MODULE no_watches.c)
-foreach(part a_search_that_finds_damage_withdraws_the_claim)
+foreach(part a_search_that_finds_damage_withdraws_the_claim
+        an_earlier_point_is_restored_without_a_damaged_later_part)
     add_test(NAME test_recovery_page_${part}
         COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/test_recovery_page.py"
             "$<TARGET_FILE:muzaiten>" "${MUZAITEN_RUNTIME_SYMLINK}"
