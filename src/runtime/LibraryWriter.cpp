@@ -19,7 +19,9 @@ class WriteStores final {
 public:
     explicit WriteStores(LibraryWriter::Paths storePaths)
         : paths(std::move(storePaths)), library(muzaiten::native::randomUuidV4()),
-          playlists(muzaiten::native::randomUuidV4()), history(this->paths.history.path()) {}
+          playlists(muzaiten::native::randomUuidV4()), history(this->paths.history.path()),
+          closedLibrary(muzaiten::native::randomUuidV4()), closedPlaylists(muzaiten::native::randomUuidV4()),
+          closedHistory(std::string{}) {}
     bool open(std::string &error)
     {
         if (ready) return true;
@@ -90,7 +92,11 @@ public:
         bool sqlFault = false;
         try {
             muzaiten::native::SqliteErrorCapture nativeFailures;
-            LibraryWriter::Stores written{library, playlists, history, delivery.get()};
+            // An undeclared store has no transaction. Its closed stand-in refuses
+            // every statement, and the recorded failure rolls the batch back.
+            LibraryWriter::Stores written{writesLibrary ? library : closedLibrary,
+                writesPlaylists ? playlists : closedPlaylists, writesHistory ? history : closedHistory,
+                writesDelivery ? delivery.get() : nullptr};
             accepted = batch(written, error);
             if (!nativeFailures.error().empty()) {
                 error = nativeFailures.error();
@@ -136,6 +142,9 @@ public:
     PlaylistDatabase playlists;
     ListenHistoryStore history;
     std::unique_ptr<ScrobbleDeliveryStore> delivery;
+    Database closedLibrary;
+    PlaylistDatabase closedPlaylists;
+    ListenHistoryStore closedHistory;
     bool ready = false;
 };
 }
