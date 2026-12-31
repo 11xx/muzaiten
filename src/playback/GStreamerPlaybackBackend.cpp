@@ -3917,6 +3917,43 @@ void GStreamerPlaybackBackend::confirmExternalMove()
     publishOutputStatus();
 }
 
+SignalPath GStreamerPlaybackBackend::signalPath() const
+{
+    assertRuntimeEntry();
+    SignalPath path;
+    if (m_playbin == nullptr || m_audioSink == nullptr || m_dsdActive) return path;
+    const auto formatAt = [](GstPad *pad) {
+        SampleFormat format;
+        GstCaps *caps = pad != nullptr ? gst_pad_get_current_caps(pad) : nullptr;
+        GstAudioInfo info;
+        gst_audio_info_init(&info);
+        if (caps != nullptr && gst_audio_info_from_caps(&info, caps)) {
+            format = {GST_AUDIO_INFO_RATE(&info), GST_AUDIO_INFO_DEPTH(&info), GST_AUDIO_INFO_CHANNELS(&info),
+                      static_cast<bool>(GST_AUDIO_INFO_IS_FLOAT(&info))};
+        }
+        if (caps != nullptr) gst_caps_unref(caps);
+        return format;
+    };
+    // Pads and their caps can be read while a stream is held at the output.
+    // Asking playbin itself for its audio pad waits for a song change to finish.
+    if (GstElement *playsink = gst_bin_get_by_name(GST_BIN(m_playbin), "playsink")) {
+        for (const char *name : {"audio_raw_sink", "audio_sink"}) {
+            GstPad *decoded = gst_element_get_static_pad(playsink, name);
+            if (decoded == nullptr) continue;
+            path.decoded = formatAt(decoded);
+            gst_object_unref(decoded);
+            if (path.decoded.rate > 0) break;
+        }
+        gst_object_unref(playsink);
+    }
+    GstPad *output = gst_element_get_static_pad(m_audioSink, "sink");
+    path.output = formatAt(output);
+    if (output != nullptr) gst_object_unref(output);
+    const bool direct = m_profile.mode == std::string("bit-perfect");
+    path.levelChanged = !direct && ((m_profile.softwareVolume && m_volume < 1.0) || playbinReplayGainActive());
+    return path;
+}
+
 OutputStatus GStreamerPlaybackBackend::outputStatus() const
 {
     assertRuntimeEntry();

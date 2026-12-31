@@ -92,6 +92,7 @@ public:
     DsdSupport dsdSupport() const override;
     bool supportsSharedEndpoint() const override { assertRuntimeEntry(); return true; }
     OutputStatus outputStatus() const override;
+    SignalPath signalPath() const override;
     std::vector<OutputEndpoint> sharedEndpoints(const std::string &sinkChoice) const override;
     void setDirectDeviceCheck(DirectDeviceCheck check) override { assertRuntimeEntry(); m_directCheck = std::move(check); }
     void retryDirectDevice() override;

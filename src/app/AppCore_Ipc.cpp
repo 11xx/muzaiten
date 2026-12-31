@@ -1213,6 +1213,17 @@ Json AppCore::ipcStatus() const
         if (!output.currentEndpoint.empty()) {
             object["current"] = output.currentEndpoint;
         }
+        if (const SignalPath signal = m_playback->signalPath(); signal.known()) {
+            const auto describe = [](const SampleFormat &format) {
+                return Json{{"rate", format.rate}, {"bits", format.bits},
+                            {"channels", format.channels}, {"float", format.floating}};
+            };
+            object["signal"] = Json{
+                {"decoded", describe(signal.decoded)},
+                {"output", describe(signal.output)},
+                {"intact", signal.intact()},
+            };
+        }
         status["output"] = std::move(object);
     }
     if (m_player != nullptr) {

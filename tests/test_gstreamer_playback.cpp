@@ -19,6 +19,8 @@
 
 #include <gst/gst.h>
 
+#include <format>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -322,6 +324,7 @@ public:
         NT_CASE(retiringPrerollingPipelineDoesNotDeadlock)
         NT_CASE(immediatePauseOnAboutToNeedNextDoesNotDeadlock)
         NT_CASE(nonServiceGaplessBoundaryNeverEmitsSpuriousSeek)
+        NT_CASE(signalPathTellsConversionFromPadding)
         NT_CASE(profileFlagsControlSoftVolumeAndReplayGain)
         NT_CASE(localRestoreSeekRoutesThroughIssueSeekAndCoalescesScrubs)
         NT_CASE(gstreamerInitUsesPrivateAudioPluginRegistry)
@@ -2823,6 +2826,42 @@ public:
             NT_COMPARE(countKind(successor, PlaybackSessionEvent::Kind::Seeked), 1);
             NT_COMPARE(successor.back().kind, PlaybackSessionEvent::Kind::Ended);
             NT_COMPARE(successor.back().endReason, PlaybackSessionEvent::EndReason::Natural);
+        }
+    }
+
+    void signalPathTellsConversionFromPadding()
+    {
+        SignalPath hiRes{{96000, 24, 2}, {96000, 32, 2}};
+        NT_VERIFY(hiRes.intact());
+        hiRes.levelChanged = true;
+        NT_VERIFY(!hiRes.intact());
+        NT_VERIFY(!(SignalPath{{96000, 24, 2}, {96000, 16, 2}}).intact());
+        NT_VERIFY(!(SignalPath{{44100, 32, 2, true}, {44100, 32, 2}}).intact());
+
+        nt::TempDir dir;
+        const auto path = dir.filePathString("signal.wav");
+        NT_VERIFY(writeToneWav(path, 440.0, 3000));
+        // What a device accepts, and whether each 16 bit sample survives it.
+        const struct { const char *format; int rate; bool intact; } devices[] = {
+            {"S16LE", 8000, true}, {"S32LE", 8000, true}, {"S16LE", 11025, false},
+        };
+        for (const auto &device : devices) {
+            GStreamerPlaybackBackend backend;
+            NT_VERIFY(!backend.signalPath().known());
+            const std::string description = std::format(
+                "capsfilter caps=audio/x-raw,format={},rate={} ! fakesink sync=true", device.format, device.rate);
+            GstElement *sink = gst_parse_bin_from_description(description.c_str(), TRUE, nullptr);
+            NT_VERIFY(sink != nullptr);
+            g_object_set(G_OBJECT(backend.m_playbin), "audio-sink", sink, nullptr);
+            gst_object_replace(reinterpret_cast<GstObject **>(&backend.m_audioSink), GST_OBJECT(sink));
+            backend.play(fileUrlStd(path));
+            NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
+            const SignalPath signal = backend.signalPath();
+            NT_COMPARE(signal.decoded.rate, 8000);
+            NT_COMPARE(signal.decoded.bits, 16);
+            NT_COMPARE(signal.output.rate, device.rate);
+            NT_COMPARE(signal.intact(), device.intact);
+            backend.stop();
         }
     }
 
