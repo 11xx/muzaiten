@@ -3374,7 +3374,7 @@ void AppCore::notifyScrobblersTrackStarted(const Track &track)
 {
     m_playingListenId.clear();
     m_acceptedPlayingListenId.clear();
-    m_listenTracker->trackStarted(track);
+    m_listenTracker->trackStarted(track, m_playback->state() == PlaybackBackend::State::Playing);
     m_listenBrainzHub->trackStarted(track);
     if (m_lastFmScrobbler) {
         m_lastFmScrobbler->post([w = m_lastFmScrobbler, track]() { w->trackStarted(track); });

@@ -63,7 +63,9 @@ public:
     bool isTrackingTrack(const Track &track) const;
     std::int64_t currentRequiredListenMs() const noexcept { return m_requiredMs; }
 
-    void trackStarted(const Track &track);
+    // playing says whether the song sounds already. One that waits for its
+    // output is heard from the change to playing on.
+    void trackStarted(const Track &track, bool playing = true);
     // Resume an already-in-progress listen (e.g. playback restored with a
     // non-zero position or continued across an output switch). elapsedMs is how
     // much of this track has already been played; playing is the current

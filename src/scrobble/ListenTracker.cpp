@@ -128,11 +128,11 @@ bool ListenTracker::isTrackingTrack(const Track &track) const
     return true;
 }
 
-void ListenTracker::trackStarted(const Track &track)
+void ListenTracker::trackStarted(const Track &track, bool playing)
 {
     m_currentTrack = track;
     m_hasCurrentTrack = true;
-    m_playing = true;
+    m_playing = playing;
     m_listenReached = false;
     m_activePolicy = m_policy;
     m_startedAtSecs = currentWallSecs();
@@ -197,6 +197,7 @@ void ListenTracker::playbackStateChanged(bool playing)
     }
 
     if (playing) {
+        if (m_accumulatedMs == 0) m_startedAtSecs = currentWallSecs();
         m_segmentTimer.restart();
     } else {
         checkListenProgress();

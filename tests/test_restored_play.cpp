@@ -93,6 +93,7 @@ class RestoredPlayTest final {
 public:
     NT_SUITE(RestoredPlayTest)
         NT_CASE(aSeekDuringTheRestoreKeepsTheListen)
+        NT_CASE(aSongThatWaitsForTheOutputIsNotHeard)
     NT_END_SUITE()
 
     void init()
@@ -127,6 +128,27 @@ public:
             NT_COMPARE(m_output->seeks, seeks);
             stop();
         }
+    }
+
+    void aSongThatWaitsForTheOutputIsNotHeard()
+    {
+        start(/*missing=*/true);
+        queueSongs();
+        NT_VERIFY(tracker().setThreshold(100, 1));
+        core().player()->playAt(0);
+        NT_VERIFY(m_output->state() == PlaybackBackend::State::Buffering);
+        command(Kind::Next);
+        NT_TRY_COMPARE(core().player()->currentTrack().path, songPath("two"));
+        nt::SignalSpy reached(tracker().listenReached);
+        NT_WAIT(2500);
+        NT_COMPARE(reached.count(), std::size_t{0});
+
+        const std::int64_t back = std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        m_output->comesBack();
+        NT_TRY_COMPARE(reached.count(), std::size_t{1});
+        NT_COMPARE(reached.arg<0>(0).path, songPath("two"));
+        NT_VERIFY(reached.arg<1>(0) >= back);
     }
 
 private:
