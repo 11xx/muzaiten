@@ -723,6 +723,14 @@ muzaiten_add_native_helper(
     LIBS testlib::runtime
 )
 
+# Plays Radio to synthetic listeners for tools/radio-compare. Built by default
+# but not registered with CTest: its numbers compare two builds and pass no verdict.
+muzaiten_add_native_helper(
+    TARGET radio_lab
+    SOURCES radio_lab/radio_lab.cpp
+    LIBS testlib::reco
+)
+
 muzaiten_add_native_helper(
     TARGET features_cancel_fixture
     SOURCES features_cancel_fixture.cpp ../src/indexer/FeaturesPack.cpp

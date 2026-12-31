@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""Compare two builds or two weight files of Radio on the same synthetic listeners.
+
+Each side is a radio_lab program, optionally followed by its own arguments:
+
+    tools/radio-compare build/tests/radio_lab ../other/build/tests/radio_lab -- --count 40
+    tools/radio-compare "build/tests/radio_lab" "build/tests/radio_lab --weights new.json"
+
+Arguments after -- go to both sides. The table gives the mean of each side, the
+mean difference per listener and its 95% bootstrap interval. An interval that
+excludes 0 is marked with *.
+"""
+
+import json
+import random
+import shlex
+import statistics
+import subprocess
+import sys
+
+LOWER = {"skip_rate", "late_skip_rate", "unwanted_skip_rate", "three_skips_in_a_row",
+         "repeated_from_last_time", "low_rated_share", "missing_songs"}
+HIGHER = {"liking", "new_songs_heard"}
+
+
+def start(command, shared):
+    return subprocess.Popen(shlex.split(command) + shared, stdout=subprocess.PIPE, text=True)
+
+
+def rows(process):
+    output = process.communicate()[0]
+    if process.returncode:
+        sys.exit(f"radio-compare: {process.args[0]} exited with {process.returncode}")
+    return {row["listener"]: row for row in map(json.loads, output.splitlines())}
+
+
+def interval(differences, rounds=2000):
+    rng = random.Random(1)
+    means = sorted(statistics.fmean(rng.choices(differences, k=len(differences))) for _ in range(rounds))
+    return means[int(rounds * 0.025)], means[int(rounds * 0.975)]
+
+
+def main():
+    arguments = sys.argv[1:]
+    shared = []
+    if "--" in arguments:
+        split = arguments.index("--")
+        arguments, shared = arguments[:split], arguments[split + 1:]
+    if len(arguments) != 2:
+        sys.exit(__doc__)
+    sides = [start(command, shared) for command in arguments]
+    before, after = (rows(side) for side in sides)
+    listeners = sorted(before.keys() & after.keys())
+    if not listeners or before.keys() != after.keys():
+        sys.exit("radio-compare: the two sides played different listeners")
+    print(f"{len(listeners)} listeners\n")
+    print("| measure | before | after | difference | 95% interval | |")
+    print("| --- | ---: | ---: | ---: | --- | --- |")
+    for measure in before[listeners[0]]:
+        if measure == "listener":
+            continue
+        old = [before[key][measure] for key in listeners]
+        new = [after[key][measure] for key in listeners]
+        differences = [b - a for a, b in zip(old, new)]
+        low, high = interval(differences)
+        mean = statistics.fmean(differences)
+        verdict = ""
+        if low > 0 or high < 0:
+            verdict = "*"
+            if measure in LOWER | HIGHER:
+                verdict += " better" if (mean < 0) == (measure in LOWER) else " worse"
+        print(f"| {measure} | {statistics.fmean(old):.3f} | {statistics.fmean(new):.3f} "
+              f"| {mean:+.3f} | {low:+.3f} to {high:+.3f} | {verdict} |")
+
+
+if __name__ == "__main__":
+    main()
