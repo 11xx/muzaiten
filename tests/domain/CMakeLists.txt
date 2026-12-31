@@ -118,6 +118,15 @@ muzaiten_add_native_helper(
 add_test(NAME test_domain_playlist_full_history COMMAND test_domain_playlist_full_history)
 
 muzaiten_add_native_helper(
+    TARGET test_domain_playlist_history_places
+    LINK_TEST_RUNNER
+    SOURCES playlist_history_places_caller.cpp
+    INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}/.."
+    LIBS testlib::domain ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB
+)
+add_test(NAME test_domain_playlist_history_places COMMAND test_domain_playlist_history_places)
+
+muzaiten_add_native_helper(
     TARGET test_domain_checkpoint_caller
     SOURCES checkpoint_caller.cpp
     LIBS testlib::domain PkgConfig::GLIB
