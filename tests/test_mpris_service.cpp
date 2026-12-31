@@ -161,6 +161,7 @@ class MprisServiceTest final {
 public:
     NT_SUITE(MprisServiceTest)
         NT_CASE(missingSessionBusFailsGracefully)
+        NT_CASE(shuffleOnKeepsTheChosenKind)
         NT_CASE(fullMpris2ContractOverSdBus)
         NT_CASE(seekedFollowsEveryJump)
     NT_END_SUITE()
@@ -617,6 +618,35 @@ public:
 
         service.unregisterService();
         NT_VERIFY(!service.isRegistered());
+    }
+
+    void shuffleOnKeepsTheChosenKind()
+    {
+        MprisService service(true);
+        NT_VERIFY(service.isRegistered());
+        ScopedBus client;
+        NT_COMPARE(sd_bus_open_user(&client.bus), 0);
+        const std::string name = service.serviceName();
+        nt::SignalSpy requested(service.shuffleModeRequested);
+        const auto set = [&](int on) {
+            return callWhilePumping([&] {
+                ScopedError err;
+                return sd_bus_set_property(client.bus, name.c_str(), kPath, kPlayerIface, "Shuffle",
+                                           &err.err, "b", on) >= 0;
+            });
+        };
+        for (const ShuffleMode mode : {ShuffleMode::Queue, ShuffleMode::Library, ShuffleMode::Radio}) {
+            service.setShuffleMode(mode);
+            NT_VERIFY(set(1));
+            NT_COMPARE(requested.count(), 0);
+        }
+        NT_VERIFY(set(0));
+        NT_COMPARE(requested.count(), 1);
+        NT_COMPARE(requested.arg(0), ShuffleMode::Off);
+        service.setShuffleMode(ShuffleMode::Off);
+        NT_VERIFY(set(1));
+        NT_COMPARE(requested.count(), 2);
+        NT_COMPARE(requested.arg(1), ShuffleMode::Queue);
     }
 };
 
