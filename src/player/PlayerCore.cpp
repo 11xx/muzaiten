@@ -3073,9 +3073,13 @@ void PlayerCore::skipBrokenSong(const std::string &code, const std::string &reas
         || (code != "decode_error" && code != "source_open_failed")) {
         return;
     }
-    // A run of failures points at the folder or the decoder, not at one song.
-    // Stay on the error then, rather than run through the whole queue.
-    if (++m_brokenSongsInARow > kMaxBrokenSongsInARow) return;
+    // A run of failures without a sound points at the folder or the decoder, not
+    // at one song. Stay on the error then, rather than run through the whole
+    // queue, or round and round through a short one.
+    if (m_playInstanceHasRenderedAudio) m_brokenSongsInARow = 0;
+    ++m_brokenSongsInARow;
+    if (m_brokenSongsInARow > kMaxBrokenSongsInARow
+        || (m_repeatMode == RepeatMode::All && m_brokenSongsInARow >= std::ssize(m_queue))) return;
     // The backend is still reporting this failure. Move on once every observer
     // has seen it, unless something else was started in the meantime.
     muzaiten::native::postGuarded(*m_loop, m_alive.token(),
