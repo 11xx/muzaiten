@@ -1072,8 +1072,7 @@ bool AppCore::startArtistRadio(const std::string &artistName, RadioStartHooks ho
             }
             return !inputs.representative.path.empty()
                 && (!m_selectedHistory || sources.isByArtist(inputs.representative, trimmedArtistStd))
-                && (sources.isExcluded(trimmedArtistStd, {})
-                    || !sources.isExcluded(inputs.representative.artistName, inputs.representative.albumTitle));
+                && sources.canOpenArtistRadio(inputs.representative, trimmedArtistStd);
         },
         [this, trimmedArtist](ArtistRadioInputs inputs) { finishArtistRadioStart(trimmedArtist, std::move(inputs)); },
         std::move(hooks));

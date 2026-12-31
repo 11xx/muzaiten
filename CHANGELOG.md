@@ -1625,6 +1625,8 @@
   Artists and albums excluded in a taste profile are skipped everywhere.
   That includes the next song that is already prepared and the first song of
   Artist Radio.
+  When you start the radio of an excluded artist, only that artist is let in as
+  the first song.
 - Rediscovery and Deep cuts choose from the whole library. Artist Radio works
   for artists who appear only on compilations.
 - Radio uses current ratings, release years and genre aliases, counts a play and

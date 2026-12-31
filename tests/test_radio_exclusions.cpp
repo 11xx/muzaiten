@@ -14,9 +14,12 @@
 #include "player/PlayerCore.h"
 
 #include <algorithm>
+#include <chrono>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
+#include <thread>
 
 namespace {
 
@@ -32,6 +35,9 @@ public:
         NT_CASE(artistExcludedWhileRadioPlaysIsNotPicked)
         NT_CASE(preparedPickFollowsALaterExclusion)
         NT_CASE(artistRadioOpensWithAnAllowedSong)
+        NT_CASE(artistRadioNeverOpensWithABlockedSong)
+        NT_CASE(songBlockedDuringTheStartDoesNotOpenArtistRadio)
+        NT_CASE(onlyTheRequestedArtistIsExempt)
     NT_END_SUITE()
 
     void init()
@@ -137,7 +143,57 @@ public:
         NT_COMPARE(inputs.representative.artistName, std::string("Kept Artist"));
     }
 
+    void artistRadioNeverOpensWithABlockedSong()
+    {
+        // Each song that would open the radio is blocked in turn.
+        for (int left = 3; left > 0; --left) {
+            const auto inputs = prepareArtistRadio(core().radioSources(), "Kept Artist");
+            NT_VERIFY(!inputs.representative.path.empty());
+            NT_VERIFY(!core().radioSources().trackFlag(inputs.representative, Database::TrackFlag::NeverRadio));
+            neverPick(inputs.representative.path);
+        }
+        NT_VERIFY(prepareArtistRadio(core().radioSources(), "Kept Artist").representative.path.empty());
+    }
+
+    void songBlockedDuringTheStartDoesNotOpenArtistRadio()
+    {
+        std::optional<AppCore::RadioStartOutcome> outcome;
+        AppCore::RadioStartHooks hooks;
+        hooks.finished = [&](AppCore::RadioStartOutcome result) { outcome = result; };
+        NT_VERIFY(core().startArtistRadio("Kept Artist", std::move(hooks)));
+        // The preparation ends on its own thread and waits for this one.
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        for (const char *number : {"0", "1", "2"})
+            neverPick(m_root->filePathString("music") + "/Kept Artist " + number + ".flac");
+        NT_TRY_VERIFY_WITH_TIMEOUT(outcome.has_value(), 10000);
+        NT_VERIFY(*outcome != AppCore::RadioStartOutcome::Started);
+        NT_VERIFY(core().player()->queue().empty());
+    }
+
+    void onlyTheRequestedArtistIsExempt()
+    {
+        const std::string duet = "Kept Artist feat. Other Artist";
+        const auto opener = [&] { return prepareArtistRadio(core().radioSources(), duet).representative; };
+        exclude("artist", "Kept Artist");
+        exclude("artist", "Other Artist");
+        NT_VERIFY(!opener().path.empty());
+        const std::string first = opener().albumTitle;
+        exclude("album", first);
+        NT_VERIFY(!opener().path.empty());
+        NT_VERIFY(opener().albumTitle != first);
+
+        const RadioSources sources = core().radioSources();
+        NT_VERIFY(!sources.isExcluded("Kept Artist", {}, "Kept Artist"));
+        NT_VERIFY(sources.isExcluded(duet, {}, "Kept Artist"));
+    }
+
 private:
+    void neverPick(const std::string &path)
+    {
+        NT_VERIFY2(core().database()->setTrackFlag(path, Database::TrackFlag::NeverRadio, true),
+                   core().database()->lastError());
+    }
+
     AppCore &core() { return m_runtime->core(); }
 
     void exclude(const std::string &kind, const std::string &value, bool remove = false)
