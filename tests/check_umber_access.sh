@@ -50,7 +50,7 @@ for fixture in test_umber_access test_umber_access_actions test_umber_artwork te
                test_umber_library_selection test_umber_long_artists test_umber_preset_hash test_umber_preset_trial \
                test_umber_reset_preset test_umber_page_retry test_umber_linked_files test_umber_skin_reset \
                test_umber_skin_names test_umber_skin_roundtrip test_umber_skin_sizes test_umber_confirm \
-               test_umber_dialog_tables test_umber_genre_reset; do
+               test_umber_dialog_tables test_umber_genre_reset test_umber_link_roots; do
     cc -std=c11 -D_XOPEN_SOURCE=700 "${features[@]}" -Wall -Wextra -Werror \
         -o "$scratch/$fixture" "../tests/$fixture.c" "${desktop[@]}" "${libs[@]}"
     env -i HOME="$scratch/home" PATH="$PATH" LANG=C.UTF-8 TMPDIR="$scratch" \
