@@ -641,16 +641,20 @@ std::string lockRecord(std::string_view role)
         + "\n" + currentMachineId() + "\n" + currentBootId() + "\n" + (role.empty() ? "" : std::string(role) + "\n");
 }
 
-// Locks a lock file this process has just created. A rival that found the file
-// may hold it for the moment it takes to read the owner record, so a busy file
-// is retried for up to a second before giving up.
-bool flockCreatedFile(int fd) noexcept
+// Locks a lock file unless it has an owner. A rival may hold an empty file for
+// the moment it takes to look for a record, so that is retried for up to a second.
+// Only an owner writes to the file, so a busy one with a record is taken.
+bool flockUnowned(int fd) noexcept
 {
     for (int attempt = 0; attempt < 1000; ++attempt) {
         if (::flock(fd, LOCK_EX | LOCK_NB) == 0) {
             return true;
         }
         if (errno != EWOULDBLOCK && errno != EINTR) {
+            return false;
+        }
+        struct stat st{};
+        if (::fstat(fd, &st) == 0 && st.st_size > 0) {
             return false;
         }
         ::usleep(1000);
@@ -895,7 +899,7 @@ bool LockFile::tryLock(std::string_view role)
         }
         // One starter that only inspects the new file lets go at once. One that
         // keeps it owns the lock and the file, which then stays.
-        if (!flockCreatedFile(fd)) {
+        if (!flockUnowned(fd)) {
             ::close(fd);
             return false;
         }
@@ -929,7 +933,7 @@ bool LockFile::tryKernelLock(std::string_view role)
         }
         struct stat st{};
         if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != ::geteuid() || st.st_nlink > 1
-            || ::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+            || !flockUnowned(fd)) {
             ::close(fd);
             return false;
         }
