@@ -2521,6 +2521,9 @@ std::vector<Track> Database::searchTracksLike(const std::string &text, int limit
     std::string sql = trackSelectPrefix()
         + "WHERE t.missing = 0 AND (t.title LIKE ? ESCAPE '\\' OR t.artist_name LIKE ? ESCAPE '\\' "
           "OR t.album_artist_name LIKE ? ESCAPE '\\' OR t.album_title LIKE ? ESCAPE '\\' OR t.filename LIKE ? ESCAPE '\\')";
+    if (hasScanRoots(m_db)) {
+        sql += " AND " + enabledLibraryRootPredicate("t", enabledLibraryRoots());
+    }
     if (prepareExclusionFilter()) {
         sql += " AND mzt_path_excluded(t.path) = 0";
     }

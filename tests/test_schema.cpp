@@ -1142,6 +1142,8 @@ void SchemaTest::sourceRootVisibilityFiltersLocalLibrary()
     NT_COMPARE(artists.front().name, std::string("Album Artist"));
     NT_COMPARE(database.tracksForArtist("Album Artist").size(), std::size_t{1});
     NT_VERIFY(database.tracksForArtist("Other Artist").empty());
+    NT_COMPARE(database.searchTracksLike("flac").size(), std::size_t{1});
+    NT_VERIFY(database.searchTracksLike("Other Artist").empty());
 
     std::vector<ScanRoot> roots = database.scanRoots();
     roots.front().libraryEnabled = false;
