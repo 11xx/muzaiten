@@ -255,6 +255,9 @@ private:
     muzaiten::native::Json m_observed = muzaiten::native::Json::object();
     muzaiten::native::Json m_savedObserved = muzaiten::native::Json::object();
     std::string m_savedEphemeralJson;
+    // What belonged to a queue that was just emptied. Undo brings its rows back.
+    std::optional<RadioRollbackStash> m_clearedQueue;
+    bool restoreClearedQueue();
     std::vector<std::string> m_pendingEphemeralPaths;
     std::vector<PlaylistRevision> m_playlistRevisions;
     std::unordered_map<std::int64_t, ExtensionSuppliedDisplay> m_legacyExtensionSuppliedDisplay;
