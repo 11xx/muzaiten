@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <filesystem>
 #include <limits>
 #include <mutex>
@@ -1322,11 +1323,7 @@ bool IpcServer::listen(std::string path, std::string lockPath)
         return false;
     }
 
-    m_acceptWatched = m_loop->addFd(m_server.fd(), EPOLLIN, [this, alive = m_alive.token()](std::uint32_t) {
-        if (alive) {
-            onNewConnection();
-        }
-    });
+    watchListener();
 
     m_lock = std::move(lock);
     m_path = std::move(path);
@@ -1343,11 +1340,40 @@ std::string IpcServer::lastError() const
     return m_lastError;
 }
 
+void IpcServer::watchListener()
+{
+    m_acceptWatched = m_loop->addFd(m_server.fd(), EPOLLIN, [this, alive = m_alive.token()](std::uint32_t) {
+        if (alive) {
+            onNewConnection();
+        }
+    });
+}
+
+// A connection that cannot be accepted stays in the queue and keeps the listener
+// readable. Watching on would call back at once, over and over, so the listener
+// rests before the next attempt.
+void IpcServer::pauseListener()
+{
+    if (!m_acceptWatched) {
+        return;
+    }
+    m_loop->removeFd(m_server.fd());
+    m_acceptWatched = false;
+    m_loop->scheduleAfter(std::chrono::milliseconds(250), [this, alive = m_alive.token()]() {
+        if (alive && !m_acceptWatched && m_server.fd() >= 0) {
+            watchListener();
+        }
+    });
+}
+
 void IpcServer::onNewConnection()
 {
     for (;;) {
         const int clientFd = m_server.acceptNonBlocking();
         if (clientFd < 0) {
+            if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) {
+                pauseListener();
+            }
             break;
         }
         auto owned = std::make_shared<ClientConnection>(clientFd, m_loop);

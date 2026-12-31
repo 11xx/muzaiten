@@ -239,6 +239,8 @@ private:
         RequestContext context;
     };
 
+    void watchListener();
+    void pauseListener();
     void onNewConnection();
     void onReadyRead(ClientConnection *socket);
     void onWriteReady(ClientConnection *socket);
