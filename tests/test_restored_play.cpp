@@ -96,6 +96,8 @@ public:
         NT_CASE(aSongThatWaitsForTheOutputIsNotHeard)
         NT_CASE(aJumpBeforeTheRestartIsNotTimeHeard)
         NT_CASE(aJumpBackBeforeTheRestartKeepsTheTimeHeard)
+        NT_CASE(aPauseDuringTheRestoreIsKept)
+        NT_CASE(playDuringARestoreThatIsPausedIsHeard)
     NT_END_SUITE()
 
     void init()
@@ -165,6 +167,33 @@ public:
         (void)hearPauseAndSeek(2'000, 0);
         const std::int64_t further = hearUntilReached();
         NT_VERIFY2(further < 2'000, std::to_string(further));
+    }
+
+    void aPauseDuringTheRestoreIsKept()
+    {
+        start();
+        queueSongs();
+        resume(10'000, true, 100);
+        command(Kind::Pause);
+        NT_TRY_VERIFY(m_output->state() == PlaybackBackend::State::Paused);
+        NT_COMPARE(savedState().first, std::string("paused"));
+        stop();
+
+        start();
+        NT_TRY_COMPARE(core().player()->currentTrack().path, songPath("one"));
+        NT_VERIFY(m_output->state() == PlaybackBackend::State::Paused);
+        NT_COMPARE(m_output->position(), std::int64_t{10'000});
+    }
+
+    void playDuringARestoreThatIsPausedIsHeard()
+    {
+        start();
+        queueSongs();
+        resume(0, false, 1);
+        command(Kind::Play);
+        NT_TRY_VERIFY(m_output->state() == PlaybackBackend::State::Playing);
+        NT_COMPARE(savedState().first, std::string("playing"));
+        NT_TRY_VERIFY_WITH_TIMEOUT(tracker().isListenReached(), 8000);
     }
 
 private:

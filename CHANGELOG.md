@@ -267,6 +267,8 @@
 - A song that goes on after a restart needs as much more listening as it still
   lacked. Its place in the song was taken for the time heard, so a jump ahead
   before the restart counted too early, and a jump back lost what was heard.
+- A pause right after the player started and went on with the last song is
+  remembered when you quit at once. The song played again at the next start.
 - Radio goes on in a library with few artists or albums. It stopped after a
   handful of songs although others had not been played. When no song is left
   under its rules, it first takes more than two songs from an album and then

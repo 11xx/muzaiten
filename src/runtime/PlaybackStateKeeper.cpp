@@ -163,7 +163,7 @@ void PlaybackStateKeeper::save(bool force)
     if (!m_restored || m_stopping || (!m_savePosition && !m_restoreState)) return;
     const std::int64_t sourcePosition = m_resume ? m_resume->positionMs : m_backend.resumePosition();
     const std::int64_t position = m_savePosition ? std::max<std::int64_t>(0, sourcePosition) : 0;
-    const std::string name = m_resume ? (m_resume->playing ? std::string("playing") : std::string("paused"))
+    const std::string name = m_resume ? (resumePlaying() ? std::string("playing") : std::string("paused"))
                                       : stateName(m_backend.state());
     const std::string track = m_resume ? m_resume->path : m_player.currentTrack().path;
     std::optional<ListenTracker::ResumeState> listenState;
@@ -291,6 +291,11 @@ bool PlaybackStateKeeper::resumeOccurrenceStillActive() const
         && m_player.currentTrack().queueOccurrenceId == m_resume->occurrenceId;
 }
 
+bool PlaybackStateKeeper::resumePlaying() const
+{
+    return m_resume->phase == ResumePhase::Settling ? m_player.playRequested() : m_resume->playing;
+}
+
 void PlaybackStateKeeper::resumeAt(int queueIndex, std::int64_t positionMs, bool playing, int settleDelayMs,
                                    std::optional<ListenTracker::ResumeState> listenState)
 {
@@ -330,7 +335,8 @@ void PlaybackStateKeeper::settleResume(ResumeIntent &intent)
             m_resume.reset();
             return;
         }
-        const auto settled = *m_resume;
+        auto settled = *m_resume;
+        settled.playing = resumePlaying();
         m_resume.reset();
         if (settled.positionMs > 0) {
             if (!settled.positioned && (!m_player.currentTrack().hasServiceSource() || settled.playing))

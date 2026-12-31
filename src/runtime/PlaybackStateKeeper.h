@@ -81,6 +81,8 @@ private:
     void resumeAtWithListenState(int queueIndex, std::int64_t positionMs, bool playing, int settleDelayMs,
                                  std::optional<ListenTracker::ResumeState> listenState);
     bool resumeOccurrenceStillActive() const;
+    // Play or pause may be chosen anew while a started song settles.
+    bool resumePlaying() const;
     void settleResume(ResumeIntent &intent);
     std::optional<ResumeIntent> m_resume;
     std::optional<ListenTracker::ResumeState> m_settledListenState;

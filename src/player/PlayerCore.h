@@ -222,6 +222,8 @@ public:
     // Completes the one outstanding native-DSD takeover request. Stale UI timer
     // callbacks are harmless: they become no-ops after a different track starts.
     void resolveDsdTakeover(bool accepted);
+    // The last choice between play and pause for the song that was started.
+    bool playRequested() const { return m_playRequested; }
     std::optional<DsdTakeoverRequest> pendingDsdTakeoverRequest() const;
     // Records the saved position for a deferred DSD takeover. When seekOnResolve
     // is false, an external resume coordinator (PlaybackStateKeeper) owns the
