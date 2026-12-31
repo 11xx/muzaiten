@@ -727,10 +727,14 @@ struct DomainCoordinator::RuntimeEvents {
     std::vector<Entry> take(std::uint64_t batch, std::uint64_t through = std::numeric_limits<std::uint64_t>::max())
     {
         const std::scoped_lock lock(mutex);
-        const auto end = std::ranges::find_if(waiting,
+        // Events of an earlier batch are still here when their task could not open
+        // the store. They stay for that task's completion, because this batch may
+        // be behind a flush.
+        const auto begin = std::ranges::find_if(waiting, [&](const Entry &entry) { return entry.batch >= batch; });
+        const auto end = std::find_if(begin, waiting.end(),
             [&](const Entry &entry) { return entry.batch > batch || entry.serial > through; });
-        std::vector<Entry> taken(std::make_move_iterator(waiting.begin()), std::make_move_iterator(end));
-        waiting.erase(waiting.begin(), end);
+        std::vector<Entry> taken(std::make_move_iterator(begin), std::make_move_iterator(end));
+        waiting.erase(begin, end);
         return taken;
     }
 
