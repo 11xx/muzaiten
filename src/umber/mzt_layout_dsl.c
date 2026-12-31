@@ -14,6 +14,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 typedef enum dsl_ctx_kind {
@@ -1380,7 +1381,14 @@ bool mzt_atomic_write_file(const char *path, const void *data, size_t len,
      * behind the link, because a rename onto the link would replace it. */
     char target[PATH_MAX];
     struct stat st;
-    if (lstat(path, &st) == 0 && S_ISLNK(st.st_mode) && realpath(path, target) != NULL) path = target;
+    bool exists = lstat(path, &st) == 0;
+    if (exists && S_ISLNK(st.st_mode)) {
+        if (realpath(path, target) == NULL || stat(target, &st) != 0 || !S_ISREG(st.st_mode)) {
+            if (err != NULL && err_cap > 0U) snprintf(err, err_cap, "%s links to a file that is not available", path);
+            return false;
+        }
+        path = target;
+    }
 
     const char *slash = strrchr(path, '/');
     if (slash != NULL && slash > path) {
@@ -1400,9 +1408,16 @@ bool mzt_atomic_write_file(const char *path, const void *data, size_t len,
         return false;
     }
 
-    FILE *fp = fopen(tmp_path, "wb");
+    /* A copy left by an earlier process with the same number may have other permissions. */
+    (void)unlink(tmp_path);
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, exists ? 0600 : 0666);
+    FILE *fp = fd >= 0 && (!exists || fchmod(fd, st.st_mode & 0777) == 0) ? fdopen(fd, "wb") : NULL;
     if (fp == NULL) {
         if (err != NULL && err_cap > 0U) snprintf(err, err_cap, "open %s: %s", tmp_path, strerror(errno));
+        if (fd >= 0) {
+            (void)close(fd);
+            (void)unlink(tmp_path);
+        }
         return false;
     }
     size_t wr = len > 0U ? fwrite(data, 1U, len, fp) : 0U;

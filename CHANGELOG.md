@@ -1638,6 +1638,8 @@
 - Panel sizes, columns and tab order survive an update and are kept for each
   layout. A layout, skin or preference that cannot be saved leaves the previous
   file in place.
+  A layout or skin that is a link to another file stays a link, also while that
+  file is not available, and keeps its permissions.
 - Deleting a saved queue and resetting **Genre Curation** ask first.
 - `Space` and `Alt+Space` in the first Library panel queue the whole group.
 - Long names, long tracks and many playlists are shown in full or can be
