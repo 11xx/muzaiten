@@ -37,9 +37,15 @@ class Watcher(dbus.service.Object):
     def Get(self, interface, name):
         return dbus.Boolean(True)
 
-    @dbus.service.method(WATCHER, in_signature="s", out_signature="")
-    def RegisterStatusNotifierItem(self, item):
-        self.registered = True
+    @dbus.service.method(WATCHER, in_signature="s", out_signature="", sender_keyword="sender")
+    def RegisterStatusNotifierItem(self, item, sender=None):
+        # An earlier window's request can still wait here when the next one starts.
+        try:
+            self.owners.add(self.connection.call_blocking(
+                dbus.BUS_DAEMON_NAME, dbus.BUS_DAEMON_PATH, dbus.BUS_DAEMON_IFACE,
+                "GetConnectionUnixProcessID", "s", (sender,)))
+        except dbus.DBusException:
+            pass  # That window is gone.
 
 
 class Session:
@@ -57,7 +63,7 @@ class Session:
         self.display = display.Display()
         self.root = self.display.screen().root
         self.watcher = Watcher(dbus.service.BusName(WATCHER, bus=dbus.SessionBus()), "/StatusNotifierWatcher")
-        self.watcher.registered = False
+        self.watcher.owners = set()
         self.procs = []
 
     def launch(self, *args, **extra):
@@ -66,7 +72,6 @@ class Session:
         return proc
 
     def window(self, *args):
-        self.watcher.registered = False
         return self.launch(self.umber, "--backend", "cpu", *args)
 
     def until(self, predicate, label, seconds=12):
@@ -134,7 +139,7 @@ class Session:
 
     def ready(self, proc):
         """The window is up, registered with the tray and attached to its runtime."""
-        self.until(lambda: self.watcher.registered and self.shown() and self.runtime_pid(), "window start")
+        self.until(lambda: proc.pid in self.watcher.owners and self.shown() and self.runtime_pid(), "window start")
         self.until(lambda: self.instance().get("runtime_state") == "ready", "window attachment")
         assert proc.poll() is None
         return self.runtime_pid()
@@ -714,7 +719,8 @@ def force_isolation(s):
     for stopped in (target.pid, child):
         os.kill(stopped, signal.SIGSTOP)
     reply = force(s, "--timeout", "0")
-    assert {p["pid"] for p in reply["stopped"]} == {target.pid, child}, reply
+    # The player may still have a helper of its own right after it starts.
+    assert {p["pid"] for p in reply["stopped"] if p["role"] != "helper"} == {target.pid, child}, reply
     assert peer.poll() is None and s.request(remote, "runtime-info")["pid"] == pid
     assert s.second(MUZAITEN_STATE_ROOT=str(other))[0] == 0
 
