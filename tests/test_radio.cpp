@@ -246,6 +246,7 @@ public:
         NT_CASE(genreAbsentWithEmptyIdfMap)
         NT_CASE(dspClapAvailabilitySuppressesGenre)
         NT_CASE(genreFallbackActivatesWhenDspClapIsIncomplete)
+        NT_CASE(poorRatingCountsLessThanNone)
         NT_CASE(mixedDspClapAvailabilityFallsBackToGenre)
         NT_CASE(scoringWeightsJsonOverridesDefaults)
         NT_CASE(scoringWeightsJsonRoundTripsAllFields)
@@ -405,6 +406,7 @@ public:
     void genreAbsentWithEmptyIdfMap();
     void dspClapAvailabilitySuppressesGenre();
     void genreFallbackActivatesWhenDspClapIsIncomplete();
+    void poorRatingCountsLessThanNone();
     void mixedDspClapAvailabilityFallsBackToGenre();
     void scoringWeightsJsonOverridesDefaults();
     void scoringWeightsJsonRoundTripsAllFields();
@@ -911,6 +913,26 @@ void RadioTest::dspClapAvailabilitySuppressesGenre()
     NT_VERIFY(hasComponent(scored, std::string("tempo")));
     NT_VERIFY(hasComponent(scored, std::string("energy")));
     NT_VERIFY(hasComponent(scored, std::string("audio")));
+}
+
+void RadioTest::poorRatingCountsLessThanNone()
+{
+    const TrackScorer::SeedContext seed;
+    const auto scoreFor = [&](int rating) {
+        return TrackScorer::score(makeCandidate("/song", "a", {}, 0, rating, rating >= 0), {}, seed).score;
+    };
+    NT_COMPARE(TrackScorer::ratingSignal(100), 1.0);
+    NT_COMPARE(TrackScorer::ratingSignal(60), 0.6);
+    NT_COMPARE(TrackScorer::ratingSignal(50), 0.0);
+    NT_COMPARE(TrackScorer::ratingSignal(0), -1.0);
+    NT_VERIFY(scoreFor(20) < scoreFor(40));
+    NT_VERIFY(scoreFor(40) < scoreFor(-1));
+    NT_VERIFY(scoreFor(-1) < scoreFor(60));
+    NT_VERIFY(scoreFor(60) < scoreFor(100));
+
+    const TrackScorer::Scored poor = TrackScorer::score(makeCandidate("/song", "a", {}, 0, 20, true), {}, seed);
+    const std::string reason = ReasonText::sentence(poor.components);
+    NT_VERIFY2(reason.contains("a low rating") && !reason.contains("highly"), reason);
 }
 
 void RadioTest::genreFallbackActivatesWhenDspClapIsIncomplete()

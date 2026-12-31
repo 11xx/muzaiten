@@ -46,7 +46,7 @@ constexpr std::array<WeightEntry, 18> kWeightEntries{{
     {"audioWeight", &TrackScorer::Weights::audioWeight, 0.0, kMaximumWeight,
      "Audio similarity", "Reward for CLAP embedding similarity to the session centroid.", false},
     {"ratingWeight", &TrackScorer::Weights::ratingWeight, 0.0, kMaximumWeight,
-     "Rating", "Reward from effective library rating.", false},
+     "Rating", "Reward for a good rating and penalty for a poor one.", false},
     {"userRatingBoost", &TrackScorer::Weights::userRatingBoost, 0.0, kMaximumWeight,
      "User rating boost", "Multiplier for ratings explicitly set by the user.", false},
     {"historyWeight", &TrackScorer::Weights::historyWeight, 0.0, kMaximumWeight,
@@ -261,6 +261,12 @@ double applyDecayToRatingWeight(double baseWeight, int trackNumber, const RadioS
     return applyDecayToWeight(baseWeight, trackNumber, decay, decay.ratingDecayFloor);
 }
 
+double ratingSignal(int rating0To100)
+{
+    const double rating = std::clamp(rating0To100, 0, 100);
+    return rating > 50.0 ? rating / 100.0 : (rating - 50.0) / 50.0;
+}
+
 Weights getWeights(bool dspAvailable)
 {
     return getWeights(defaultWeights(), dspAvailable);
@@ -446,7 +452,7 @@ Scored score(const Candidate &candidate, const Affinity &affinity, const SeedCon
     if (candidate.effectiveRating0To100 >= 0) {
         const double base = applyDecayToRatingWeight(effectiveWeights.ratingWeight,
                                                      seed.sessionTrackNumber, seed.sessionDecay)
-            * (candidate.effectiveRating0To100 / 100.0);
+            * ratingSignal(candidate.effectiveRating0To100);
         pushIfNonZero(scored, "rating",
                       candidate.hasUserRating ? base * effectiveWeights.userRatingBoost : base);
     }

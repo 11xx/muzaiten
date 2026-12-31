@@ -194,6 +194,8 @@ public:
     void setRadioActive(bool active);
 
     void restoreServicePaused(int index, std::int64_t positionMs);
+    // Continues a local song where it was left. Nothing before the position is heard.
+    void playAtPosition(int index, std::int64_t positionMs, bool startPaused);
     void pause();
 
     // -- transport ---------------------------------------------------------
@@ -499,7 +501,8 @@ private:
     void resumeActiveSource();
     bool needsResumeAdmission() const;
     void startTrack(Track track, const std::string &playbackPath, bool notifyScrobbler,
-                    bool startPaused, const PlaybackStartPlan &plan, std::uint64_t timingAttempt = 0);
+                    bool startPaused, const PlaybackStartPlan &plan, std::uint64_t timingAttempt = 0,
+                    std::int64_t positionMs = -1);
     void startResolvedTrack(Track track, PlayableSource source, bool notifyScrobbler,
                             bool startPaused, const PlaybackStartPlan &plan, bool stagedStart = false,
                             const PlaybackSessionEvent *durableStart = nullptr, std::int64_t restoredPositionMs = -1);

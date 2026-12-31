@@ -1201,7 +1201,7 @@ std::vector<Track> RadioSession::nextTracks(int count, const std::unordered_set<
                 }
                 double newRating = 0.0;
                 if (candidate.effectiveRating0To100 >= 0) {
-                    const double base = newRatingWeight * (candidate.effectiveRating0To100 / 100.0);
+                    const double base = newRatingWeight * TrackScorer::ratingSignal(candidate.effectiveRating0To100);
                     newRating = candidate.hasUserRating ? base * m_weights.userRatingBoost : base;
                 }
                 const TrackScorer::Affinity affinity = lookupAffinity(m_library->affinities, candidate.path);

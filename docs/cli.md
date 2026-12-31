@@ -1,7 +1,8 @@
 # Command line
 
 Run `muzaiten --help` for commands and `muzaiten --version` for the
-installed version. For a keyboard shortcut, bind `muzaiten play-pause`.
+installed version. `--help` or `-h` after any command shows help and does
+nothing else. A command that takes no values refuses extra words. For a keyboard shortcut, bind `muzaiten play-pause`.
 It needs a running player, which can be playing without a window.
 
 A command that fails exits with a nonzero status and explains why on

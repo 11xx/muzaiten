@@ -3982,6 +3982,20 @@ std::optional<int> dispatchFront(int argc, char **argv, std::vector<char *> &cli
         printUsage();
         return selected.empty() && clientArguments.size() > 1 ? 1 : 0;
     }
+    // Asked for after any command, help comes before anything that could act.
+    // The player and the features tool have a help of their own.
+    const auto asksForHelp = [](std::string_view word) { return word == "--help" || word == "-h"; };
+    bool wantsHelp = false;
+    for (int i = command + 1; command >= 0 && i < argc && std::string_view(argv[i]) != "--"; ++i)
+        wantsHelp |= !shared[static_cast<size_t>(i)] && asksForHelp(argv[i]);
+    if (wantsHelp && selected == "quit") {
+        printQuitUsage();
+        return 0;
+    }
+    if (wantsHelp && selected != "runtime" && selected != "features") {
+        printUsage();
+        return 0;
+    }
     if (selected == "runtime") {
         bool hasPositionalVerb = false;
         for (int i = command + 1; i < argc; ++i) {
@@ -3991,6 +4005,10 @@ std::optional<int> dispatchFront(int argc, char **argv, std::vector<char *> &cli
                 hasPositionalVerb = true;
                 break;
             }
+        }
+        if (wantsHelp && hasPositionalVerb) {
+            printUsage();
+            return 0;
         }
         if (!hasPositionalVerb) {
             setProcessName("muzaiten-runtime");
@@ -4225,6 +4243,7 @@ int runProgram(int argc, char **argv) try
             args["input"] = std::move(input);
         } else return fail("Unknown extensions verb");
         command = "extensions-" + verb;
+        arguments.clear();
     }
     if (command == "extensions-log") {
         if (arguments.size() != 1) return fail("extensions-log needs an extension ID");
@@ -4235,6 +4254,7 @@ int runProgram(int argc, char **argv) try
         if (arguments.size() != 2) return fail("play-extension needs an extension ID and item ID");
         args["extension"] = arguments[0];
         args["item"] = arguments[1];
+        arguments.clear();
     }
     bool runtimeStopWait = false;
     int runtimeStopTimeoutMs = 15000;
@@ -4791,6 +4811,8 @@ int runProgram(int argc, char **argv) try
         } else {
             return fail("telemetry-query subcommand must be status, enable, disable, or artwork");
         }
+    } else if (!arguments.empty() && !command.starts_with('-')) {
+        return fail(std::format("{} takes no \"{}\". Nothing was done", command, arguments.front()));
     }
 
     const bool startsUp = command == "runtime-info" || command == "runtime-shutdown";

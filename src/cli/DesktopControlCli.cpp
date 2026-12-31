@@ -216,16 +216,17 @@ std::optional<Json> runtimeWithoutLibrary()
     return upgrade;
 }
 
+void printQuitUsage()
+{
+    std::puts("Usage: muzaiten quit [--wait] [--force] [--timeout MS] [--json]\n"
+              "Close this profile's window and stop its own player. --wait waits for exit.\n"
+              "--force also stops standalone players and waits for exit. It asks first (default 5000 ms),\n"
+              "then allows 8500 ms after SIGTERM and 1000 ms after SIGKILL. Recent changes may be lost.");
+}
+
 int runDesktopControlCli(const std::string &command, std::vector<std::string> arguments, bool json)
 {
     const bool quit = command == "quit";
-    if (quit && arguments.size() == 1 && (arguments.front() == "--help" || arguments.front() == "-h")) {
-        std::puts("Usage: muzaiten quit [--wait] [--force] [--timeout MS] [--json]\n"
-                  "Close this profile's window and stop its own player. --wait waits for exit.\n"
-                  "--force also stops standalone players and waits for exit. It asks first (default 5000 ms),\n"
-                  "then allows 8500 ms after SIGTERM and 1000 ms after SIGKILL. Recent changes may be lost.");
-        return 0;
-    }
     bool force = false;
     bool parsedOptions = false;
     const auto report = [&](Json &&result) {

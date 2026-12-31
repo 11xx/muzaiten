@@ -70,6 +70,9 @@ public:
     // evidence before the root stamp and finished receipt.
     virtual void reconcileAvailability(const Run &, const std::shared_ptr<ScanDelivery> &) {}
     virtual void stampRoot(const Run &run, std::string error, ScanRootAvailability availability) = 0;
+    // Whether the last directory walk found more changes than it can certify.
+    // Its files are committed, and another walk can certify the directory.
+    virtual bool walkNeedsRecheck() const { return false; }
     // On the owner thread, after preceding writes and their receipts settle.
     virtual void settleBindings(std::uint64_t, bool, std::function<void()> done) { done(); }
     virtual void whenCommitted(std::function<void()> done) = 0;

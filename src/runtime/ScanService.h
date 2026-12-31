@@ -98,6 +98,9 @@ private:
     void cancelQueuedPriority();
     void scanDirectory(const std::string &root, int rootId);
     std::string scanError() const;
+    struct ScanCounts {
+        std::int64_t enumerated = 0, indexed = 0, skipped = 0;
+    };
     void finishScan(const ScanStore::Run &run, std::int64_t enumerated, std::int64_t indexed, std::int64_t skipped, bool canceled);
     void finishFill(std::int64_t enumerated, std::int64_t indexed, std::int64_t skipped, bool canceled, const std::string &request);
     int profile() const;
@@ -124,6 +127,8 @@ private:
     std::uint64_t m_fillRun = 0;
     bool m_rootUnavailable = false;
     bool m_force = false;
+    // Counts of a walk that is repeated once to certify its directory.
+    std::optional<ScanCounts> m_recheck;
     bool m_local = true;
     bool m_session = false;
     // A scan with unobserved paths cannot hand them to an automatic fill.
