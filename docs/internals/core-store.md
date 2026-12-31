@@ -100,12 +100,13 @@ record. `older_library` says whether that is possible: an explicit `legacy`
 request has to open it too, and a library without an adoption is never taken
 for an older one.
 
-The desktop reads `runtime-info` until the player is complete and shows the
-state as a card over the empty window. The card of `running` and `closed`
-cannot be dismissed, and closing the window stops the player. A window that
-joins another player meets `library-upgrading` and follows it the same way.
-`upgraded` is one line in the window. The reason of a refusal or failure stays
-until it is closed.
+The desktop reads `runtime-info` until the player is complete and shows
+`running` and `closed` as a page that fills the window. It cannot be dismissed,
+and closing the window stops a player that the window started. A window that
+joins another player meets `library-upgrading` and follows it the same way, and
+that player goes on without the window. `refused` and `failed` are a card over
+the older library. `upgraded` is one line in the window. The reason of a
+refusal or failure stays until it is closed.
 
 SIGTERM, SIGINT and the end of the window stop the upgrade between two steps. A
 step that lasts longer than eight seconds is cut off with the process, which

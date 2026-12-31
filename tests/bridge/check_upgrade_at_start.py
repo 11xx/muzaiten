@@ -692,9 +692,56 @@ class Window(Desktop):
             self.assertEqual(desktop.ready()["generation"], "")
             until(lambda: not self.card(), "the end of the card")
             self.close(desktop)
+        for name in ("Return", "space"):
+            with self.subTest(name), self.desktop() as desktop:
+                desktop.closed()
+                until(self.card, "the reason")
+                # The page can still tell of the phase before.
+                time.sleep(0.4)
+                self.key("Tab")
+                self.key(name)
+                self.assertEqual(desktop.ready()["generation"], "")
+                until(lambda: not self.card(), "the end of the page")
+                self.close(desktop)
         with self.desktop() as desktop:
             desktop.closed()
             self.close(desktop)
+
+    def test_an_end_before_the_connection_is_said_once(self):
+        self.seed()
+        ends = {"upgraded": {"state": "upgraded", "reason": "", "detail": ""},
+                "refused": {"state": "refused", "reason": "space", "detail": "The disk is full."}}
+        for state, end in ends.items():
+            with self.subTest(state), self.player("legacy") as player:
+                player.ready()
+                now, open_ = {"state": "running", "phase": "convert", "done": 1, "total": 2}, False
+
+                def change(command, reply):
+                    if command == "hello" and not open_:
+                        return {"ok": False, "error": "wait", "code": "library-upgrading", "upgrade": now}
+                    if command in ("hello", "runtime-info"):
+                        reply.update({"upgrade": now} if now else {})
+                        reply["startup_complete"] = open_
+                    return reply
+
+                between = Between(self.socket, change)
+                with self.desktop() as desktop:
+                    until(self.card, "the progress")
+                    now = end
+                    if state == "refused":
+                        time.sleep(0.5)
+                        self.assertTrue(self.card())
+                        self.key("Escape")
+                        time.sleep(0.5)
+                    else:
+                        until(lambda: not self.card(), "the end of the progress", 5)
+                    self.assertNotIn("library-notice-dismiss", between.seen)
+                    open_ = True
+                    if state == "refused":
+                        until(lambda: "library-notice-dismiss" in between.seen, "the answer to the player")
+                    time.sleep(1)
+                    self.assertFalse(self.card())
+                    self.close(desktop)
 
     def test_a_window_joins_a_player_that_upgrades(self):
         self.seed()

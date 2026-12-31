@@ -288,6 +288,7 @@ typedef struct mzt_dialog_state {
     mzt_scrobbler_dest confirm_scrobbler;
     uint64_t confirm_scrobble_rev;
     bool confirm_remove_selected;
+    bool upgrade_button_focused;
     char confirm_text[1280];
     char confirm_playlist_name[192];
     int confirm_track_count;

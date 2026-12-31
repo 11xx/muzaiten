@@ -1316,8 +1316,16 @@ static void prepare_wait(mzt_ipc *c, bool watching) {
     atomic_init(&c->upgrade_changed, false);
 }
 
+static bool send_json_line(mzt_ipc *c, const char *line, req_kind kind, int req_offset, int req_limit);
+
 static void set_upgrade(mzt_ipc *c, const mzt_library_upgrade *upgrade) {
     c->st.upgrade = *upgrade;
+    if (upgrade->state[0] && !strcmp(upgrade->state, c->upgrade_dismissed.state) &&
+        !strcmp(upgrade->reason, c->upgrade_dismissed.reason)) {
+        c->st.upgrade = (mzt_library_upgrade){0};
+        if (c->st.conn == MZT_CONN_CONNECTED)
+            (void)send_json_line(c, "{\"command\":\"library-notice-dismiss\",\"args\":{}}", REQ_ACK, 0, 0);
+    }
     c->st.state_version++;
 }
 
@@ -1370,8 +1378,6 @@ bool mzt_ipc_start_runtime(mzt_ipc *c, const mzt_paths *paths, const mzt_paths_c
                                c->start_failed ? "exited before startup" : "timed out");
     return c->available;
 }
-
-static bool send_json_line(mzt_ipc *c, const char *line, req_kind kind, int req_offset, int req_limit);
 
 bool mzt_ipc_owns_runtime(const mzt_ipc *c) {
     if (c == NULL || c->st.conn == MZT_CONN_DEMO) return false;
@@ -11091,7 +11097,8 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         apply_scan_config(s, mzt_json_get(msg, "scan_config"));
         apply_queue_play_config(s, mzt_json_get(msg, "queue_play_config"));
         s->hello_done = true;
-        s->upgrade = read_upgrade(msg);
+        const mzt_library_upgrade upgrade = read_upgrade(msg);
+        set_upgrade(c, &upgrade);
         const mzt_json *capabilities = mzt_json_get(msg, "v2_capabilities");
         s->history_requires_upgrade = capabilities && !json_array_has_str(capabilities, "history-local-scrobbles");
         s->scrobble_threshold_unsupported = capabilities && !json_array_has_str(capabilities, "scrobble-threshold");
@@ -19971,6 +19978,7 @@ bool mzt_ipc_older_library_remove(mzt_ipc *c) {
 
 void mzt_ipc_dismiss_upgrade(mzt_ipc *c) {
     if (!c->st.upgrade.state[0]) return;
+    c->upgrade_dismissed = c->st.upgrade;
     set_upgrade(c, &(mzt_library_upgrade){0});
     if (c->st.conn == MZT_CONN_CONNECTED)
         (void)send_json_line(c, "{\"command\":\"library-notice-dismiss\",\"args\":{}}", REQ_ACK, 0, 0);
