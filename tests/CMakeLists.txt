@@ -495,6 +495,11 @@ muzaiten_add_native_test(
     LIBS testlib::runtime
 )
 muzaiten_add_native_test(
+    TARGET test_saved_queue_limit
+    SOURCES test_saved_queue_limit.cpp
+    LIBS testlib::runtime
+)
+muzaiten_add_native_test(
     TARGET test_index_cache
     SOURCES test_index_cache.cpp
     LIBS testlib::search testlib::db
