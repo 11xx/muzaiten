@@ -31,6 +31,8 @@ struct Options {
     int iterations = 1200;
     double learningRate = 0.5;
     double l2Lambda = 1.0;
+    // Refuse a suggestion that cannot predict picks it was not fitted to.
+    bool requireEvidence = true;
 };
 
 struct ComponentResult {
@@ -48,6 +50,10 @@ struct Result {
     std::string error;
     int sampleCount = 0;
     int positiveLabels = 0;
+    // How much better the fit predicts picks that were left out of it than the
+    // plain skip rate does, in nats per pick, and the standard error of that.
+    double heldOutGain = 0.0;
+    double heldOutError = 0.0;
     std::vector<ComponentResult> components;
     TrackScorer::Weights suggestedWeights;
     std::string suggestedWeightsJson;

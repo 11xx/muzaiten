@@ -1361,6 +1361,8 @@ int runRadioLearn(std::vector<std::string> arguments, bool json)
     WeightLearner::Options options;
     options.minSamples = minSamples;
     options.minPositiveLabels = minSamples == 200 ? 20 : std::max(1, minSamples / 10);
+    // Asking for fewer picks than usual accepts a weaker suggestion.
+    options.requireEvidence = minSamples >= WeightLearner::Options{}.minSamples;
     const WeightLearner::Result learned = WeightLearner::learn(load.samples, options);
     if (!learned.ok) {
         return fail(learned.error);
