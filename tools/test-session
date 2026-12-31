@@ -1,6 +1,8 @@
 #!/bin/bash
 # Run desktop checks with a fresh private profile, session bus and loopback network.
 set -eu
+# The stores refuse folders that a group can write, which some distributions make by default.
+umask 022
 build=$(realpath "${1:?expected a prepared build directory}")
 shift
 # Root bypasses the file permissions that some checks are about. Run by root, the
