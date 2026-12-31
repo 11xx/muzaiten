@@ -577,7 +577,7 @@ static const mzt_ascii_adv_table *ensure_ascii_adv_table(mzt_ui *ui, uint32_t st
     return tbl;
 }
 
-static float mzt_measure_text_w_exact(mzt_ui *ui, const char *str, size_t len, uint32_t style_id) {
+float mzt_measure_text_w_exact(mzt_ui *ui, const char *str, size_t len, uint32_t style_id) {
     if (ui == NULL || str == NULL || len == 0U) return 0.0f;
     mzt_text_style st = mzt_style_info_for(ui, style_id);
     if (ui->measure_core == NULL) {
@@ -12110,6 +12110,7 @@ static const char *pin_dialog_slug(mzt_dialog_id id) {
     case MZT_DLG_SEMANTIC_SEARCH:     return "semantic-search";
     case MZT_DLG_CHECKPOINT_RESTORE:  return "checkpoint-restore";
     case MZT_DLG_LEGACY_ADOPTION:     return "legacy-adoption";
+    case MZT_DLG_LIBRARY_UPGRADE:     return "library-upgrade";
     case MZT_DLG_LINK_ROOTS:          return "link-roots";
     case MZT_DLG_KEYBINDINGS:         return "keybindings";
     case MZT_DLG_PLAYLIST_IMPORT:     return "playlist-import";

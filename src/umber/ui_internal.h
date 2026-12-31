@@ -1423,6 +1423,7 @@ struct mzt_ui {
     /* Non-intrusive transient status / error notice */
     char status_notice[256];
     char file_notice[256]; /* Refused layout or skin file, repeated once the runtime answers. */
+    double upgrade_said_ms; /* When the line about a finished upgrade was put there. */
     double status_notice_until_ms;
     const char *link_notice; /* Persistent, shown while no other notice is. NULL when linked. */
     bool status_notice_is_error;
@@ -2470,6 +2471,7 @@ void mzt_emit_skel_sidebar_row(mzt_ui *ui, uint32_t elem, const gishur_box *row_
                                int abs_row, bool two_line, float fade, uint16_t clip);
 bool mzt_marquee_layout(mzt_ui *ui, mzt_label label, const gishur_box *box, const char *text,
                          uint32_t style, uint16_t *clip, gishur_box copies[2]);
+float mzt_measure_text_w_exact(mzt_ui *ui, const char *str, size_t len, uint32_t style_id);
 bool mzt_wrap_two_lines(mzt_ui *ui, const char *src, size_t slen, float max_w,
                         uint32_t style_id, size_t *out_l1_len, size_t *out_l2_off);
 p6_rect mzt_box_to_p6_rect(const gishur_box *b);

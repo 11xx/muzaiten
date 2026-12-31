@@ -21,6 +21,7 @@
 #include "cli/AuthorityCli.h"
 #include "cli/LegacyBridgeCli.h"
 #include "app/LegacySource.h"
+#include "app/LegacyUpgrade.h"
 #include "app/RuntimeMain.h"
 #include "app/StoreGeneration.h"
 #include "core/AllocatorTuning.h"
@@ -3936,7 +3937,16 @@ std::optional<int> dispatchFront(int argc, char **argv, std::vector<char *> &cli
             std::fprintf(stderr, "muzaiten: GUI is not installed (%s)\n", exeName);
             return 1;
         }
-        if (probe) return runStartupProbe(desktop, argc, argv, command, skipArgs);
+        if (probe) {
+            if (!profile.apply()) return 1;
+            LegacyUpgrade::Options look{AppPaths::resolveProfile()};
+            look.checkOnly = true;
+            if (StoreGeneration::coreRequested() && LegacyUpgrade::run(look).status == LegacyUpgrade::Status::Ready) {
+                std::fputs("muzaiten: This library needs an upgrade first. Start Muzaiten once.\n", stderr);
+                return 2;
+            }
+            return runStartupProbe(desktop, argc, argv, command, skipArgs);
+        }
         const std::string executable = desktop;
         std::vector<char *> forwarded{const_cast<char *>(executable.data())};
         for (int i = 1; i < argc; ++i) {
@@ -4241,13 +4251,17 @@ int runProgram(int argc, char **argv) try
                 }
                 return fail(message);
             };
-            StoreGeneration::createIfRequested();
-            const auto generation = StoreGeneration::process();
-            // An empty generation names the older storage on both sides.
-            const std::string expectedGen = generation.selectedCore()
-                ? generation.selectedCore()->generationId().text()
-                : std::string();
-            const std::string stateDir = AppPaths::stateDir(generation.profile(), true);
+            // With Core asked for, the player itself creates, upgrades and
+            // selects the library, which nobody else may hold meanwhile. Its
+            // name is not known then. An empty name is the older storage.
+            const bool core = StoreGeneration::coreRequested();
+            std::optional<std::string> expectedGen;
+            if (!core) {
+                StoreGeneration::createIfRequested();
+                const auto selected = StoreGeneration::process().selectedCore();
+                expectedGen = selected ? selected->generationId().text() : std::string();
+            }
+            const std::string stateDir = AppPaths::stateDir(AppPaths::resolveProfile(), true);
             const std::string serverPath = IpcSocket::serverPath(stateDir);
 
             const auto probeRuntimeInfo = [&](Json &outInfo, int connectMs, int readMs) -> bool {
@@ -4273,7 +4287,7 @@ int runProgram(int argc, char **argv) try
             Json existing = Json::object();
             if (probeRuntimeInfo(existing, 250, 1000)) {
                 const std::string runningGen = nj::getString(existing, "generation");
-                if (runningGen != expectedGen) {
+                if (expectedGen && runningGen != *expectedGen) {
                     return reportStartError("The running instance has a different store generation");
                 }
                 existing["started"] = false;
@@ -4336,12 +4350,24 @@ int runProgram(int argc, char **argv) try
                 return held;
             };
             while (!waitDeadline.hasExpired()) {
-                if (probeRuntimeInfo(readyInfo, 200, 1000)
-                    && nj::getBool(readyInfo, "startup_complete")) {
-                    becameReady = true;
-                    break;
+                if (probeRuntimeInfo(readyInfo, 200, 1000)) {
+                    if (nj::getBool(readyInfo, "startup_complete")) {
+                        becameReady = true;
+                        break;
+                    }
+                    // The time limit is for the start of the player, not for a large library.
+                    if (nj::getString(nj::getObjectOrEmpty(readyInfo, "upgrade"), "state") == "running")
+                        waitDeadline = muzaiten::native::Deadline(timeoutMs);
                 }
                 if (::kill(static_cast<pid_t>(spawnedPid), 0) != 0 && errno == ESRCH && !profileIsHeld()) {
+                    if (core) {
+                        // The player has no terminal. The same look says why nothing opens.
+                        LegacyUpgrade::Options look{AppPaths::resolveProfile()};
+                        look.checkOnly = true;
+                        if (const auto found = LegacyUpgrade::run(look); found.status == LegacyUpgrade::Status::Refused)
+                            return reportStartError(found.detail);
+                        StoreGeneration::process();
+                    }
                     return reportStartError("muzaiten-runtime exited before becoming ready");
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(25));
@@ -4350,7 +4376,7 @@ int runProgram(int argc, char **argv) try
                 return reportStartError("Timed out waiting for muzaiten-runtime to become ready");
             }
             const std::string runningGen = nj::getString(readyInfo, "generation");
-            if (runningGen != expectedGen) {
+            if (expectedGen && runningGen != *expectedGen) {
                 return reportStartError("The running instance has a different store generation");
             }
             const bool started = nj::getInt64(readyInfo, "pid", spawnedPid) == spawnedPid;
@@ -4733,11 +4759,13 @@ int runProgram(int argc, char **argv) try
         }
     }
 
-    const auto generation = StoreGeneration::process();
-    // The older storage has no name. Sending that too lets a player on Core refuse.
-    const auto core = generation.selectedCore();
-    args["store_generation"] = core ? core->generationId().text() : std::string();
-    const std::string stateDirStd = AppPaths::stateDir(generation.profile(), true);
+    const bool startsUp = command == "runtime-info" || command == "runtime-shutdown";
+    if (!startsUp || !runtimeWithoutLibrary()) {
+        // The older storage has no name. Sending that too lets a player on Core refuse.
+        const auto core = StoreGeneration::process().selectedCore();
+        args["store_generation"] = core ? core->generationId().text() : std::string();
+    }
+    const std::string stateDirStd = AppPaths::stateDir(AppPaths::resolveProfile(), true);
     const std::string stateDir = stateDirStd;
     const std::string encodedServerPath = IpcSocket::serverPath(stateDirStd);
     const std::string serverPath = encodedServerPath;
@@ -5060,6 +5088,8 @@ int runProgram(int argc, char **argv) try
 } catch (const StartupStorage::Failure &failure) {
     return fail(failure.report.summary());
 } catch (const StoreGeneration::Refusal &refusal) {
+    if (const auto info = runtimeWithoutLibrary(); info && nj::getString(*info, "state") == "running")
+        return fail("The library is being upgraded. Try again when it is ready.");
     const std::string reason(refusal.what());
     return fail(refusal.path.empty() ? reason : std::format("{} ({})", reason, refusal.path));
 }

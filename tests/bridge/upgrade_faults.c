@@ -8,6 +8,13 @@
  *                    ENOSPC, as a full disk does. freed does the same, but
  *                    64 MiB are free when somebody looks, as after a failed
  *                    step removed its files.
+ *                    stall keeps this call waiting for a minute.
+ * UPGRADE_FAULT_UNLINK  the end of a path. The process ends before it removes
+ *                    that file, or fails to remove it when the kind is error.
+ * UPGRADE_FAULT_LEASE  a file that the first shared lock creates. The lock is
+ *                    taken once a test has removed it.
+ * UPGRADE_FAULT_DELAY_US how long each call waits, so that a test can follow
+ *                    a small upgrade.
  * UPGRADE_FAULT_FREE the free bytes that every file system reports, or only
  *                    the one of UPGRADE_FAULT_FREE_BELOW. */
 #define _GNU_SOURCE
@@ -17,9 +24,11 @@
 #include <limits.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
@@ -29,6 +38,7 @@ static pthread_once_t once = PTHREAD_ONCE_INIT;
 static const char *root;
 static size_t root_length;
 static long at, calls;
+static useconds_t delay;
 static char kind;
 static int log_fd = -1;
 static ssize_t (*real_write)(int, const void *, size_t);
@@ -43,6 +53,8 @@ static void prepare(void)
     value = getenv("UPGRADE_FAULT_KIND");
     kind = !value ? 'k' : strcmp(value, "freed") == 0 ? 'r' : value[0];
     real_write = dlsym(RTLD_NEXT, "write");
+    value = getenv("UPGRADE_FAULT_DELAY_US");
+    delay = value ? (useconds_t)strtoul(value, NULL, 10) : 0;
     if (log) log_fd = open(log, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
 }
 
@@ -57,6 +69,8 @@ static int judge(char letter)
     if (at && call == at && kind == 'e') error = EIO;
     if (at && call >= at && (kind == 'f' || kind == 'r') && letter == 'w') error = ENOSPC;
     pthread_mutex_unlock(&lock);
+    if (delay) usleep(delay);
+    if (at && call == at && kind == 's') sleep(60);
     return error;
 }
 
@@ -156,9 +170,33 @@ int renameat2(int from_directory, const char *from, int to_directory, const char
     return real(from_directory, from, to_directory, to, flags);
 }
 
+static int before_unlink(const char *path)
+{
+    const char *name = getenv("UPGRADE_FAULT_UNLINK");
+    const size_t length = strlen(path), end = name ? strlen(name) : 0;
+    if (!end || length < end || strcmp(path + length - end, name) != 0) return 0;
+    pthread_once(&once, prepare);
+    if (kind != 'e') kill(getpid(), SIGKILL);
+    errno = EIO;
+    return -1;
+}
+
+int flock(int fd, int operation)
+{
+    REAL(int, "flock", int, int);
+    static atomic_flag waited = ATOMIC_FLAG_INIT;
+    const char *sign = getenv("UPGRADE_FAULT_LEASE");
+    if (sign && (operation & LOCK_SH) && !atomic_flag_test_and_set(&waited)) {
+        close(open(sign, O_WRONLY | O_CREAT | O_CLOEXEC, 0600));
+        while (access(sign, F_OK) == 0) usleep(10000);
+    }
+    return real(fd, operation);
+}
+
 int unlink(const char *path)
 {
     REAL(int, "unlink", const char *);
+    if (before_unlink(path)) return -1;
     SPOIL(path_below(AT_FDCWD, path), 'u');
     return real(path);
 }
@@ -166,6 +204,7 @@ int unlink(const char *path)
 int unlinkat(int directory, const char *path, int flags)
 {
     REAL(int, "unlinkat", int, const char *, int);
+    if (before_unlink(path)) return -1;
     SPOIL(path_below(directory, path), 'u');
     return real(directory, path, flags);
 }

@@ -410,9 +410,10 @@ Opened prepare(const StoreGeneration &generation, const Layout &layout, const st
     if (!receipt) refuse(receiptPath, "Invalid legacy adoption receipt");
     if (nj::getString(nj::getObjectOrEmpty(*receipt, "input"), "source_digest")
         != nj::getString(opened.source->preview(), "source_digest"))
-        refuse(layout.data, "The older library changed after the upgrade, so the changes made since cannot be told apart. "
-            "The current library keeps working. Put the four older databases back as they were at the upgrade to try "
-            "again, or use legacy-bridge rollback to open the older library without the newer changes.");
+        refuse(layout.data, "The older library changed after the upgrade ("
+            + LegacySource::changedSinceAdoption(generation, *opened.source)
+            + "), so the changes made since cannot be told apart. Both libraries stay. The current library keeps working. "
+            "Put the four older databases back as they were at the upgrade to try again, or use legacy-bridge rollback to open the older library without the newer changes.");
 
     const auto anchorId = detail::checkedResult(GenerationId::parse(anchor));
     const auto selectedPath = detail::checkedResult(HistoryPath::checked(profile, selected->generation));
@@ -491,11 +492,13 @@ Json goBackChecked(const StoreGeneration &generation, bool preview, const std::f
     const auto &profile = generation.profile();
     generation.checkAdoptionProfile();
     const Layout root(profile, "go-back");
+    bool resumed = false;
     if (present(root.note)) {
         step("resuming");
         const DirectoryLock owner(profile.state);
         if (const auto note = readNote(root.note); pending(note)) {
             const Layout layout(profile, nj::getString(*note, "archive"));
+            resumed = true;
             const bool done = switched(layout, *note), upgraded = present(root.generations / selectorName);
             if (preview && !(done && upgraded))
                 refuse(layout.note, done ? "The older library is back. Run go-back without --preview to finish."
@@ -514,6 +517,10 @@ Json goBackChecked(const StoreGeneration &generation, bool preview, const std::f
     if (StoreGeneration::legacyAdoption(profile) == StoreGeneration::LegacyAdoption::Active)
         refuse(root.data, "The upgraded library still needs the older databases. Start Muzaiten once with the upgraded "
             "library, quit it and run go-back again.");
+
+    if (const auto folder = AppPaths::unpairedDir(profile); !resumed && !folder.empty())
+        refuse(folder, "Another library may use the settings or databases in this folder too, so this command does not "
+            "change them. The current library keeps working.");
 
     const Layout layout(profile, archiveName(profile));
     auto opened = prepare(generation, layout, stopped);

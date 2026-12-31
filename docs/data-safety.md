@@ -57,7 +57,8 @@ and `umber/workspace.state` holds adjustments to your [layout](customizing.md).
 `muzaiten legacy-bridge upgrade` writes the new library to
 `~/.local/share/muzaiten/generations` and keeps a record of the move in
 `~/.local/share/muzaiten/legacy-upgrade`. The databases of the old library stay
-beside them, unchanged. See [the command](cli.md#upgrade-an-old-library).
+beside them, unchanged, until you [remove them](#remove-the-older-library). See
+[the command](cli.md#upgrade-an-old-library).
 
 Keep `generations` complete. The file `selected.cbor` in it tells which library
 opens. When it is lost or damaged, the upgrade refuses and leaves every library
@@ -157,6 +158,43 @@ can delete it and the folder of the same name in the state directory, unless
 The older databases must still be in place with the contents they had at the
 upgrade. If they are missing or changed, the command says which and the newer
 library stays in use.
+
+### Remove the older library
+
+The older databases stay until you remove them. Open **Settings > Recovery &
+checkpoints...** and find **Older library**, which shows their size and folders.
+It is only there while an upgraded library still has older databases beside it.
+**Copy command** copies the command for going back.
+
+**Remove...** asks first, because going back is not possible afterwards. It
+deletes `library.sqlite`, `playlists.sqlite` and `history.sqlite` from the data
+directory and `state.sqlite` from the state directory, with their `-wal`,
+`-shm` and `-journal` files. The library you use and your music files stay as
+they are. Before that, Muzaiten checks the current library and compares each
+older database and its `-wal` file with the record of the upgrade. It removes
+nothing when:
+
+- the current library does not pass its check, or was not started once since it
+  was upgraded
+- an older database changed after the upgrade, because it may hold something
+  the current library does not have. Both libraries then stay
+- the scrobbler sign-ins from the older library are not kept in the current one.
+  Start Muzaiten once more, which copies them again
+- the record of the upgrade does not say that sign-ins and waiting listens were
+  kept
+- the data and state directories do not belong to each other, because another
+  library may use one of them too. They do when both are the usual ones in your
+  home directory, or both are directly in the directory given with
+  `--state-root`. Going back is refused for the same reason
+- another program uses the older library
+- a link, a directory or another file has the name of a database
+
+The page then shows the reason. If the computer stops during the removal, the
+current library opens as usual and you can remove the rest the same way.
+
+A library that was never upgraded keeps its own files under some of these
+names. Muzaiten shows no older library there, and you should not delete them by
+hand.
 
 ## Recovery points
 

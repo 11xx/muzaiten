@@ -2,6 +2,7 @@
 
 #include "app/AppPaths.h"
 #include "app/LegacySource.h"
+#include "app/LibraryStart.h"
 #include "app/ProfileArguments.h"
 #include "app/ShutdownSignalGuard.h"
 #include "app/StartupStorage.h"
@@ -37,6 +38,7 @@
 #include <ctime>
 #include <fcntl.h>
 #include <format>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <sys/epoll.h>
@@ -172,6 +174,8 @@ void startTiming(StartupTiming::Clock::time_point mainEntry)
 int runMuzaitenRuntime(int argc, char *argv[])
 {
     const auto mainEntry = StartupTiming::Clock::now();
+    // The desktop that started this player. It can end at any time from here.
+    const pid_t parent = ::getppid();
     if (const char *timing = std::getenv("MUZAITEN_STARTUP_TIMING");
         timing != nullptr && std::string_view(timing) == "1" && !enableTrace()) {
         return 1;
@@ -179,6 +183,7 @@ int runMuzaitenRuntime(int argc, char *argv[])
     startTiming(mainEntry);
     muzaiten::AllocatorTuning::configureProcess();
 
+    const std::vector<std::string> arguments(argv + 1, argv + argc);
     ProfileArguments::Selection profile;
     if (!profile.parse(argc, argv, false) || !profile.apply()) return 2;
     int kept = 1;
@@ -196,6 +201,7 @@ int runMuzaitenRuntime(int argc, char *argv[])
     bool optDebugTelemetry = false;
     bool optCheckStorage = false;
     bool optStartupProbe = false;
+    bool optNoUpgrade = false;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         if (arg == "-h" || arg == "--help" || arg == "--help-all") {
@@ -216,6 +222,9 @@ int runMuzaitenRuntime(int argc, char *argv[])
             optCheckStorage = true;
         } else if (arg == "--startup-probe") {
             optStartupProbe = true;
+        } else if (arg == "--no-upgrade") {
+            // A desktop that only measures its start.
+            optNoUpgrade = true;
         } else if (arg == "--json") {
             // Accepted for compatibility with startup-probe callers.
         } else if (arg.starts_with('-')) {
@@ -234,8 +243,54 @@ int runMuzaitenRuntime(int argc, char *argv[])
 
     int exitCode = 0;
     try {
-        if (!checkStorage) StoreGeneration::createIfRequested();
-        const auto generation = StoreGeneration::process();
+        IpcServer::ProfileLock profileLock;
+        const auto own = [&](const std::string &stateDir) {
+            // The socket can disappear before the previous owner finishes closing its stores.
+            const auto deadline = steady_clock::now() + 10s;
+            while (!profileLock.acquire(stateDir)) {
+                if (desktopChild && steady_clock::now() < deadline) {
+                    std::this_thread::sleep_for(100ms);
+                    continue;
+                }
+                const std::string msg =
+                    "Cannot own this profile. Another instance or maintenance operation may own it.";
+                if (startupProbe) {
+                    const muzaiten::native::Json report{
+                        {"ok", false},
+                        {"error", msg},
+                        {"phases", TimingHistory::instance().timeline()},
+                    };
+                    muzaiten::core::ConsoleWriter(stdout) << muzaiten::native::dumpJson(report) << '\n';
+                }
+                muzaiten::core::ConsoleWriter(stderr) << msg << '\n';
+                StartupTiming::mark("runtime_exit", false);
+                return false;
+            }
+            return true;
+        };
+        muzaiten::native::Json libraryNotice;
+        std::optional<StoreGeneration> opened;
+        // One guard for the whole life of the player. A signal that finds no
+        // stop to call waits in the guard until the loop runs again.
+        std::function<void()> onSignal;
+        std::optional<ShutdownSignalGuard> signals;
+        const auto guardSignals = [&] { signals.emplace([&onSignal] { if (onSignal) onSignal(); }); };
+        if (!checkStorage && StoreGeneration::coreRequested()) {
+            // One owner from the first look at the older library to the end of the player.
+            const auto home = AppPaths::resolveProfile();
+            StoreGeneration::checkCoreStart(home);
+            if (!own(AppPaths::stateDir(home, true))) return 1;
+            guardSignals();
+            opened = LibraryStart::open(loop, {home, desktopChild, startupProbe || optNoUpgrade, arguments, onSignal}, libraryNotice);
+            if (!opened) {
+                StartupTiming::mark("runtime_exit");
+                return 0;
+            }
+        } else {
+            if (!checkStorage) StoreGeneration::createIfRequested();
+            opened = StoreGeneration::process();
+        }
+        const auto &generation = *opened;
         StartupTiming::mark("generation_selected");
 
         if (checkStorage) {
@@ -246,29 +301,7 @@ int runMuzaitenRuntime(int argc, char *argv[])
             return exitCode;
         }
 
-        const std::string stateDir = AppPaths::stateDir(generation.profile(), true);
-        IpcServer::ProfileLock profileLock;
-        // The socket can disappear before the previous owner finishes closing its stores.
-        const auto deadline = steady_clock::now() + 10s;
-        while (!profileLock.acquire(stateDir)) {
-            if (desktopChild && steady_clock::now() < deadline) {
-                std::this_thread::sleep_for(100ms);
-                continue;
-            }
-            const std::string msg =
-                "Cannot own this profile. Another instance or maintenance operation may own it.";
-            if (startupProbe) {
-                const muzaiten::native::Json report{
-                    {"ok", false},
-                    {"error", msg},
-                    {"phases", TimingHistory::instance().timeline()},
-                };
-                muzaiten::core::ConsoleWriter(stdout) << muzaiten::native::dumpJson(report) << '\n';
-            }
-            muzaiten::core::ConsoleWriter(stderr) << msg << '\n';
-            StartupTiming::mark("runtime_exit", false);
-            return 1;
-        }
+        if (!profileLock.isHeld() && !own(AppPaths::stateDir(generation.profile(), true))) return 1;
 
         // The library opens either way. An adoption left unsettled keeps
         // depending on its place on disk, and the next start tries again.
@@ -318,10 +351,13 @@ int runMuzaitenRuntime(int argc, char *argv[])
 
         // Parent death must not repeat a SIGTERM whose handler has already reset.
         // Keep the bootstrap signal until the event loop can observe the parent.
-        const pid_t parent = ::getppid();
         int parentFd = -1;
 #ifdef SYS_pidfd_open
         if (desktopChild) parentFd = static_cast<int>(::syscall(SYS_pidfd_open, parent, 0u));
+        if (parentFd >= 0 && ::getppid() != parent) {
+            ::close(parentFd); // The number may name another process by now. The poll below ends the player.
+            parentFd = -1;
+        }
 #endif
         const auto closeParent = muzaiten::native::makeScopeGuard([&loop, parentFd] {
             if (parentFd >= 0) {
@@ -342,7 +378,9 @@ int runMuzaitenRuntime(int argc, char *argv[])
             if (::prctl(PR_SET_PDEATHSIG, 0) != 0) return 1;
         }
 
-        ShutdownSignalGuard shutdownSignals(requestShutdown);
+        onSignal = requestShutdown;
+        if (!signals) guardSignals();
+        const auto endSignals = muzaiten::native::makeScopeGuard([&signals] { signals.reset(); });
 
         conns.push_back(host.quitRequested.connectScoped(alive.token(), requestShutdown));
         conns.push_back(host.environmentReady.connectScoped(alive.token(), [](const RuntimeEnvironment &env) {
@@ -416,6 +454,7 @@ int runMuzaitenRuntime(int argc, char *argv[])
             probeTimeout.start();
         }
 
+        host.setLibraryNotice(std::move(libraryNotice));
         host.start(generation);
         StartupTiming::mark("event_loop_start");
         loop.run();

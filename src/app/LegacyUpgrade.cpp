@@ -170,6 +170,7 @@ struct Memory {
     std::string runtime;
     bool keptByChoice = false;
     std::string failureVersion, failureReason, failureDetail;
+    std::string dismissedVersion, dismissedReason; // Of the outcome that the listener has read.
     std::string attemptVersion;
     int attempts = 0;
 
@@ -183,6 +184,9 @@ struct Memory {
         memory.failureVersion = nj::getString(failure, "version");
         memory.failureReason = nj::getString(failure, "reason");
         memory.failureDetail = nj::getString(failure, "detail");
+        const auto dismissal = nj::getObjectOrEmpty(body, "dismissed");
+        memory.dismissedVersion = nj::getString(dismissal, "version");
+        memory.dismissedReason = nj::getString(dismissal, "reason");
         const auto attempt = nj::getObjectOrEmpty(body, "attempt");
         memory.attemptVersion = nj::getString(attempt, "version");
         memory.attempts = nj::getInt(attempt, "count", 0);
@@ -201,6 +205,7 @@ struct Memory {
             body["failure"] = Json{{"version", failureVersion}, {"reason", failureReason}, {"detail", failureDetail},
                 {"at", std::chrono::duration_cast<std::chrono::seconds>(
                     std::chrono::system_clock::now().time_since_epoch()).count()}};
+        if (!dismissedVersion.empty()) body["dismissed"] = Json{{"version", dismissedVersion}, {"reason", dismissedReason}};
         if (attempts) body["attempt"] = Json{{"version", attemptVersion}, {"count", attempts}};
         if (!operation.empty())
             body["conversion"] = Json{{"operation", operation}, {"generation", generation}, {"runtime", runtime}};
@@ -1158,19 +1163,42 @@ Outcome run(const Options &options)
     }
 }
 
-bool recordOldStorageChoice(const AppPaths::Profile &profile)
+namespace {
+
+bool amend(const AppPaths::Profile &profile, const std::function<void(Memory &)> &change)
 {
     try {
         const Places places(profile);
         privateDirectory(places.area);
         auto memory = Memory::read(places.state);
-        memory.keptByChoice = true;
+        change(memory);
         return memory.store(places.state);
     } catch (const Ended &) {
         return false;
     } catch (const StorePaths::Refusal &) {
         return false;
     }
+}
+
+} // namespace
+
+bool recordOldStorageChoice(const AppPaths::Profile &profile)
+{
+    return amend(profile, [](Memory &memory) { memory.keptByChoice = true; });
+}
+
+bool recordDismissal(const AppPaths::Profile &profile, const std::string &reason)
+{
+    return amend(profile, [&](Memory &memory) {
+        memory.dismissedVersion = muzaiten::buildVersion;
+        memory.dismissedReason = reason;
+    });
+}
+
+bool dismissed(const AppPaths::Profile &profile, const std::string &reason)
+{
+    const auto memory = Memory::read(Places(profile).state);
+    return memory.dismissedVersion == muzaiten::buildVersion && memory.dismissedReason == reason;
 }
 
 LegacyPairFence pairFence(const LegacySource::CaptureOptions &options)
