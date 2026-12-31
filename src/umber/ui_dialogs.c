@@ -2620,6 +2620,7 @@ static void scrob_wait(mzt_dialog_state *d, const mzt_ipc_state *st, mzt_scrob_r
 static void scrob_finish_request(mzt_ui *ui, const mzt_json *reply, bool ok) {
     mzt_dialog_state *d = &ui->dlg;
     const bool save = d->scrob_request == MZT_SCROB_REQUEST_SAVE;
+    const bool disconnect = d->scrob_request == MZT_SCROB_REQUEST_DISCONNECT;
     d->scrob_request = MZT_SCROB_REQUEST_NONE;
     const char *id = workflow_text(reply, "id");
     if (save && !d->scrob_edit_mode && id[0] != '\0') {
@@ -2657,6 +2658,13 @@ static void scrob_finish_request(mzt_ui *ui, const mzt_json *reply, bool ok) {
     }
     if (!ok) {
         cat_copy(d->notice, sizeof(d->notice), error[0] ? error : "Request failed.");
+    } else if (disconnect) {
+        cat_copy(d->notice, sizeof(d->notice), "Disconnected scrobbler credentials.");
+        d->scrob_original_user[0] = '\0';
+        /* The account name goes with the sign-in. A name typed since then stays. */
+        if (strcmp(p6_text_input_text(&d->inputs[2]), d->scrob_sent_user) == 0) {
+            (void)p6_text_input_clear(&d->inputs[2]);
+        }
     } else if (storage[0] != '\0') {
         snprintf(d->notice, sizeof(d->notice), "%s %s.", save ? "Saved in" : "Moved to", scrob_storage_label(storage));
     } else {
@@ -2745,12 +2753,6 @@ bool mzt_dialogs_tick(mzt_ui *ui, double now_ms) {
                         }
                         (void)mzt_ipc_radio_profiles_list(d->workflow_ipc);
                     }
-                } else if (d->active == MZT_DLG_SCROBBLE_CREDS) {
-                    cat_copy(d->notice, sizeof(d->notice), "Disconnected scrobbler credentials.");
-                    d->notice_is_error = false;
-                    d->scrob_original_user[0] = '\0';
-                    (void)p6_text_input_clear(&d->inputs[2]);
-                    (void)mzt_ipc_fetch_scrobblers(d->workflow_ipc);
                 } else if (d->active == MZT_DLG_ANNOTATION_CONFLICT) {
                     d->notice[0] = '\0';
                     d->notice_is_error = false;
@@ -2765,7 +2767,6 @@ bool mzt_dialogs_tick(mzt_ui *ui, double now_ms) {
             } else if (d->active == MZT_DLG_RATING_REVIEW ||
                        d->active == MZT_DLG_DUPLICATE_COPIES ||
                        d->active == MZT_DLG_ANNOTATION_CONFLICT ||
-                       d->active == MZT_DLG_SCROBBLE_CREDS ||
                        d->active == MZT_DLG_AUDIO_ANALYSIS || d->active == MZT_DLG_RADIO_CUSTOM) {
                 const char *err = workflow_text(reply->data, "error");
                 cat_copy(d->notice, sizeof(d->notice), err[0] ? err : "Request failed.");
@@ -12473,10 +12474,14 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
             char id[580], args[640];
             bool sent = mzt_json_quote(d->scrob_edit_id, id, sizeof(id));
             if (sent) {
-                snprintf(args, sizeof(args), "{\"id\":%s,\"username\":\"\",\"disconnect\":true}", id);
-                sent = mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_ACTION, "scrobbler-credentials-set", args);
+        if (d->scrob_request != MZT_SCROB_REQUEST_NONE) return true;
+                /* The player removes the Last.fm account name itself and refuses other fields here. */
+                snprintf(args, sizeof(args), "{\"id\":%s%s,\"disconnect\":true}", id,
+                         dlg_scrobble_is_lastfm(d) ? "" : ",\"username\":\"\"");
+                sent = mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_ACTION, "scrobbler-credentials-set", args) &&
+                       st != NULL && st->conn == MZT_CONN_CONNECTED;
             }
-            d->workflow_serial = sent && st != NULL ? st->workflows[MZT_WORKFLOW_ACTION].serial : 0U;
+            if (sent) scrob_wait(d, st, MZT_SCROB_REQUEST_DISCONNECT);
             cat_copy(d->notice, sizeof(d->notice), sent ? "Disconnecting..." : "Could not disconnect this scrobbler.");
             d->notice_is_error = !sent;
         }

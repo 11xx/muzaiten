@@ -1604,6 +1604,8 @@
   MusicBrainz IDs are sent separately.
 - An invalid token changes nothing. A connection test shows why it failed.
 - **Disconnect** removes the saved sign-in and reports whether that worked.
+  It works for Last.fm too, and says when the connection to the player ended
+  before the answer.
 - A song counts once after a restart, a change of output or a seek. Time asleep
   is not counted as listening.
 

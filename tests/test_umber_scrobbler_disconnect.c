@@ -106,6 +106,31 @@ static void test_disconnect(fixture *fx) {
     (void)mzt_ipc_poll(fx->ipc, 0);
     draw(fx);
     CHECK(strcmp(d->notice, "The keyring is locked") == 0 && d->notice_is_error);
+
+    /* A lost connection leaves the result open and the button usable. */
+    press(fx, MZT_DHIT_BTN, "Disconnect");
+    mzt_json_free(last_request(fx, "scrobbler-credentials-set"));
+    int pair[2] = {-1, -1};
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    CHECK(mzt_ipc_attach_socket(fx->ipc, pair[0]));
+    close(fx->peer);
+    fx->peer = pair[1];
+    reply(fx, last_request(fx, "hello"), "\"protocol_version\":2,\"multiplexed_requests\":true");
+    draw(fx);
+    CHECK(strstr(d->notice, "may or may not") != NULL && d->notice_is_error && d->workflow_serial == 0U);
+    mzt_dialogs_close(fx->ui, NULL);
+}
+
+/* The player refuses a Last.fm disconnect that carries anything else. */
+static void test_disconnect_lastfm(fixture *fx) {
+    const mzt_scrobbler_dest saved = {.id = "lastfm", .name = "Last.fm", .kind = "lastfm", .username = "listener"};
+    mzt_dialogs_open_scrobble_creds(fx->ui, &saved, fx->ipc, NULL);
+    draw(fx);
+    press(fx, MZT_DHIT_BTN, "Disconnect");
+    mzt_json *sent = last_request(fx, "scrobbler-credentials-set");
+    const mzt_json *args = mzt_json_get(sent, "args");
+    CHECK(mzt_json_bool(mzt_json_get(args, "disconnect"), false) && mzt_json_get(args, "username") == NULL);
+    mzt_json_free(sent);
     mzt_dialogs_close(fx->ui, NULL);
 }
 
@@ -131,6 +156,7 @@ int main(void) {
     CHECK(mzt_ipc_get_state(fx.ipc)->conn == MZT_CONN_CONNECTED);
 
     test_disconnect(&fx);
+    test_disconnect_lastfm(&fx);
 
     mzt_ipc_destroy(fx.ipc);
     close(fx.peer);
