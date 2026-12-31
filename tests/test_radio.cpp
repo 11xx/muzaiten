@@ -334,6 +334,7 @@ public:
         NT_CASE(syntheticArtistSeedThrottlesSeedArtistAndIsNotPickable)
         NT_CASE(foreignNotePlayedEntersRollingConstraints)
         NT_CASE(constraintStateRoundTripPreservesSequencing)
+        NT_CASE(restoredSessionContinuesDecay)
         NT_CASE(artistConstraintStateMetadataRoundTrips)
         NT_CASE(radioCandidatesJoinsGenresAndFallback)
         NT_CASE(unplayableTracksAreNeverRadioCandidates)
@@ -491,6 +492,7 @@ public:
     void syntheticArtistSeedThrottlesSeedArtistAndIsNotPickable();
     void foreignNotePlayedEntersRollingConstraints();
     void constraintStateRoundTripPreservesSequencing();
+    void restoredSessionContinuesDecay();
     void artistConstraintStateMetadataRoundTrips();
 
     // Database + ListenHistoryStore round-trips
@@ -3826,6 +3828,37 @@ void RadioTest::constraintStateRoundTripPreservesSequencing()
     NT_VERIFY(!pickedPaths.contains("/used-b"));
     NT_VERIFY(!pickedPaths.contains("/album-c"));
     NT_VERIFY(!pickedPaths.contains("/recent-c"));
+}
+
+void RadioTest::restoredSessionContinuesDecay()
+{
+    std::vector<TrackScorer::Candidate> pool;
+    for (int i = 0; i < 24; ++i) {
+        const std::string suffix = std::to_string(i);
+        pool.push_back(makeCandidate("/track" + suffix, "artist" + suffix, {}, 0, 100));
+    }
+    const TrackScorer::Candidate seed = makeCandidate(std::string("/seed"), std::string("seed"), {});
+    const auto ratingOfNextPick = [](RadioSession &session) {
+        const std::vector<Track> picks = session.nextTracks(1, {}, resolvePathToTrack);
+        NT_COMPARE(picks.size(), std::size_t{1});
+        return componentValue(session.reasonComponentsFor(picks.front().path), std::string("rating"));
+    };
+
+    // Seeded and anchorless sessions restore through different constructors.
+    for (const bool seeded : {true, false}) {
+        const auto fresh = [&] {
+            return seeded ? RadioSession(pool, {}, {}, seed, 30, 1'000'000'000)
+                          : RadioSession(pool, {}, {}, 30, 1'000'000'000);
+        };
+        RadioSession original = fresh();
+        NT_COMPARE(original.nextTracks(10, {}, resolvePathToTrack).size(), std::size_t{10});
+        RadioSession restored = fresh();
+        restored.restoreConstraintState(original.constraintState());
+
+        const double continued = ratingOfNextPick(original);
+        NT_VERIFY(nt::fuzzyCompare(continued, 1.5 * 0.4));
+        NT_VERIFY(nt::fuzzyCompare(ratingOfNextPick(restored), continued));
+    }
 }
 
 void RadioTest::artistConstraintStateMetadataRoundTrips()

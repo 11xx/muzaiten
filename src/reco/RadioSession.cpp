@@ -1626,6 +1626,8 @@ Json RadioSession::constraintState() const
         {"playedGenres", std::move(playedGenres)},
         {"playedScalars", std::move(playedScalars)},
         {"playedContentGroups", groupListToJson(m_playedContentGroups)},
+        // Session decay counts picks, so every kind of session keeps the number.
+        {"generatedPickCount", m_generatedPickCount},
     };
     if (m_contextMode == ContextMode::MovingContext) {
         Json confirmedContext = Json::array();
@@ -1652,7 +1654,6 @@ Json RadioSession::constraintState() const
             }
         }
 
-        state["generatedPickCount"] = m_generatedPickCount;
         state["confirmedContext"] = std::move(confirmedContext);
         state["pendingPaths"] = stringListToJson(m_pendingPaths);
         state["contextCandidates"] = std::move(contextCandidates);
@@ -1664,9 +1665,6 @@ Json RadioSession::constraintState() const
         }
         state["anchorRoundOrder"] = std::move(anchorRoundOrder);
         state["anchorCursor"] = m_anchorCursor;
-    }
-    if (m_anchors.size() > 1) {
-        state["generatedPickCount"] = m_generatedPickCount;
     }
     if (m_usesOwnedRng) {
         char buf[32]{};
@@ -1769,11 +1767,10 @@ void RadioSession::restoreConstraintState(const Json &stateObj)
         }
     }
 
-    if (m_contextMode == ContextMode::MovingContext || m_anchors.size() > 1) {
-        if (const Json *v = muzaiten::native::findField(state, "generatedPickCount")) {
-            if (const auto parsed = muzaiten::native::getInt64(*v); parsed && *parsed >= 0) {
-                m_generatedPickCount = static_cast<int>(*parsed);
-            }
+    if (const Json *v = muzaiten::native::findField(state, "generatedPickCount")) {
+        if (const auto parsed = muzaiten::native::getInt64(*v);
+            parsed && *parsed >= 0 && *parsed < std::numeric_limits<int>::max()) {
+            m_generatedPickCount = static_cast<int>(*parsed);
         }
     }
 
