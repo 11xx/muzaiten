@@ -62,6 +62,8 @@ public:
     std::unordered_set<std::string> flaggedPaths(Database::TrackFlag flag) const;
     bool trackFlag(const std::string &path, Database::TrackFlag flag) const;
     bool trackFlag(const Track &track, Database::TrackFlag flag) const;
+    // Whether the listener keeps this artist or album out of radio.
+    bool isExcluded(std::string_view artist, std::string_view album) const;
 
     std::vector<std::string> foldedGenresForTrack(const std::string &path,
                                                   const std::unordered_map<std::string, std::string> &genreAliases,
@@ -109,7 +111,6 @@ private:
     struct Selected;
     struct Exclusions;
     // Artists and albums the listener keeps out of Radio, by name.
-    bool isExcluded(std::string_view artist, std::string_view album) const;
     Track bestCopy(const Track &track, const std::unordered_set<std::string> &blockedPaths) const;
     bool ensureCatalogueSnapshot(bool allowCompile) const;
     const SelectedRadioLibrary::Files &localFiles() const;

@@ -58,89 +58,49 @@ std::string responseErrorText(const LastFmApi::Response &response, const std::st
     return transportMessage.empty() ? std::string("Last.fm request failed") : transportMessage;
 }
 
+struct ScrobbleDispositions {
+    // Some listens met the daily limit and stay queued.
+    bool dailyLimitReached = false;
+    // The reply counts accepted and ignored listens without telling which is which.
+    bool unclear = false;
+};
+
 // Partitions submitted IDs into service-accepted and service-ignored groups so
 // partial local settlement retries preserve exact accepted vs. skipped counts.
-// Listens refused only by the daily limit belong to neither group. Returns
-// whether the limit was reached.
-bool classifyScrobbleDispositions(const std::vector<std::string> &submittedIds, const LastFmApi::Response &response,
-                                  std::vector<std::string> &acceptedIds, std::vector<std::string> &skippedIds)
+// Listens refused only by the daily limit belong to neither group. Positions
+// count only in a result list that covers every submitted listen.
+ScrobbleDispositions classifyScrobbleDispositions(const std::vector<std::string> &submittedIds,
+                                                  const LastFmApi::Response &response,
+                                                  std::vector<std::string> &acceptedIds,
+                                                  std::vector<std::string> &skippedIds)
 {
     acceptedIds.clear();
     skippedIds.clear();
     const std::size_t count = submittedIds.size();
     if (count == 0) {
-        return false;
+        return {};
     }
-    const bool dailyLimitReached = std::ranges::contains(response.ignoredCodes, LastFmApi::ignoredDailyLimit);
-    if (response.ignoredCodes.size() == count) {
+    const auto &codes = response.ignoredCodes;
+    ScrobbleDispositions result{.dailyLimitReached = std::ranges::contains(codes, LastFmApi::ignoredDailyLimit)};
+    if (codes.size() == count) {
         for (std::size_t i = 0; i < count; ++i) {
-            if (response.ignoredCodes[i] == LastFmApi::ignoredDailyLimit) {
+            if (codes[i] == LastFmApi::ignoredDailyLimit) {
                 continue;
             }
-            if (response.ignoredCodes[i] != 0) {
-                skippedIds.push_back(submittedIds[i]);
-            } else {
-                acceptedIds.push_back(submittedIds[i]);
-            }
+            (codes[i] != 0 ? skippedIds : acceptedIds).push_back(submittedIds[i]);
         }
-        return dailyLimitReached;
+        return result;
     }
-    if (response.accepted == 0 && dailyLimitReached) {
-        return true;
-    }
-    if (response.ignored == 0) {
+    const bool anyIgnored = response.ignored > 0
+        || (response.ignored < 0 && std::ranges::any_of(codes, [](int code) { return code != 0; }));
+    if (!anyIgnored) {
         acceptedIds = submittedIds;
-        return dailyLimitReached;
+    } else if (response.accepted == 0 || count == 1) {
+        if (!result.dailyLimitReached) skippedIds = submittedIds;
+    } else {
+        result.unclear = true;
     }
-    if (response.accepted == 0 && response.ignored > 0) {
-        skippedIds = submittedIds;
-        return dailyLimitReached;
-    }
-    if (response.ignored > 0) {
-        const std::size_t targetSkipped = static_cast<std::size_t>(
-            std::clamp<std::ptrdiff_t>(response.ignored, 0, static_cast<std::ptrdiff_t>(count)));
-        std::size_t skippedSoFar = 0;
-        std::vector<std::string> unassigned;
-        const std::size_t known = std::min(response.ignoredCodes.size(), count);
-        for (std::size_t i = 0; i < known; ++i) {
-            if (response.ignoredCodes[i] == LastFmApi::ignoredDailyLimit) {
-                ++skippedSoFar;
-                continue;
-            }
-            if (response.ignoredCodes[i] != 0) {
-                skippedIds.push_back(submittedIds[i]);
-                ++skippedSoFar;
-            } else {
-                acceptedIds.push_back(submittedIds[i]);
-            }
-        }
-        for (std::size_t i = known; i < count; ++i) {
-            unassigned.push_back(submittedIds[i]);
-        }
-        const std::size_t remainingToSkip = targetSkipped > skippedSoFar ? (targetSkipped - skippedSoFar) : 0;
-        const std::size_t takeAccepted = unassigned.size() > remainingToSkip
-            ? (unassigned.size() - remainingToSkip) : 0;
-        for (std::size_t i = 0; i < unassigned.size(); ++i) {
-            if (i < takeAccepted) {
-                acceptedIds.push_back(unassigned[i]);
-            } else {
-                skippedIds.push_back(unassigned[i]);
-            }
-        }
-        return dailyLimitReached;
-    }
-    for (std::size_t i = 0; i < count; ++i) {
-        const int code = i < response.ignoredCodes.size() ? response.ignoredCodes[i] : 0;
-        if (code == LastFmApi::ignoredDailyLimit) {
-            continue;
-        }
-        if (code != 0) {
-            skippedIds.push_back(submittedIds[i]);
-        } else {
-            acceptedIds.push_back(submittedIds[i]);
-        }
-    }
-    return dailyLimitReached;
+    return result;
 }
 
 } // namespace
@@ -880,9 +840,11 @@ bool LastFmScrobbler::postParams(LastFmApi::Params params, RequestKind kind,
                             outcome.networkError = networkError;
                             outcome.transportMessage = transportMessage;
                             if (response.parsed && response.ok) {
-                                outcome.dailyLimitReached = classifyScrobbleDispositions(
+                                const auto dispositions = classifyScrobbleDispositions(
                                     inFlight->submittedIds, response,
                                     outcome.remainingAcceptedIds, outcome.remainingSkippedIds);
+                                outcome.dailyLimitReached = dispositions.dailyLimitReached;
+                                outcome.unclear = dispositions.unclear;
                             }
                             inFlight->completed = std::move(outcome);
                             if (canUpload() && scrobbleCurrent(inFlight->permit) && currentRoute() == inFlight->route) {
@@ -1059,7 +1021,9 @@ void LastFmScrobbler::settleCompletedScrobble()
     auto &outcome = *inFlight->completed;
     if (outcome.response.parsed && outcome.response.ok) {
         const int submitted = static_cast<int>(outcome.submittedIds.size());
-        m_batchLimit = std::min(std::max(m_batchLimit, submitted * 2), maxScrobblesPerBatch);
+        // A smaller batch gets a clear answer at the latest when it holds one listen.
+        m_batchLimit = outcome.unclear ? std::max(submitted / 2, 1)
+                                       : std::min(std::max(m_batchLimit, submitted * 2), maxScrobblesPerBatch);
         m_droppedInARow = 0;
         const bool hasWork = !outcome.remainingAcceptedIds.empty()
             || !outcome.remainingSkippedIds.empty()
@@ -1231,8 +1195,9 @@ void LastFmScrobbler::handleScrobbleResponse(const LastFmApi::Response &response
         if (m_history.ensureOpen()) {
             std::vector<std::string> acceptedIds;
             std::vector<std::string> skippedIds;
-            const bool dailyLimitReached =
+            const auto [dailyLimitReached, unclear] =
                 classifyScrobbleDispositions(submittedIds, response, acceptedIds, skippedIds);
+            if (unclear) m_batchLimit = std::max(static_cast<int>(submittedIds.size()) / 2, 1);
             int acceptedSettled = 0;
             int skippedSettled = 0;
             if ((!acceptedIds.empty()

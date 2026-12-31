@@ -188,6 +188,9 @@ OutputStage::OutputStage(const std::filesystem::path &target, TransformContext &
         } else {
             temporary = pattern;
         }
+        const auto created = descriptorIdentity();
+        createdOwner = created.owner;
+        createdMode = created.mode;
     } catch (...) {
         if (file)
             std::fclose(file);
@@ -264,12 +267,15 @@ OutputStage::DescriptorIdentity OutputStage::descriptorIdentity() const
     struct stat info{};
     requireRule(::fstat(::fileno(file), &info) == 0, "TRANSFORM-IO");
     // vfat, exFAT and SMB mounts report the owner and mode chosen at mount time,
-    // whatever the stage was created with. The open descriptor identifies the file.
+    // whatever the stage was created with. The open descriptor identifies the file,
+    // and publishing requires the owner and mode that it had from the beginning.
     requireRule(S_ISREG(info.st_mode) && info.st_size >= 0, "TRANSFORM-IO");
     return {
         static_cast<std::uint64_t>(info.st_dev),
         static_cast<std::uint64_t>(info.st_ino),
         static_cast<std::uint64_t>(info.st_size),
+        static_cast<std::uint64_t>(info.st_uid),
+        static_cast<std::uint64_t>(info.st_mode),
     };
 }
 
@@ -283,13 +289,16 @@ void OutputStage::publish(std::ostream *destinationStream)
     if (!destinationStream) {
         checkOutputIo(::fsync(::fileno(file)) == 0);
         const auto fdIdentity = descriptorIdentity();
-        requireRule(fdIdentity.size == bytes, "STAGE-REPLACED");
+        requireRule(fdIdentity.size == bytes && fdIdentity.owner == createdOwner
+            && fdIdentity.mode == createdMode, "STAGE-REPLACED");
         struct stat pathInfo{};
         requireRule(::lstat(temporary.c_str(), &pathInfo) == 0
             && S_ISREG(pathInfo.st_mode) && pathInfo.st_size >= 0
             && static_cast<std::uint64_t>(pathInfo.st_dev) == fdIdentity.device
             && static_cast<std::uint64_t>(pathInfo.st_ino) == fdIdentity.inode
-            && static_cast<std::uint64_t>(pathInfo.st_size) == fdIdentity.size,
+            && static_cast<std::uint64_t>(pathInfo.st_size) == fdIdentity.size
+            && static_cast<std::uint64_t>(pathInfo.st_uid) == createdOwner
+            && static_cast<std::uint64_t>(pathInfo.st_mode) == createdMode,
             "STAGE-REPLACED");
     }
     if (destinationStream) {
@@ -332,10 +341,8 @@ void OutputStage::publish(std::ostream *destinationStream)
                 errno = openErrno;
                 checkOutputIo(false);
             }
-            auto closeDst = [&] {
-                if (dstFd >= 0) ::close(dstFd);
-            };
-            bool copyOk = (std::fseek(file, 0, SEEK_SET) == 0);
+            struct stat created{};
+            bool copyOk = ::fstat(dstFd, &created) == 0 && std::fseek(file, 0, SEEK_SET) == 0;
             std::array<char, 16384> chunk;
             std::uint64_t left = bytes;
             while (copyOk && left != 0) {
@@ -358,10 +365,22 @@ void OutputStage::publish(std::ostream *destinationStream)
                 } while (syncRc != 0 && errno == EINTR);
                 copyOk = (syncRc == 0);
             }
+            // The copy is a file of its own, with an owner and mode of its own.
+            struct stat finished{}, named{};
+            bool unchanged = false;
+            if (copyOk) {
+                copyOk = ::fstat(dstFd, &finished) == 0;
+                unchanged = copyOk && ::lstat(destination.c_str(), &named) == 0
+                    && finished.st_uid == created.st_uid && finished.st_gid == created.st_gid
+                    && finished.st_mode == created.st_mode
+                    && static_cast<std::uint64_t>(finished.st_size) == bytes
+                    && named.st_dev == finished.st_dev && named.st_ino == finished.st_ino
+                    && named.st_uid == created.st_uid && named.st_gid == created.st_gid
+                    && named.st_mode == created.st_mode;
+            }
             const int copyErrno = errno;
             const bool dstClosed = (::close(dstFd) == 0);
             const int closeErrno = errno;
-            (void)closeDst;
             const auto stagedClosed = std::fclose(std::exchange(file, nullptr));
             if (!copyOk) {
                 errno = copyErrno;
@@ -372,6 +391,7 @@ void OutputStage::publish(std::ostream *destinationStream)
                 checkOutputIo(false);
             }
             checkOutputIo(stagedClosed == 0);
+            requireRule(unchanged, "STAGE-REPLACED");
         } else {
             const auto closed = std::fclose(std::exchange(file, nullptr));
             checkOutputIo(closed == 0);

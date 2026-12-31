@@ -62,6 +62,8 @@ class StorageCheck(unittest.TestCase):
         env = self.env | {"XDG_RUNTIME_DIR": str(sockets), "MUZAITEN_RUNTIME_BINARY": str(loser)}
         with (state / "muzaiten.lock").open("w") as lock, socket.socket(socket.AF_UNIX) as server:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            lock.write("1\nmuzaiten-runtime\nhost\nmachine\nboot\nruntime\n")
+            lock.flush()
             start = subprocess.Popen(command, cwd=self.home, env=env, stdout=subprocess.PIPE, text=True)
             while start.poll() is None and not launched.exists():
                 pause(0.01)
@@ -83,6 +85,14 @@ class StorageCheck(unittest.TestCase):
         (sockets / f"muzaiten-{name}.sock").unlink()
         alone = subprocess.run(command, cwd=self.home, env=env, capture_output=True, text=True, timeout=5)
         self.assertEqual((alone.returncode, json.loads(alone.stdout)["error"]),
+                         (1, "muzaiten-runtime exited before becoming ready"))
+        # Work on the closed library holds the same lock, and no player follows it.
+        with (state / "muzaiten.lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            lock.write("1\nmuzaiten\nhost\nmachine\nboot\n")
+            lock.flush()
+            busy = subprocess.run(command, cwd=self.home, env=env, capture_output=True, text=True, timeout=5)
+        self.assertEqual((busy.returncode, json.loads(busy.stdout)["error"]),
                          (1, "muzaiten-runtime exited before becoming ready"))
 
     def test_optional_cache_failure(self):

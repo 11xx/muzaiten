@@ -5,6 +5,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <sys/stat.h>
 #include <unistd.h>
 
 using namespace muzaiten::musicdata;
@@ -14,6 +15,7 @@ namespace {
 
 int linkError = 0;
 unsigned linkCalls = 0;
+const char *openToOthers = nullptr;
 
 }
 
@@ -22,6 +24,13 @@ extern "C" int link(const char *, const char *) noexcept
     ++linkCalls;
     errno = linkError;
     return -1;
+}
+
+// Every copy reaches the disk before it counts, so an edit during the copy fits here.
+extern "C" int fsync(int fd)
+{
+    if (openToOthers) (void)::chmod(openToOthers, 0644);
+    return ::fdatasync(fd);
 }
 
 int main()
@@ -57,7 +66,30 @@ try {
         if (std::string_view(error.what()) != "TRANSFORM-IO")
             throw;
     }
-    return linkCalls == 5 && fs::is_empty(directory) ? 0 : 4;
+    // A stage that others were allowed to read in the meantime is not published.
+    try {
+        TransformContext context({});
+        OutputStage stage(output, context);
+        stage.output() << "contents";
+        for (const auto &entry : fs::directory_iterator(directory)) fs::permissions(entry.path(), fs::perms(0644));
+        stage.publish();
+        return 6;
+    } catch (const CodecError &error) {
+        if (std::string_view(error.what()) != "STAGE-REPLACED")
+            throw;
+    }
+    // The same goes for the copy on a drive without hard links.
+    openToOthers = output.c_str();
+    try {
+        publish(EPERM);
+        return 7;
+    } catch (const CodecError &error) {
+        if (std::string_view(error.what()) != "STAGE-REPLACED")
+            throw;
+    }
+    openToOthers = nullptr;
+    fs::remove(output);
+    return linkCalls == 6 && fs::is_empty(directory) ? 0 : 4;
 } catch (const std::exception &error) {
     std::cerr << std::strerror(linkError) << ": " << error.what() << '\n';
     return 5;

@@ -135,11 +135,20 @@ int main(void) {
         }
     }
 
-    /* Without a key the artist still picks between albums with one title. */
+    /* Without a key the album artist picks between albums with one title, also
+     * when the artist of the song has an album with that title. */
     track->navigation.source.album[0] = '\0';
     group_by("album_artist", "Mira");
     choose("Go to album");
-    assert(strcmp(ui->selected_facet, "Mira") == 0 && strcmp(ui->selected_album, "Night Mix") == 0);
+    assert(strcmp(ui->selected_facet, "Various Artists") == 0 && strcmp(ui->selected_album, "Night Mix") == 0);
+    /* A filter hides the album artist from the panel. */
+    group_by("album_artist", "Nadir");
+    choose("Go to album");
+    assert(strcmp(ui->selected_facet, "Various Artists") == 0);
+    /* A genre with the name of the artist is no artist. */
+    group_by("genre", "Mira");
+    choose("Go to album");
+    assert(ui->selected_facet[0] == '\0');
     group_by("genre", "Jazz");
     choose("Go to album");
     assert(ui->selected_facet[0] == '\0' && strcmp(ui->selected_album, "Night Mix") == 0);

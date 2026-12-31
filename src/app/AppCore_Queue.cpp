@@ -625,11 +625,17 @@ std::vector<Track> AppCore::proposeRadioPicks(int count, const std::unordered_se
 
 bool AppCore::canCommitRadioPick(const Track &pick) const
 {
+    const auto allowed = [&] {
+        if (m_database == nullptr) return true;
+        const auto sources = radioSources();
+        return !sources.trackFlag(pick, Database::TrackFlag::NeverRadio)
+            && !sources.isExcluded(pick.artistName, pick.albumTitle);
+    };
     return m_radioProposal.has_value() && m_radioSession
         && (!m_radioProposal->markPicksAsRadio || automaticAdvanceAllowed())
         && m_radioProposal->sessionRevision == m_radioSessionRevision
         && std::ranges::any_of(m_radioProposal->picks, [&pick](const Track &track) { return track.path == pick.path; })
-        && (m_database == nullptr || !radioSources().trackFlag(pick, Database::TrackFlag::NeverRadio));
+        && allowed();
 }
 
 bool AppCore::commitRadioPicks(const Track &pick)
@@ -1068,7 +1074,9 @@ bool AppCore::startArtistRadio(const std::string &artistName, RadioStartHooks ho
                 inputs.representative = sources.trackForPath(inputs.representative.path);
             }
             return !inputs.representative.path.empty()
-                && (!m_selectedHistory || sources.isByArtist(inputs.representative, trimmedArtistStd));
+                && (!m_selectedHistory || sources.isByArtist(inputs.representative, trimmedArtistStd))
+                && (sources.isExcluded(trimmedArtistStd, {})
+                    || !sources.isExcluded(inputs.representative.artistName, inputs.representative.albumTitle));
         },
         [this, trimmedArtist](ArtistRadioInputs inputs) { finishArtistRadioStart(trimmedArtist, std::move(inputs)); },
         std::move(hooks));

@@ -30,6 +30,8 @@ public:
         NT_CASE(excludedArtistIsNotPicked)
         NT_CASE(excludedAlbumIsNotPicked)
         NT_CASE(artistExcludedWhileRadioPlaysIsNotPicked)
+        NT_CASE(preparedPickFollowsALaterExclusion)
+        NT_CASE(artistRadioOpensWithAnAllowedSong)
     NT_END_SUITE()
 
     void init()
@@ -107,6 +109,32 @@ public:
         core().appendRadioBatch(20);
         NT_TRY_VERIFY_WITH_TIMEOUT(!core().m_radioTopUpInProgress, 5000);
         NT_VERIFY(!otherArtistQueued());
+    }
+
+    void preparedPickFollowsALaterExclusion()
+    {
+        startRadio(1);
+        auto picks = core().proposeRadioPicks(1, {}, false);
+        NT_VERIFY(!picks.empty());
+        NT_VERIFY(core().canCommitRadioPick(picks.front()));
+        exclude("album", picks.front().albumTitle);
+        NT_VERIFY(!core().canCommitRadioPick(picks.front()));
+        NT_VERIFY(!core().commitRadioPicks(picks.front()));
+    }
+
+    void artistRadioOpensWithAnAllowedSong()
+    {
+        // Two of the three albums are excluded, whichever would open the queue.
+        for (const char *kept : {"0", "1", "2"}) {
+            for (const char *number : {"0", "1", "2"})
+                exclude("album", std::string("Kept Artist album ") + number, std::string_view(kept) == number);
+            const auto inputs = prepareArtistRadio(core().radioSources(), "Kept Artist");
+            NT_VERIFY(inputs.representative.albumTitle == std::string("Kept Artist album ") + kept
+                      || inputs.representative.artistName != "Kept Artist");
+        }
+        exclude("artist", "Other Artist");
+        const auto inputs = prepareArtistRadio(core().radioSources(), "Kept Artist");
+        NT_COMPARE(inputs.representative.artistName, std::string("Kept Artist"));
     }
 
 private:

@@ -15,6 +15,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace {
 
@@ -201,6 +202,7 @@ bool ScrobbleBackfill::beginJob(Job job, const StoreFile &history)
     m_rateLimitRetries = 0;
     m_lbTotalListens = 0;
     m_lbPageSize = kListensPerPage;
+    m_lbInsertedBeforeRepeat = 0;
     if (!m_deliveryPath.isEmpty()) m_delivery = std::make_unique<ScrobbleDeliveryStore>(m_deliveryPath);
     else m_history = history.isEmpty() ? nullptr : std::make_unique<ListenHistoryStore>(history.path());
     return true;
@@ -528,14 +530,6 @@ void ScrobbleBackfill::handleListenBrainzPage(const muzaiten::native::HttpRespon
     // A server may cap a larger request at the usual page size.
     const bool full = page.received >= static_cast<std::size_t>(m_lbPageSize)
         || page.received == static_cast<std::size_t>(kListensPerPage);
-    // A full page of listens from the second right before the cursor cannot
-    // move it, so all listens of that second have to fit on one page.
-    if (full && m_lbCursor > 0 && page.oldestListenedAt + 1 >= m_lbCursor
-        && m_lbPageSize < kMaxListensPerPage) {
-        m_lbPageSize = kMaxListensPerPage;
-        m_timer.start(nextDelay);
-        return;
-    }
 
     std::vector<ListenHistoryStore::ImportedListen> rows;
     rows.reserve(page.listens.size());
@@ -586,6 +580,16 @@ void ScrobbleBackfill::finishListenBrainzPage(int processed, int insertedThisPag
     // next request and advance only when the timestamp cursor can move back.
     const auto next = full ? cursor + 1 : cursor;
     if (m_lbCursor > 0 && next >= m_lbCursor) {
+        // A full page of listens from the second right before the cursor cannot
+        // move it, so all listens of that second have to fit on one page. The
+        // larger page holds the stored listens again, which adds them only once.
+        if (full && m_lbPageSize < kMaxListensPerPage) {
+            m_lbPageSize = kMaxListensPerPage;
+            m_processed -= processed;
+            m_lbInsertedBeforeRepeat = insertedThisPage;
+            m_timer.start(nextDelay);
+            return;
+        }
         finishFailed("The ListenBrainz page cannot advance past this timestamp");
         return;
     }
@@ -595,6 +599,7 @@ void ScrobbleBackfill::finishListenBrainzPage(int processed, int insertedThisPag
     }
     m_lbCursor = next;
     m_lbPageSize = kListensPerPage;
+    insertedThisPage += std::exchange(m_lbInsertedBeforeRepeat, 0);
     progress(ListenHistoryStore::ListenBrainz, m_processed, m_inserted, m_lbCursor, m_lbTotalListens);
 
     // Incremental refresh may stop once it reaches a full page of known history.

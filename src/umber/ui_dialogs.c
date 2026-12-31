@@ -2620,6 +2620,7 @@ static void scrob_wait(mzt_dialog_state *d, const mzt_ipc_state *st, mzt_scrob_r
 static void scrob_finish_request(mzt_ui *ui, const mzt_json *reply, bool ok) {
     mzt_dialog_state *d = &ui->dlg;
     const bool save = d->scrob_request == MZT_SCROB_REQUEST_SAVE;
+    const bool disconnect = d->scrob_request == MZT_SCROB_REQUEST_DISCONNECT;
     d->scrob_request = MZT_SCROB_REQUEST_NONE;
     const char *id = workflow_text(reply, "id");
     if (save && !d->scrob_edit_mode && id[0] != '\0') {
@@ -2657,6 +2658,13 @@ static void scrob_finish_request(mzt_ui *ui, const mzt_json *reply, bool ok) {
     }
     if (!ok) {
         cat_copy(d->notice, sizeof(d->notice), error[0] ? error : "Request failed.");
+    } else if (disconnect) {
+        cat_copy(d->notice, sizeof(d->notice), "Disconnected scrobbler credentials.");
+        d->scrob_original_user[0] = '\0';
+        /* The account name goes with the sign-in. A name typed since then stays. */
+        if (strcmp(p6_text_input_text(&d->inputs[2]), d->scrob_sent_user) == 0) {
+            (void)p6_text_input_clear(&d->inputs[2]);
+        }
     } else if (storage[0] != '\0') {
         snprintf(d->notice, sizeof(d->notice), "%s %s.", save ? "Saved in" : "Moved to", scrob_storage_label(storage));
     } else {
@@ -2745,12 +2753,6 @@ bool mzt_dialogs_tick(mzt_ui *ui, double now_ms) {
                         }
                         (void)mzt_ipc_radio_profiles_list(d->workflow_ipc);
                     }
-                } else if (d->active == MZT_DLG_SCROBBLE_CREDS) {
-                    cat_copy(d->notice, sizeof(d->notice), "Disconnected scrobbler credentials.");
-                    d->notice_is_error = false;
-                    d->scrob_original_user[0] = '\0';
-                    (void)p6_text_input_clear(&d->inputs[2]);
-                    (void)mzt_ipc_fetch_scrobblers(d->workflow_ipc);
                 } else if (d->active == MZT_DLG_ANNOTATION_CONFLICT) {
                     d->notice[0] = '\0';
                     d->notice_is_error = false;
@@ -2765,7 +2767,6 @@ bool mzt_dialogs_tick(mzt_ui *ui, double now_ms) {
             } else if (d->active == MZT_DLG_RATING_REVIEW ||
                        d->active == MZT_DLG_DUPLICATE_COPIES ||
                        d->active == MZT_DLG_ANNOTATION_CONFLICT ||
-                       d->active == MZT_DLG_SCROBBLE_CREDS ||
                        d->active == MZT_DLG_AUDIO_ANALYSIS || d->active == MZT_DLG_RADIO_CUSTOM) {
                 const char *err = workflow_text(reply->data, "error");
                 cat_copy(d->notice, sizeof(d->notice), err[0] ? err : "Request failed.");
@@ -10657,8 +10658,12 @@ static void dlg_src_excl_submit_add(mzt_ui *ui, mzt_ipc *ipc) {
         d->notice_is_error = true;
         return;
     }
-    if (len >= 256U) len = 255U;
-    char trimmed[256];
+    if (len >= MZT_EXCLUDED_DIR_CAP) {
+        cat_copy(d->notice, sizeof(d->notice), "That pattern is too long. The limit is 256 bytes.");
+        d->notice_is_error = true;
+        return;
+    }
+    char trimmed[MZT_EXCLUDED_DIR_CAP];
     memcpy(trimmed, raw, len);
     trimmed[len] = '\0';
 
@@ -10677,14 +10682,14 @@ static void dlg_src_excl_submit_add(mzt_ui *ui, mzt_ipc *ipc) {
         return;
     }
     size_t next_count = st->scan_excluded_dir_count + 1U;
-    char (*next_dirs)[256] = (char (*)[256])calloc(next_count, sizeof(*next_dirs));
+    char (*next_dirs)[MZT_EXCLUDED_DIR_CAP] = (char (*)[MZT_EXCLUDED_DIR_CAP])calloc(next_count, sizeof(*next_dirs));
     if (next_dirs == NULL) return;
     for (size_t i = 0U; i < st->scan_excluded_dir_count; ++i) {
-        cat_copy(next_dirs[i], 256U, st->scan_excluded_dirs[i]);
+        cat_copy(next_dirs[i], MZT_EXCLUDED_DIR_CAP, st->scan_excluded_dirs[i]);
     }
-    cat_copy(next_dirs[st->scan_excluded_dir_count], 256U, trimmed);
+    cat_copy(next_dirs[st->scan_excluded_dir_count], MZT_EXCLUDED_DIR_CAP, trimmed);
     d->notice_seen_rev = st->dialog_notice_rev;
-    if (mzt_ipc_library_scan_set_excluded_dirs(ipc, (const char (*)[256])next_dirs, next_count)) {
+    if (mzt_ipc_library_scan_set_excluded_dirs(ipc, (const char (*)[MZT_EXCLUDED_DIR_CAP])next_dirs, next_count)) {
         p6_text_input_reset(&d->inputs[1]);
         cat_copy(d->notice, sizeof(d->notice), "Updating excluded directories...");
         d->notice_is_error = false;
@@ -11094,17 +11099,17 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         if (ipc != NULL && st != NULL && h->index >= 0 && (size_t)h->index < st->scan_excluded_dir_count &&
             dlg_src_excl_ready(d, ipc, st)) {
             size_t next_count = st->scan_excluded_dir_count - 1U;
-            char (*next_dirs)[256] = next_count > 0U
-                ? (char (*)[256])calloc(next_count, sizeof(*next_dirs))
+            char (*next_dirs)[MZT_EXCLUDED_DIR_CAP] = next_count > 0U
+                ? (char (*)[MZT_EXCLUDED_DIR_CAP])calloc(next_count, sizeof(*next_dirs))
                 : NULL;
             if (next_count == 0U || next_dirs != NULL) {
                 size_t out_i = 0U;
                 for (size_t i = 0U; i < st->scan_excluded_dir_count; ++i) {
                     if ((int)i == h->index) continue;
-                    cat_copy(next_dirs[out_i++], 256U, st->scan_excluded_dirs[i]);
+                    cat_copy(next_dirs[out_i++], MZT_EXCLUDED_DIR_CAP, st->scan_excluded_dirs[i]);
                 }
                 d->notice_seen_rev = st->dialog_notice_rev;
-                if (mzt_ipc_library_scan_set_excluded_dirs(ipc, (const char (*)[256])next_dirs, out_i)) {
+                if (mzt_ipc_library_scan_set_excluded_dirs(ipc, (const char (*)[MZT_EXCLUDED_DIR_CAP])next_dirs, out_i)) {
                     cat_copy(d->notice, sizeof(d->notice), "Updating excluded directories...");
                     d->notice_is_error = false;
                 } else {
@@ -12469,14 +12474,18 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         if (ipc != NULL) (void)mzt_ipc_ext_vault_lock(ipc);
         return true;
     case DACT_SCROB_DISCONNECT:
+        if (d->scrob_request != MZT_SCROB_REQUEST_NONE) return true;
         if (ipc != NULL && d->scrob_edit_mode && d->scrob_edit_id[0] != '\0') {
             char id[580], args[640];
             bool sent = mzt_json_quote(d->scrob_edit_id, id, sizeof(id));
             if (sent) {
-                snprintf(args, sizeof(args), "{\"id\":%s,\"username\":\"\",\"disconnect\":true}", id);
-                sent = mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_ACTION, "scrobbler-credentials-set", args);
+                /* The player removes the Last.fm account name itself and refuses other fields here. */
+                snprintf(args, sizeof(args), "{\"id\":%s%s,\"disconnect\":true}", id,
+                         dlg_scrobble_is_lastfm(d) ? "" : ",\"username\":\"\"");
+                sent = mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_ACTION, "scrobbler-credentials-set", args) &&
+                       st != NULL && st->conn == MZT_CONN_CONNECTED;
             }
-            d->workflow_serial = sent && st != NULL ? st->workflows[MZT_WORKFLOW_ACTION].serial : 0U;
+            if (sent) scrob_wait(d, st, MZT_SCROB_REQUEST_DISCONNECT);
             cat_copy(d->notice, sizeof(d->notice), sent ? "Disconnecting..." : "Could not disconnect this scrobbler.");
             d->notice_is_error = !sent;
         }

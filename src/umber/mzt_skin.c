@@ -8,6 +8,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <limits.h>
+#include <float.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -49,6 +50,16 @@ static void sb_printf(skin_buf *b, const char *fmt, ...) {
         return;
     }
     b->len += (size_t)n;
+}
+
+/* The fewest digits that the reader turns back into the same value. */
+static void sb_number(skin_buf *b, const char *name, double value, const char *end) {
+    char text[32];
+    for (int digits = 6; digits <= FLT_DECIMAL_DIG; ++digits) {
+        snprintf(text, sizeof(text), "%.*g", digits, value);
+        if ((float)strtod(text, NULL) == (float)value) break;
+    }
+    sb_printf(b, "%s %s%s", name, text, end);
 }
 
 static void set_skin_err(char *err, size_t cap, const char *src_name, int line_no, const char *fmt, ...) {
@@ -492,34 +503,34 @@ size_t mzt_skin_format(const mzt_skin *skin, char *out, size_t cap) {
     emit_theme_sec(&b, "dark", &skin->dark);
 
     sb_printf(&b, "[geometry]\n");
-    sb_printf(&b, "menu height %.6g\n", (double)skin->geometry.menu_height);
-    sb_printf(&b, "player height %.6g\n", (double)skin->geometry.player_height);
-    sb_printf(&b, "nav height %.6g\n", (double)skin->geometry.nav_height);
-    sb_printf(&b, "header height %.6g\n", (double)skin->geometry.header_height);
-    sb_printf(&b, "splitter grip %.6g\n\n", (double)skin->geometry.splitter_grip);
+    sb_number(&b, "menu height", skin->geometry.menu_height, "\n");
+    sb_number(&b, "player height", skin->geometry.player_height, "\n");
+    sb_number(&b, "nav height", skin->geometry.nav_height, "\n");
+    sb_number(&b, "header height", skin->geometry.header_height, "\n");
+    sb_number(&b, "splitter grip", skin->geometry.splitter_grip, "\n\n");
 
     sb_printf(&b, "[type]\n");
-    sb_printf(&b, "body size %.6g\n", (double)skin->type.body_size);
-    sb_printf(&b, "small size %.6g\n", (double)skin->type.small_size);
-    sb_printf(&b, "mono size %.6g\n", (double)skin->type.mono_size);
-    sb_printf(&b, "caption size %.6g\n\n", (double)skin->type.caption_size);
+    sb_number(&b, "body size", skin->type.body_size, "\n");
+    sb_number(&b, "small size", skin->type.small_size, "\n");
+    sb_number(&b, "mono size", skin->type.mono_size, "\n");
+    sb_number(&b, "caption size", skin->type.caption_size, "\n\n");
 
     sb_printf(&b, "[radius]\n");
-    sb_printf(&b, "control r %.6g\n", (double)skin->radius.control_r);
-    sb_printf(&b, "card r %.6g\n", (double)skin->radius.card_r);
-    sb_printf(&b, "sheet r %.6g\n\n", (double)skin->radius.sheet_r);
+    sb_number(&b, "control r", skin->radius.control_r, "\n");
+    sb_number(&b, "card r", skin->radius.card_r, "\n");
+    sb_number(&b, "sheet r", skin->radius.sheet_r, "\n\n");
 
     sb_printf(&b, "[border]\n");
-    sb_printf(&b, "hairline w %.6g\n", (double)skin->border.hairline_w);
-    sb_printf(&b, "focus w %.6g\n\n", (double)skin->border.focus_w);
+    sb_number(&b, "hairline w", skin->border.hairline_w, "\n");
+    sb_number(&b, "focus w", skin->border.focus_w, "\n\n");
 
     sb_printf(&b, "[shadow]\n");
-    sb_printf(&b, "popup blur %.6g\n", (double)skin->shadow.popup_blur);
-    sb_printf(&b, "sheet blur %.6g\n\n", (double)skin->shadow.sheet_blur);
+    sb_number(&b, "popup blur", skin->shadow.popup_blur, "\n");
+    sb_number(&b, "sheet blur", skin->shadow.sheet_blur, "\n\n");
 
     sb_printf(&b, "[motion]\n");
-    sb_printf(&b, "scroll friction %.6g\n", skin->motion.scroll_friction);
-    sb_printf(&b, "scroll stop %.6g\n", skin->motion.scroll_stop_sec);
+    sb_number(&b, "scroll friction", skin->motion.scroll_friction, "\n");
+    sb_number(&b, "scroll stop", skin->motion.scroll_stop_sec, "\n");
 
     return b.overflow ? 0U : b.len;
 }

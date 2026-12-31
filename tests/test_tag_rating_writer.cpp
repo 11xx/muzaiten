@@ -4,11 +4,41 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <initializer_list>
 #include <string>
 #include <string_view>
+#include <utility>
 
+#include <dlfcn.h>
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
+
+namespace {
+
+// Runs when the writer creates its copy, which is after it opened the song.
+std::function<void()> whileStaging;
+
+} // namespace
+
+extern "C" int mkostemps(char *pattern, int suffixLength, int flags)
+{
+    if (whileStaging) whileStaging();
+    using Function = int (*)(char *, int, int);
+    static const auto real = reinterpret_cast<Function>(::dlsym(RTLD_NEXT, "mkostemps"));
+    return real(pattern, suffixLength, flags);
+}
+
+// Runs when the copy gets the permissions of the song, which is after the song was read.
+std::function<void()> afterCopying;
+
+extern "C" int fchmod(int fd, mode_t mode) noexcept
+{
+    if (const auto edit = std::exchange(afterCopying, {})) edit();
+    static const auto real = reinterpret_cast<int (*)(int, mode_t)>(::dlsym(RTLD_NEXT, "fchmod"));
+    return real(fd, mode);
+}
 
 namespace {
 
@@ -67,6 +97,8 @@ public:
         NT_CASE(unusualMp3HeaderKeepsItsVersion)
         NT_CASE(flacKeepsCommentSpellingAndOrder)
         NT_CASE(matchingRatingLeavesTheFileAlone)
+        NT_CASE(replacedFileIsNotReportedAsRated)
+        NT_CASE(editDuringTheCopyIsKept)
     NT_END_SUITE()
 
     void mp3KeepsItsVersionAndOtherFrames()
@@ -137,6 +169,51 @@ public:
         NT_COMPARE(::stat(path("rated.mp3").c_str(), &info), 0);
         NT_VERIFY(info.st_ino == inode);
         NT_VERIFY(std::filesystem::last_write_time(path("rated.mp3")) == before);
+    }
+
+    void replacedFileIsNotReportedAsRated()
+    {
+        NT_VERIFY(dir.writeFile("swapped.mp3", id3v23(frame("TXXX", "\0RATING\0""80\0"s)) + mp3Audio()));
+        NT_VERIFY(dir.writeFile("new.mp3", id3v23(frame("TXXX", "\0RATING\0""20\0"s)) + mp3Audio()));
+
+        whileStaging = [this] { std::filesystem::rename(path("new.mp3"), path("swapped.mp3")); };
+        const auto written = TagRatingWriter().writeRating(path("swapped.mp3"), 80);
+        whileStaging = {};
+
+        NT_VERIFY(!written.ok);
+        NT_COMPARE(written.error, std::string("File changed during rating write"));
+    }
+
+    void editDuringTheCopyIsKept()
+    {
+        const auto song = [](std::string_view title) {
+            return id3v23(frame("TIT2", "\0"s + std::string(title))) + mp3Audio();
+        };
+        const std::string name = path("edited.mp3");
+        struct stat before {};
+        // A tag editor that corrects a title of the same length and restores the time.
+        const auto correctTitle = [&] {
+            const std::string text = song("Amber");
+            const int fd = ::open(name.c_str(), O_WRONLY | O_CLOEXEC);
+            NT_COMPARE(::pwrite(fd, text.data(), text.size(), 0), static_cast<ssize_t>(text.size()));
+            const timespec times[2] = {before.st_atim, before.st_mtim};
+            NT_COMPARE(::futimens(fd, times), 0);
+            ::close(fd);
+        };
+        const auto closeToOthers = [&] { NT_COMPARE(::chmod(name.c_str(), 0600), 0); };
+
+        for (const std::function<void()> &edit : {std::function<void()>(correctTitle), std::function<void()>(closeToOthers)}) {
+            NT_VERIFY(dir.writeFile("edited.mp3", song("Ember")));
+            NT_COMPARE(::chmod(name.c_str(), 0644), 0);
+            NT_COMPARE(::stat(name.c_str(), &before), 0);
+            afterCopying = edit;
+            const auto written = TagRatingWriter().writeRating(name, 80);
+            NT_VERIFY(!written.ok);
+            NT_COMPARE(written.error, std::string("File changed during rating write"));
+            struct stat after {};
+            NT_COMPARE(::stat(name.c_str(), &after), 0);
+            NT_VERIFY(after.st_ino == before.st_ino);
+        }
     }
 
 private:

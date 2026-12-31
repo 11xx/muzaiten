@@ -162,6 +162,7 @@ private:
 
     std::int64_t m_lbCursor = 0;                  // current max_ts (0 = from now)
     int m_lbPageSize = 0;                         // listens to ask for in the next page
+    int m_lbInsertedBeforeRepeat = 0;             // new listens of a page that is asked for again
     bool m_lbEarlyStopAllowed = false;            // re-run after completion may stop early
     std::int64_t m_lbTotalListens = 0;            // from /listen-count; 0 = unknown
 

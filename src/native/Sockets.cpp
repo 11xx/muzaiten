@@ -17,8 +17,10 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <system_error>
 #include <thread>
+#include <vector>
 
 namespace muzaiten::native {
 
@@ -95,6 +97,29 @@ int pollInterruptible(int fd, short events, SteadyClock::time_point deadline, bo
         }
         if (cancelFlag == nullptr) {
             return 0;
+        }
+    }
+}
+
+// Waits for any of the descriptors and returns the position of a ready one, counted from one.
+int pollInterruptible(std::span<const int> fds, short events, SteadyClock::time_point deadline, bool infinite,
+                      const std::atomic<bool> *cancelFlag)
+{
+    std::vector<pollfd> polled;
+    for (const int fd : fds) polled.push_back({.fd = fd, .events = events, .revents = 0});
+    for (;;) {
+        if (cancelFlag != nullptr && cancelFlag->load(std::memory_order_acquire)) {
+            errno = ECANCELED;
+            return -1;
+        }
+        int slice = remainingMs(deadline, infinite);
+        if (!infinite && slice <= 0) return 0;
+        if (cancelFlag != nullptr) slice = slice < 0 ? 50 : std::min(slice, 50);
+        const int rc = ::poll(polled.data(), polled.size(), slice);
+        if (rc < 0 && errno != EINTR) return -1;
+        if (rc <= 0) continue;
+        for (std::size_t i = 0; i < polled.size(); ++i) {
+            if (polled[i].revents != 0) return static_cast<int>(i) + 1;
         }
     }
 }
@@ -627,6 +652,23 @@ bool TcpClientSocket::connect(std::string_view host, uint16_t port, int timeoutM
         return false;
     }
 
+    // Connections that have not answered yet. A slow address stays in the race
+    // while the addresses after it are tried.
+    std::vector<int> waiting;
+    const auto finish = [&](int winner) {
+        for (const int fd : waiting) {
+            if (fd != winner) ::close(fd);
+        }
+        ::freeaddrinfo(res);
+        if (winner < 0) return false;
+        const int one = 1;
+        (void)::setsockopt(winner, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        fd_ = winner;
+        lastError_ = SocketError::None;
+        lastErrorString_.clear();
+        return true;
+    };
+
     int addressesLeft = 0;
     for (const addrinfo *ai = res; ai != nullptr; ai = ai->ai_next) {
         ++addressesLeft;
@@ -637,76 +679,57 @@ bool TcpClientSocket::connect(std::string_view host, uint16_t port, int timeoutM
             lastErrorString_ = "TCP connect cancelled";
             break;
         }
-        // An address that never answers may use only its share of the time, so
-        // that the addresses after it get their turn.
+        // An address that does not answer holds up the ones after it only for
+        // its share of the time.
         const auto now = SteadyClock::now();
         const auto addressDeadline = deadline > now ? now + (deadline - now) / addressesLeft : deadline;
         const int fd = ::socket(ai->ai_family, ai->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC, ai->ai_protocol);
-        if (fd < 0) {
-            const int err = errno;
+        int rc = -1;
+        if (fd >= 0) {
+            do {
+                rc = ::connect(fd, ai->ai_addr, ai->ai_addrlen);
+            } while (rc < 0 && errno == EINTR);
+        }
+        if (rc == 0) {
+            waiting.push_back(fd);
+            return finish(fd);
+        }
+        if (const int err = errno; fd >= 0 && err == EINPROGRESS) {
+            waiting.push_back(fd);
+        } else {
+            if (fd >= 0) ::close(fd);
             lastError_ = socketErrorFromErrno(err);
             lastErrorString_ = socketErrorString(err);
-            continue;
         }
 
-        int rc = -1;
-        do {
-            rc = ::connect(fd, ai->ai_addr, ai->ai_addrlen);
-        } while (rc < 0 && errno == EINTR);
-
-        if (rc == 0) {
-            const int one = 1;
-            (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-            ::freeaddrinfo(res);
-            fd_ = fd;
-            lastError_ = SocketError::None;
-            lastErrorString_.clear();
-            return true;
-        }
-
-        const int err = errno;
-        if (err == EINPROGRESS) {
-            const int pollRc = pollInterruptible(fd, POLLOUT, addressDeadline, infinite, cancelFlag_);
-            if (pollRc > 0) {
-                auto [soErr, soMsg] = finishNonBlockingConnect(fd);
-                if (soErr == SocketError::None) {
-                    const int one = 1;
-                    (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-                    ::freeaddrinfo(res);
-                    fd_ = fd;
-                    lastError_ = SocketError::None;
-                    lastErrorString_.clear();
-                    return true;
-                }
-                ::close(fd);
-                lastError_ = soErr;
-                lastErrorString_ = std::move(soMsg);
-                continue;
-            }
-            ::close(fd);
+        // A refused address passes its turn on at once. With no address after
+        // it, every connection that is left has the rest of the time.
+        int current = waiting.empty() || waiting.back() != fd ? -1 : fd;
+        while (!waiting.empty() && (current >= 0 || ai->ai_next == nullptr)) {
+            const int pollRc = pollInterruptible(waiting, POLLOUT, addressDeadline, infinite, cancelFlag_);
             if (pollRc == 0) {
                 lastError_ = SocketError::Timeout;
                 lastErrorString_ = "Timed out connecting to TCP host";
-                continue;
-            }
-            const int perr = errno;
-            if (perr == ECANCELED) {
-                lastError_ = SocketError::Cancelled;
-                lastErrorString_ = "TCP connect cancelled";
                 break;
             }
-            lastError_ = socketErrorFromErrno(perr);
-            lastErrorString_ = socketErrorString(perr);
-            continue;
+            if (pollRc < 0) {
+                const int perr = errno;
+                const bool cancelled = perr == ECANCELED;
+                lastError_ = cancelled ? SocketError::Cancelled : socketErrorFromErrno(perr);
+                lastErrorString_ = cancelled ? "TCP connect cancelled" : socketErrorString(perr);
+                return finish(-1);
+            }
+            const int ready = waiting[static_cast<std::size_t>(pollRc - 1)];
+            auto [soErr, soMsg] = finishNonBlockingConnect(ready);
+            if (soErr == SocketError::None) return finish(ready);
+            ::close(ready);
+            std::erase(waiting, ready);
+            lastError_ = soErr;
+            lastErrorString_ = std::move(soMsg);
+            if (ready == current) current = -1;
         }
-
-        ::close(fd);
-        lastError_ = socketErrorFromErrno(err);
-        lastErrorString_ = socketErrorString(err);
     }
-
-    ::freeaddrinfo(res);
-    return false;
+    return finish(-1);
 }
 
 bool TcpClientSocket::writeAll(std::string_view data, int timeoutMs)

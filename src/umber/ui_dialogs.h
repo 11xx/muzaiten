@@ -96,6 +96,7 @@ typedef enum mzt_scrob_request {
     MZT_SCROB_REQUEST_NONE,
     MZT_SCROB_REQUEST_SAVE,
     MZT_SCROB_REQUEST_MOVE,
+    MZT_SCROB_REQUEST_DISCONNECT,
 } mzt_scrob_request;
 
 typedef struct mzt_dlg_hit {

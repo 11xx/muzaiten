@@ -134,8 +134,9 @@ unknown. A replay keeps the first stored display and matching evidence. Local
 listens and provider observations stay independently retrievable.
 
 Backfill includes the oldest second of a full page in the next request. If the
-provider fills a page without advancing the timestamp cursor, the import keeps
-the rows received and reports that it cannot continue. An incremental refresh
+provider fills a page without advancing the timestamp cursor, the import stores
+the rows received and asks once for the largest page with the same cursor. If
+that page cannot advance either, the import reports that it cannot continue. An incremental refresh
 can stop when it reaches known history. Reset the completion marker before
 revisiting older provider data. Resume and completion markers belong to the
 last validated ListenBrainz account.

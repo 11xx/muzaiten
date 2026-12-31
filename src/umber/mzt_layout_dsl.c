@@ -14,6 +14,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 typedef enum dsl_ctx_kind {
@@ -1380,7 +1381,14 @@ bool mzt_atomic_write_file(const char *path, const void *data, size_t len,
      * behind the link, because a rename onto the link would replace it. */
     char target[PATH_MAX];
     struct stat st;
-    if (lstat(path, &st) == 0 && S_ISLNK(st.st_mode) && realpath(path, target) != NULL) path = target;
+    bool exists = lstat(path, &st) == 0;
+    if (exists && S_ISLNK(st.st_mode)) {
+        if (realpath(path, target) == NULL || stat(target, &st) != 0 || !S_ISREG(st.st_mode)) {
+            if (err != NULL && err_cap > 0U) snprintf(err, err_cap, "%s links to a file that is not available", path);
+            return false;
+        }
+        path = target;
+    }
 
     const char *slash = strrchr(path, '/');
     if (slash != NULL && slash > path) {
@@ -1393,16 +1401,25 @@ bool mzt_atomic_write_file(const char *path, const void *data, size_t len,
         }
     }
 
+    /* A name that is taken belongs to something else, which stays. */
     char tmp_path[PATH_MAX];
-    int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld", path, (long)getpid());
-    if (n <= 0 || (size_t)n >= sizeof(tmp_path)) {
-        if (err != NULL && err_cap > 0U) snprintf(err, err_cap, "path too long");
-        return false;
+    int fd = -1;
+    for (int attempt = 0; attempt < 1000 && fd < 0; ++attempt) {
+        int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld.%d", path, (long)getpid(), attempt);
+        if (n <= 0 || (size_t)n >= sizeof(tmp_path)) {
+            if (err != NULL && err_cap > 0U) snprintf(err, err_cap, "path too long");
+            return false;
+        }
+        fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, exists ? 0600 : 0666);
+        if (fd < 0 && errno != EEXIST) break;
     }
-
-    FILE *fp = fopen(tmp_path, "wb");
+    FILE *fp = fd >= 0 && (!exists || fchmod(fd, st.st_mode & 0777) == 0) ? fdopen(fd, "wb") : NULL;
     if (fp == NULL) {
         if (err != NULL && err_cap > 0U) snprintf(err, err_cap, "open %s: %s", tmp_path, strerror(errno));
+        if (fd >= 0) {
+            (void)close(fd);
+            (void)unlink(tmp_path);
+        }
         return false;
     }
     size_t wr = len > 0U ? fwrite(data, 1U, len, fp) : 0U;

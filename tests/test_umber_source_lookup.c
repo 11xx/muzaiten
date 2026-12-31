@@ -113,6 +113,16 @@ int main(void) {
     ++state->connection_generation;
     assert(cancelled());
 
+    /* The sidebar can ask for a page of the same queue without the row. */
+    (void)start();
+    set_queue("XYZ");
+    state->queue_slice_revision = --state->queue_revision;
+    mzt_sync_track_source(ui, state);
+    assert(ui->locate_serial != 0U && ui->status_notice[0] == '\0');
+    /* A later change of the queue is checked again. */
+    set_queue("XYZ");
+    assert(cancelled());
+
     /* Radio adds songs above and below. The new rows follow the new revision. */
     const unsigned long long id = start();
     ++state->queue_revision;

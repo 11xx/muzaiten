@@ -545,6 +545,7 @@ typedef struct mzt_ctx_menu {
     char target_conn_id[128];
     char target_title[192];
     char target_artist[192];
+    char target_album_artist[192];
     char target_library_key[192];
     char target_album[192];
     char target_occ[128];
@@ -1454,6 +1455,7 @@ struct mzt_ui {
     uint64_t locate_serial;
     uint64_t locate_connection;
     uint64_t locate_library_rev;
+    uint64_t locate_queue_row;
     uint64_t locate_queue_rev;
     bool locate_queue;
     bool locate_loading;

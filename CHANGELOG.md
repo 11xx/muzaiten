@@ -1627,6 +1627,8 @@
 - Ratings are written to more MP3, Ogg and FLAC files and drives. Other tags,
   permissions and attributes stay, and a file that refuses the rating is left as
   it was.
+  A song that another program changes or replaces meanwhile keeps that change,
+  and its rating waits. The access rules of the folder are not added to the song.
 - Albums can be rated on the new storage, and album ratings from an older
   library are shown.
 - Each genre in a tag is listed separately on the new storage.
@@ -1640,6 +1642,8 @@
 - Removing or changing many folders, links and preferred copies keeps the
   settings you had, and quick changes to excluded folders do not undo each
   other.
+  An excluded folder pattern of the full 256 bytes is saved whole, and a
+  longer one is refused with a message.
 - MPD imports keep every artist name, read very large libraries folder by
   folder, and place songs without an album artist under their artist.
 - On older libraries, excluded folders stay out of shuffle, Radio and genre
@@ -1662,10 +1666,16 @@
 
 - Listens over the daily limit of Last.fm stay queued. One listen that a service
   refuses does not hold back the others.
+  An answer from Last.fm that does not say which listens it took marks none of
+  them as sent. They are sent again in smaller groups until the answer is clear.
 - ListenBrainz submissions wait out the rate limit and then continue. Joined
   MusicBrainz IDs are sent separately.
 - An invalid token changes nothing. A connection test shows why it failed.
 - **Disconnect** removes the saved sign-in and reports whether that worked.
+  It works for Last.fm too, and says when the connection to the player ended
+  before the answer.
+- An import from ListenBrainz that stops while it reads many listens of one
+  second keeps the ones it already received.
 - A song counts once after a restart, a change of output or a seek. Time asleep
   is not counted as listening.
 
@@ -1673,6 +1683,8 @@
 
 - **Never pick in radio** and changed exclusions apply to a running session.
   Artists and albums excluded in a taste profile are skipped everywhere.
+  That includes the next song that is already prepared and the first song of
+  Artist Radio.
 - Rediscovery and Deep cuts choose from the whole library. Artist Radio works
   for artists who appear only on compilations.
 - Radio uses current ratings, release years and genre aliases, counts a play and
@@ -1693,11 +1705,20 @@
   is disconnected, and refuses changes that it cannot save.
 - Menus act on the song or playlist you opened them for, also when the list or
   the playing song changes meanwhile.
+- Finding a queue song in the Library continues while the window loads another
+  part of a long queue.
+- **Go to album** opens the album of the right artist when the Library was
+  filtered to another one.
 - Panel sizes, columns and tab order survive an update and are kept for each
   layout. A layout, skin or preference that cannot be saved leaves the previous
   file in place.
+  A layout or skin that is a link to another file stays a link, also while that
+  file is not available, and keeps its permissions.
+- Skin numbers keep their exact value when the skin is saved.
 - Deleting a saved queue and resetting **Genre Curation** ask first.
 - `Space` and `Alt+Space` in the first Library panel queue the whole group.
+  A second group added while the first is loading asks you to try again and
+  keeps the first.
 - Long names, long tracks and many playlists are shown in full or can be
   scrolled to.
 - The window opens again after a reset of the graphics driver while music keeps
@@ -1729,6 +1750,8 @@
 - A recovery point with large records can be restored, holds the latest song
   paths, and still plays and scrobbles songs known only from History.
 - Two starts at the same time open the library once.
+- An export is not completed when its owner or permissions change while it is
+  written.
 
 ### Fixed: command line
 
@@ -1739,6 +1762,10 @@
 - A repeated command runs once. Scripts can stop sending and still read the
   results they asked for.
 - `muzaiten quit --force` works while a helper is starting.
+- `muzaiten runtime start` reports at once that the player cannot start while
+  other work holds the library.
+- A server with several addresses is reached when its first address is slow and
+  the next one refuses.
 
 ### Faster
 

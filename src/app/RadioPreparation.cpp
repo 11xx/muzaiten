@@ -1876,7 +1876,13 @@ ArtistRadioPrepared prepareArtistRadioCore(
 
     prepared.genreIdf = sources.genreIdf(genreAliases, ignoredRadioGenres);
     prepared.affinities = sources.affinities(resolvedSongKeys);
-    prepared.representative = ArtistRadio::representativeTrack(artistTracks, prepared.affinities);
+    // The first song follows the exclusions too, unless the listener starts
+    // the radio of the very artist that is excluded.
+    std::vector<Track> openers = artistTracks;
+    if (!sources.isExcluded(artistName, {})) {
+        std::erase_if(openers, [&](const Track &track) { return sources.isExcluded(track.artistName, track.albumTitle); });
+    }
+    prepared.representative = ArtistRadio::representativeTrack(openers, prepared.affinities);
     if (requireRepresentative && prepared.representative.path.empty()) {
         return prepared;
     }

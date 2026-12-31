@@ -67,6 +67,7 @@
 
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -4393,12 +4394,23 @@ int runProgram(int argc, char **argv) try
             bool becameReady = false;
             // Another start can win the profile. The player launched here then
             // exits, and the one that holds the profile lock is worth waiting for.
-            const auto profileIsHeld = [&] {
+            // The owner writes its role into the lock file, as the sixth line. Work
+            // that is no player also takes the lock, and no player follows it. A
+            // record without a role may be on its way for a moment.
+            std::optional<muzaiten::native::Deadline> recordDeadline;
+            const auto playerHoldsProfile = [&] {
                 const int fd = ::open(IpcSocket::lockPath(stateDir).c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
                 if (fd < 0) return false;
                 const bool held = ::flock(fd, LOCK_SH | LOCK_NB) != 0 && errno == EWOULDBLOCK;
+                std::array<char, 1024> record{};
+                const ssize_t size = held ? ::read(fd, record.data(), record.size()) : 0;
                 ::close(fd);
-                return held;
+                if (!held) return false;
+                const std::string_view text(record.data(), size > 0 ? static_cast<std::size_t>(size) : 0);
+                if (text.ends_with("\nruntime\n")) return true;
+                if (std::ranges::count(text, '\n') >= 5) return false;
+                if (!recordDeadline) recordDeadline.emplace(1000);
+                return !recordDeadline->hasExpired();
             };
             while (!waitDeadline.hasExpired()) {
                 if (probeRuntimeInfo(readyInfo, 200, 1000)) {
@@ -4414,7 +4426,7 @@ int runProgram(int argc, char **argv) try
                     if (nj::getString(upgrade, "state") == "running")
                         waitDeadline = muzaiten::native::Deadline(timeoutMs);
                 }
-                if ((awaitedPid <= 0 || (::kill(static_cast<pid_t>(awaitedPid), 0) != 0 && errno == ESRCH)) && !profileIsHeld()) {
+                if ((awaitedPid <= 0 || (::kill(static_cast<pid_t>(awaitedPid), 0) != 0 && errno == ESRCH)) && !playerHoldsProfile()) {
                     if (core) {
                         // The player has no terminal. The same look says why nothing opens.
                         LegacyUpgrade::Options look{AppPaths::resolveProfile()};

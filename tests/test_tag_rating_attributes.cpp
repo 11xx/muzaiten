@@ -4,6 +4,8 @@
 
 #include <array>
 #include <cerrno>
+#include <cstdint>
+#include <filesystem>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -38,6 +40,7 @@ public:
     NT_SUITE(TagRatingAttributesTest)
         NT_CASE(extendedAttributesSurvive)
         NT_CASE(groupAndPermissionsSurvive)
+        NT_CASE(folderAccessListStaysOffTheSong)
     NT_END_SUITE()
 
     void extendedAttributesSurvive()
@@ -75,6 +78,34 @@ public:
         NT_COMPARE(::stat(song.c_str(), &info), 0);
         NT_COMPARE(info.st_gid, other);
         NT_COMPARE(info.st_mode & 0777u, 0664u);
+    }
+
+    void folderAccessListStaysOffTheSong()
+    {
+        NT_VERIFY(std::filesystem::create_directory(dir.path() / "open"));
+        NT_VERIFY(dir.writeFile("open/plain.mp3", mp3()));
+        const std::string song = dir.filePathString("open/plain.mp3");
+        NT_COMPARE(::chmod(song.c_str(), 0640), 0);
+        // A default access list that names an account for new files. It has to
+        // exist in the session, so it is the one that runs the test.
+        struct Entry { std::uint16_t tag, permissions; std::uint32_t id; };
+        constexpr std::uint32_t nobody = 0xffffffffu;
+        const std::array<Entry, 5> entries{{{0x01, 6, nobody}, {0x02, 4, ::getuid()}, {0x04, 4, nobody},
+                                            {0x10, 4, nobody}, {0x20, 0, nobody}}};
+        const std::uint32_t version = 2;
+        std::string list(reinterpret_cast<const char *>(&version), sizeof(version));
+        list.append(reinterpret_cast<const char *>(entries.data()), sizeof(entries));
+        const std::string folder = dir.filePathString("open");
+        if (::setxattr(folder.c_str(), "system.posix_acl_default", list.data(), list.size(), 0) != 0)
+            NT_SKIP("The test filesystem has no access lists");
+
+        const auto written = TagRatingWriter().writeRating(song, 80);
+        NT_COMPARE(written.error, std::string());
+
+        NT_COMPARE(attribute(song, "system.posix_acl_access"), std::string("<missing>"));
+        struct stat info {};
+        NT_COMPARE(::stat(song.c_str(), &info), 0);
+        NT_COMPARE(info.st_mode & 07777u, 0640u);
     }
 
 private:

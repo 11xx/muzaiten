@@ -1,6 +1,7 @@
 #include "scanner/TagRatingWriter.h"
 
 #include "core/MediaRef.h"
+#include "native/ScopeGuard.h"
 #include "native/Utf8.h"
 #include "scanner/FileRatingContainer.h"
 #include "scanner/FileRatingMirror.h"
@@ -80,17 +81,47 @@ std::optional<std::string> attribute(int fd, const char *name)
     return value;
 }
 
+// Whether the staged copy has exactly the owner, permissions, access list and
+// extended attributes of the song.
+bool sameAttributes(int srcFd, int dstFd, const struct stat &source)
+{
+    struct stat staged {};
+    if (::fstat(dstFd, &staged) != 0 || staged.st_uid != source.st_uid || staged.st_gid != source.st_gid
+        || staged.st_mode != source.st_mode) return false;
+    const auto wanted = attributeNames(srcFd);
+    const auto found = attributeNames(dstFd);
+    if (!wanted || !found) return false;
+    const auto contained = [](const std::string &names, int fd, int otherFd) {
+        for (std::size_t start = 0; start < names.size();) {
+            const char *name = names.c_str() + start;
+            start += std::string_view(name).size() + 1;
+            const auto value = attribute(fd, name);
+            if (!value || attribute(otherFd, name) != value) return false;
+        }
+        return true;
+    };
+    return contained(*wanted, srcFd, dstFd) && contained(*found, dstFd, srcFd);
+}
+
 // Gives the staged copy the owner, permissions, access list and extended
 // attributes of the song, so that replacing the song loses none of them.
 bool copyAttributes(int srcFd, int dstFd, const struct stat &source)
 {
     struct stat staged {};
     if (::fstat(dstFd, &staged) != 0) return false;
+    const auto names = attributeNames(srcFd);
+    const auto inherited = attributeNames(dstFd);
+    if (!names || !inherited) return false;
+    // A folder can give new files an access list that the song does not have.
+    // It goes before the permissions, which would put it into effect.
+    for (std::size_t start = 0; start < inherited->size();) {
+        const char *name = inherited->c_str() + start;
+        start += std::string_view(name).size() + 1;
+        if (!attribute(srcFd, name) && ::fremovexattr(dstFd, name) != 0 && errno != ENODATA) return false;
+    }
     if ((staged.st_uid != source.st_uid || staged.st_gid != source.st_gid)
         && ::fchown(dstFd, source.st_uid, source.st_gid) != 0) return false;
-    if (::fchmod(dstFd, source.st_mode & 0777) != 0) return false;
-    const auto names = attributeNames(srcFd);
-    if (!names) return false;
+    if (::fchmod(dstFd, source.st_mode & 07777) != 0) return false;
     for (std::size_t start = 0; start < names->size();) {
         const char *name = names->c_str() + start;
         start += std::string_view(name).size() + 1;
@@ -144,16 +175,31 @@ bool saveTags(TagLib::File &file)
     return file.save();
 }
 
-bool fsyncFile(const std::string &path)
+bool fsyncFile(int fd)
 {
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) return false;
     int rc = 0;
     do {
         rc = ::fsync(fd);
     } while (rc != 0 && errno == EINTR);
-    ::close(fd);
     return rc == 0;
+}
+
+// Whether the name still leads to the song as it was opened. An editor can keep
+// the length and the modification time, but every edit moves the change time.
+bool sameFile(const std::string &path, const struct stat &source)
+{
+    struct stat current {};
+    return ::lstat(path.c_str(), &current) == 0
+        && current.st_dev == source.st_dev
+        && current.st_ino == source.st_ino
+        && current.st_size == source.st_size
+        && current.st_mtim.tv_sec == source.st_mtim.tv_sec
+        && current.st_mtim.tv_nsec == source.st_mtim.tv_nsec
+        && current.st_ctim.tv_sec == source.st_ctim.tv_sec
+        && current.st_ctim.tv_nsec == source.st_ctim.tv_nsec
+        && current.st_uid == source.st_uid
+        && current.st_gid == source.st_gid
+        && current.st_mode == source.st_mode;
 }
 
 bool fsyncParentDir(const std::string &dirPath)
@@ -189,9 +235,9 @@ TagRatingWriteResult TagRatingWriter::writeRating(const std::string &path, int r
         result.error = "Could not open file for rating write";
         return result;
     }
+    const auto closeSource = muzaiten::native::makeScopeGuard([srcFd] { ::close(srcFd); });
     struct stat srcStat {};
     if (::fstat(srcFd, &srcStat) != 0 || !S_ISREG(srcStat.st_mode) || srcStat.st_nlink != 1) {
-        ::close(srcFd);
         result.error = "Rating write requires a regular non-hardlinked file";
         return result;
     }
@@ -207,7 +253,6 @@ TagRatingWriteResult TagRatingWriter::writeRating(const std::string &path, int r
 
     const int tmpFd = ::mkostemps(tmpPattern.data(), static_cast<int>(extStr.size()), O_CLOEXEC);
     if (tmpFd < 0) {
-        ::close(srcFd);
         result.error = "Could not stage temporary file for rating write";
         return result;
     }
@@ -218,11 +263,13 @@ TagRatingWriteResult TagRatingWriter::writeRating(const std::string &path, int r
     const bool copied = direct != DirectWrite::Unavailable
         || (::ftruncate(tmpFd, 0) == 0 && ::lseek(tmpFd, 0, SEEK_SET) == 0 && copyDescriptor(srcFd, tmpFd));
     const bool preserved = direct == DirectWrite::Unchanged || (copied && copyAttributes(srcFd, tmpFd, srcStat));
-    ::close(srcFd);
     const bool closedTmp = (::close(tmpFd) == 0);
     if (direct == DirectWrite::Unchanged) {
         ::unlink(tmpPattern.c_str());
-        result.ok = true;
+        // The name can lead to another file since the rating was read.
+        if (!sameFile(path, srcStat)) result.error = "File changed during rating write";
+        else if (TagReader().read(path).rating0To100 != normalized) result.error = "Written rating was not present after re-read";
+        else result.ok = true;
         return result;
     }
     if (copied && !preserved) {
@@ -253,19 +300,17 @@ TagRatingWriteResult TagRatingWriter::writeRating(const std::string &path, int r
         }
         saved = saveTags(*file.file());
     }
-    if (!saved || !fsyncFile(tmpPattern)) {
+    const int stagedFd = saved ? ::open(tmpPattern.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW) : -1;
+    saved = stagedFd >= 0 && fsyncFile(stagedFd);
+    const bool matches = saved && sameAttributes(srcFd, stagedFd, srcStat);
+    if (stagedFd >= 0) ::close(stagedFd);
+    if (!matches) {
         ::unlink(tmpPattern.c_str());
-        result.error = "TagLib could not save file";
+        result.error = saved ? "The file's owner or attributes cannot be preserved" : "TagLib could not save file";
         return result;
     }
 
-    struct stat currentStat {};
-    if (::lstat(path.c_str(), &currentStat) != 0
-        || currentStat.st_dev != srcStat.st_dev
-        || currentStat.st_ino != srcStat.st_ino
-        || currentStat.st_size != srcStat.st_size
-        || currentStat.st_mtim.tv_sec != srcStat.st_mtim.tv_sec
-        || currentStat.st_mtim.tv_nsec != srcStat.st_mtim.tv_nsec) {
+    if (!sameFile(path, srcStat)) {
         ::unlink(tmpPattern.c_str());
         result.error = "File changed during rating write";
         return result;

@@ -72,5 +72,12 @@ int main(void) {
     CHECK(loaded.geometry.player_height == 62.5f && loaded.type.body_size == 12.25f);
     CHECK(loaded.motion.scroll_friction == skin.motion.scroll_friction);
     CHECK(loaded.motion.scroll_stop_sec == 0.125);
+
+    /* Values right above the lower limits stay above them. */
+    static const char low[] = "[motion]\nscroll friction 0.1000001\nscroll stop 0.01000001\n";
+    CHECK(mzt_skin_parse(&skin, low, sizeof(low) - 1U, "own.skin", err, sizeof(err)));
+    loaded = reload(&skin);
+    CHECK(loaded.motion.scroll_friction == skin.motion.scroll_friction);
+    CHECK(loaded.motion.scroll_stop_sec == skin.motion.scroll_stop_sec);
     return 0;
 }

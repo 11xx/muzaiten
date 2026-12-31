@@ -51,10 +51,31 @@ int main(void) {
     mzt_skin_init_defaults(&read_back);
     CHECK(mzt_skin_load_file(&read_back, kept, err, sizeof(err)) && read_back.dark.row_alt == skin.dark.row_alt);
 
-    /* A link to nothing is no reason to refuse the save. */
+    /* A private file stays private, also behind a link. */
+    CHECK(chmod(kept, 0600) == 0);
+    CHECK(mzt_skin_save_file(&skin, link_path, err, sizeof(err)));
+    struct stat st;
+    CHECK(stat(kept, &st) == 0 && (st.st_mode & 0777) == 0600);
+
+    /* A file that already has the name of the temporary copy is not ours. */
+    char taken[PATH_MAX + 64];
+    snprintf(taken, sizeof(taken), "%s.tmp.%ld", kept, (long)getpid());
+    FILE *other = fopen(taken, "w");
+    CHECK(other && fclose(other) == 0);
+    snprintf(taken, sizeof(taken), "%s.tmp.%ld.0", kept, (long)getpid());
+    other = fopen(taken, "w");
+    CHECK(other && fclose(other) == 0);
+    CHECK(mzt_skin_save_file(&skin, link_path, err, sizeof(err)));
+    CHECK(access(taken, F_OK) == 0);
+    snprintf(taken, sizeof(taken), "%s.tmp.%ld", kept, (long)getpid());
+    CHECK(access(taken, F_OK) == 0);
+
+    /* The folder behind a link may be away for a while. The link stays, and the save fails. */
     snprintf(link_path, sizeof(link_path), "%s/lost.layout", dir);
     CHECK(symlink("missing/other.layout", link_path) == 0);
-    CHECK(mzt_layout_dsl_save_file(&layout, link_path, err, sizeof(err)));
-    CHECK(mzt_layout_dsl_load_file(&loaded, link_path, err, sizeof(err)));
+    err[0] = '\0';
+    CHECK(!mzt_layout_dsl_save_file(&layout, link_path, err, sizeof(err)));
+    CHECK(err[0] != '\0');
+    check_link(link_path);
     return 0;
 }
