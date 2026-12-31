@@ -753,6 +753,10 @@ as that snapshot. Revision
 orders refer to the current and former occurrences. Undo restores an earlier
 order using those same IDs.
 
+A playlist imported with its full history keeps its versions, traces and
+baseline. An edit adds one revision. A song that leaves closes the open
+episode in its trace, and a song that joins or returns opens a new one.
+
 A resolved occurrence names a recording and can prefer a bound file. Readers
 use the installation's accepted recording group, current captures, enabled
 source scope and live file witnesses to choose a playable file. Active
