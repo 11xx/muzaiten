@@ -551,6 +551,8 @@ private:
     void publishTimebaseSnapshot(std::int64_t positionMs, double rate);
     bool isPlayInstanceActive() const;
     bool sourceUsable(const PlayableSource &source) const;
+    // Whether a row has a file or a source that is not switched off for now.
+    bool rowCanStart(int index) const;
     void skipCurrentTrack(const std::string &excludePath = {});
     void collapsePlayNextIfStale();
     // Rows the listener asked to play next wait right after the current row.
