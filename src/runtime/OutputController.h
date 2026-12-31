@@ -101,6 +101,8 @@ private:
     void closeDsdPrompt(std::optional<muzaiten::PromptReplyStatus> resolutionStatus = std::nullopt);
     void publishDsdPrompt();
     void handlePlaybackState(PlaybackBackend::State state);
+    // Counts down only while playback is idle and the profile asks for it.
+    void updateReleaseTimer(PlaybackBackend::State state);
     void handlePlaybackError(PlaybackBackend::OutputFailure output);
     void rememberHealthyPosition();
     void applyOutputProfile(const PlaybackProfile &profile, const std::string &releasedHw,
