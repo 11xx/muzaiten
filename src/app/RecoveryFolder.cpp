@@ -702,6 +702,21 @@ bool publishPrivateFile(int parentFd, const char *leafName, const fs::path &full
     return true;
 }
 
+// Publishes the bytes only when the file does not hold them yet. A snapshot
+// follows every checkpoint, and settings change far less often.
+bool updatePrivateFile(int parentFd, const char *leafName, const fs::path &fullPath,
+                       const std::string &bytes, std::string *error)
+{
+    std::string held;
+    if (readRegularFileAt(parentFd, leafName, nativeName(fullPath), kMaxUiConfigFileBytes, true, held, nullptr)
+            == ReadPresence::Present && held == bytes)
+        return true;
+    if (!publishPrivateFile(parentFd, leafName, fullPath, bytes, error)) return false;
+    if (::fsync(parentFd) != 0)
+        return failUiConfig(error, std::format("Cannot sync snapshot directory {}.", nativeName(fullPath.parent_path())));
+    return true;
+}
+
 bool pruneStaleUiConfig(int dirFd, const fs::path &dirPath, const std::string &relPrefix,
                         const std::set<std::string> &keepRel, int depth, std::string *error)
 {
@@ -710,6 +725,7 @@ bool pruneStaleUiConfig(int dirFd, const fs::path &dirPath, const std::string &r
     std::vector<std::string> names;
     if (!listDirectoryNames(dirFd, nativeName(dirPath), names, error)) return false;
 
+    bool removed = false;
     for (const auto &rawName : names) {
         const fs::path childPath = dirPath / rawName;
         const std::string decoded = rawName;
@@ -728,17 +744,21 @@ bool pruneStaleUiConfig(int dirFd, const fs::path &dirPath, const std::string &r
             if (opened != DirOpenPresence::Present) return false;
             if (!pruneStaleUiConfig(subFd.get(), childPath, childRel, keepRel, depth + 1, error)) return false;
             subFd.reset();
-            if (::unlinkat(dirFd, rawName.c_str(), AT_REMOVEDIR) != 0 && errno != ENOTEMPTY && errno != EEXIST
-                && errno != ENOENT)
+            if (::unlinkat(dirFd, rawName.c_str(), AT_REMOVEDIR) == 0)
+                removed = true;
+            else if (errno != ENOTEMPTY && errno != EEXIST && errno != ENOENT)
                 return failUiConfig(error, std::format("Cannot remove stale snapshot directory {}.", nativeName(childPath)));
         } else if (S_ISREG(st.st_mode)) {
-            if (!keepRel.contains(childRel) && ::unlinkat(dirFd, rawName.c_str(), 0) != 0 && errno != ENOENT)
+            if (keepRel.contains(childRel)) continue;
+            if (::unlinkat(dirFd, rawName.c_str(), 0) == 0)
+                removed = true;
+            else if (errno != ENOENT)
                 return failUiConfig(error, std::format("Cannot remove stale snapshot file {}.", nativeName(childPath)));
         } else {
             return failUiConfig(error, std::format("Refusing non-regular file at {} during cleanup.", nativeName(childPath)));
         }
     }
-    if (::fsync(dirFd) != 0)
+    if (removed && ::fsync(dirFd) != 0)
         return failUiConfig(error, std::format("Cannot sync snapshot directory {}.", nativeName(dirPath)));
     return true;
 }
@@ -1544,18 +1564,14 @@ bool RecoveryFolder::snapshotUiConfig(const AppPaths::Profile &sourceProfile, co
             parentFd = stepFd.get();
         }
         const fs::path destPath = currentPath / parts.leafName;
-        if (!publishPrivateFile(parentFd, parts.leafName.c_str(), destPath, entry.bytes, error))
+        if (!updatePrivateFile(parentFd, parts.leafName.c_str(), destPath, entry.bytes, error))
             return false;
-        if (::fsync(parentFd) != 0)
-            return failUiConfig(error, std::format("Cannot sync snapshot directory {}.", nativeName(currentPath)));
         keepRel.insert(entry.rel);
     }
 
     const fs::path manifestPath = uiConfigPath / kUiConfigManifestName;
-    if (!publishPrivateFile(uiConfigFd.get(), kUiConfigManifestName, manifestPath, manifestBytes, error))
+    if (!updatePrivateFile(uiConfigFd.get(), kUiConfigManifestName, manifestPath, manifestBytes, error))
         return false;
-    if (::fsync(uiConfigFd.get()) != 0)
-        return failUiConfig(error, std::format("Cannot sync snapshot directory {}.", nativeName(uiConfigPath)));
 
     return pruneStaleUiConfig(uiConfigFd.get(), uiConfigPath, {}, keepRel, 0, error);
 }
