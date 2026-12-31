@@ -486,8 +486,7 @@ void AppCore::prepareRestoredRadioSession(const RestoredRadioRequest &request, s
                 const Track liveRep = prepared.result.representativePath.empty()
                     ? Track{}
                     : sources.trackForPath(prepared.result.representativePath);
-                const bool repValid = !liveRep.path.empty()
-                    && liveRep.albumArtistName == prepared.result.artistName;
+                const bool repValid = sources.isByArtist(liveRep, prepared.result.artistName);
                 if (!repValid && artistRevalidations < kRadioArtistRestoreRevalidations) {
                     prepareRestoredRadioSession(request, requestId, attempt, artistRevalidations + 1);
                     return;
@@ -517,8 +516,7 @@ void AppCore::finishRestoredRadioSession(const RestoredRadioRequest &request, Re
                 witnesses.insert(witnesses.begin(), restored.representativePath);
             }
             for (const std::string &path : witnesses) {
-                const Track live = sources.trackForPath(path);
-                if (!live.path.empty() && live.albumArtistName == restored.artistName) {
+                if (sources.isByArtist(sources.trackForPath(path), restored.artistName)) {
                     artistPresent = true;
                     break;
                 }
@@ -1058,11 +1056,12 @@ bool AppCore::startArtistRadio(const std::string &artistName, RadioStartHooks ho
             // The representative opens the queue, so it must still be in the
             // library; the pool may keep tracks removed after the snapshot, as
             // resolveRadioPick drops them at pick time.
+            const auto sources = radioSources();
             if (!inputs.representative.path.empty()) {
-                inputs.representative = radioSources().trackForPath(inputs.representative.path);
+                inputs.representative = sources.trackForPath(inputs.representative.path);
             }
             return !inputs.representative.path.empty()
-                && (!m_selectedHistory || inputs.representative.albumArtistName == trimmedArtistStd);
+                && (!m_selectedHistory || sources.isByArtist(inputs.representative, trimmedArtistStd));
         },
         [this, trimmedArtist](ArtistRadioInputs inputs) { finishArtistRadioStart(trimmedArtist, std::move(inputs)); },
         std::move(hooks));
