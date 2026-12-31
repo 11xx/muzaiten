@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 
 namespace {
@@ -88,6 +89,10 @@ void applyField(MpdTrack *track, std::string_view key, std::string_view value)
     }
 }
 
+// Far above any real library, whose folder names take a few megabytes.
+constexpr std::size_t kMaxFolders = 1'000'000;
+constexpr std::size_t kMaxFolderBytes = 256 * 1024 * 1024;
+
 std::string quotedArgument(std::string_view argument)
 {
     std::string out = "\"";
@@ -123,6 +128,8 @@ bool MpdClient::connectToServer(std::string_view host, std::uint16_t port, int t
     m_host = std::string(host);
     m_port = port;
     m_timeoutMs = timeoutMs;
+    // A password belongs to the server that accepted it.
+    m_password.clear();
     if (!m_socket.connect(host, port, timeoutMs)) {
         if (error != nullptr) {
             *error = m_socket.lastErrorString();
@@ -143,6 +150,7 @@ bool MpdClient::connectToServer(std::string_view host, std::uint16_t port, int t
 
 bool MpdClient::authenticate(std::string_view password, int timeoutMs, std::string *error)
 {
+    m_password.clear();
     if (password.empty()) return true;
     const auto fail = [error] {
         if (error) *error = "MPD authentication failed";
@@ -207,16 +215,35 @@ bool MpdClient::streamFolders(const std::function<bool(MpdTrack)> &receive, std:
     if (!connectToServer(host, m_port, m_timeoutMs, error) || !authenticate(password, m_timeoutMs, error))
         return false;
     std::vector<std::string> folders{std::string()};
+    std::unordered_set<std::string> seen;
+    std::size_t seenBytes = 0;
+    m_sentCommands.push_back("lsinfo");
     while (!folders.empty()) {
         const std::string folder = std::move(folders.back());
         folders.pop_back();
-        m_sentCommands.push_back("lsinfo");
+        const std::size_t waiting = folders.size();
         if (!m_socket.writeAll("lsinfo " + quotedArgument(folder) + '\n', 3000)) {
             if (error) *error = m_socket.lastErrorString();
             return false;
         }
         std::string failure;
-        if (readListing(receive, &folders, &failure)) continue;
+        if (readListing(receive, &folders, &failure)) {
+            // Every folder lies below the one that lists it, so the walk ends.
+            const std::string parent = folder.empty() ? folder : folder + '/';
+            std::size_t kept = waiting;
+            for (std::size_t i = waiting; i < folders.size(); ++i) {
+                seenBytes += folders[i].size();
+                if (folders[i].size() <= parent.size() || !folders[i].starts_with(parent) || seenBytes > kMaxFolderBytes) {
+                    if (error) *error = "MPD sent an invalid folder list";
+                    return false;
+                }
+                if (!seen.insert(folders[i]).second) continue;
+                if (kept != i) folders[kept] = std::move(folders[i]);
+                ++kept;
+            }
+            folders.resize(kept);
+            continue;
+        }
         // The folder was removed from MPD's database after its parent was read.
         if (!folder.empty() && failure.starts_with("ACK [50@")) continue;
         if (error) {
@@ -252,6 +279,10 @@ bool MpdClient::readListing(const std::function<bool(MpdTrack)> &receive, std::v
         if (directories && key == "directory") {
             if (!flush()) return false;
             directories->emplace_back(value);
+            if (directories->size() > kMaxFolders) {
+                if (error) *error = "MPD sent an invalid folder list";
+                return false;
+            }
             continue;
         }
         if (muzaiten::native::toLowerAscii(key) == "file") {
