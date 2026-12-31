@@ -1623,6 +1623,15 @@ muzaiten_add_native_test(
     LIBS testlib::runtime
 )
 muzaiten_add_native_test(
+    TARGET test_playlist_create_failure
+    SOURCES test_playlist_create_failure.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 60
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+
+muzaiten_add_native_test(
     TARGET test_queue_autoplay
     SOURCES test_queue_autoplay.cpp
     LIBS testlib::runtime
