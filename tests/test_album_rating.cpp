@@ -121,6 +121,8 @@ public:
         NT_CASE(albumWithAnIdentifier)
         NT_CASE(ratingFollowsChangedTags)
         NT_CASE(ratingOutlivesSongs)
+        NT_CASE(ratingFollowsARenamedFolder)
+        NT_CASE(anotherAlbumInTheSamePlaceStartsUnrated)
         NT_CASE(newestRatingCountsWhenAlbumsJoin)
         NT_CASE(albumsWithTheSameNames)
         NT_CASE(sortsByTheGivenRating)
@@ -176,6 +178,38 @@ public:
         std::filesystem::remove(library.path("S/1.wav"));
         library.scan();
         NT_COMPARE(library.rating(), std::int64_t{70});
+    }
+
+    void ratingFollowsARenamedFolder()
+    {
+        Library library;
+        library.add("S/1.wav", song("One", "1"));
+        library.add("S/2.wav", song("Two", "2"));
+        library.start();
+        library.rate(70);
+        std::filesystem::rename(library.path("S"), library.path("T"));
+        library.scan();
+        NT_COMPARE(library.rating(), std::int64_t{70});
+        library.rate(40);
+        std::filesystem::rename(library.path("T"), library.path("U"));
+        library.scan();
+        NT_COMPARE(library.rating(), std::int64_t{40});
+        library.rate(-1);
+        std::filesystem::rename(library.path("U"), library.path("V"));
+        library.scan();
+        NT_COMPARE(library.rating(), std::int64_t{-1});
+    }
+
+    void anotherAlbumInTheSamePlaceStartsUnrated()
+    {
+        Library library;
+        library.add("S/1.wav", song("One", "1"));
+        library.start();
+        library.rate(70);
+        std::filesystem::remove(library.path("S/1.wav"));
+        library.add("S/1.wav", song("Three", "1", {{"ALBUM", "Another Road"}}));
+        library.scan();
+        NT_COMPARE(library.rating("Another Road"), std::int64_t{-1});
     }
 
     void newestRatingCountsWhenAlbumsJoin()
