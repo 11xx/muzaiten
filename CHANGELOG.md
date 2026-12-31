@@ -1523,6 +1523,8 @@
 
 ### Fixed: playback and queue
 
+- A song that starts on PipeWire can no longer freeze the player when PipeWire
+  connects it very quickly.
 - Early jumps in a song take effect, also in a streamed song that has just
   started, and changing the output keeps the listening position.
 - Pausing just before the next song, or while a service loads one, keeps the

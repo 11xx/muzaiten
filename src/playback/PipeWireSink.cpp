@@ -1,5 +1,6 @@
 #include "playback/PipeWireSink.h"
 
+#include <gst/audio/audio.h>
 #include <gst/base/gstbasesink.h>
 #include <gst/gst.h>
 
@@ -36,27 +37,60 @@ void rememberPool(GstElement *sink)
     gst_object_unref(pad);
 }
 
-GstFlowReturn preroll(GstBaseSink *sink, GstBuffer *buffer)
+GQuark staleQuark()
 {
-    if (auto *pool = streamPool(sink); pool != nullptr && !gst_buffer_pool_is_active(pool)) {
-        // The sink completes the configuration in the same way before it renders.
-        auto *config = gst_buffer_pool_get_config(pool);
-        GstCaps *caps = nullptr;
-        guint size = 0, minimum = 0, maximum = 0;
-        gst_buffer_pool_config_get_params(config, &caps, &size, &minimum, &maximum);
-        if (size == 0) size = static_cast<guint>(gst_buffer_get_size(buffer));
-        gst_buffer_pool_config_set_params(config, caps, size, minimum, maximum);
-        gst_buffer_pool_set_config(pool, config);
-        gst_buffer_pool_set_active(pool, TRUE);
-    }
-    return g_baseParent->preroll != nullptr ? g_baseParent->preroll(sink, buffer) : GST_FLOW_OK;
+    static const GQuark quark = g_quark_from_static_string("muzaiten-stream-pool-stale");
+    return quark;
+}
+
+// Large enough for the longest block that decoders hand on at once. The sink
+// splits what is longer.
+guint blockSize(GstCaps *caps)
+{
+    constexpr guint frames = 8192;
+    GstAudioInfo info;
+    if (!gst_audio_info_from_caps(&info, caps) || GST_AUDIO_INFO_BPF(&info) <= 0) return frames * 8;
+    return frames * static_cast<guint>(GST_AUDIO_INFO_BPF(&info));
+}
+
+// PipeWire's thread asks for the pool as soon as the stream has a format. It
+// waits while the pool is inactive, and it holds the lock that connecting,
+// pausing and closing the stream need. The sink itself activates the pool only
+// when it renders, so the pool has to be ready before the stream connects.
+void preparePool(GstElement *sink, GstCaps *caps)
+{
+    auto *pool = streamPool(sink);
+    if (pool == nullptr) return;
+    const bool stale = g_object_steal_qdata(G_OBJECT(sink), staleQuark()) != nullptr;
+    if (!stale && gst_buffer_pool_is_active(pool)) return;
+    // An active pool refuses another configuration.
+    gst_buffer_pool_set_active(pool, FALSE);
+    auto *config = gst_buffer_pool_get_config(pool);
+    guint minimum = 0, maximum = 0;
+    gst_buffer_pool_config_get_params(config, nullptr, nullptr, &minimum, &maximum);
+    gst_buffer_pool_config_set_params(config, caps, blockSize(caps), minimum, maximum);
+    gst_buffer_pool_set_config(pool, config);
+    gst_buffer_pool_set_active(pool, TRUE);
+    // A pool announces its activation a moment before it counts as active, so a
+    // thread that waits can miss it. The end of a flush does not wake it, the
+    // start does.
+    gst_buffer_pool_set_flushing(pool, TRUE);
+    gst_buffer_pool_set_flushing(pool, FALSE);
+}
+
+gboolean setCaps(GstBaseSink *sink, GstCaps *caps)
+{
+    preparePool(GST_ELEMENT(sink), caps);
+    return g_baseParent->set_caps(sink, caps);
 }
 
 GstStateChangeReturn changeState(GstElement *sink, GstStateChange transition)
 {
     auto *pool = streamPool(sink);
-    // The next caps configure the pool, which must be inactive for that.
-    if (pool != nullptr && transition == GST_STATE_CHANGE_READY_TO_PAUSED) gst_buffer_pool_set_active(pool, FALSE);
+    // The pool still has the format of the song before. It stays active until the
+    // next format, as the stream can be connected from before.
+    if (pool != nullptr && transition == GST_STATE_CHANGE_READY_TO_PAUSED)
+        g_object_set_qdata(G_OBJECT(sink), staleQuark(), GINT_TO_POINTER(1));
     const auto result = g_elementParent->change_state(sink, transition);
     if (pool != nullptr) {
         // The stream stays connected until NULL and can still be linked here.
@@ -75,7 +109,7 @@ void initClass(gpointer klass, gpointer)
     g_elementParent = GST_ELEMENT_CLASS(g_type_class_peek_parent(klass));
     g_baseParent = GST_BASE_SINK_CLASS(g_type_class_peek_parent(klass));
     GST_ELEMENT_CLASS(klass)->change_state = changeState;
-    GST_BASE_SINK_CLASS(klass)->preroll = preroll;
+    GST_BASE_SINK_CLASS(klass)->set_caps = setCaps;
 }
 
 GType derivedType(GType parent)
