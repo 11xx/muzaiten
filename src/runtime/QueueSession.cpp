@@ -2699,6 +2699,24 @@ void QueueSession::saveQueueSnapshotsRoot(const Json &root)
     snapshotsChanged();
 }
 
+// A saved queue keeps a copy of each track. The library row wins, so ratings
+// and tags that changed since then are shown. A file outside the library keeps
+// its copy.
+static void refreshLocalTracks(const Database &database, std::vector<Track> &tracks)
+{
+    std::vector<std::string> paths;
+    std::vector<std::size_t> rows;
+    for (std::size_t i = 0; i < tracks.size(); ++i) {
+        if (tracks[i].hasServiceSource()) continue;
+        rows.push_back(i);
+        paths.push_back(tracks[i].path);
+    }
+    auto refreshed = database.tracksForPaths(paths);
+    for (std::size_t i = 0; i < refreshed.size() && i < rows.size(); ++i) {
+        if (!refreshed[i].path.empty()) tracks[rows[i]] = std::move(refreshed[i]);
+    }
+}
+
 static Json findQueueSnapshot(const Json &root, const std::string &keyOrId)
 {
     if (keyOrId.empty()) {
@@ -2862,6 +2880,7 @@ int QueueSession::mergeSnapshot(const Json &snapshot, const std::string &actorId
             Track track = trackFromJson(value.is_object() ? value : Json::object());
             if (!track.path.empty()) tracks.push_back(std::move(track));
         }
+        refreshLocalTracks(m_database, tracks);
     }
     if (m_extensionTrackHydrator) m_extensionTrackHydrator(tracks);
     const auto before = m_player.queue().size();
@@ -2950,6 +2969,7 @@ void QueueSession::restoreSnapshot(const Json &snapshot, const std::string &snap
     if (tracks.empty()) {
         return;
     }
+    refreshLocalTracks(m_database, tracks);
     if (m_extensionTrackHydrator) m_extensionTrackHydrator(tracks);
     pushCurrentQueueToBacklog(std::string());
     Json root = loadQueueSnapshotsRoot();
