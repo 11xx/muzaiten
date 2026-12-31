@@ -5399,6 +5399,7 @@ Json RuntimeIpcV2::handleLegacyAdoptionStatus()
 
     struct AdoptionCounts {
         int trackCount = 0;
+        int ratingCount = 0;
         int playlistCount = 0;
     };
 
@@ -5408,7 +5409,9 @@ Json RuntimeIpcV2::handleLegacyAdoptionStatus()
         ctx->token(), 1,
         [](LibraryReader::Stores &stores) -> AdoptionCounts {
             AdoptionCounts c;
-            c.trackCount = static_cast<int>(stores.library.allTracks().size());
+            const std::vector<Track> tracks = stores.library.allTracks();
+            c.trackCount = static_cast<int>(tracks.size());
+            c.ratingCount = static_cast<int>(std::ranges::count_if(tracks, &Track::hasUserRating));
             c.playlistCount = static_cast<int>(stores.playlists.playlists().size());
             return c;
         },
@@ -5416,6 +5419,7 @@ Json RuntimeIpcV2::handleLegacyAdoptionStatus()
             Async::Result<AdoptionCounts> res) mutable {
             if (!*sharedReply) return;
             const int tracks = (res.ok() && res.value) ? res.value->trackCount : 0;
+            const int ratings = (res.ok() && res.value) ? res.value->ratingCount : 0;
             const int playlists = (res.ok() && res.value) ? res.value->playlistCount : 0;
 
             std::string message;
@@ -5441,6 +5445,7 @@ Json RuntimeIpcV2::handleLegacyAdoptionStatus()
                 {"interrupted", interrupted},
                 {"reconciliation_idle", reconcileIdle},
                 {"track_count", tracks},
+                {"rating_count", ratings},
                 {"playlist_count", playlists},
                 {"message", message},
             });
