@@ -1802,6 +1802,11 @@ bool mzt_renderer_poll_handoff(mzt_renderer *r) {
     return ok;
 }
 
+bool mzt_renderer_handoff_pending(const mzt_renderer *r) {
+    /* The flag is only written by the thread that starts and polls the handoff. */
+    return r != NULL && r->host == NULL && !r->vk_active && r->vk_async.started;
+}
+
 bool mzt_renderer_wait_handoff(mzt_renderer *r, int timeout_ms) {
     if (r == NULL || r->host != NULL || r->pref != MZT_BACKEND_AUTO) return r != NULL && r->vk_active;
     if (!r->vk_active) mzt_renderer_start_async_vulkan(r);

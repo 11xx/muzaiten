@@ -80,6 +80,9 @@ void mzt_renderer_start_async_vulkan(mzt_renderer *r);
 /* Checks if async Vulkan init finished and hands off rendering cleanly. Returns true on handoff. */
 bool mzt_renderer_poll_handoff(mzt_renderer *r);
 
+/* True while a started Vulkan init can still finish. A host window never hands off. */
+bool mzt_renderer_handoff_pending(const mzt_renderer *r);
+
 /* Waits up to timeout_ms for async Vulkan handoff in MZT_BACKEND_AUTO. */
 bool mzt_renderer_wait_handoff(mzt_renderer *r, int timeout_ms);
 
