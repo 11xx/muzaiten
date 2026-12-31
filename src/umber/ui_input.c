@@ -6322,6 +6322,26 @@ static void import_files_directory(mzt_ui *ui, mzt_ipc *ipc, const char *target)
     }
 }
 
+/* Ratings are 0 to 100. Zero removes the listener's own rating. Without a path the
+ * playing song is meant. */
+static void rate_song(mzt_ui *ui, mzt_ipc *ipc, const char *path, const char *conn, const char *title, int rating) {
+    const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
+    if (path[0] == '\0' && st != NULL) {
+        path = st->current_path;
+        if (conn[0] == '\0') conn = st->current_ext_connection_id;
+    }
+    if (rating == 0 && st != NULL && st->portable_annotations) {
+        char p[3076], c[772], args[3920];
+        if (!mzt_json_quote(path, p, sizeof(p)) || !mzt_json_quote(conn, c, sizeof(c))) return;
+        snprintf(args, sizeof(args), "{\"path\":%s,\"extension_connection_id\":%s}", p, c);
+        (void)mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_ACTION, "personal-annotation-clear-rating", args);
+        return;
+    }
+    if (title[0] != '\0') cat_set_rating(&ui->catalog, title, rating);
+    if (ipc != NULL)
+        (void)mzt_ipc_rate_track_ex(ipc, path[0] ? path : NULL, conn[0] ? conn : NULL, rating, rating == 0);
+}
+
 static bool exec_ctx_item(mzt_ui *ui, const mzt_ctx_item *item_ptr, mzt_ipc *ipc, SDL_Window *win) {
     const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
 
@@ -6589,13 +6609,9 @@ static bool exec_ctx_item(mzt_ui *ui, const mzt_ctx_item *item_ptr, mzt_ipc *ipc
             mzt_ipc_track_flags_set(ipc, t_path, "no_learn", it.arg_int != 0);
         }
         return true;
-    case CTX_TRACK_RATE: {
-        if (t_title[0] != '\0') cat_set_rating(&ui->catalog, t_title, it.arg_int);
-        const char *rp = t_path[0] ? t_path : (st != NULL && st->current_path[0] ? st->current_path : NULL);
-        const char *rc = t_conn[0] ? t_conn : (t_path[0] == '\0' && st != NULL && st->current_ext_connection_id[0] ? st->current_ext_connection_id : NULL);
-        if (ipc != NULL) mzt_ipc_rate_track_ex(ipc, rp, rc, it.arg_int, it.arg_int == 0);
+    case CTX_TRACK_RATE:
+        rate_song(ui, ipc, t_path, t_conn, t_title, it.arg_int);
         return true;
-    }
     case CTX_TRACK_LIKE: {
         ui->track_preference = 1;
         const char *rp = t_path[0] ? t_path : (st != NULL && st->current_path[0] ? st->current_path : NULL);
@@ -6938,15 +6954,7 @@ static bool exec_ctx_item(mzt_ui *ui, const mzt_ctx_item *item_ptr, mzt_ipc *ipc
         (void)mzt_ipc_prefer_track_ex(ipc, t_path, t_conn, "clear");
         return true;
     case CTX_TRACK_CLEAR_OVERRIDE:
-        if (st != NULL && st->portable_annotations) {
-            char path[3076], conn[772], args[3920];
-            if (!mzt_json_quote(t_path, path, sizeof(path)) || !mzt_json_quote(t_conn, conn, sizeof(conn))) return true;
-            snprintf(args, sizeof(args), "{\"path\":%s,\"extension_connection_id\":%s}", path, conn);
-            (void)mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_ACTION, "personal-annotation-clear-rating", args);
-        } else {
-            if (t_title[0] != '\0') cat_set_rating(&ui->catalog, t_title, 0);
-            if (t_path[0]) (void)mzt_ipc_rate_track_ex(ipc, t_path, t_conn, 0, true);
-        }
+        if (t_path[0]) rate_song(ui, ipc, t_path, t_conn, t_title, 0);
         return true;
     case CTX_TRACK_ANNOTATION:
         mzt_dialogs_open_annotation(ui, t_path, t_conn, ipc, win);
@@ -7519,6 +7527,7 @@ static bool hint_editor(const mzt_ui *ui) {
 
 static bool before_keymap(const mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod) {
     bool ctrl = (mod & SDL_KMOD_CTRL) != 0, shift = (mod & SDL_KMOD_SHIFT) != 0;
+    if (mod == SDL_KMOD_CTRL && (key == SDLK_UP || key == SDLK_DOWN)) return false; /* volume */
 #if MUZAITEN_UMBER_DEV_TOOLS
     if (key == SDLK_F9 || key == SDLK_F12) return true;
 #endif
@@ -7706,6 +7715,10 @@ const char *mzt_context_key_hint(mzt_ui *ui, const mzt_ipc_state *st, const mzt_
         if (ui->view == MZT_VIEW_SEARCH) return "A";
         queue = act;
         break;
+    }
+    case CTX_TRACK_RATE: case CTX_TRACK_CLEAR_OVERRIDE: {
+        const char *keys = mzt_arena_printf(ui, "Ctrl+%d", it->action_id == CTX_TRACK_RATE ? it->arg_int / 20 : 0);
+        return target >= 0 && target == focus && fallback_available(ui, keys) ? keys : NULL;
     }
     case CTX_TRACK_PROPERTIES:
         if (target != focus) return NULL;
@@ -10312,6 +10325,50 @@ static void open_keyboard_menu(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win) {
     }
 }
 
+/* The song the item menu would act on, when that menu can rate it. */
+static bool highlighted_song(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win, char path[PATH_MAX], char conn[128], char title[192]) {
+    if (!open_keyboard_context(ui, ipc, win)) return false;
+    bool song = false;
+    for (int i = 0; i < ui->ctx_menu.submenu_count && !song; ++i)
+        for (int j = 0; j < ui->ctx_menu.submenus[i].count && !song; ++j)
+            song = ui->ctx_menu.submenus[i].items[j].action_id == CTX_TRACK_RATE;
+    cat_copy(path, PATH_MAX, ui->ctx_menu.files_path[0] ? ui->ctx_menu.files_path : ui->ctx_menu.target_path);
+    cat_copy(conn, 128U, ui->ctx_menu.target_conn_id);
+    cat_copy(title, 192U, ui->ctx_menu.target_title);
+    mzt_ctx_menu_close(ui);
+    return song && path[0] != '\0';
+}
+
+/* Ctrl+1 to Ctrl+5 rate the highlighted song and Ctrl+0 clears it. With no song
+ * highlighted, or with the keyboard in the player, they mean the playing song. */
+static void rate_from_keyboard(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st, SDL_Window *win, int stars) {
+    char path[PATH_MAX] = "", conn[128] = "", title[192] = "";
+    const bool player = ui->player_focus != 0;
+    const bool found = !player && highlighted_song(ui, ipc, win, path, conn, title);
+    const bool row = mzt_rs_queue_focused(ui) ? rs_queue_focus_row(ui) >= 0 : ui->focused_row >= 0;
+    if (!found && !player && row && !(ui->view == MZT_VIEW_LIBRARY && ui->lib_focus_panel != MZT_LP_TRACKS &&
+                                      ui->lib_focus_panel != MZT_LP_QUEUE)) {
+        /* Rating another song than the one that is highlighted would be a surprise. */
+        mzt_ui_set_notice(ui, "The highlighted item cannot be rated here.");
+        return;
+    }
+    if (!found) {
+        if (!mzt_ipc_has_active_track(st)) {
+            mzt_ui_set_notice(ui, "Highlight or play a song to rate it.");
+            return;
+        }
+        path[0] = conn[0] = '\0';
+        cat_copy(title, sizeof(title), st->current_title);
+    }
+    rate_song(ui, ipc, path, conn, title, stars * 20);
+    const char *slash = strrchr(path, '/');
+    if (title[0] == '\0') cat_copy(title, sizeof(title), slash ? slash + 1 : path);
+    char notice[256];
+    if (stars > 0) snprintf(notice, sizeof(notice), "%d star%s: %.180s", stars, stars == 1 ? "" : "s", title);
+    else snprintf(notice, sizeof(notice), "Rating cleared: %.180s", title);
+    mzt_ui_set_notice(ui, notice);
+}
+
 static bool search_str_contains_ci(const char *hay, const char *needle) {
     if (needle == NULL || needle[0] == '\0') return true;
     if (hay == NULL || hay[0] == '\0') return false;
@@ -12444,6 +12501,23 @@ static bool activate_player(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st, S
     return false;
 }
 
+static bool step_volume(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st, double delta) {
+    if (!mzt_ui_shows_player_volume(st)) return false;
+    /* A held key is faster than the player's answer, so go on from the last step. */
+    const double now = mzt_now_ms();
+    const double from = now - ui->volume_step_ms < 600.0 ? ui->volume_numeric.value : st->volume_percent;
+    ui->volume_step_ms = now;
+    const double next = fmax(0.0, fmin(100.0, round(from) + delta));
+    if (next > 0.0) ui->last_nonzero_volume = next;
+    (void)p6_numeric_set_value(&ui->volume_numeric, next);
+    ui->last_synced_volume = next;
+    mzt_ipc_volume(ipc, next);
+    char notice[32];
+    snprintf(notice, sizeof(notice), "Volume %.0f%%", next);
+    mzt_ui_set_notice(ui, notice);
+    return true;
+}
+
 static bool step_player(mzt_ui *ui, const mzt_ipc_state *st, bool backwards) {
     /* Zero is the original workspace pane. Include it once in both directions. */
     uint64_t order[] = {0, ID_BTN_PREV, ID_BTN_PLAY, ID_BTN_NEXT,
@@ -12481,6 +12555,11 @@ static bool player_key(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st, SDL_Wi
     if (activate) {
         if (!ev->repeat) (void)activate_player(ui, ipc, st, win, id, false);
         return true;
+    }
+    if (id == ID_BTN_VOL_ICON) {
+        if (key == SDLK_UP || key == SDLK_RIGHT) return step_volume(ui, ipc, st, 5.0);
+        if (key == SDLK_DOWN || key == SDLK_LEFT) return step_volume(ui, ipc, st, -5.0);
+        return false;
     }
     if (id != ID_SEEK_TRACK) return false;
     double elapsed = mzt_ipc_interpolated_elapsed_sec(st, mzt_now_ms());
@@ -14628,6 +14707,20 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             ui->search_input.preedit_len > 0U) {
             if (key == SDLK_ESCAPE) p6_text_input_clear_preedit(&ui->search_input);
             return true;
+        }
+
+        if (!contained && mzt_kb_norm_mod(key, mod) == SDL_KMOD_CTRL) {
+            if (key >= SDLK_0 && key <= SDLK_5) {
+                char keys[] = "Ctrl+0";
+                keys[5] = (char)('0' + (key - SDLK_0));
+                if (fallback_available(ui, keys)) {
+                    if (!ev->key.repeat) rate_from_keyboard(ui, ipc, st, win, (int)(key - SDLK_0));
+                    return true;
+                }
+            }
+            if ((key == SDLK_UP && fallback_available(ui, "Ctrl+Up")) ||
+                (key == SDLK_DOWN && fallback_available(ui, "Ctrl+Down")))
+                if (step_volume(ui, ipc, st, key == SDLK_UP ? 5.0 : -5.0)) return true;
         }
 
         bool settings_top = mzt_settings_hosted(ui) &&
