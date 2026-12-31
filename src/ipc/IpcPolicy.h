@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace muzaiten::ipc {
 
@@ -43,6 +44,9 @@ enum class CommandCategory {
     InteractiveUi,
     Administrative,
 };
+
+// The commands that read or change music, playback and playlists, sorted.
+std::vector<std::string_view> semanticCommands(CommandCategory category);
 
 CommandCategory classifyRuntimeCommand(std::string_view command, const muzaiten::native::Json &args);
 CommandCategory classifyDesktopCommand(std::string_view command, const muzaiten::native::Json &args);
