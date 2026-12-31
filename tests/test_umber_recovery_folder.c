@@ -152,6 +152,92 @@ static void test_page_shows_one_folder(fixture *fx) {
     mzt_dialogs_close(fx->ui, NULL);
 }
 
+static bool shows(fixture *fx, const char *text) {
+    umber_frame frame = {0};
+    CHECK(mzt_ui_build_frame(fx->ui, 1280, 720, mzt_ipc_get_state(fx->ipc), fx->renderer, &frame));
+    bool found = false;
+    const size_t length = strlen(text);
+    for (uint32_t i = 0U; i < frame.count && !found; ++i) {
+        const umber_command *cmd = &frame.commands[i];
+        for (size_t at = 0U; cmd->kind == UMBER_TEXT && cmd->text != NULL && at + length <= cmd->length && !found; ++at)
+            found = memcmp(cmd->text + at, text, length) == 0;
+    }
+    mzt_ui_post_draw_scrub(fx->ui);
+    return found;
+}
+
+static void event(fixture *fx, const char *status) {
+    CHECK(dprintf(fx->peer, "{\"type\":\"delta\",\"domain\":\"library\",\"changed_keys\":[\"recovery_folder\"],%s}\n", status) > 0);
+    (void)mzt_ipc_poll(fx->ipc, 0);
+}
+
+#define LAST(ID) "\"current\":true,\"last\":{\"generation\":\"" ID "\"}"
+#define COPY(ID, KIND) "{\"id\":\"" ID "\",\"generation\":\"" ID "\",\"path\":\"/a\",\"kind\":\"" KIND "\",\"label\":\"" ID " " KIND "\"}"
+
+static mzt_json *asked_again(fixture *fx) {
+    mzt_ui_sync_live_ipc(fx->ui, fx->ipc, mzt_now_ms());
+    return last_request(fx, "checkpoints-list");
+}
+
+/* The open page lists a copy that ends, once, and keeps the choice of a point. */
+static void test_finished_copy_is_listed(fixture *fx) {
+    const mzt_ipc_state *st = mzt_ipc_get_state(fx->ipc);
+    mzt_dialogs_open(fx->ui, MZT_DLG_CHECKPOINT_RESTORE, fx->ipc, NULL);
+    reply(fx, last_request(fx, "checkpoints-list"),
+          "\"recovery_folder\":\"/a\"," STATUS("/a", "\"busy\":true") ",\"checkpoints\":[]");
+    CHECK(asked_again(fx) == NULL);
+
+    event(fx, STATUS("/a", LAST("first")));
+    reply(fx, asked_again(fx), "\"recovery_folder\":\"/a\"," STATUS("/a", LAST("first")) ",\"checkpoints\":["
+          COPY("first", "current") "," COPY("other", "retained") "]");
+    CHECK(shows(fx, "first current"));
+    event(fx, STATUS("/a", LAST("first")));
+    CHECK(asked_again(fx) == NULL);
+
+    fx->ui->dlg.ckpt_selected_idx = 1;
+    CHECK(shows(fx, "other retained"));
+    event(fx, STATUS("/a", LAST("second")));
+    reply(fx, asked_again(fx), "\"recovery_folder\":\"/a\"," STATUS("/a", LAST("second")) ",\"checkpoints\":["
+          COPY("second", "current") "," COPY("first", "prefix") "," COPY("other", "retained") "]");
+    CHECK(shows(fx, "other retained") && fx->ui->dlg.ckpt_selected_idx == 2);
+
+    /* The chosen point is gone, and the last copy is not among the points that verify. */
+    event(fx, STATUS("/a", LAST("third")));
+    reply(fx, asked_again(fx), "\"recovery_folder\":\"/a\"," STATUS("/a", LAST("third")) ",\"checkpoints\":["
+          COPY("first", "prefix") "]");
+    CHECK(shows(fx, "first prefix") && fx->ui->dlg.ckpt_selected_idx == 0);
+    CHECK(asked_again(fx) == NULL && st->checkpoint_count == 1U);
+
+    mzt_dialogs_close(fx->ui, NULL);
+    event(fx, STATUS("/a", LAST("fourth")));
+    CHECK(asked_again(fx) == NULL);
+}
+
+/* Another window chooses a folder. The status names the folder that it is about,
+ * and the field follows until something was typed into it. */
+static void test_status_names_its_folder(fixture *fx) {
+    const mzt_ipc_state *st = mzt_ipc_get_state(fx->ipc);
+    mzt_dialogs_open(fx->ui, MZT_DLG_CHECKPOINT_RESTORE, fx->ipc, NULL);
+    reply(fx, last_request(fx, "checkpoints-list"), "\"recovery_folder\":\"\",\"checkpoints\":[]");
+    draw(fx);
+    event(fx, STATUS("/drive-a", "\"current\":true"));
+    CHECK(strcmp(st->recovery_folder, "/drive-a") == 0);
+    reply(fx, last_request(fx, "checkpoints-list"),
+          "\"recovery_folder\":\"/drive-a\"," STATUS("/drive-a", "\"current\":true") ",\"checkpoints\":[]");
+    CHECK(shows(fx, "Folder: /drive-a"));
+    CHECK(strcmp(folder(fx), "/drive-a") == 0);
+
+    event(fx, STATUS("/drive-b", "\"current\":true"));
+    CHECK(shows(fx, "Current work protected") && shows(fx, "Folder: /drive-b"));
+    CHECK(strcmp(folder(fx), "/drive-b") == 0);
+
+    CHECK(p6_text_input_set_text(&fx->ui->dlg.inputs[0], "/draft"));
+    event(fx, STATUS("/drive-c", "\"current\":true,\"newer\":true"));
+    CHECK(shows(fx, "Folder: /drive-c") && shows(fx, "Newer work is unprotected"));
+    CHECK(strcmp(folder(fx), "/draft") == 0);
+    mzt_dialogs_close(fx->ui, NULL);
+}
+
 int main(void) {
     mzt_paths paths = {0};
     CHECK(getenv("MUZAITEN_STATE_ROOT") != NULL && mzt_paths_resolve(&(mzt_paths_cli){0}, &paths));
@@ -177,6 +263,8 @@ int main(void) {
     test_late_folder_keeps_draft(&fx);
     test_library_without_copies(&fx);
     test_page_shows_one_folder(&fx);
+    test_finished_copy_is_listed(&fx);
+    test_status_names_its_folder(&fx);
 
     mzt_ipc_destroy(fx.ipc);
     close(fx.peer);

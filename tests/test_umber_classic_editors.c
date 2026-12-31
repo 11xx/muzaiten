@@ -561,6 +561,72 @@ static void test_checkpoint_restore_editor(void) {
     mzt_dialogs_close(ui, NULL);
 }
 
+/* Three small libraries in one folder have more points than a short list holds. */
+static void test_every_checkpoint_can_be_selected(void) {
+    umber_frame frame;
+    char body[8192];
+    size_t used = (size_t)snprintf(body, sizeof(body), "\"recovery_folder\":\"/tests/recovery\",\"checkpoints\":[");
+    for (int i = 0; i < 33; ++i) {
+        used += (size_t)snprintf(body + used, sizeof(body) - used, "%s{\"id\":\"pt-%d\",\"label\":\"Point %d\",\"kind\":\"current\"}",
+                                 i ? "," : "", i, i);
+    }
+    snprintf(body + used, sizeof(body) - used, "]");
+    mzt_dialogs_open(ui, MZT_DLG_CHECKPOINT_RESTORE, ipc, NULL);
+    reply_id(drain_command("checkpoints-list", NULL, 0U), body);
+    build_and_check(1280, 800, &frame, true);
+    CHECK(frame_has_text(&frame, "33 points available"));
+    click_hit(MZT_DHIT_COMBO, "Point 0");
+    CHECK(ui->dlg.combo.open && ui->dlg.combo.count == 33);
+    CHECK(strcmp(ui->dlg.combo.labels[32], "Point 32") == 0 && ui->dlg.combo.values[32] == 32);
+    mzt_dialogs_close(ui, NULL);
+}
+
+static bool button_enabled(const char *label) {
+    for (int i = 0; i < ui->dlg.hit_count; ++i) {
+        const mzt_dlg_hit *hit = &ui->dlg.hits[i];
+        if (hit->control == MZT_DHIT_BTN && strcmp(hit->label, label) == 0) return hit->kind != MZT_DHIT_NONE;
+    }
+    CHECK(!"the button is on the page");
+    return false;
+}
+
+/* A point that verifies whole can still leave out later copies. The page counts
+ * them, and restores the point once the listener agrees. */
+static void test_checkpoint_restore_without_later_parts(void) {
+    umber_frame frame;
+    char wire[8192];
+    mzt_dialogs_open(ui, MZT_DLG_CHECKPOINT_RESTORE, ipc, NULL);
+    reply_id(drain_command("checkpoints-list", NULL, 0U),
+             "\"recovery_folder\":\"/tests/recovery\",\"checkpoints\":["
+             "{\"id\":\"pt-1\",\"label\":\"Kept point\",\"path\":\"/tests/recovery\",\"kind\":\"retained\","
+             "\"segment_count\":2,\"omitted_segments\":1},"
+             "{\"id\":\"pt-2\",\"label\":\"Older point\",\"path\":\"/tests/recovery\",\"kind\":\"current\","
+             "\"segment_count\":1,\"omitted_segments\":0,\"listener_known\":false}]");
+    CHECK(p6_text_input_set_text(&ui->dlg.inputs[1], "/tests/out"));
+    build_and_check(1280, 800, &frame, true);
+    CHECK(frame_has_text(&frame, "Restore without the last part of the copies"));
+    CHECK(!button_enabled("Restore selected") && button_enabled("Verify only"));
+    click_hit(MZT_DHIT_TOGGLE, "Restore without the last part of the copies");
+    build_and_check(1280, 800, &frame, true);
+    CHECK(button_enabled("Restore selected"));
+    click_hit(MZT_DHIT_BTN, "Restore selected");
+    CHECK(drain_command("checkpoint-restore", wire, sizeof(wire)) != 0U);
+    CHECK(strstr(wire, "\"accept_prefix\":true") != NULL);
+
+    /* The page can verify a point that does not name its listener, and names
+     * the command that restores it. */
+    CHECK(!frame_has_text(&frame, "muzaiten checkpoint restore"));
+    ui->dlg.ckpt_selected_idx = 1;
+    build_and_check(1280, 800, &frame, true);
+    CHECK(frame_has_text(&frame, "muzaiten checkpoint restore") && frame_has_text(&frame, "--listener"));
+    CHECK(!button_enabled("Restore selected") && button_enabled("Verify only"));
+    build_and_check(640, 520, &frame, true);
+    CHECK(p6_text_input_set_text(&ui->dlg.inputs[1], ""));
+    build_and_check(1280, 800, &frame, true);
+    CHECK(button_enabled("Verify selected"));
+    mzt_dialogs_close(ui, NULL);
+}
+
 static void test_keybindings_queue_edits(void) {
     umber_frame frame;
     char fmt[128];
@@ -767,6 +833,8 @@ int main(void) {
     test_source_dirs_editor();
     test_ranking_editor();
     test_checkpoint_restore_editor();
+    test_checkpoint_restore_without_later_parts();
+    test_every_checkpoint_can_be_selected();
     test_keybindings_editor();
 
     mzt_access_destroy(accessibility);

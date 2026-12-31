@@ -131,7 +131,8 @@ public:
                 NT_VERIFY2(nt::waitFor([&] { return started && idle(); }, 15000),
                     "attempt " + std::to_string(attempt) + " did not run");
                 NT_VERIFY(!nj::getBool(recovery.status(), "current"));
-                NT_VERIFY(!nj::getString(recovery.status(), "error").empty());
+                const auto error = nj::getString(recovery.status(), "error");
+                NT_VERIFY2(error.contains(attempt == 0 ? " 1 attempt has failed" : " attempts have failed since "), error);
                 skippedSeconds += 86400;
             }
         }
@@ -269,13 +270,16 @@ public:
         for (const auto &entry : fs::recursive_directory_iterator(own.data))
             NT_COMPARE(::chmod(entry.path().c_str(), entry.is_directory() ? 0700 : 0600), 0);
         NT_COMPARE(::chmod(own.data.c_str(), 0700), 0);
-        ignore(DomainOpen::ExistingPair, "rock", [&](auto &store) {
-            RecoveryFolder recovery(store, own);
-            (void)copiesWithin(recovery, 30);
-            const auto status = recovery.status();
-            NT_VERIFY(!nj::getBool(status, "current"));
-            NT_VERIFY2(nj::getString(status, "error").contains("set back to an earlier state"), nj::getString(status, "error"));
-        });
+        // Without an edit the library is behind the copy, with one it is beside it.
+        for (const std::string genre : {"", "rock"})
+            ignore(DomainOpen::ExistingPair, genre, [&](auto &store) {
+                RecoveryFolder recovery(store, own);
+                recovery.retry();
+                (void)copiesWithin(recovery, 30);
+                const auto status = recovery.status();
+                NT_VERIFY(!nj::getBool(status, "current"));
+                NT_VERIFY2(nj::getString(status, "error").contains("set back to an earlier state"), nj::getString(status, "error"));
+            });
         NT_VERIFY(saved.has_value() && current() == saved);
     }
 

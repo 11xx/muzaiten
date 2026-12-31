@@ -1274,6 +1274,14 @@ void RuntimeIpcV2Test::slice5DialogsAndScrobblers()
         NT_COMPARE(jStr(rfSet, std::string("recovery_folder")), recoveryDir);
         NT_VERIFY(jBool(jVal(rfSet, std::string("recovery_status")), std::string("no_copies")));
 
+        // The directory around an archive means the archive, whose points are listed.
+        const std::string archive = joinPath(recoveryDir, std::string("Muzaiten Recovery"));
+        NT_COMPARE(::mkdir(archive.c_str(), 0700), 0);
+        for (const auto &chosen : {recoveryDir, archive}) {
+            const Json again = admin.request(std::string("recovery-folder-set"), {{std::string("path"), chosen}});
+            NT_COMPARE(jStr(again, std::string("recovery_folder")), archive);
+        }
+
         const Json cpRestoreMiss = admin.request(std::string("checkpoint-restore"), {
             {std::string("id"), std::string("nonexistent-checkpoint")},
         });

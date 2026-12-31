@@ -1377,12 +1377,27 @@ static void dlg_sync_drafts_from_ipc(mzt_dialog_state *d, const mzt_ipc_state *s
         d->ckpt_selected_idx = 0;
         d->ckpt_accept_prefix = false;
     }
-    if (d->active == MZT_DLG_CHECKPOINT_RESTORE && !d->ckpt_folder_loaded &&
-        st->checkpoints_loaded && st->recovery_folder[0] != '\0') {
-        d->ckpt_folder_loaded = true;
-        if (d->inputs[0].len == 0U) {
-            (void)p6_text_input_set_text(&d->inputs[0], st->recovery_folder);
+    if (d->active == MZT_DLG_CHECKPOINT_RESTORE && d->ckpt_seen_rev != st->checkpoints_rev) {
+        /* A new list can hold the same point at another place. */
+        d->ckpt_seen_rev = st->checkpoints_rev;
+        for (size_t i = 0U; i < st->checkpoint_count; ++i) {
+            if (strcmp(st->checkpoints[i].id, d->ckpt_drawn_id) == 0) {
+                d->ckpt_selected_idx = (int)i;
+                break;
+            }
+            d->ckpt_selected_idx = 0;
         }
+        if (d->combo.open && d->combo.combo_id == DCOMBO_CKPT_POINT) {
+            mzt_smooth_cancel(&d->combo.smooth);
+            d->combo.open = false;
+        }
+    }
+    if (d->active == MZT_DLG_CHECKPOINT_RESTORE && st->recovery_folder[0] != '\0' &&
+        strcmp(d->ckpt_folder_filled, st->recovery_folder) != 0) {
+        /* The field follows the folder in use until something else was typed. */
+        const bool untouched = strcmp(p6_text_input_text(&d->inputs[0]), d->ckpt_folder_filled) == 0;
+        cat_copy(d->ckpt_folder_filled, sizeof(d->ckpt_folder_filled), st->recovery_folder);
+        if (untouched) (void)p6_text_input_set_text(&d->inputs[0], st->recovery_folder);
     }
 }
 
@@ -1507,7 +1522,7 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
     d->rank_selected_idx = -1;
     d->ckpt_selected_idx = 0;
     d->ckpt_accept_prefix = false;
-    d->ckpt_folder_loaded = false;
+    d->ckpt_folder_filled[0] = '\0';
     d->ckpt_drawn_id[0] = '\0';
     mzt_smooth_cancel(&d->smooth);
     dlg_hits_clear(d);
@@ -1624,10 +1639,6 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
         if (ipc != NULL) {
             (void)mzt_ipc_checkpoints_list(ipc);
             (void)mzt_ipc_older_library_status(ipc);
-        }
-        if (st != NULL && st->recovery_folder[0] != '\0') {
-            d->ckpt_folder_loaded = true;
-            (void)p6_text_input_set_text(&d->inputs[0], st->recovery_folder);
         }
         break;
     case MZT_DLG_LEGACY_ADOPTION:
@@ -9257,10 +9268,11 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
     case MZT_DLG_CHECKPOINT_RESTORE: {
         bool has_ck = (ipc != NULL && ipc->checkpoint_count > 0U);
         bool has_dest = p6_text_input_text(&d->inputs[1])[0] != '\0';
-        bool prefix = has_ck && strcmp(ipc->checkpoints[d->ckpt_selected_idx].kind, "prefix") == 0;
+        bool partial = has_ck && ipc->checkpoints[d->ckpt_selected_idx].partial;
+        bool restorable = has_ck && !ipc->checkpoints[d->ckpt_selected_idx].no_listener;
         dlg_footer_item left[2] = {
             {has_dest ? "Restore selected" : "Verify selected", 132.0f, DLG_BTN_PRIMARY, false,
-             has_ck && (!has_dest || !prefix || d->ckpt_accept_prefix), DACT_CKPT_RESTORE, d->ckpt_selected_idx, 0},
+             has_ck && (!has_dest || (restorable && (!partial || d->ckpt_accept_prefix))), DACT_CKPT_RESTORE, d->ckpt_selected_idx, 0},
         };
         size_t lcount = 1U;
         if (has_dest) {
@@ -9687,7 +9699,7 @@ static void dlg_open_combo(mzt_ui *ui, const mzt_dlg_hit *h, const mzt_ipc_state
     case DCOMBO_CKPT_POINT:
         if (st != NULL) {
             int n = 0;
-            for (size_t i = 0U; i < st->checkpoint_count && n < 32; ++i) {
+            for (size_t i = 0U; i < st->checkpoint_count && n < MZT_DLG_COMBO_MAX; ++i) {
                 const mzt_checkpoint_entry *ce = &st->checkpoints[i];
                 cat_copy(d->combo.labels[n], sizeof(d->combo.labels[n]),
                          ce->label[0] ? ce->label : ce->timestamp[0] ? ce->timestamp : ce->id);
@@ -12028,9 +12040,9 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
             const mzt_checkpoint_entry *point = &st->checkpoints[h->index];
             if (strcmp(point->id, d->ckpt_drawn_id) != 0) return true;
             const char *destination = h->action_id == DACT_CKPT_VERIFY ? "" : p6_text_input_text(&d->inputs[1]);
-            bool prefix = strcmp(point->kind, "prefix") == 0;
-            if (destination[0] == '\0' || !prefix || d->ckpt_accept_prefix) {
-                (void)mzt_ipc_checkpoint_restore(ipc, point->id, point->path, destination, prefix && d->ckpt_accept_prefix);
+            if (destination[0] == '\0' || (!point->no_listener && (!point->partial || d->ckpt_accept_prefix))) {
+                (void)mzt_ipc_checkpoint_restore(ipc, point->id, point->path, destination,
+                                                 point->partial && d->ckpt_accept_prefix);
             }
         }
         return true;

@@ -1311,26 +1311,8 @@ void RuntimeIpcV2::wireSignals()
             }
         }));
     }
-    m_nativeConns.push_back(m_core.notice.connectScoped(alive, [this](std::string message, int timeoutMs) {
-        const std::string redacted = 
-            muzaiten::native::trimUnicode(muzaiten::SecretRedactor::global().redactString(message));
-        if (redacted.empty()) return;
-        const std::string severity = inferNoticeSeverity(redacted);
-        const int effectiveTimeoutMs = timeoutMs > 0
-            ? timeoutMs
-            : (severity == "error" ? 7000 : 4000);
-        const std::uint64_t noticeId = ++m_nextNoticeId;
-        const Json payload{
-            {"event", "notice"},
-            {"notice_id", static_cast<std::int64_t>(noticeId)},
-            {"message", redacted},
-            {"timeout_ms", effectiveTimeoutMs},
-            {"severity", severity},
-        };
-        publishDomainEvent("notices", {"notice"}, payload);
-        if (isPlaybackNoticeMessage(redacted)) {
-            publishDomainEvent("playback", {"notice"}, payload);
-        }
+    m_nativeConns.push_back(m_core.notice.connectScoped(alive, [this](const std::string &message, int timeoutMs) {
+        (void)publishNotice(message, timeoutMs);
     }));
     m_nativeConns.push_back(m_core.radioLoadingChanged.connectScoped(alive, [this](bool loading) {
         publishDomainEvent("radio", {"radio_loading"},
@@ -1440,8 +1422,8 @@ void RuntimeIpcV2::wireSignals()
             giveRecoveryWarning();
         }));
         if (m_core.m_ipc != nullptr) {
-            // After the reply to the subscription.
-            m_nativeConns.push_back(m_core.m_ipc->clientSubscribed.connectScoped(alive, [this, alive, mainLoop = m_loop] {
+            // After the reply to the request of that client.
+            m_nativeConns.push_back(m_core.m_ipc->clientReceives.connectScoped(alive, [this, alive, mainLoop = m_loop] {
                 muzaiten::native::postGuarded(*mainLoop, alive, [this] { giveRecoveryWarning(); });
             }));
         }
@@ -1958,19 +1940,43 @@ std::string RuntimeIpcV2::currentArtworkPath() const
     return {};
 }
 
+bool RuntimeIpcV2::publishNotice(const std::string &message, int timeoutMs)
+{
+    const std::string redacted =
+        muzaiten::native::trimUnicode(muzaiten::SecretRedactor::global().redactString(message));
+    if (redacted.empty()) return false;
+    const std::string severity = inferNoticeSeverity(redacted);
+    const int effectiveTimeoutMs = timeoutMs > 0
+        ? timeoutMs
+        : (severity == "error" ? 7000 : 4000);
+    const std::uint64_t noticeId = ++m_nextNoticeId;
+    const Json payload{
+        {"event", "notice"},
+        {"notice_id", static_cast<std::int64_t>(noticeId)},
+        {"message", redacted},
+        {"timeout_ms", effectiveTimeoutMs},
+        {"severity", severity},
+    };
+    const bool given = publishDomainEvent("notices", {"notice"}, payload);
+    if (isPlaybackNoticeMessage(redacted)) {
+        publishDomainEvent("playback", {"notice"}, payload);
+    }
+    return given;
+}
+
 void RuntimeIpcV2::giveRecoveryWarning()
 {
     auto *folder = m_core.m_recoveryFolder.get();
     if (m_shuttingDown || folder == nullptr || m_core.m_ipc == nullptr || !m_core.m_ipc->hasReceiver("notices")) return;
     const auto warning = folder->pendingWarning();
     if (warning.empty()) return;
-    m_core.notice(warning, 60000);
-    folder->warningGiven();
+    // A window that is behind drops events. The warning then waits for the next chance.
+    if (publishNotice(warning, 60000)) folder->warningGiven();
 }
 
-void RuntimeIpcV2::publishDomainEvent(const std::string &domain, const std::vector<std::string> &changedKeys, const Json &extra)
+bool RuntimeIpcV2::publishDomainEvent(const std::string &domain, const std::vector<std::string> &changedKeys, const Json &extra)
 {
-    if (m_shuttingDown || m_core.m_ipc == nullptr) return;
+    if (m_shuttingDown || m_core.m_ipc == nullptr) return false;
     ++m_core.m_ipcEffectWatermark;
     Json payload = extra.is_object() ? extra : Json::object();
     payload["type"] = "delta";
@@ -1978,7 +1984,7 @@ void RuntimeIpcV2::publishDomainEvent(const std::string &domain, const std::vect
     payload["revision"] = static_cast<std::int64_t>(m_core.m_ipcEffectWatermark);
     payload["effect_watermark"] = static_cast<std::int64_t>(m_core.m_ipcEffectWatermark);
     payload["changed_keys"] = nj::toJsonStringArray(changedKeys);
-    m_core.m_ipc->publishEvent(domain, m_core.m_ipcEffectWatermark, payload);
+    return m_core.m_ipc->publishEvent(domain, m_core.m_ipcEffectWatermark, payload);
 }
 
 std::optional<Json> RuntimeIpcV2::dispatch(const std::string &command, const Json &args,
@@ -5259,7 +5265,7 @@ void RuntimeIpcV2::replyWithCheckpointsList(const std::string &folderOverride, I
         std::string discoveryError;
         const std::filesystem::path fsFolder = toFsPath(folder);
         const std::int64_t dirSize = checkpointDirSizeBytes(folder);
-        const auto scan = muzaiten::domain::discoverCheckpoints(
+        auto scan = muzaiten::domain::discoverCheckpoints(
             fsFolder, {}, {}, muzaiten::domain::CheckpointDiscovery::IncludeEarlier);
         if (!scan) {
             discoveryError = scan.error().detail;
@@ -5297,6 +5303,8 @@ void RuntimeIpcV2::replyWithCheckpointsList(const std::string &folderOverride, I
                         {"generation", generation},
                         {"digest", digestHex},
                         {"segment_count", static_cast<int>(point.manifest.segments.size())},
+                        {"omitted_segments", static_cast<int>(point.unrecoveredSuffix.size())},
+                        {"listener_known", !point.manifest.localListener.empty()},
                         {"lineage", Json{
                             {"installation", installation},
                             {"core_origin", coreOrigin},
@@ -5309,10 +5317,14 @@ void RuntimeIpcV2::replyWithCheckpointsList(const std::string &folderOverride, I
 
         muzaiten::native::postGuarded(
             *ownerLoop, alive,
-            [this, folder, recoveryStatus, checkpointsArr = std::move(checkpointsArr), discoveryError, sharedReply]() mutable {
-                if (!*sharedReply) return;
+            [this, folder, recoveryStatus, checkpointsArr = std::move(checkpointsArr), discoveryError, sharedReply,
+             scan = std::move(scan)]() mutable {
                 // The search of the folder takes long. The status may have changed since.
-                if (m_core.m_recoveryFolder != nullptr) recoveryStatus = m_core.m_recoveryFolder->status();
+                if (m_core.m_recoveryFolder != nullptr) {
+                    if (scan) m_core.m_recoveryFolder->searched(folder, nj::getObjectOrEmpty(recoveryStatus, "last"), *scan);
+                    recoveryStatus = m_core.m_recoveryFolder->status();
+                }
+                if (!*sharedReply) return;
                 Json out{
                     {"recovery_folder", folder},
                     {"checkpoints", std::move(checkpointsArr)},
@@ -5410,6 +5422,11 @@ Json RuntimeIpcV2::handleCheckpointRestore(const Json &args)
                     sourceFs, matched->manifest.lineage, tip);
                 if (!inspected) {
                     out = makeError(inspected.error().detail, "corrupt");
+                } else if (!destination.empty() && inspected->manifest.localListener.empty()) {
+                    // Another listener would turn the ratings of the point into those of someone else.
+                    out = makeError("This older point does not say whose library it is. "
+                                    "Restore it with \"muzaiten checkpoint restore\" and its option --listener.",
+                                    "listener-unknown");
                 } else if (!destination.empty()) {
                     muzaiten::domain::RestoreCheckpoint cmd;
                     cmd.source = sourceFs;
@@ -5417,9 +5434,7 @@ Json RuntimeIpcV2::handleCheckpointRestore(const Json &args)
                     cmd.lineage = inspected->manifest.lineage;
                     cmd.point = tip;
                     cmd.operation = muzaiten::musicdata::TypeId::mint("op").format();
-                    cmd.listener = !inspected->manifest.localListener.empty()
-                        ? inspected->manifest.localListener
-                        : muzaiten::musicdata::TypeId::mint("lis").format();
+                    cmd.listener = inspected->manifest.localListener;
                     cmd.acceptPrefix = acceptPrefix;
                     const auto restored = muzaiten::domain::restoreCheckpoint(cmd);
                     if (!restored) {
@@ -5488,7 +5503,9 @@ Json RuntimeIpcV2::handleRecoveryFolderSet(const Json &args)
     if (decline || path.empty()) {
         m_core.m_database->removeSetting("recovery.folder");
     } else {
-        const std::string cleaned = cleanDirPath(path);
+        std::string cleaned = cleanDirPath(path);
+        if (const std::string archive = fromFsPath(RecoveryFolder::archiveAt(toFsPath(cleaned))); pathIsDir(archive))
+            cleaned = archive;
         if (!pathIsDir(cleaned)) {
             return makeError("Recovery folder does not exist or is not a directory",
                              "invalid-request");

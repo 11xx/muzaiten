@@ -99,7 +99,7 @@ std::string plainReason(CoreErrorCode code, const std::string &detail)
     case CoreErrorCode::ResourceRefused:
         return "There is not enough disk space or memory for the copy.";
     case CoreErrorCode::RecoveryRequired:
-        if (detail == checkpointDiverged)
+        if (detail == checkpointDiverged || detail == checkpointBehind)
             return "The library was set back to an earlier state, so it does not continue the last copy. Choose another folder for new copies.";
         return "A file of the last copy is damaged, missing or changed.";
     case CoreErrorCode::UnsafePath:
@@ -223,9 +223,12 @@ std::optional<struct stat> recoveryMarkerFile(const fs::path &path)
     }
 }
 
+constexpr auto kArchiveName = "Muzaiten Recovery";
+constexpr auto kMarkerName = ".muzaiten-recovery-folder";
+
 std::string folderMarker(const fs::path &folder, bool create)
 {
-    const auto path = folder / ".muzaiten-recovery-folder";
+    const auto path = folder / kMarkerName;
     const auto name = nativeName(path);
     const std::string nameStd = name;
     auto info = recoveryMarkerFile(path);
@@ -1060,16 +1063,29 @@ bool RecoveryFolder::save(const Json &choice)
         0600).has_value();
 }
 
-std::string RecoveryFolder::choose(const std::string &parent)
+fs::path RecoveryFolder::archiveAt(const fs::path &directory)
+{
+    std::error_code error;
+    if (directory.filename() == kArchiveName || fs::exists(fs::symlink_status(directory / kMarkerName, error)))
+        return directory;
+    return directory / kArchiveName;
+}
+
+std::string RecoveryFolder::choose(const std::string &directory)
 {
     if (m_stopped || m_job) return "Wait for the current recovery operation to finish.";
-    if (parent.empty()) return "Choose an existing directory for Muzaiten Recovery.";
+    if (directory.empty()) return "Choose an existing directory for Muzaiten Recovery.";
     std::error_code error;
-    const auto location = fs::canonical(StorePaths::absolute(parent), error);
+    const auto location = fs::canonical(StorePaths::absolute(directory), error);
     if (error || !fs::is_directory(location, error))
-        return std::format("Cannot open {} as a directory. Reconnect its volume or choose another existing directory.", parent);
+        return std::format("Cannot open {} as a directory. Reconnect its volume or choose another existing directory.", directory);
     try {
-        const auto folder = location / "Muzaiten Recovery";
+        const auto folder = archiveAt(location);
+        if (nativeName(folder) == pathOf(m_choice) && destination()) {
+            // The same archive goes on, with what is known about its last copy.
+            retry();
+            return {};
+        }
         if (!outsideAppStorage(folder, m_profile))
             return "Choose a location outside application data, cache, state and configuration.";
         if (::mkdir(folder.c_str(), 0700) != 0 && errno != EEXIST)
@@ -1393,8 +1409,10 @@ std::string RecoveryFolder::failureText() const
 {
     const auto failures = nj::getObjectOrEmpty(m_choice, "failures");
     auto text = nj::getString(failures, "reason");
-    if (m_consecutiveFailures > 1)
-        text += std::format(" {} attempts have failed since {}.", m_consecutiveFailures, dayText(nj::getInt64(failures, "since", 0)));
+    if (const auto since = dayText(nj::getInt64(failures, "since", 0)); m_consecutiveFailures == 1)
+        text += std::format(" 1 attempt has failed, on {}.", since);
+    else
+        text += std::format(" {} attempts have failed since {}.", m_consecutiveFailures, since);
     std::int64_t completed = 0;
     const auto last = nj::getString(m_lastPoint, "completed");
     (void)std::from_chars(last.data(), last.data() + last.size(), completed);
@@ -1580,6 +1598,21 @@ void RecoveryFolder::retry()
     m_readFilesAgain = true;
     destinationChanged();
     if (!m_unavailable) markDirty(true);
+    changed();
+}
+
+void RecoveryFolder::searched(const std::string &folder, const Json &last, const CheckpointRecoveryScan &found)
+{
+    // Without a claim there is nothing to end, and the next attempt has its time.
+    if (m_stopped || !m_verified || folder != pathOf(m_choice) || last != m_lastPoint) return;
+    const auto identity = m_owner.identity();
+    const CheckpointLineage own{identity->installation, identity->coreOrigin, identity->historyOrigin};
+    const auto copies = std::ranges::find(found.lineages, own, &CheckpointRecoveryLineage::lineage);
+    if (copies != found.lineages.end() && copies->current == CheckpointRecoveryLineage::Current::Verified) return;
+    m_verified.reset();
+    m_readFilesAgain = true;
+    if (!m_unavailable) m_error = plainReason(CoreErrorCode::RecoveryRequired, {});
+    markDirty(true);
     changed();
 }
 

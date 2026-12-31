@@ -686,7 +686,19 @@ static uint32_t dlg_emit_ckpt_folder_card(mzt_ui *ui, const mzt_ipc_state *ipc, 
     *io_y += 22.0f;
 
     bool show_status = status != NULL && status->known;
-    float status_h = show_status ? (status->newer ? 48.0f : 38.0f) : 0.0f;
+    /* The field below can hold another folder, so the status names its own. */
+    const char *notes[2] = {NULL, NULL};
+    uint32_t note_colours[2] = {0U, 0U};
+    size_t note_count = 0U;
+    if (show_status && ipc->recovery_folder[0] != '\0') {
+        note_colours[note_count] = th->text_secondary;
+        notes[note_count++] = mzt_arena_printf(ui, "Folder: %s", ipc->recovery_folder);
+    }
+    if (show_status && status->newer) {
+        note_colours[note_count] = th->status_warn;
+        notes[note_count++] = "Newer work is unprotected";
+    }
+    float status_h = show_status ? (note_count > 0U ? 32.0f + 16.0f * (float)note_count : 38.0f) : 0.0f;
     float err0_h = status != NULL ? dlg_ckpt_measure_error_h(ui, status->error, bw - 36.0f) : 0.0f;
     float err1_h = status != NULL ? dlg_ckpt_measure_error_h(ui, status->discovery_error, bw - 36.0f) : 0.0f;
     float dir_h = 54.0f;
@@ -716,13 +728,13 @@ static uint32_t dlg_emit_ckpt_folder_card(mzt_ui *ui, const mzt_ipc_state *ipc, 
 
         float tx = bx + 44.0f;
         float tw = bw - 56.0f;
-        gishur_box l1 = dlg_ed_box(tx, ry + (status->newer ? 6.0f : 10.0f), tw, 18.0f);
+        gishur_box l1 = dlg_ed_box(tx, ry + (note_count > 0U ? 6.0f : 10.0f), tw, 18.0f);
         mzt_emit_text(ui, elem++, &l1, mzt_arena_ellipsize(ui, freshness, tw, STYLE_SMALL_BOLD),
                       STYLE_SMALL_BOLD, th->text_primary, false, false, bclip);
-        if (status->newer) {
-            gishur_box l2 = dlg_ed_box(tx, ry + 25.0f, tw, 16.0f);
-            mzt_emit_text(ui, elem++, &l2, mzt_arena_ellipsize(ui, "Newer work is unprotected", tw, STYLE_CAPTION),
-                          STYLE_CAPTION, th->status_warn, false, false, bclip);
+        for (size_t i = 0U; i < note_count; ++i) {
+            gishur_box note = dlg_ed_box(tx, ry + 25.0f + 16.0f * (float)i, tw, 16.0f);
+            mzt_emit_text(ui, elem++, &note, mzt_arena_ellipsize(ui, notes[i], tw, STYLE_CAPTION),
+                          STYLE_CAPTION, note_colours[i], false, false, bclip);
         }
         ry += status_h;
     }
@@ -786,8 +798,13 @@ static uint32_t dlg_emit_ckpt_points_card(mzt_ui *ui, const mzt_ipc_state *ipc, 
             : (ce->timestamp[0] != '\0' ? ce->timestamp : ce->id);
     }
 
-    bool is_prefix = ce != NULL && strcmp(ce->kind, "prefix") == 0;
-    float p_card_h = 38.0f + (has_points ? 98.0f : 38.0f) + (is_prefix ? 34.0f : 0.0f);
+    bool no_listener = ce != NULL && ce->no_listener;
+    bool is_partial = ce != NULL && ce->partial && !no_listener;
+    const char *by_command = "This older point does not say whose library it is. To restore it, run "
+        "muzaiten checkpoint restore with --listener. The guide \"Your files, backups and recovery\" has the steps.";
+    float command_h = no_listener
+        ? 14.0f + dlg_paragraph(ui, NULL, 0.0f, 0.0f, bw - 24.0f, by_command, STYLE_SMALL, 0U, bclip) : 0.0f;
+    float p_card_h = command_h + 38.0f + (has_points ? 98.0f : 38.0f) + (is_partial ? 34.0f : 0.0f);
     gishur_box pcard = dlg_ed_box(bx, *io_y, bw, p_card_h);
     dlg_ed_card(ui, elem++, &pcard, th->border_subtle, bclip);
     float ry = *io_y;
@@ -830,15 +847,24 @@ static uint32_t dlg_emit_ckpt_points_card(mzt_ui *ui, const mzt_ipc_state *ipc, 
         ry += 65.0f;
     }
 
-    if (is_prefix) {
+    if (no_listener) {
+        mzt_emit_fill_xywh(ui, elem, bx + 1.0f, ry, bw - 2.0f, command_h, 0.0f, dlg_ed_warning_bg(th), bclip);
+        mzt_emit_fill_xywh(ui, elem++, bx + 1.0f, ry, bw - 2.0f, 1.0f, 0.0f, th->border_subtle, bclip);
+        (void)dlg_paragraph(ui, &elem, bx + 12.0f, ry + 7.0f, bw - 24.0f, by_command, STYLE_SMALL, th->text_primary, bclip);
+    }
+    if (is_partial) {
+        const char *consent = ce->omitted_segments > 1
+            ? mzt_arena_printf(ui, "Restore without the last %d parts of the copies", ce->omitted_segments)
+            : ce->omitted_segments == 1 ? "Restore without the last part of the copies"
+            : "Restore only the verified prefix";
         mzt_emit_fill_xywh(ui, elem, bx + 1.0f, ry, bw - 2.0f, 34.0f, 0.0f, dlg_ed_warning_bg(th), bclip);
         mzt_emit_fill_xywh(ui, elem, bx + 1.0f, ry, bw - 2.0f, 1.0f, 0.0f, th->border_subtle, bclip);
         gishur_box prefix = dlg_ed_box(bx + 10.0f, ry + 5.0f, bw - 20.0f, 24.0f);
         bool prefix_hov = mzt_point_in_box(ui->mouse_x, ui->mouse_y, &prefix);
-        mzt_emit_adwaita_checkbox_row(ui, elem++, &prefix, "Restore only the verified prefix",
+        mzt_emit_adwaita_checkbox_row(ui, elem++, &prefix, consent,
                                       d->ckpt_accept_prefix, prefix_hov, bclip);
         (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &prefix, DACT_CKPT_PREFIX, 0, 0,
-                                    "Restore only the verified prefix", d->ckpt_accept_prefix, true);
+                                    consent, d->ckpt_accept_prefix, true);
     }
 
     *io_y += p_card_h;

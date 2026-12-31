@@ -32,6 +32,8 @@ using CheckpointProgress = std::function<void(CheckpointPhase)>;
 
 // The stores hold other records than the last point although their counters are equal.
 inline constexpr const char *checkpointDiverged = "Store data changed without an advancing source frontier";
+// The stores are older than the last point.
+inline constexpr const char *checkpointBehind = "Paired stores are behind the published checkpoint";
 
 struct CheckpointLimits {
     // Time depends on what else the machine does. The growth of the WAL files is
