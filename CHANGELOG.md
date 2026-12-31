@@ -1635,6 +1635,8 @@
   is disconnected, and refuses changes that it cannot save.
 - Menus act on the song or playlist you opened them for, also when the list or
   the playing song changes meanwhile.
+- Finding a queue song in the Library continues while the window loads another
+  part of a long queue.
 - Panel sizes, columns and tab order survive an update and are kept for each
   layout. A layout, skin or preference that cannot be saved leaves the previous
   file in place.

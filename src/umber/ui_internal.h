@@ -1454,6 +1454,7 @@ struct mzt_ui {
     uint64_t locate_serial;
     uint64_t locate_connection;
     uint64_t locate_library_rev;
+    uint64_t locate_queue_row;
     uint64_t locate_queue_rev;
     bool locate_queue;
     bool locate_loading;

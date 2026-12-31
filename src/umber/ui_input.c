@@ -3109,7 +3109,7 @@ static uint64_t occurrence_hash(const char *occ) {
 }
 
 static bool lookup_row(const mzt_ui *ui, const char *occ, const mzt_local_source *source) {
-    return occ[0] != '\0' && occurrence_hash(occ) == ui->locate_queue_rev &&
+    return occ[0] != '\0' && occurrence_hash(occ) == ui->locate_queue_row &&
            strcmp(source->file, ui->locate_source.file) == 0 &&
            strcmp(source->version, ui->locate_source.version) == 0;
 }
@@ -3159,7 +3159,8 @@ static void locate_source(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st,
     ui->locate_serial = st->workflows[MZT_WORKFLOW_TRACK_SOURCE].serial;
     ui->locate_connection = st->connection_generation;
     ui->locate_library_rev = st->library_push_rev;
-    ui->locate_queue_rev = queue ? occurrence_hash(occ) : 0U;
+    ui->locate_queue_row = queue ? occurrence_hash(occ) : 0U;
+    ui->locate_queue_rev = st->queue_slice_revision;
     ui->locate_queue = queue;
 }
 
@@ -3169,7 +3170,11 @@ void mzt_sync_track_source(mzt_ui *ui, const mzt_ipc_state *st) {
                               ui->locate_library_rev == st->library_push_rev;
     /* The rows of a new queue revision arrive after its number. */
     if (same_library && ui->locate_queue && st->queue_slice_revision != st->queue_revision) return;
-    if (!same_library || (ui->locate_queue && !lookup_row_kept(ui, st))) {
+    /* Another page of the same revision cannot remove the row. */
+    const bool same_queue = !ui->locate_queue || ui->locate_queue_rev == st->queue_revision ||
+                            lookup_row_kept(ui, st);
+    if (same_queue) ui->locate_queue_rev = st->queue_revision;
+    if (!same_library || !same_queue) {
         ui->locate_serial = 0;
         ui->locate_loading = false;
         source_unavailable(ui);
