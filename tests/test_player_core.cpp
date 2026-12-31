@@ -61,7 +61,8 @@ public:
         m_source = (url);
         m_state = State::Playing;
         playedUrls.push_back(m_source);
-        firstAudioRendered(std::exchange(m_timingAttempt, 0));
+        const auto attempt = std::exchange(m_timingAttempt, 0);
+        if (!startsWithoutSound) firstAudioRendered(attempt);
     }
     void loadPaused(const std::string &url) override
     {
@@ -142,6 +143,7 @@ public:
     std::int64_t position() const override { return positionMs; }
     std::int64_t duration() const override { return durationMs; }
     void fail() { m_state = State::Error; }
+    bool startsWithoutSound = false;
     void failWith(const std::string &code, OutputFailure output = OutputFailure::None)
     {
         errorCode = code;
@@ -411,6 +413,8 @@ public:
         NT_CASE(artworkCompletionMatchesOnlyProvenAccountAndRequestedRef)
         NT_CASE(insertContinuationTracksPreservesPlaybackPlayNextAndUndo)
         NT_CASE(brokenLocalSongIsPassedOver)
+        NT_CASE(brokenSongsThatSoundedDoNotAddUp)
+        NT_CASE(brokenShortQueueStopsAfterOneRound)
         NT_CASE(brokenSongsInARowStopOnTheError)
         NT_CASE(failuresThatAreNotTheSongStayOnTheError)
         NT_CASE(appendAndPlayHonorsExplicitInsertRow)
@@ -559,6 +563,8 @@ public:
     void artworkCompletionMatchesOnlyProvenAccountAndRequestedRef();
     void insertContinuationTracksPreservesPlaybackPlayNextAndUndo();
     void brokenLocalSongIsPassedOver();
+    void brokenSongsThatSoundedDoNotAddUp();
+    void brokenShortQueueStopsAfterOneRound();
     void brokenSongsInARowStopOnTheError();
     void failuresThatAreNotTheSongStayOnTheError();
     void appendAndPlayHonorsExplicitInsertRow();
@@ -5940,8 +5946,38 @@ void PlayerCoreTest::brokenLocalSongIsPassedOver()
     NT_COMPARE(skipped.count(), std::size_t(2));
 }
 
+void PlayerCoreTest::brokenSongsThatSoundedDoNotAddUp()
+{
+    m_core->resetQueue(makeTracks({"/a", "/b", "/c", "/d", "/e", "/f", "/g", "/h", "/i", "/j"}));
+    m_core->playAt(0);
+    // Each song is heard and then breaks off, so the folder can be read.
+    for (int row = 0; row < 9; ++row) {
+        m_backend->failWith("decode_error");
+        NT_TRY_COMPARE_WITH_TIMEOUT(m_core->queueIndex(), row + 1, 1000);
+    }
+}
+
+void PlayerCoreTest::brokenShortQueueStopsAfterOneRound()
+{
+    m_backend->startsWithoutSound = true;
+    m_core->setRepeatMode(RepeatMode::All);
+    m_core->resetQueue(makeTracks({"/a", "/b", "/c"}));
+    m_core->playAt(0);
+    const std::size_t before = m_backend->playedUrls.size();
+    for (int row = 0; row < 2; ++row) {
+        m_backend->failWith("decode_error");
+        NT_TRY_COMPARE_WITH_TIMEOUT(m_core->queueIndex(), row + 1, 1000);
+    }
+    m_backend->failWith("decode_error");
+    nt::wait(30);
+    NT_COMPARE(m_core->queueIndex(), 2);
+    NT_COMPARE(m_backend->playedUrls.size(), before + 2);
+    NT_COMPARE(m_backend->state(), PlaybackBackend::State::Error);
+}
+
 void PlayerCoreTest::brokenSongsInARowStopOnTheError()
 {
+    m_backend->startsWithoutSound = true;
     m_core->resetQueue(makeTracks({"/a", "/b", "/c", "/d", "/e", "/f", "/g", "/h", "/i", "/j"}));
     m_core->playAt(0);
     for (int row = 0; row < 3; ++row) {

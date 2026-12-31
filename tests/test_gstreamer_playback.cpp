@@ -362,6 +362,7 @@ public:
         NT_CASE(playerCorePresentsEveryTrackOnceInAudibleOrder)
         NT_CASE(playNextDuringArmedHandoffChangesTheAudibleSuccessor)
         NT_CASE(damagedSongsDoNotEndPlayback)
+        NT_CASE(songsDamagedInTheMiddleDoNotAddUp)
         NT_CASE(hostStreamFetcherContract)
         NT_CASE(retiringPrerollingPipelineDoesNotDeadlock)
         NT_DATA_CASE(hungClosesDoNotBlockTheNextSong)
@@ -2641,6 +2642,43 @@ public:
         NT_COMPARE(presented, (std::vector<std::string>{tracks.at(0).path, tracks.at(1).path, tracks.at(2).path}));
         NT_COMPARE(positionsAtPresentation, std::vector<std::int64_t>({0, 0, 0}));
         NT_COMPARE(finished, (std::vector<std::string>{tracks.at(0).path, tracks.at(1).path, tracks.at(2).path}));
+    }
+
+    void songsDamagedInTheMiddleDoNotAddUp()
+    {
+        nt::TempDir dir;
+        auto *backend = new GStreamerPlaybackBackend;
+        PlayerCore player(backend);
+        const std::string whole = dir.filePathString("whole.flac");
+        const std::string description = "audiotestsrc num-buffers=60 ! flacenc ! filesink location=" + whole;
+        GstElement *writer = gst_parse_launch(description.c_str(), nullptr);
+        NT_VERIFY(writer != nullptr);
+        gst_element_set_state(writer, GST_STATE_PLAYING);
+        GstBus *bus = gst_element_get_bus(writer);
+        GstMessage *end = gst_bus_timed_pop_filtered(bus, 5 * GST_SECOND,
+            static_cast<GstMessageType>(GST_MESSAGE_EOS | GST_MESSAGE_ERROR));
+        if (end != nullptr) gst_message_unref(end);
+        gst_object_unref(bus);
+        gst_element_set_state(writer, GST_STATE_NULL);
+        gst_object_unref(writer);
+        std::ifstream in(whole, std::ios::binary);
+        std::string bytes((std::istreambuf_iterator<char>(in)), {});
+        NT_VERIFY(bytes.size() > 8192);
+        for (std::size_t i = bytes.size() / 2; i < bytes.size(); ++i) bytes[i] = static_cast<char>(i * 37 % 251);
+        std::vector<Track> tracks;
+        for (int i = 0; i < 7; ++i) {
+            Track track;
+            track.path = dir.filePathString("half" + std::to_string(i) + ".flac");
+            NT_VERIFY(nt::writeFile(track.path, bytes));
+            tracks.push_back(track);
+        }
+        Track last;
+        last.path = dir.filePathString("last.wav");
+        NT_VERIFY(writeToneWav(last.path, 440.0, 300));
+        tracks.push_back(last);
+        player.resetQueue(tracks);
+        player.playAt(0);
+        NT_TRY_COMPARE_WITH_TIMEOUT(player.queueIndex(), 7, 20000);
     }
 
     void damagedSongsDoNotEndPlayback()

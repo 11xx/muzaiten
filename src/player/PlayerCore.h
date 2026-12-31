@@ -703,7 +703,7 @@ private:
     bool m_inOutputSwitch = false;
     bool m_startUserInitiated = true;
     std::ptrdiff_t m_resolutionFailures = 0;
-    // Local songs that failed since one last played to its end.
+    // Local songs that failed without a sound since one was last heard.
     static constexpr int kMaxBrokenSongsInARow = 5;
     int m_brokenSongsInARow = 0;
     // Whether the current source was asked to sound, as opposed to a silent load
