@@ -121,6 +121,23 @@ Quitting leaves a separately started player running. If normal shutdown
 fails, `muzaiten quit --force` also targets the separate player and its
 helpers. It can kill unresponsive processes and lose recent edits.
 
+## Bring ratings from another player
+
+```sh
+muzaiten import ratings ~/.local/share/rhythmbox/rhythmdb.xml
+muzaiten import ratings ~/.local/share/strawberry/strawberry/strawberry.db --apply
+muzaiten import ratings ~/.config/Clementine/clementine.db --apply
+muzaiten import ratings ~/.config/mpd/sticker.sql --music ~/Music --apply
+```
+
+Scan your music in muzaiten first, then keep the player open. Without
+`--apply` the command only counts what it would do. It finds songs by
+their file, so a moved folder does not match. A song that already has a
+rating keeps it unless you add `--replace`. Applied ratings behave like
+ratings that you set yourself, so they [can change the music
+file](data-safety.md#library-contract). The other player's file is only
+read. Its play counts are not imported.
+
 ## Portable files
 
 Import and export work with the player open or closed. Use a new output

@@ -40,6 +40,7 @@
 #include "features/QualityRank.h"
 #include "ipc/IpcSocket.h"
 #include "cli/DesktopControlCli.h"
+#include "cli/RatingsImportCli.h"
 #include "reco/GenreCuration.h"
 #include "reco/RadioProfile.h"
 #include "reco/RadioProfileExchange.h"
@@ -398,6 +399,8 @@ void printUsage()
         "  telemetry-query status|enable|disable|artwork [--missing] [--limit N] [--view queue|current] [--json]\n"
         "                          inspect or toggle debug telemetry and explain artwork resolution\n"
         "  import FILE [--base FILE ...]  import portable data into the selected library\n"
+        "  import ratings FILE [--music FOLDER] [--replace] [--apply]\n"
+        "                          bring star ratings from Rhythmbox, Strawberry, Clementine or MPD\n"
         "  export playlist ID FILE | history LISTENER FILE | library FILE\n"
         "  proposals PLAYLIST [DIGEST [FIRST]]  inspect imported order proposals\n"
         "  matches RECORDING  inspect qualified recording matches\n"
@@ -4000,6 +4003,10 @@ int main(int argc, char **argv) try
         || command == "quit" || command == "playback-timing"
         || command == "navigate" || command == "ui-state")
         return runDesktopControlCli(command, arguments, json);
+    if (command == "import" && !arguments.empty() && arguments.front() == "ratings") {
+        arguments.erase(arguments.begin());
+        return runRatingsImport(std::move(arguments), json);
+    }
     if (command == "import") return runPortableImport(arguments, json);
     if (command == "export") return runPortableExport(arguments, json);
     if (command == "matches") return runPortableMatches(arguments, json, false);
