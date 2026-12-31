@@ -63,7 +63,21 @@ class CoreAnalysis(unittest.TestCase):
         self.profile = self.root / "profile"
         self.store = self.profile / "data/features.sqlite"
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("MUZAITEN_")}
-        self.env.update(MUZAITEN_STATE_ROOT=str(self.profile), MUZAITEN_DEMO_SILENT_AUDIO="1")
+        # An installed helper or model cache of the account takes no part.
+        self.env.update(MUZAITEN_STATE_ROOT=str(self.profile), MUZAITEN_DEMO_SILENT_AUDIO="1",
+                        HOME=str(self.root / "home"), XDG_CACHE_HOME=str(self.root / "home/cache"),
+                        XDG_DATA_HOME=str(self.root / "home/data"))
+        self.requests = self.root / "requests"
+        self.provider = self.root / "provider"
+        self.provider.write_text(f"""#!{sys.executable}
+import json, sys
+request = json.load(sys.stdin)
+with open({str(self.requests)!r}, "a") as log:
+    print(request["operation"], file=log)
+result = {{"capability": "clap", "protocol_versions": [1], "operations": ["capabilities", "model-download"]}}
+print(json.dumps({{"protocol_version": 1, "request_id": request["request_id"], "event": "result", "result": result}}))
+""")
+        self.provider.chmod(0o755)
 
     def scan(self):
         """Create a Core library and scan the media folder into it. The older library gets no song."""
@@ -92,8 +106,8 @@ class CoreAnalysis(unittest.TestCase):
 
         status = json.loads(features(self.env, "status", "--json").stdout)
         self.assertEqual(status["files"], 2, status)
-        features(self.env, "status", "--semantic-only", "--json")
-        features(self.env, "doctor", "--json")
+        features(self.env, "status", "--semantic-only", "--provider", self.provider, "--json")
+        features(self.env, "doctor", "--provider", self.provider, "--json")
 
         # The desktop names the stores of the profile that it opened.
         data = self.profile / "data"
@@ -139,11 +153,25 @@ class CoreAnalysis(unittest.TestCase):
         imported = json.loads(features(self.env, "pack", "import", pack, "--dry-run", "--json").stdout)
         self.assertEqual(imported["operation"], "import", imported)
 
+    def test_analysis_never_writes_into_another_store(self):
+        tone(self.media / "Tin river.wav", 310)
+        self.scan()
+        data = self.profile / "data"
+        alias = self.profile / "features-link.sqlite"
+        os.link(self.profile / "state/state.sqlite", alias)
+        core = next((data / "generations" / self.generation).glob("*.sqlite"))
+        for other in (self.profile / "state/state.sqlite", data / "library.sqlite", alias, core):
+            before = other.read_bytes()
+            result = subprocess.run([str(FEATURES), "features", "refresh", "--no-semantic", "--features", str(other)],
+                                    env=self.env, capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(result.returncode, 0, other)
+            self.assertEqual(other.read_bytes(), before, other)
+
     def test_download_reaches_the_provider(self):
         tone(self.media / "Copper rain.wav", 300)
         self.scan()
-        refused = features(self.env, "model", "download", "--provider", self.root / "absent", "--json", code=3)
-        self.assertIn("was not found", refused.stderr)
+        features(self.env, "model", "download", "--provider", self.provider, "--json")
+        self.assertIn("model-download", self.requests.read_text().split())
 
 
 class CarriedOverAnalysis(unittest.TestCase):

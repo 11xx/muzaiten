@@ -562,6 +562,7 @@ muzaiten::native::Json run(std::vector<std::string> arguments)
     if (featuresPath.empty()) {
         featuresPath = generation.features();
     }
+    generation.checkFeaturesFile(featuresPath);
     std::error_code ec;
     if (!std::filesystem::is_regular_file(std::filesystem::path(featuresPath), ec)) {
         fail(4, "Feature store is absent; run refresh first.");

@@ -711,6 +711,8 @@ void bindScalarRow(SqliteStmt &stmt, const std::string &path, const std::optiona
     bindScalarFieldsAfterKey(stmt, features);
 }
 
+void refuseNewerSchema(const SqliteDb &database, const std::string &path);
+
 SqliteDb openFeaturesDatabase(const std::string &path)
 {
     const std::filesystem::path fsPath = qtFsPath(path);
@@ -722,7 +724,7 @@ SqliteDb openFeaturesDatabase(const std::string &path)
     SqliteOpenOptions opts;
     opts.readOnly = false;
     opts.createIfMissing = true;
-    opts.walMode = true;
+    opts.walMode = false;
     opts.foreignKeys = false;
     opts.synchronousNormal = true;
     opts.busyTimeoutMs = 5000;
@@ -730,6 +732,9 @@ SqliteDb openFeaturesDatabase(const std::string &path)
     if (!opened) {
         fail(std::format("opening {}: {}", path, toQString(opened.error())));
     }
+    // The journal mode stays in the file, so a refused store keeps its own.
+    refuseNewerSchema(*opened, path);
+    execSql(*opened, "PRAGMA journal_mode = WAL;");
     return std::move(*opened);
 }
 
@@ -944,8 +949,13 @@ void refuseNewerSchema(const SqliteDb &database, const std::string &path)
 {
     if (!database.hasTable("meta")) return;
     auto version = prepareOrFail(database, "SELECT value FROM meta WHERE key = 'schema_version';");
+    if (!stepOrFail(version)) return;
+    const std::string text = colQString(version, 0);
     int recorded = 0;
-    if (stepOrFail(version) && parseIntStrict(colQString(version, 0), recorded) && recorded > kSchemaVersion) {
+    if (!parseIntStrict(text, recorded)) {
+        failWithCode(4, std::format("feature store unsupported: {} has the unknown schema version \"{}\"", path, text));
+    }
+    if (recorded > kSchemaVersion) {
         failWithCode(4, std::format("feature store unsupported: {} has schema version {}, newer than this build's {}",
                                     path, recorded, kSchemaVersion));
     }
@@ -2923,6 +2933,10 @@ struct MaterializedStaleReps {
     std::vector<StaleRep> decodes;
 };
 
+// Songs that this run measured on request, although their results were current.
+constexpr std::string_view kMeasuredAgainTable =
+    "CREATE TEMP TABLE IF NOT EXISTS measured_again(path TEXT PRIMARY KEY);";
+
 MaterializedStaleReps materializeStaleReps(const SqliteDb &database)
 {
     // Matches featureRowFresh: missing row, older version, and NULL version
@@ -2944,13 +2958,13 @@ MaterializedStaleReps materializeStaleReps(const SqliteDb &database)
         "      LEFT JOIN features feat"
         "        ON feat.content_group_id = f.content_group_id "
         "      WHERE f.content_group_id IS NOT NULL AND f.status = 'ok' "
-        "        AND (feat.version IS NULL OR feat.version != ?) "
+        "        AND (feat.version IS NULL OR feat.version != ?1 OR f.content_group_id IN "
+        "             (SELECT content_group_id FROM files WHERE path IN (SELECT path FROM temp.measured_again))) "
         "      GROUP BY f.content_group_id) s "
-        "LEFT JOIN file_features ff ON ff.path = s.path AND ff.version = ? "
+        "LEFT JOIN file_features ff ON ff.path = s.path AND ff.version = ?1 "
         "ORDER BY ff.version IS NOT NULL DESC, "
         "CASE WHEN ff.version IS NULL THEN s.path END, s.content_group_id;");
     reps.bind(1, std::string_view(Dsp::kDspVersion));
-    reps.bind(2, std::string_view(Dsp::kDspVersion));
 
     MaterializedStaleReps stale;
     while (stepOrFail(reps)) {
@@ -3011,6 +3025,7 @@ FeatureFillResult ensureFeatureRows(SqliteDb &database,
                                     std::chrono::steady_clock::time_point scanStarted)
 {
     FeatureFillResult result;
+    execSql(database, kMeasuredAgainTable);
     MaterializedStaleReps stale = materializeStaleReps(database);
     replaceUnreadableRepresentatives(database, stale.decodes);
     loadRepresentativeDurations(database, stale.decodes);
@@ -3596,7 +3611,6 @@ Json runNativeRefresh(const RefreshOptions &options)
 
     const auto scanStarted = std::chrono::steady_clock::now();
     SqliteDb database = openFeaturesDatabase(options.featuresPath);
-    refuseNewerSchema(database, options.featuresPath);
     initSchema(database);
     retryUnverifiedFailures(database);
 
@@ -3696,10 +3710,10 @@ Json runNativeRefresh(const RefreshOptions &options)
 
     auto fileFeaturesUpsert = prepareFileFeaturesUpsert(database);
     auto fileFeaturesDelete = prepareOrFail(database, "DELETE FROM file_features WHERE path = ?;");
-    // A current group row counts as known, so a forced measurement removes it
-    // and the feature phase writes it again.
-    auto groupFeaturesDelete = prepareOrFail(
-        database, "DELETE FROM features WHERE content_group_id = (SELECT content_group_id FROM files WHERE path = ?);");
+    // A current group row counts as known, so the feature phase needs to hear
+    // which songs were measured on request. It replaces their rows then.
+    execSql(database, kMeasuredAgainTable);
+    auto measuredAgain = prepareOrFail(database, "INSERT OR IGNORE INTO temp.measured_again VALUES(?);");
     beginTransaction(database);
     int uncommitted = 0;
     auto lastCommit = std::chrono::steady_clock::now();
@@ -3749,9 +3763,9 @@ Json runNativeRefresh(const RefreshOptions &options)
             upsertFileFeatures(fileFeaturesUpsert, analysis.candidate.path, analysis.scalars);
             writeAnalysisSource(database, analysis);
             if (options.force) {
-                groupFeaturesDelete.resetAndClear();
-                bindQText(groupFeaturesDelete, 1, analysis.candidate.path);
-                execPrepared(groupFeaturesDelete);
+                measuredAgain.resetAndClear();
+                bindQText(measuredAgain, 1, analysis.candidate.path);
+                execPrepared(measuredAgain);
             }
         } else {
             fileFeaturesDelete.resetAndClear();
@@ -4313,6 +4327,7 @@ IndexesOptions parseIndexes(std::vector<std::string> arguments)
     if (options.featuresPath.empty()) {
         options.featuresPath = generation.features(false);
     }
+    generation.checkFeaturesFile(toStdString(options.featuresPath));
     return options;
 }
 
@@ -4370,6 +4385,7 @@ ProviderOptions parseProviderOptions(std::vector<std::string> arguments, bool qu
     }
     const auto generation = StoreGeneration::process({toStdString(options.featuresPath), toStdString(statePath)});
     if (options.featuresPath.empty()) options.featuresPath = generation.features(false);
+    generation.checkFeaturesFile(toStdString(options.featuresPath));
     options.statePath = statePath.empty() ? generation.settings() : generation.inputFile(toStdString(statePath));
     return options;
 }
@@ -4652,6 +4668,7 @@ RefreshOptions parseRefresh(std::vector<std::string> arguments)
     const auto generation = StoreGeneration::process(
         {toStdString(options.featuresPath), toStdString(libraryPath), toStdString(statePath)});
     if (options.featuresPath.empty()) options.featuresPath = generation.features();
+    generation.checkFeaturesFile(toStdString(options.featuresPath));
     options.libraryPath = libraryPath.empty() ? generation.library() : generation.inputFile(toStdString(libraryPath));
     // An isolated profile can still name another library file to analyze.
     if (options.libraryPath.path() == generation.library(false).path()) options.corePath = generation.selectedCore();

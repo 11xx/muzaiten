@@ -1135,6 +1135,23 @@ std::string StoreGeneration::features(bool create) const
     return child(AppPaths::dataDir(m_profile, create), featuresName);
 }
 
+void StoreGeneration::checkFeaturesFile(const std::string &path) const
+{
+    std::vector<std::string> others{library(false).path(), playlists(false).path(), history(false).path(),
+                                    settings(false).path(), child(AppPaths::dataDir(m_profile, false), libraryName),
+                                    child(AppPaths::stateDir(m_profile, false), settingsName)};
+    if (m_selected) {
+        others.push_back(m_selected->corePath().filePath());
+        others.push_back(m_selected->filePath());
+    }
+    const auto named = StorePaths::absolute(path);
+    for (const auto &other : others) {
+        std::error_code ec;
+        if (named == StorePaths::absolute(other) || std::filesystem::equivalent(path, other, ec))
+            throw Refusal(path, "This file is another store of the library, not a feature store");
+    }
+}
+
 std::string StoreGeneration::artwork(bool create) const
 {
     return child(AppPaths::cacheDir(m_profile, create), artworkName);
