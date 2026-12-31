@@ -4311,7 +4311,10 @@ ProviderOptions parseProviderOptions(std::vector<std::string> arguments, bool qu
     std::string statePath;
     for (std::size_t index = 0; index < arguments.size(); ++index) {
         const std::string word = arguments.at(index);
-        if (word == "--features" || word == "--state"
+        if (queryCommand && word.starts_with("--text=") && options.text.empty()) {
+            // The search text as typed, which can itself look like an option.
+            options.text = word.substr(std::string_view("--text=").size());
+        } else if (word == "--features" || word == "--state"
             || word == "--provider" || word == "--device"
             || word == "--components") {
             if (index + 1 >= arguments.size()) {
@@ -4486,6 +4489,7 @@ void printUsage()
         "  Local scalar features only. Taste/history absent; content hashes identify recordings.\n"
         "model download [--components full|audio] [--state PATH] [--provider PATH] [--json|--progress=jsonl]\n"
         "query TEXT [--state PATH] [--provider PATH] [--device auto|cuda|cpu] [--json]\n"
+        "query --text=TEXT [options] (for a text that starts with --)\n"
         "neighbors --force [--features PATH] [--state PATH] [--provider PATH] [--json|--progress=jsonl]\n",
         stderr);
 }
