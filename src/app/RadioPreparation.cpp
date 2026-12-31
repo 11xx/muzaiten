@@ -86,13 +86,13 @@ struct ArtistQueryMatcher {
 // 0 when neither carries a parseable year.
 int trackYear(const Track &track)
 {
-    const std::string &date = !track.originalDate.empty() ? track.originalDate : track.date;
-    if (date.size() < 4) {
-        return 0;
+    for (const std::string *date : {&track.originalDate, &track.date}) {
+        if (date->size() < 4) continue;
+        int year = 0;
+        const auto [ptr, ec] = std::from_chars(date->data(), date->data() + 4, year);
+        if (ec == std::errc() && ptr == date->data() + 4 && year > 0) return year;
     }
-    int year = 0;
-    const auto [ptr, ec] = std::from_chars(date.data(), date.data() + 4, year);
-    return (ec == std::errc() && ptr == date.data() + 4) ? year : 0;
+    return 0;
 }
 
 std::pair<std::unordered_map<std::string, std::string>, std::unordered_set<std::string>>
