@@ -8,6 +8,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 
@@ -52,6 +53,64 @@ class FrontCommandTest(unittest.TestCase):
                 result = self.run_front(*command)
                 self.assertEqual((result.returncode, result.stdout, result.stderr),
                                  (code, "", f"muzaiten: {reason}\n"))
+
+    def serve(self):
+        """Stand in for the player and return the requests that reach it."""
+        state = self.root / "profile"
+        self.env["MUZAITEN_STORE_GENERATION"] = "legacy"
+        identity = hashlib.sha1(str(state / "state").encode()).hexdigest()[:8]
+        path = Path(self.env["XDG_RUNTIME_DIR"]) / f"muzaiten-{identity}.sock"
+        self.addCleanup(path.unlink)
+        listener = socket.socket(socket.AF_UNIX)
+        self.addCleanup(listener.close)
+        listener.bind(str(path))
+        listener.listen()
+        requests = []
+
+        def answer():
+            while True:
+                try:
+                    connection, _ = listener.accept()
+                except OSError:
+                    return
+                with connection, connection.makefile("rb") as lines:
+                    requests.append(json.loads(lines.readline()))
+                    connection.sendall(b'{"ok":true}\n')
+
+        threading.Thread(target=answer, daemon=True).start()
+        return state, requests
+
+    def test_help_after_a_command_does_nothing(self):
+        state, requests = self.serve()
+        for words in (("queue-clear", "--help"), ("queue-clear", "-h"), ("stop", "--help"), ("--json", "next", "--help"),
+                      ("rate", "5", "--help"), ("volume", "0", "-h"), ("enqueue", "--play", "song.flac", "--help"),
+                      ("jump", "2", "--help"), ("extensions", "disable", "sample", "--help"),
+                      ("runtime", "stop", "--help"), ("runtime", "--help"), ("quit", "--force", "--help"),
+                      ("raise", "--help"), ("search", "--clear-cache", "--help"), ("genre-alias", "list", "--help"),
+                      ("legacy-bridge", "upgrade", "--help"), ("checkpoint", "advance", "folder", "--help"),
+                      ("import", "file", "--help"), ("features", "refresh", "--help"), ("gui", "--help")):
+            with self.subTest(words=words):
+                result = self.run_front("--state-root", str(state), *words)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("Usage: ", result.stdout + result.stderr)
+        self.assertEqual(requests, [])
+
+    def test_words_that_a_command_does_not_take_are_refused(self):
+        state, requests = self.serve()
+        for words in (("queue-clear", "now"), ("queue-clear", "--all"), ("next", "2"), ("stop-radio", "x"),
+                      ("status", "x"), ("toggle", "x")):
+            with self.subTest(words=words):
+                result = self.run_front("--state-root", str(state), *words)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(f'takes no "{words[1]}"', result.stderr)
+        self.assertEqual(requests, [])
+        for words in (("queue-clear",), ("extensions", "connect", "sample"), ("extensions-log", "sample"),
+                      ("play-extension", "sample", "song"), ("queue", "3"), ("rate", "4")):
+            with self.subTest(words=words):
+                requests.clear()
+                result = self.run_front("--state-root", str(state), *words)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(len(requests), 1)
 
     def test_bare_command_uses_display_selection_and_exec(self):
         self.stub()

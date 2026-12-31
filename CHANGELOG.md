@@ -1215,6 +1215,9 @@
 
 ### Fixed
 
+- `--help` or `-h` after any `muzaiten` command shows help and does nothing
+  else. `muzaiten queue-clear --help` cleared the queue. A command that takes no
+  values refuses extra words with an error instead of ignoring them.
 - The player starts right away after it was killed in the first moment of an
   earlier start. An empty lock file refused every start for about 30 seconds.
 - After an older library is upgraded, its songs can be browsed, searched,

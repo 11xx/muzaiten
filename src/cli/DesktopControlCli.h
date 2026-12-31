@@ -17,4 +17,5 @@ std::string connectToDesktopOwner(muzaiten::native::UnixClientSocket &socket, co
 // library that stays closed, before it has opened any. Empty otherwise.
 std::optional<muzaiten::native::Json> runtimeWithoutLibrary();
 int forceQuitProfile(const std::string &state, const std::string &generation, int timeout, bool json);
+void printQuitUsage();
 int runDesktopControlCli(const std::string &command, std::vector<std::string> arguments, bool json);

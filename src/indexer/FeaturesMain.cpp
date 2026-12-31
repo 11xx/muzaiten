@@ -4741,6 +4741,12 @@ int runFeatures(int argc, char **argv)
         return 2;
     }
 
+    const auto end = std::ranges::find(arguments, std::string("--"));
+    if (std::any_of(arguments.begin(), end, [](const auto &word) { return word == "--help" || word == "-h"; })) {
+        printUsage();
+        return 0;
+    }
+
     const std::string command = takeFirst(arguments);
     try {
         if (command == "refresh") {
@@ -4770,10 +4776,6 @@ int runFeatures(int argc, char **argv)
         }
         if (command == "neighbors") {
             return runNeighbors(parseProviderOptions(arguments, false));
-        }
-        if (command == "--help" || command == "-h") {
-            printUsage();
-            return 0;
         }
         failWithCode(2, std::format("unknown command \"{}\"", command));
     } catch (const FeaturesPack::Error &error) {
