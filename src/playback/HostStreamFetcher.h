@@ -144,9 +144,6 @@ public:
     std::string lastFailureCode() const;
     bool isCancelled() const { return m_cancelled.load(std::memory_order_acquire); }
     bool readerOpen() const { return m_readerOpen.load(std::memory_order_acquire); }
-    // The connection has delivered the rest of the item. Its last part can still
-    // wait for room in the buffer.
-    bool restReceived() const { return m_restReceived.load(std::memory_order_acquire); }
     std::uint64_t seekGeneration() const { return m_seekGeneration.load(std::memory_order_acquire); }
     std::uint64_t eosSeekGeneration() const { return m_eosSeekGeneration.load(std::memory_order_acquire); }
 
@@ -192,7 +189,6 @@ private:
     std::atomic<bool> m_cancelled{false};
     std::atomic<bool> m_readFinishedNotified{false};
     std::atomic<bool> m_readerOpen{false};
-    std::atomic<bool> m_restReceived{false};
     std::atomic<std::uint64_t> m_seekGeneration{1};
     std::atomic<std::uint64_t> m_eosSeekGeneration{0};
 
