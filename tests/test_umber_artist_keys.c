@@ -106,6 +106,13 @@ int main(void) {
                     cases[i].mod != SDL_KMOD_NONE ? "Alt+Space" : "Space", cases[i].mode, cases[i].label, group);
             ++failures;
         }
+        /* A second key press keeps the group that is still loading. */
+        char again[256];
+        press(cases[i].mod, again, sizeof(again));
+        if (again[0] != '\0') {
+            fprintf(stderr, "a second key press replaced the first group with \"%s\"\n", again);
+            ++failures;
+        }
         mzt_ui_destroy(ui);
         mzt_ipc_destroy(ipc);
         close(peer);

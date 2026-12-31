@@ -1647,6 +1647,8 @@
 - Skin numbers keep their exact value when the skin is saved.
 - Deleting a saved queue and resetting **Genre Curation** ask first.
 - `Space` and `Alt+Space` in the first Library panel queue the whole group.
+  A second group added while the first is loading asks you to try again and
+  keeps the first.
 - Long names, long tracks and many playlists are shown in full or can be
   scrolled to.
 - The window opens again after a reset of the graphics driver while music keeps

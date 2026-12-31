@@ -14705,6 +14705,13 @@ bool mzt_ipc_queue_library_ex(mzt_ipc *c, mzt_library_queue_action action, const
     if (c == NULL || c->st.conn != MZT_CONN_CONNECTED || (artist[0] == '\0' && album_count == 0U)) {
         return false;
     }
+    /* A selection that is still loading would be lost. Only Play replaces Play. */
+    if (c->library_queue.query_prefix != NULL &&
+        (action != MZT_LIBRARY_QUEUE_PLAY || c->library_queue.action != MZT_LIBRARY_QUEUE_PLAY)) {
+        mzt_ipc_push_notice(c, "library-tracks", "The previous selection is still loading. Try again.", "",
+                            true, false, 7000);
+        return false;
+    }
     clear_library_queue(c);
     c->library_queue.serial++;
     c->library_queue.action = action;
