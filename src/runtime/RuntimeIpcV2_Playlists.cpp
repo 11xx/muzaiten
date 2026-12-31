@@ -4469,11 +4469,15 @@ Json RuntimeIpcV2::handlePlaylistEdit(const std::string &command, const Json &ar
                 }
                 desired.push_back(item.id);
             }
-            for (const auto &[_, old] : std::as_const(oldItems))
-                if (ok) ok = db.removeItem(old.id);
+            // Each removal renumbers every row after it. The rows to remove go to the
+            // end first and leave from there, so nothing is renumbered.
+            const auto kept = desired.size();
+            for (const auto &[oldId, _] : std::as_const(oldItems)) desired.push_back(oldId);
+            if (ok) ok = db.reorderItems(legacyId, desired);
+            for (auto last = desired.size(); ok && last > kept; --last) ok = db.removeItem(desired[last - 1]);
             if (ok && before.playlist.comment != after.playlist.comment)
                 ok = db.setPlaylistComment(legacyId, after.playlist.comment);
-            if (ok) ok = db.reorderItems(legacyId, desired) && db.commitBatch();
+            if (ok) ok = db.commitBatch();
             if (!ok) {
                 const auto error = db.lastError();
                 db.rollbackBatch();
