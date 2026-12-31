@@ -265,6 +265,7 @@ struct HttpClient::Impl {
         bool headersDispatched = false;
         bool suppressBodyForRedirect = false;
         bool paused = false;
+        curl_socket_t readSocket = CURL_SOCKET_BAD;
         bool cancelled = false;
         bool bodyOverflow = false;
     };
@@ -329,6 +330,7 @@ struct HttpClient::Impl {
         tr.headersDispatched = false;
         tr.suppressBodyForRedirect = false;
         tr.paused = false;
+        tr.readSocket = CURL_SOCKET_BAD;
         tr.bodyOverflow = false;
         tr.errorBuf[0] = '\0';
 
@@ -752,7 +754,7 @@ struct HttpClient::Impl {
         return true;
     }
 
-    static int socketCallback(CURL *, curl_socket_t s, int what, void *userp, void *)
+    static int socketCallback(CURL *easy, curl_socket_t s, int what, void *userp, void *)
     {
         auto *self = static_cast<Impl *>(userp);
         const int fd = static_cast<int>(s);
@@ -766,6 +768,13 @@ struct HttpClient::Impl {
         uint32_t events = 0;
         if (what == CURL_POLL_IN || what == CURL_POLL_INOUT) {
             events |= EPOLLIN;
+            // Pausing removes the socket from the poll set. For a dedicated
+            // HTTP/1 stream it still belongs to this transfer until completion.
+            Transfer *tr = nullptr;
+            ::curl_easy_getinfo(easy, CURLINFO_PRIVATE, &tr);
+            if (tr != nullptr && tr->streaming && tr->request.http1Only) {
+                tr->readSocket = s;
+            }
         }
         if (what == CURL_POLL_OUT || what == CURL_POLL_INOUT) {
             events |= EPOLLOUT;
@@ -1036,7 +1045,11 @@ HttpClient::PausedPeerStatus HttpClient::inspectPausedPeer(RequestId id) const n
     curl_socket_t sockfd = CURL_SOCKET_BAD;
     if (::curl_easy_getinfo(tr.easy, CURLINFO_ACTIVESOCKET, &sockfd) != CURLE_OK
         || sockfd == CURL_SOCKET_BAD) {
-        return status;
+        // Some libcurl versions expose ACTIVESOCKET only after completion.
+        sockfd = tr.readSocket;
+        if (sockfd == CURL_SOCKET_BAD) {
+            return status;
+        }
     }
 
     pollfd pfd{};

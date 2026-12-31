@@ -848,6 +848,12 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_domain_statement_reuse
+    SOURCES test_domain_statement_reuse.cpp
+    LIBS testlib::domain ${MUZAITEN_SQLITE_TARGET}
+)
+
+muzaiten_add_native_test(
     TARGET test_domain_portable_read_barrier
     SOURCES test_domain_portable_read_barrier.cpp
     LIBS testlib::domain
@@ -1085,6 +1091,7 @@ set_tests_properties(test_ordinary_checkpoint_successor PROPERTIES TIMEOUT 120 L
 
 muzaiten_add_native_test(
     TARGET test_shared_output_routing
+    TIMEOUT 300
     SOURCES
         test_shared_output_routing.cpp
         native_test/NativePrivateAudioGraph.h

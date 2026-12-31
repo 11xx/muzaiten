@@ -1,0 +1,31 @@
+#!/bin/bash
+# Run a command with the toolchain that tools/cloud/setup.sh installed.
+set -eu
+[[ $# -gt 0 ]] || { echo 'Usage: tools/cloud/run COMMAND [ARG...]' >&2; exit 2; }
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+checkout=$(cd "$here/../.." && pwd)
+for root in "${MUZAITEN_TOOLCHAIN:-}" "$HOME/.cache/muzaiten-toolchain" /opt/muzaiten-toolchain; do
+    [[ -f $root/stamp ]] && break
+done
+[[ -f $root/stamp ]] || { echo 'There is no toolchain. Run tools/cloud/setup.sh first.' >&2; exit 1; }
+[[ $(cat "$here/setup.sh" "$here/packages.lock" | sha256sum) == "$(< "$root/stamp")" ]] \
+    || echo "The toolchain in $root is not the one this checkout asks for. Run tools/cloud/setup.sh." >&2
+
+# The toolchain supplies the system directories. Everything else, such as home
+# and /tmp, stays the machine's own.
+binds=()
+for path in /*; do
+    case $path in
+        /bin | /sbin | /lib* | /usr | /etc | /var | /run | /boot | /dev | /proc | /sys) ;;
+        *) [[ -d $path && ! -L $path ]] && binds+=(--bind "$path" "$path") ;;
+    esac
+done
+lib=$root/usr/lib/x86_64-linux-gnu
+exec "$lib/ld-linux-x86-64.so.2" --library-path "$lib" "$root/usr/bin/bwrap" \
+    --die-with-parent --unshare-pid "${binds[@]}" \
+    --ro-bind "$root/usr" /usr --ro-bind "$root/etc" /etc --ro-bind "$root/var" /var \
+    --ro-bind /etc/passwd /etc/passwd --ro-bind /etc/group /etc/group \
+    --symlink usr/bin /bin --symlink usr/sbin /sbin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
+    --dir /run --dev /dev --proc /proc --bind "$checkout" "$checkout" --chdir "$PWD" \
+    --setenv PATH /usr/bin:/usr/sbin --setenv LANG C.UTF-8 \
+    -- "$@"
