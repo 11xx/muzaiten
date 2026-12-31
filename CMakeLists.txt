@@ -1372,6 +1372,7 @@ add_executable(muzaiten-umber
     src/umber/ui_settings.c
     src/umber/ui_dialogs.c
     src/umber/ui_input.c
+    src/umber/ui_welcome.c
     src/umber/ui_access.c
     src/umber/ui_access_actions.c
     src/umber/access_host.c

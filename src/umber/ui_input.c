@@ -13253,6 +13253,8 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
         if (contained && mzt_has_any_overlay(ui)) return true;
         if (!ui->has_gframe) return false;
 
+        if (mzt_welcome_click(ui, ipc, win, mx, my)) return true;
+
         /* Library floating corner icon buttons (checked before underlying scrollbars/rows) */
         if (ui->view == MZT_VIEW_LIBRARY) {
             if (ui->last_as_corner_box.width > 1.0f && mzt_point_in_box(mx, my, &ui->last_as_corner_box)) {
@@ -14621,6 +14623,9 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
         if (!contained && ui->player_focus) {
             if (mzt_ui_has_focused_text_input(ui)) ui->player_focus = 0;
             else if (player_key(ui, ipc, st, win, &ev->key)) return true;
+        } else if (!contained && !mzt_ui_has_focused_text_input(ui) && !mzt_has_any_overlay(ui) &&
+                   mzt_welcome_key(ui, ipc, win, key, mzt_kb_norm_mod(key, mod), ev->key.repeat)) {
+            return true;
         }
         if (!contained && ui->psb_open && ui->psb_input.focused)
             return handle_psb_key(ui, key, mod, st, win);

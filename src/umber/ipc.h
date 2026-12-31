@@ -1311,6 +1311,7 @@ typedef struct mzt_ipc_state {
     bool scan_running;
     char scan_text[192];
     double scan_progress;
+    uint64_t scan_starts; /* scans this window asked for and the runtime accepted */
     int scan_pending_fill_count;
     bool scan_fill_paused;
     bool scan_settling;

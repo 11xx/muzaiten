@@ -8938,6 +8938,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
     ui->last_as_corner_box = (gishur_box){0};
     ui->last_album_corner_box = (gishur_box){0};
     ui->last_track_corner_box = (gishur_box){0};
+    ui->welcome.visible = false;
     ui->last_tuner_bar_box = (gishur_box){0};
     ui->last_queue_load_more_box = (gishur_box){0};
     ui->last_queue_autoplay_reason_box = (gishur_box){0};
@@ -12442,6 +12443,12 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                                        ra_clip);
             }
         }
+    }
+
+    if (mzt_welcome_wanted(ui, ipc) && mzt_find_box_ui(ui, &gf, ID_CENTER_PANE, &b)) {
+        /* Nothing under the panel is worth sorting or grouping yet. */
+        ui->last_album_corner_box = ui->last_track_corner_box = (gishur_box){0};
+        mzt_welcome_emit(ui, ipc, &b, allow_hover);
     }
 
     /* 5b. Record & draw splitter hover/drag highlights */
