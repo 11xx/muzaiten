@@ -370,6 +370,7 @@ Totals playWorld(std::uint64_t seed, World &world, const Options &options)
         std::unordered_set<int> picks;
         std::vector<int> recentArtists{seedSong.artist};
         int run = 0;
+        bool redraw = false;
         for (int position = 0; position < options.length; ++position) {
             if (static_cast<int>(queue.size()) - position <= kRefillThreshold) refill(kBatch);
             if (position >= static_cast<int>(queue.size())) {
@@ -379,6 +380,19 @@ Totals playWorld(std::uint64_t seed, World &world, const Options &options)
             const int index = queue[static_cast<std::size_t>(position)];
             const Song &song = world.songs[static_cast<std::size_t>(index)];
             session.notePlayed(song.track);
+            if (redraw) {
+                // The next song has started before the waiting ones are replaced.
+                redraw = false;
+                const int waiting = static_cast<int>(queue.size()) - position - 1;
+                std::vector<std::string> returned;
+                for (int i = 0; i < waiting; ++i) {
+                    returned.push_back(world.songs[static_cast<std::size_t>(queue.back())].candidate.path);
+                    queued.erase(returned.back());
+                    queue.pop_back();
+                }
+                returnPicks(session, returned);
+                refill(std::max(waiting, 1));
+            }
 
             const double closeness = dot(song.latent, seedSong.latent);
             double utility = 0.6 + 2.0 * (closeness - 0.45) / 0.35 * 0.5 + 0.8 * song.liking;
@@ -418,18 +432,7 @@ Totals playWorld(std::uint64_t seed, World &world, const Options &options)
             if (steered) ++totals.unwantedSkipped;
             totals.longestRun = std::max(totals.longestRun, ++run);
             if (run == 3) ++totals.runs;
-            // A build that learns from a skip also replaces the picks that wait.
-            if (tellSkipped(session, song.track)) {
-                const int waiting = static_cast<int>(queue.size()) - position - 1;
-                std::vector<std::string> returned;
-                for (int i = 0; i < waiting; ++i) {
-                    returned.push_back(world.songs[static_cast<std::size_t>(queue.back())].candidate.path);
-                    queued.erase(world.songs[static_cast<std::size_t>(queue.back())].candidate.path);
-                    queue.pop_back();
-                }
-                returnPicks(session, returned);
-                refill(std::max(waiting, 1));
-            }
+            redraw = tellSkipped(session, song.track);
         }
         totals.artists += static_cast<int>(artists.size());
         if (number % 2 == 1) {
