@@ -140,6 +140,14 @@ int main(void) {
     group_by("album_artist", "Mira");
     choose("Go to album");
     assert(strcmp(ui->selected_facet, "Mira") == 0 && strcmp(ui->selected_album, "Night Mix") == 0);
+    /* A filter hides the album artist from the panel. */
+    group_by("album_artist", "Nadir");
+    choose("Go to album");
+    assert(strcmp(ui->selected_facet, "Various Artists") == 0);
+    /* A genre with the name of the artist is no artist. */
+    group_by("genre", "Mira");
+    choose("Go to album");
+    assert(ui->selected_facet[0] == '\0');
     group_by("genre", "Jazz");
     choose("Go to album");
     assert(ui->selected_facet[0] == '\0' && strcmp(ui->selected_album, "Night Mix") == 0);

@@ -1637,6 +1637,8 @@
   the playing song changes meanwhile.
 - Finding a queue song in the Library continues while the window loads another
   part of a long queue.
+- **Go to album** opens the album of the right artist when the Library was
+  filtered to another one.
 - Panel sizes, columns and tab order survive an update and are kept for each
   layout. A layout, skin or preference that cannot be saved leaves the previous
   file in place.
