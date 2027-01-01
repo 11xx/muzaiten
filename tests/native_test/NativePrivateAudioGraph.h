@@ -15,7 +15,9 @@
 #include <chrono>
 #include <csignal>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -358,16 +360,25 @@ public:
         // Rises are counted only past a threshold on both sides, so noise near
         // zero does not count.
         bool low = false;
-        std::size_t rises = 0, first = 0, last = 0;
+        std::size_t last = 0;
+        std::vector<std::size_t> periods;
         const auto samples = capture(sink, ms);
         for (std::size_t i = 0; i < samples.size(); ++i) {
             if (samples[i] < -1000) low = true;
             if (samples[i] <= 1000 || !low) continue;
             low = false;
-            if (rises++ == 0) first = i;
+            if (last > 0) periods.push_back(i - last);
             last = i;
         }
-        return rises < 2 ? 0.0 : 8000.0 * static_cast<double>(rises - 1) / static_cast<double>(last - first);
+        if (periods.size() < 20) return 0.0;
+        // The middle half of the periods: a dropout on a busy machine makes a few
+        // of them long, a wrong format changes all of them.
+        std::ranges::sort(periods);
+        if (periods.back() > 400) // 50 ms
+            std::fprintf(stderr, "%zu waves, with a gap of %zu ms\n", periods.size(), periods.back() / 8);
+        const auto quarter = static_cast<std::ptrdiff_t>(periods.size() / 4);
+        const auto sum = std::accumulate(periods.begin() + quarter, periods.end() - quarter, std::size_t{0});
+        return 8000.0 * static_cast<double>(periods.size() - 2 * static_cast<std::size_t>(quarter)) / static_cast<double>(sum);
     }
 
     template <typename Predicate>

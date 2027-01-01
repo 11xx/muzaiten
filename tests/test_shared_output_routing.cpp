@@ -296,9 +296,8 @@ public:
         NT_WAIT(1500);
         NT_COMPARE(awaitRoute(m_main), m_main);
         const double pitch = m_graph->pitch(m_main);
-        // A dropout on a busy machine lowers the count a little. The wrong
-        // format halves it.
-        NT_VERIFY2(pitch > 380.0 && pitch < 460.0, std::to_string(pitch));
+        // The wrong format halves it.
+        NT_VERIFY2(pitch > 420.0 && pitch < 460.0, std::to_string(pitch));
         NT_COMPARE(errors.count(), std::size_t{0});
         backend.stop();
     }
