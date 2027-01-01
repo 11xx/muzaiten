@@ -84,7 +84,7 @@ make build && make install
 <details>
 <summary>Build dependencies</summary>
 
-You need C and C++26 compilers (tested with GCC 16), GNU Make, CMake 4, Ninja, Python 3 and pkg-config. Install the development packages for these libraries too.
+You need C and C++26 compilers (tested with GCC 15 and 16), GNU Make, CMake 4, Ninja, Python 3 and pkg-config. Install the development packages for these libraries too.
 
 - GStreamer 1.x (app, audio and pbutils), FFmpeg (avformat, avcodec and avutil), TagLib and Chromaprint
 - SDL3, FreeType, HarfBuzz, Vulkan headers, libpng, libjpeg, libjxl and libjxl_threads

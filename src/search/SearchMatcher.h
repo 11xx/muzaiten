@@ -6,7 +6,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -88,7 +87,24 @@ std::vector<std::uint64_t> termCharacterMasks(const SearchQuery &query);
 bool pathByComponent(const Term &term, bool fuzzyMode);
 bool usesPathTree(const Term &term, bool fuzzyMode);
 
-using PathTermLookup = std::function_ref<int(std::size_t term, bool score)>;
+// Borrows a callable for the length of one match. std::function_ref does the
+// same, but the standard library of GCC 15 doesn't have it.
+class PathTermLookup {
+public:
+    template <typename Lookup>
+    explicit PathTermLookup(const Lookup &lookup)
+        : m_lookup(&lookup),
+          m_call([](const void *target, std::size_t term, bool score) {
+              return (*static_cast<const Lookup *>(target))(term, score);
+          })
+    {
+    }
+    int operator()(std::size_t term, bool score) const { return m_call(m_lookup, term, score); }
+
+private:
+    const void *m_lookup;
+    int (*m_call)(const void *, std::size_t, bool);
+};
 int matchSearchRecordBound(const SearchRecord &rec, const NormMasks &masks,
                            const SearchQuery &query, const std::vector<std::uint64_t> &termMasks,
                            bool fuzzyMode, bool *exact,
