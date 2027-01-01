@@ -4340,7 +4340,9 @@ bool mzt_marquee_layout(mzt_ui *ui, mzt_label label, const gishur_box *box, cons
         cfg.start_dwell_sec = 3;
         cfg.end_dwell_sec = 0;
         cfg.velocity_px_per_sec = 100.0f / 3.0f;
-        cfg.max_laps = 0;
+        // Motion redraws the window as often as the display allows, so a label
+        // that has shown all of its text twice rests until the song changes.
+        cfg.max_laps = 2;
     } else {
         cfg.start_dwell_sec = 0.6;
         const float chars = fmaxf(1, (float)SDL_utf8strlen(text));
@@ -4352,7 +4354,9 @@ bool mzt_marquee_layout(mzt_ui *ui, mzt_label label, const gishur_box *box, cons
         .content_w = width, .viewport_w = box->width, .hovered = hovered, .focused = focused, .tapped = tapped
     });
     if (!sample.active) {
-        --m->seen;
+        // An automatic label keeps its place in the list, which is what tells the
+        // next frame that it has already finished.
+        if (!label.automatic) --m->seen;
         return false;
     }
     if (tapped) m->tap_id = key;
