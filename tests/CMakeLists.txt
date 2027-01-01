@@ -877,6 +877,13 @@ muzaiten_add_native_test(
     ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1"
 )
 muzaiten_add_native_test(
+    TARGET test_playlist_read_failure
+    SOURCES test_playlist_read_failure.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET}
+    TIMEOUT 60
+    ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+muzaiten_add_native_test(
     TARGET test_long_queue_saves
     SOURCES test_long_queue_saves.cpp
     LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB

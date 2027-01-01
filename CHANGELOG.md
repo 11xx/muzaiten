@@ -317,8 +317,10 @@
 - On the older storage too, a review that is out of date is refused. It could
   remove a song after another window had given it a note.
 - **Ctrl+Z** in a playlist takes back a saved queue in one step, with the former
-  songs and their notes, and **Ctrl+Shift+Z** repeats it. It said "Nothing to
-  undo".
+  songs and their notes, and **Ctrl+Shift+Z** repeats it, until the player
+  quits. It said "Nothing to undo".
+- On the new storage too, **Ctrl+Z** in a playlist is refused when it would
+  remove a song that another window has given a note since.
 - **Update Playlist from Queue** is disabled when there is nothing to apply, for
   example with only a temporary song in the queue. It closed the review and
   reported an error.

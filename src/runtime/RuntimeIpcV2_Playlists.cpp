@@ -784,8 +784,8 @@ Json RuntimeIpcV2::handleQueuePlaylistDiff(const Json &args, const std::string &
     const bool argsRemote = nj::getBool(args, "remote_options", false);
     const auto complete = [this, liveQueue, ephemeralIds, playNextBegin, playNextEnd, includeEphemeral, argsRemote,
                            queueRevision, playlistRevision, isLinkedTarget, edit, action, token, selected, name, actor]
-        (const Playlist &pl, std::vector<Track> baseTracks, const std::unordered_set<std::string> &withoutSong,
-         IpcServer::Reply later) -> std::optional<Json> {
+        (const Playlist &pl, const std::vector<PlaylistItem> &items, std::vector<Track> baseTracks,
+         const std::unordered_set<std::string> &withoutSong, IpcServer::Reply later) -> std::optional<Json> {
         auto *session = m_core.m_queueSession;
         auto leftOutEntries = entriesLeftOut(isLinkedTarget ? session : nullptr, withoutSong);
         Json basis = Json::array({pl.id, pl.coreId, pl.revision, static_cast<std::int64_t>(queueRevision),
@@ -862,20 +862,20 @@ Json RuntimeIpcV2::handleQueuePlaylistDiff(const Json &args, const std::string &
             auto target = applySelectedDiffHunks(baseVec, liveVec, diff, hunks);
             std::erase_if(target, [&](const Track &row) { return leftOut.contains(row.queueOccurrenceId); });
             const bool deferred = static_cast<bool>(later);
+            PlaylistUndoState before{pl, items};
             QueueSession::PlaylistSaveDone done;
             if (deferred) {
                 m_playlistEditsPending.insert(pl.coreId);
-                done = [this, alive = m_alive.token(), later = std::move(later), core = pl.coreId, actor, entries]
+                done = [this, alive = m_alive.token(), later = std::move(later), before, actor]
                        (const std::string &error, bool outdated, const std::vector<std::string> &savedEntries) {
                     if (!alive) return;
-                    m_playlistEditsPending.erase(core);
-                    if (error.empty()) recordQueueSave(core, actor, entries, savedEntries);
+                    m_playlistEditsPending.erase(before.playlist.coreId);
+                    if (error.empty()) recordQueueSave(actor, before, savedEntries);
                     later(error.empty() ? Json{{"applied", true}, {"status", m_core.ipcStatus()}}
                                         : makeError(error, outdated ? "stale-precondition" : "playlist-error"));
                 };
             }
             const auto stored = pl.coreId.empty() ? std::nullopt : std::optional(pl.revision);
-            auto before = pl.coreId.empty() ? olderPlaylist(pl.id) : PlaylistUndoState{};
             if (session->applyTracksToBackingPlaylistFenced(target, {queueRevision, playlistRevision, stored}, {}, std::move(done))
                 != QueueSession::PreconditionStatus::Ok) {
                 if (linked) session->setPlaylistLinks(priorLinks);
@@ -883,7 +883,7 @@ Json RuntimeIpcV2::handleQueuePlaylistDiff(const Json &args, const std::string &
                 return makeError("Could not apply the selected queue changes", "playlist-error");
             }
             if (deferred) return std::nullopt;
-            recordQueueSave(std::to_string(pl.id), actor, std::move(before), olderPlaylist(pl.id));
+            recordQueueSave(actor, std::move(before));
         } else {
             if (linked) session->setPlaylistLinks(std::move(links));
             auto target = action == "reset" ? baseVec : revertSelectedDiffHunks(baseVec, liveVec, diff, hunks);
@@ -945,7 +945,7 @@ Json RuntimeIpcV2::handleQueuePlaylistDiff(const Json &args, const std::string &
                     track.queueOccurrenceId = it.occurrenceId;
                     baseTracks.push_back(std::move(track));
                 }
-                if (const auto out = complete(*found, baseTracks, entriesWithoutSong(items, res.value->tracks), reply)) reply(*out);
+                if (const auto out = complete(*found, items, baseTracks, entriesWithoutSong(items, res.value->tracks), reply)) reply(*out);
             });
         return Json::object();
     }
@@ -957,7 +957,9 @@ Json RuntimeIpcV2::handleQueuePlaylistDiff(const Json &args, const std::string &
     if (pl.id == 0) {
         return makeError("Playlist not found", "not-found");
     }
-    const std::vector<PlaylistItem> items = m_core.m_playlistDb->items(playlistId);
+    const auto stored = m_core.m_playlistDb->readItems(playlistId);
+    if (!stored) return makeError("The playlist could not be read", "playlist-error");
+    const std::vector<PlaylistItem> &items = *stored;
     pl.revision = playlistContents(pl, items);
     std::vector<std::string> paths;
     paths.reserve(items.size());
@@ -980,7 +982,7 @@ Json RuntimeIpcV2::handleQueuePlaylistDiff(const Json &args, const std::string &
         track.queueOccurrenceId = std::to_string(it.id);
         baseTracks.push_back(std::move(track));
     }
-    return *complete(pl, baseTracks, entriesWithoutSong(items, resolved), {});
+    return *complete(pl, items, baseTracks, entriesWithoutSong(items, resolved), {});
 }
 
 
@@ -2068,12 +2070,14 @@ Json RuntimeIpcV2::handleQueuePlaylistSync(const Json &args, const std::string &
                         std::vector<std::string> resolvedOrder;
                         std::vector<std::string> fullOrder; // With the entries that were left out of the queue.
                         std::vector<std::string> initialOrder;
+                        std::vector<PlaylistItem> initialItems;
                         std::shared_ptr<IpcServer::Reply> reply;
                     };
                     auto state = std::make_shared<SyncState>();
                     state->targetPlaylist = targetPlaylist;
                     state->liveTracks = tracks;
                     state->initialOrder = std::move(allExistingOrder);
+                    state->initialItems = existingItems;
                     state->resolvedOrder.reserve(tracks.size());
                     state->reply = sharedReply;
 
@@ -2169,7 +2173,7 @@ Json RuntimeIpcV2::handleQueuePlaylistSync(const Json &args, const std::string &
                             auto added = out->occurrenceIds.begin();
                             for (auto &entry : state->fullOrder)
                                 if (entry.empty() && added != out->occurrenceIds.end()) entry = *added++;
-                            recordQueueSave(state->targetPlaylist.coreId, effectiveActor, state->initialOrder, state->fullOrder);
+                            recordQueueSave(effectiveActor, {state->targetPlaylist, state->initialItems}, state->fullOrder);
                             for (std::size_t i = 0; i < state->newTrackIndices.size() && i < out->occurrenceIds.size(); ++i)
                                 state->resolvedOrder[static_cast<std::size_t>(state->newTrackIndices[i])] = out->occurrenceIds[i];
                             finish();
@@ -2255,7 +2259,9 @@ Json RuntimeIpcV2::handleQueuePlaylistSync(const Json &args, const std::string &
         ? std::vector<Track>(m_core.m_player->queue().begin(), m_core.m_player->queue().end())
         : std::vector<Track>{};
     const bool isLinkedTarget = hasLinked && m_core.m_queueSession->sourcePlaylistId() == playlistId;
-    const std::vector<PlaylistItem> currentItems = m_core.m_playlistDb->items(playlistId);
+    const auto stored = m_core.m_playlistDb->readItems(playlistId);
+    if (!stored) return makeError("The playlist could not be read", "playlist-error");
+    const std::vector<PlaylistItem> &currentItems = *stored;
     std::vector<std::string> currentPaths;
     for (const PlaylistItem &item : currentItems) currentPaths.push_back(item.trackPath);
     const auto leftOut = entriesLeftOut(isLinkedTarget ? m_core.m_queueSession : nullptr,
@@ -2329,7 +2335,7 @@ Json RuntimeIpcV2::handleQueuePlaylistSync(const Json &args, const std::string &
         if (!db.commitBatch()) return failed();
         notifyPlaylistsChanged();
     }
-    recordQueueSave(std::to_string(playlistId), effectiveActor, std::move(before), olderPlaylist(playlistId));
+    recordQueueSave(effectiveActor, std::move(before));
     return Json{
         {"playlist_id", pl.id},
         {"direction", "queue_to_playlist"},
@@ -4188,28 +4194,30 @@ void RuntimeIpcV2::recordPlaylistStep(const std::string &key, const std::string 
     dropOldest(history.undo, 1);
 }
 
-RuntimeIpcV2::PlaylistUndoState RuntimeIpcV2::olderPlaylist(std::int64_t id) const
+void RuntimeIpcV2::recordQueueSave(const std::string &actor, PlaylistUndoState before)
 {
-    return {m_core.m_playlistDb->playlist(id), m_core.m_playlistDb->items(id)};
+    const auto id = before.playlist.id;
+    auto items = m_core.m_playlistDb->readItems(id);
+    // Without the saved rows there is nothing to compare with later, so there is no step.
+    if (!items || entryIds(before.items) == entryIds(*items)) return;
+    PlaylistUndoState after{before.playlist, std::move(*items)};
+    recordPlaylistStep(std::to_string(id), actor, std::move(before), std::move(after), false, false);
 }
 
-void RuntimeIpcV2::recordQueueSave(const std::string &key, const std::string &actor, PlaylistUndoState before,
-                                   PlaylistUndoState after)
+void RuntimeIpcV2::recordQueueSave(const std::string &actor, PlaylistUndoState before, const std::vector<std::string> &entries)
 {
-    if (entryIds(before.items) != entryIds(after.items))
-        recordPlaylistStep(key, actor, std::move(before), std::move(after), false, false);
-}
-
-void RuntimeIpcV2::recordQueueSave(const std::string &coreId, const std::string &actor,
-                                   const std::vector<std::string> &before, const std::vector<std::string> &after)
-{
-    // Core keeps every entry it ever held, so the order is enough to bring one back.
-    const auto state = [](const std::vector<std::string> &order) {
-        PlaylistUndoState out;
-        for (const auto &entry : order) out.items.emplace_back().occurrenceId = entry;
-        return out;
-    };
-    recordQueueSave(coreId, actor, state(before), state(after));
+    if (entryIds(before.items) == entries) return;
+    // Core keeps every entry it ever held, so a new one needs no more than its name here.
+    std::unordered_map<std::string, const PlaylistItem *> known;
+    for (const auto &item : before.items) known.insert_or_assign(item.occurrenceId, &item);
+    PlaylistUndoState after{before.playlist, {}};
+    for (const auto &entry : entries) {
+        const auto *item = mapValue(known, entry, static_cast<const PlaylistItem *>(nullptr));
+        after.items.push_back(item ? *item : PlaylistItem{});
+        after.items.back().occurrenceId = entry;
+    }
+    const std::string key = before.playlist.coreId;
+    recordPlaylistStep(key, actor, std::move(before), std::move(after), false, false);
 }
 
 Json RuntimeIpcV2::handlePlaylistEdit(const std::string &command, const Json &args, const std::string &actor)
@@ -4453,7 +4461,17 @@ Json RuntimeIpcV2::handlePlaylistEdit(const std::string &command, const Json &ar
                 const auto &expected = undo ? entry.after : entry.before;
                 const auto &desired = undo ? entry.before : entry.after;
                 const bool coreStructural = core && order(entry.before) != order(entry.after);
-                if (coreStructural ? order(before) != order(expected) : !sameItems(before, expected)) {
+                // An entry that this step takes away must still have the note it had then.
+                const auto noted = [&] {
+                    std::unordered_map<std::string, std::string> notes;
+                    for (const auto &item : expected.items) notes.insert_or_assign(item.occurrenceId, item.comment);
+                    for (const auto &item : desired.items) notes.erase(item.occurrenceId);
+                    return std::ranges::any_of(before.items, [&](const auto &item) {
+                        const auto note = notes.find(item.occurrenceId);
+                        return note != notes.end() && note->second != item.comment;
+                    });
+                };
+                if (coreStructural ? order(before) != order(expected) || noted() : !sameItems(before, expected)) {
                     finish(makeError("Playlist changed since this edit", "stale-playlist"));
                     return;
                 }
