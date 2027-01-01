@@ -276,6 +276,9 @@
 - After you set the library back to an earlier backup, **Recovery &
   checkpoints...** says so and suggests another folder. It blamed a damaged file.
 - The list of recovery points offers up to 64 points. It stopped at 32.
+- **Current work protected** goes away when the recovery folder was put back to an
+  earlier state or cannot be opened, also where the system reports no changes.
+  The page names the reason, and a new copy or another look at the folder follows.
 - Recovery copies go on after a recovery folder did not answer for a moment, and
   no sleep or change of the clock makes the wait for the next copy longer.
 - On the older storage, a finished listen that cannot be saved at once, because

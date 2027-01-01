@@ -5244,6 +5244,11 @@ void RuntimeIpcV2::replyWithCheckpointsList(const std::string &folderOverride, I
     }
 
     if (folder.empty() || !pathIsDir(folder)) {
+        if (!folder.empty() && m_core.m_recoveryFolder != nullptr) {
+            m_core.m_recoveryFolder->searched(folder, nj::getObjectOrEmpty(recoveryStatus, "last"),
+                std::unexpected(muzaiten::domain::CoreError{muzaiten::domain::CoreErrorCode::UnsafePath, {}}));
+            recoveryStatus = m_core.m_recoveryFolder->status();
+        }
         Json out{
             {"recovery_folder", folder},
             {"checkpoints", Json::array()},
@@ -5321,7 +5326,7 @@ void RuntimeIpcV2::replyWithCheckpointsList(const std::string &folderOverride, I
              scan = std::move(scan)]() mutable {
                 // The search of the folder takes long. The status may have changed since.
                 if (m_core.m_recoveryFolder != nullptr) {
-                    if (scan) m_core.m_recoveryFolder->searched(folder, nj::getObjectOrEmpty(recoveryStatus, "last"), *scan);
+                    m_core.m_recoveryFolder->searched(folder, nj::getObjectOrEmpty(recoveryStatus, "last"), scan);
                     recoveryStatus = m_core.m_recoveryFolder->status();
                 }
                 if (!*sharedReply) return;

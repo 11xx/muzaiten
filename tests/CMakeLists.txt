@@ -1539,6 +1539,8 @@ foreach(part NewLibrary NewOrdinaryLibrary Refusals OrdinaryRefusals Interrupted
 endforeach()
 add_library(test_no_watches MODULE no_watches.c)
 foreach(part a_search_that_finds_damage_withdraws_the_claim
+        a_folder_in_an_earlier_state_ends_the_claim
+        a_folder_that_cannot_be_searched_ends_the_claim
         a_warning_that_no_window_had_room_for_comes_later
         an_earlier_point_is_restored_without_a_damaged_later_part
         a_point_without_a_listener_names_the_command_that_restores_it)
@@ -1549,7 +1551,9 @@ foreach(part a_search_that_finds_damage_withdraws_the_claim
     set_tests_properties(test_recovery_page_${part} PROPERTIES TIMEOUT 120 LABELS publication
         ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1")
 endforeach()
-set_property(TEST test_recovery_page_a_search_that_finds_damage_withdraws_the_claim APPEND PROPERTY LABELS no-sanitizer)
+set_property(TEST test_recovery_page_a_search_that_finds_damage_withdraws_the_claim
+    test_recovery_page_a_folder_in_an_earlier_state_ends_the_claim
+    test_recovery_page_a_folder_that_cannot_be_searched_ends_the_claim APPEND PROPERTY LABELS no-sanitizer)
 # It preloads a library that spoils calls.
 set_property(TEST test_new_installation_Interrupted APPEND PROPERTY LABELS no-sanitizer)
 

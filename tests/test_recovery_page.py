@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import unittest
@@ -77,6 +78,47 @@ class RecoveryPage(unittest.TestCase):
                 self.assertFalse(status()["busy"])
             self.assertEqual(status()["failures"], 1)
             self.assertIn("damaged, missing or changed", status()["error"])
+
+    def test_a_folder_in_an_earlier_state_ends_the_claim(self):
+        with self.runtime(LD_PRELOAD=str(NO_WATCHES)) as page:
+            page.ask("recovery-folder-set", path=str(self.archive))
+            status = lambda: page.ask("checkpoints-list")["recovery_status"]
+            settled = lambda: (now := status())["current"] and not now["busy"] and now
+            until(settled, "the first copy")
+            folder, before = self.archive / "Muzaiten Recovery", self.trial / "before"
+            # The writer takes its staging away whenever it likes.
+            shutil.copytree(folder, before, ignore=shutil.ignore_patterns(".checkpoint-pending*"))
+            first = status()["last"]["generation"]
+            page.ask("genre-curation-set", action="hide", genre="jazz")
+            last = until(lambda: (now := settled()) and now["last"]["generation"] != first and now["last"], "the next copy")
+            self.assertTrue(status()["current"])
+            folder.rename(self.trial / "after")
+            shutil.copytree(before, folder)
+            found = page.ask("checkpoints-list")
+            self.assertEqual([point["generation"] for point in found["checkpoints"]], [first])
+            self.assertFalse(found["recovery_status"]["current"], found)
+            self.assertIn("no longer holds the last copy", found["recovery_status"]["error"])
+            until(lambda: status()["current"], "a new copy")
+            self.assertNotIn(status()["last"]["generation"], (first, last["generation"]))
+
+    def test_a_folder_that_cannot_be_searched_ends_the_claim(self):
+        with self.runtime(LD_PRELOAD=str(NO_WATCHES)) as page:
+            page.ask("recovery-folder-set", path=str(self.archive))
+            listed = lambda: page.ask("checkpoints-list")
+            until(lambda: listed()["recovery_status"]["current"], "the first copy")
+            folder = self.archive / "Muzaiten Recovery"
+            folder.rename(self.trial / "elsewhere")
+            status = listed()["recovery_status"]
+            self.assertEqual((status["current"], status["unavailable"]), (False, True), status)
+            (self.trial / "elsewhere").rename(folder)
+            # Saving the folder that is back goes on with it.
+            page.ask("recovery-folder-set", path=str(folder))
+            until(lambda: listed()["recovery_status"]["current"], "the folder that is back")
+            copies, = (path for path in folder.iterdir() if path.is_dir() and path.name != "ui-config")
+            copies.chmod(0o770)
+            found = listed()
+            self.assertEqual(found["checkpoints"], [])
+            self.assertFalse(found["recovery_status"]["current"], found)
 
     def test_a_warning_that_no_window_had_room_for_comes_later(self):
         with self.runtime() as page:
