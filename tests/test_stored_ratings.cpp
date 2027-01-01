@@ -14,6 +14,7 @@ public:
     NT_SUITE(StoredRatingsTest)
         NT_CASE(ratingMadeWhileSearchIsClosedIsFound)
         NT_CASE(ratingMadeWithoutNoticeIsFoundOnRefresh)
+        NT_CASE(listOfAnotherReaderGetsTheStoredRatings)
         NT_CASE(commandLineSearchReadsStoredRatings)
         NT_CASE(ownRecordingOutranksTheObservedOne)
         NT_CASE(laterRatingOfAnotherFileWins)
@@ -21,6 +22,7 @@ public:
 
     void ratingMadeWhileSearchIsClosedIsFound();
     void ratingMadeWithoutNoticeIsFoundOnRefresh();
+    void listOfAnotherReaderGetsTheStoredRatings();
     void commandLineSearchReadsStoredRatings();
     void ownRecordingOutranksTheObservedOne();
     void laterRatingOfAnotherFileWins();
@@ -68,6 +70,24 @@ void StoredRatingsTest::ratingMadeWithoutNoticeIsFoundOnRefresh()
     fixture.rate(fixture.aurora, 70);
     session.load();
     NT_COMPARE(session.find("rating:=70"), Titles{"Aurora"});
+}
+
+// Search asks for a build and gets a list that was stored before the rating.
+void StoredRatingsTest::listOfAnotherReaderGetsTheStoredRatings()
+{
+    Fixture fixture;
+    fixture.open();
+    {
+        SearchSession first(fixture);
+        NT_VERIFY(first.waitForWrites(1));
+    }
+    fixture.rate(fixture.aurora, 90);
+    CatalogueRegistry::invalidate(fixture.indexPath());
+    // An unreadable older cache sends Search to a build of its own.
+    NT_VERIFY(nt::writeFile(Search::scopedCachePath(fixture.core.get()), std::string("unreadable")));
+    SearchSession second(fixture);
+    NT_COMPARE(second.decision(), std::string("invalid-cache"));
+    NT_COMPARE(second.find("rating:>=80"), Titles{"Aurora"});
 }
 
 void StoredRatingsTest::commandLineSearchReadsStoredRatings()

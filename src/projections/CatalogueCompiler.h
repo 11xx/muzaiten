@@ -110,6 +110,8 @@ struct CatalogueCompileResult {
     std::shared_ptr<const CatalogueSnapshot> snapshot;
     // Populated only when mmap publication is disabled or unavailable.
     std::vector<Search::SearchRecord> fallbackRecords;
+    // Somebody else built the snapshot, which can lack ratings made since.
+    bool shared = false;
 };
 
 CatalogueCompileResult compileCatalogueProjection(

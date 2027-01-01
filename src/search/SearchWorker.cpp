@@ -60,6 +60,7 @@ struct SelectedBuildOutcome {
     CacheSignature signature;
     std::shared_ptr<const muzaiten::projections::CatalogueSnapshot> mapped;
     std::vector<SearchRecord> records;
+    StoredRatings ratings; // of a list that somebody else built
     std::optional<Async::Error> error;
 };
 
@@ -403,6 +404,11 @@ void SearchWorker::startSelectedBuild(std::uint64_t generation, const CacheSigna
                             ? muzaiten::projections::compileCatalogueProjection(bgDb, *core, budgets, isCancelled)
                             : muzaiten::projections::sharedCatalogueProjection(bgDb, *core, budgets, isCancelled);
                         outcome->signature = compiled.signature;
+                        if (compiled.shared) {
+                            const auto store = muzaiten::domain::CoreStore::open(*core);
+                            if (!store) throw AsyncStoreRejection(Async::errorFromCore(store.error(), "search_index"));
+                            outcome->ratings = readStoredRatings(*store, isCancelled);
+                        }
                         if (!outcome->signature.valid()) {
                             outcome->error = Async::classifyStorageMessage(
                                 "Selected search content revision is unavailable", "search_index");
@@ -447,6 +453,7 @@ void SearchWorker::startSelectedBuild(std::uint64_t generation, const CacheSigna
                         m_installedSignature = outcome->signature;
                         m_cacheDirty = false;
                         m_lastBuildFailed = false;
+                        applyStoredRatings(outcome->ratings, false);
                         for (const auto &patch : m_pendingBuildRatings) {
                             if (m_index.updateTrackRating(patch.path, patch.rating0To100, patch.recordingSubject))
                                 m_cacheDirty = true;

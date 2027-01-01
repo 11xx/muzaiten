@@ -1180,6 +1180,7 @@ CatalogueCompileResult sharedCatalogueProjection(const Database &profile, const 
     out.stamp = buildCatalogueStamp(profile, path, *core, &out.signature);
     if (!out.stamp.empty() && (out.snapshot = CatalogueRegistry::openCached(cachePath, out.stamp))) {
         out.ok = true;
+        out.shared = true;
         return out;
     }
     return compileCatalogueProjection(profile, path, *core, budgets, cancelled);
