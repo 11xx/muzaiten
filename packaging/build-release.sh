@@ -192,7 +192,10 @@ done
 
 mkdir -p dist
 tarball="dist/muzaiten-${version}-${arch}.tar.zst"
-tar --zstd --owner=0 --group=0 --numeric-owner --mode='u+rwX,go+rX,go-w,a-s' \
+# The same commit and toolchain give the same archive, byte for byte.
+: "${SOURCE_DATE_EPOCH:=$(git show -s --format=%ct HEAD)}"
+tar --zstd --sort=name --mtime="@$SOURCE_DATE_EPOCH" --format=gnu \
+    --owner=0 --group=0 --numeric-owner --mode='u+rwX,go+rX,go-w,a-s' \
     -C "$stage" -cf "$tarball" "${PREFIX#/}"
 ( cd dist && sha256sum "$(basename "$tarball")" > "$(basename "$tarball").sha256" )
 
