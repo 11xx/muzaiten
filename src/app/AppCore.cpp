@@ -386,8 +386,10 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
         }
         const std::vector<LinkRoot> roots = track.localFile ? std::vector<LinkRoot>{} : m_database->linkRoots();
         const PathResolver resolver(roots);
-        const PathResolution resolution = resolver.resolveLocalPath(track.path, PathUse::Read);
-        return resolution.preferredPath;
+        const auto answer = m_playbackStorage.resolve(resolver, track.path, PathUse::Read);
+        if (answer) return answer->preferredPath;
+        // Not known to be missing. Opening it waits without holding up the player.
+        return resolver.candidates(track.path, PathUse::Read).front();
     });
     if (scanner) {
         m_player->setTrackGuard(admittedCoreTrack);

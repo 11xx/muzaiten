@@ -299,6 +299,9 @@ private:
     void beginTargetTransition(State targetState, bool settled = false);
     void finishTargetTransition();
     void handleTargetTransitionTimeout();
+    // How long the open source has waited for a disk or a share, or zero.
+    std::chrono::milliseconds storageWait() const;
+    void failStorage();
     void publishObservedState(State observedState);
     void updateState(State state);
     void resetTimeline(std::int64_t positionMs = 0, std::int64_t durationMs = 0);
@@ -478,6 +481,9 @@ private:
     std::int64_t m_queuedSeekMs = -1;
     std::int64_t m_lastSeekMs = -1;
     muzaiten::native::NativeTimer m_seekWatchdog;
+    // The load whose file could not be opened. Elements behind the source report
+    // the same failure again in vaguer words.
+    std::uint64_t m_fileFailureRevision = 0;
     std::optional<std::uint64_t> m_outputFailureRevision;
     std::string m_lastErrorCode;
     std::string m_lastErrorMessage;

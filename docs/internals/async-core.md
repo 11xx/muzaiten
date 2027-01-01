@@ -62,6 +62,10 @@ event loop. A GStreamer state transition that deadlocks can still stall the
 runtime, including transport and IPC. Thread isolation is not a cure for that
 backend defect.
 
+Storage is not a reason for such a stall. `StorageSource` opens and reads a
+music file on a thread of its own, and a flush ends the wait for it, so a
+sleeping disk or a lost share delays the sound and nothing else.
+
 ## Extensions
 
 [Extensions](../extensions.md) run in separate processes. Their media have stable

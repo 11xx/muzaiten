@@ -36,6 +36,8 @@ public:
 
     void setLinkRoots(std::vector<LinkRoot> linkRoots);
     PathResolution resolveLocalPath(std::string_view path, PathUse use) const;
+    // Where the file may be, best first, without asking storage.
+    std::vector<std::string> candidates(std::string_view path, PathUse use) const;
     PathResolution resolveMpdUri(std::string_view uri, std::string_view musicDirectory, PathUse use) const;
 
 private:
