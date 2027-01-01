@@ -693,6 +693,22 @@ static void test_ipc_disconnect_clears_pending(void) {
     mzt_ipc_destroy(ipc);
 }
 
+static void test_playback_redraw_pacing(void) {
+    /* 240 s across 600 px moves half a pixel every 200 ms. */
+    CHECK(fabs(mzt_playback_redraw_ms(10.0, 240000.0, 1.0, 600.0, 16.7) - 200.0) < 0.01);
+    CHECK(fabs(mzt_playback_redraw_ms(10.0, 240000.0, 2.0, 600.0, 16.7) - 100.0) < 0.01);
+    /* The label turns to the next second at .5, before the bar moves. */
+    CHECK(fabs(mzt_playback_redraw_ms(10.4, 240000.0, 1.0, 600.0, 16.7) - 101.0) < 0.01);
+    char before[32], after[32];
+    mzt_format_duration(10.4, before);
+    mzt_format_duration(10.4 + mzt_playback_redraw_ms(10.4, 240000.0, 1.0, 600.0, 16.7) / 1000.0, after);
+    CHECK(strcmp(before, "0:10") == 0 && strcmp(after, "0:11") == 0);
+    /* Short songs stop at the display rate; long or unknown lengths wait at most 250 ms. */
+    CHECK(mzt_playback_redraw_ms(1.0, 5000.0, 1.0, 600.0, 16.7) == 16.7);
+    CHECK(mzt_playback_redraw_ms(1.0, 3600000.0, 1.0, 600.0, 16.7) == 250.0);
+    CHECK(mzt_playback_redraw_ms(1.0, 0.0, 1.0, 0.0, 16.7) == 250.0);
+}
+
 int main(void) {
     test_shutdown_ack_suppression();
     test_socket_paths();
@@ -700,5 +716,6 @@ int main(void) {
     test_skin_path_traversal_rejection();
     test_sheet_toggle_shortcuts();
     test_ipc_disconnect_clears_pending();
+    test_playback_redraw_pacing();
     return 0;
 }

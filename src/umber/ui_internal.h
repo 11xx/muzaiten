@@ -2409,6 +2409,9 @@ gishur_hit_config mzt_ui_hit_config_for(const mzt_ui *ui);
 const char *mzt_arena_printf(mzt_ui *ui, const char *fmt, ...);
 const char *mzt_arena_ellipsize(mzt_ui *ui, const char *src, float max_w, uint32_t style_id);
 void mzt_format_duration(double sec, char out[32]);
+/* Milliseconds from a frame drawn at elapsed_sec until playback changes what it shows:
+ * half a physical pixel of seekbar, or the next value of the elapsed time label. */
+double mzt_playback_redraw_ms(double elapsed_sec, double duration_ms, double rate, double seek_px, double frame_ms);
 void mzt_format_bytes(uint64_t bytes, char out[24]);
 uint16_t mzt_push_clip(mzt_ui *ui, const gishur_box *b);
 uint16_t mzt_push_clip_intersect(mzt_ui *ui, const gishur_box *b, uint16_t parent_clip);
