@@ -126,6 +126,7 @@ public:
         NT_CASE(playDuringARestoreThatIsPausedIsHeard)
         NT_CASE(quittingRightAfterTheThresholdCounts)
         NT_CASE(theNextSongTakesNoDueListen)
+        NT_CASE(playAfterAnOutputChangeIsHeard)
     NT_END_SUITE()
 
     void init()
@@ -267,6 +268,25 @@ public:
     }
 
     // The output opens the paused song again, and play is pressed before it settles.
+    void playAfterAnOutputChangeIsHeard()
+    {
+        start();
+        queueSongs();
+        NT_VERIFY(tracker().setThreshold(100, 2));
+        core().player()->playAt(0);
+        command(Kind::Pause);
+        m_output->reopens = true;
+        CoreCommand change{.kind = Kind::ApplyPlaybackProfile};
+        change.profile.sharedEndpoint = "other";
+        m_runtime->client().post(change);
+        NT_VERIFY(m_runtime->drain());
+        NT_VERIFY(m_output->state() == PlaybackBackend::State::Paused);
+        command(Kind::Play);
+        NT_VERIFY(m_output->state() == PlaybackBackend::State::Playing);
+        NT_VERIFY(!tracker().isListenReached());
+        NT_TRY_VERIFY_WITH_TIMEOUT(tracker().isListenReached(), 8000);
+    }
+
 private:
     void start(bool missing = false)
     {
