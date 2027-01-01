@@ -19,6 +19,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -153,7 +154,9 @@ private:
     CacheSignature currentLiveSignature();
     void scheduleRefresh(std::uint64_t generation);
     void emitBuildError(Async::Error error);
-    void applyStoredRatings(const StoredRatings &ratings, bool persist);
+    // Edits of the shared ratings that are newer than `readAt` stay there.
+    void applyStoredRatings(const StoredRatings &ratings, bool persist,
+                            std::uint64_t readAt = std::numeric_limits<std::uint64_t>::max());
     void persistRatings();
     void cancelCacheWrite();
     void startCacheWrite();

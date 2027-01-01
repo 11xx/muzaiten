@@ -15,6 +15,7 @@ public:
         NT_CASE(ratingMadeWhileSearchIsClosedIsFound)
         NT_CASE(ratingMadeWithoutNoticeIsFoundOnRefresh)
         NT_CASE(listOfAnotherReaderGetsTheStoredRatings)
+        NT_CASE(ratingMadeDuringABuildStaysShared)
         NT_CASE(commandLineSearchReadsStoredRatings)
         NT_CASE(ownRecordingOutranksTheObservedOne)
         NT_CASE(laterRatingOfAnotherFileWins)
@@ -23,6 +24,7 @@ public:
     void ratingMadeWhileSearchIsClosedIsFound();
     void ratingMadeWithoutNoticeIsFoundOnRefresh();
     void listOfAnotherReaderGetsTheStoredRatings();
+    void ratingMadeDuringABuildStaysShared();
     void commandLineSearchReadsStoredRatings();
     void ownRecordingOutranksTheObservedOne();
     void laterRatingOfAnotherFileWins();
@@ -88,6 +90,32 @@ void StoredRatingsTest::listOfAnotherReaderGetsTheStoredRatings()
     SearchSession second(fixture);
     NT_COMPARE(second.decision(), std::string("invalid-cache"));
     NT_COMPARE(second.find("rating:>=80"), Titles{"Aurora"});
+}
+
+// The build reads 90 from Core. The rating that follows while it runs is newer,
+// also for the queue and Radio, which read the shared one.
+void StoredRatingsTest::ratingMadeDuringABuildStaysShared()
+{
+    Fixture fixture;
+    fixture.open();
+    SearchSession session(fixture);
+    NT_VERIFY(session.waitForWrites(1));
+    fixture.rate(fixture.aurora, 90);
+    CatalogueRegistry::invalidate(fixture.indexPath());
+    NT_VERIFY(nt::writeFile(Search::scopedCachePath(fixture.core.get()), std::string("unreadable")));
+    Search::SearchWorker other(StoreGeneration::select().inputFile(fixture.libraryDb), {}, fixture.core);
+    std::string decision;
+    bool loaded = false;
+    other.cacheDecision.connect([&](const std::string &reason, std::int64_t) { decision = reason; });
+    other.indexLoaded.connect([&](int) { loaded = true; });
+    other.buildIndex();
+    NT_COMPARE(decision, std::string("invalid-cache"));
+    other.updateTrackRating(fixture.aurora, 70, {});
+    NT_VERIFY(!loaded);
+    NT_TRY_VERIFY(loaded);
+    const auto rating = CatalogueRegistry::deltaFor(fixture.indexPath())->ratingFor(fixture.aurora, {}, {}, {});
+    NT_VERIFY(rating.has_value());
+    NT_COMPARE(static_cast<int>(rating->effectiveRating), 70);
 }
 
 void StoredRatingsTest::commandLineSearchReadsStoredRatings()

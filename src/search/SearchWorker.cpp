@@ -61,6 +61,7 @@ struct SelectedBuildOutcome {
     std::shared_ptr<const muzaiten::projections::CatalogueSnapshot> mapped;
     std::vector<SearchRecord> records;
     StoredRatings ratings; // of a list that somebody else built
+    std::uint64_t ratingsReadAt = 0; // version of the shared ratings before they were read
     std::optional<Async::Error> error;
 };
 
@@ -381,6 +382,8 @@ void SearchWorker::startSelectedBuild(std::uint64_t generation, const CacheSigna
     m_selectedBuildSignature = target;
     m_pendingBuildRatings.clear();
     auto outcome = std::make_shared<SelectedBuildOutcome>();
+    outcome->ratingsReadAt = muzaiten::projections::CatalogueRegistry::deltaFor(
+        muzaiten::projections::catalogueProjectionPath(*m_core))->version();
     m_selectedBuildThread = std::jthread(
         [dbPath = m_dbPath.path(), core = m_core, budgets = readBudgets(),
          cancelled, outcome, fresh, this, generation, epoch]() mutable {
@@ -452,7 +455,7 @@ void SearchWorker::startSelectedBuild(std::uint64_t generation, const CacheSigna
                         m_installedSignature = outcome->signature;
                         m_cacheDirty = false;
                         m_lastBuildFailed = false;
-                        applyStoredRatings(outcome->ratings, false);
+                        applyStoredRatings(outcome->ratings, false, outcome->ratingsReadAt);
                         for (const auto &patch : m_pendingBuildRatings) {
                             if (m_index.updateTrackRating(patch.path, patch.rating0To100, patch.recordingSubject))
                                 m_cacheDirty = true;
@@ -979,11 +982,11 @@ void SearchWorker::updateTrackRating(const std::string &path, int rating0To100, 
     if (persistCache) persistRatings();
 }
 
-void SearchWorker::applyStoredRatings(const StoredRatings &ratings, bool persist)
+void SearchWorker::applyStoredRatings(const StoredRatings &ratings, bool persist, std::uint64_t readAt)
 {
     if (m_index.isMapped()) {
         muzaiten::projections::CatalogueRegistry::deltaFor(muzaiten::projections::catalogueProjectionPath(*m_core))
-            ->applyStoredRatings(*m_index.mappedSnapshot(), ratings);
+            ->applyStoredRatings(*m_index.mappedSnapshot(), ratings, readAt);
     }
     if (!m_index.applyStoredRatings(ratings)) return;
     m_cacheDirty = true;
