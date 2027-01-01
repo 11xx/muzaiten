@@ -1592,6 +1592,7 @@ typedef struct mzt_ipc_state {
     size_t checkpoint_count;
     size_t checkpoint_cap;
     bool checkpoints_loaded;
+    uint64_t recovery_saved_rev; /* One more for each folder that was saved. */
     uint64_t checkpoints_rev; /* One more for each list that arrived. */
     char checkpoints_asked[64]; /* recovery_status.last when the list was asked for. */
     mzt_recovery_status recovery_status;

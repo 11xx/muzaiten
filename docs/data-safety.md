@@ -222,8 +222,11 @@ For automatic copies of library records and history, open **Settings >
 Recovery & checkpoints...**. Enter an existing folder you own outside the
 profile, preferably on another drive. **Save folder** creates a private
 **Muzaiten Recovery** directory inside it. If that directory exists, it is used
-again, whether you enter it or the folder around it. **Current work protected**
-means the last verified point covers the current library and history.
+again, whether you enter it or the folder around it. If another drive with a
+directory of the same name took its place, the page keeps saying that it was
+replaced. To use that one from now on, enter the folder around it.
+**Current work protected** means the last verified point covers the current
+library and history.
 
 A copy that fails is tried again by itself: after 1, 5 and 30 minutes, then
 after 2 and 6 hours, then once a day. A failure that does not pass by itself,

@@ -399,6 +399,7 @@ typedef struct mzt_dialog_state {
     char ckpt_folder_filled[PATH_MAX]; /* What the page last put into the field, or would have. */
     char ckpt_drawn_id[128];
     uint64_t ckpt_seen_rev;
+    uint64_t ckpt_saved_rev;
     bool link_add_open;
     int link_selected_idx;
     bool pl_exact_only;

@@ -238,6 +238,29 @@ static void test_status_names_its_folder(fixture *fx) {
     mzt_dialogs_close(fx->ui, NULL);
 }
 
+/* After a save the field shows the archive, so that saving it again means the same one. */
+static void test_saved_folder_is_shown(fixture *fx) {
+    mzt_dialogs_open(fx->ui, MZT_DLG_CHECKPOINT_RESTORE, fx->ipc, NULL);
+    reply(fx, last_request(fx, "checkpoints-list"), "\"recovery_folder\":\"/drive/Muzaiten Recovery\",\"checkpoints\":[]");
+    draw(fx);
+    CHECK(p6_text_input_set_text(&fx->ui->dlg.inputs[0], "/drive/"));
+    draw(fx);
+    CHECK(strcmp(folder(fx), "/drive/") == 0);
+    CHECK(mzt_ipc_recovery_folder_set(fx->ipc, "/drive/"));
+    draw(fx);
+    CHECK(strcmp(folder(fx), "/drive/") == 0);
+    reply(fx, last_request(fx, "recovery-folder-set"), "\"recovery_folder\":\"/drive/Muzaiten Recovery\",\"checkpoints\":[]");
+    draw(fx);
+    CHECK(strcmp(folder(fx), "/drive/Muzaiten Recovery") == 0);
+
+    CHECK(mzt_ipc_recovery_folder_set(fx->ipc, "/drive/"));
+    CHECK(p6_text_input_set_text(&fx->ui->dlg.inputs[0], "/draft"));
+    reply(fx, last_request(fx, "recovery-folder-set"), "\"recovery_folder\":\"/drive/Muzaiten Recovery\",\"checkpoints\":[]");
+    draw(fx);
+    CHECK(strcmp(folder(fx), "/draft") == 0);
+    mzt_dialogs_close(fx->ui, NULL);
+}
+
 int main(void) {
     mzt_paths paths = {0};
     CHECK(getenv("MUZAITEN_STATE_ROOT") != NULL && mzt_paths_resolve(&(mzt_paths_cli){0}, &paths));
@@ -265,6 +288,7 @@ int main(void) {
     test_page_shows_one_folder(&fx);
     test_finished_copy_is_listed(&fx);
     test_status_names_its_folder(&fx);
+    test_saved_folder_is_shown(&fx);
 
     mzt_ipc_destroy(fx.ipc);
     close(fx.peer);

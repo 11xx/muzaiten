@@ -1081,10 +1081,16 @@ std::string RecoveryFolder::choose(const std::string &directory)
         return std::format("Cannot open {} as a directory. Reconnect its volume or choose another existing directory.", directory);
     try {
         const auto folder = archiveAt(location);
-        if (nativeName(folder) == pathOf(m_choice) && destination()) {
-            // The same archive goes on, with what is known about its last copy.
-            retry();
-            return {};
+        if (nativeName(folder) == pathOf(m_choice)) {
+            if (const auto selected = destination()) {
+                // The same archive goes on, with what is known about its last copy.
+                retry();
+                return {};
+            } else if (folder == location) {
+                // Another directory lies where the archive was. Its path alone does not choose it.
+                destinationChanged();
+                return selected.error().detail + " To use the directory that is there now, enter the directory around it.";
+            }
         }
         if (!outsideAppStorage(folder, m_profile))
             return "Choose a location outside application data, cache, state and configuration.";

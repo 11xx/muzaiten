@@ -1399,6 +1399,16 @@ static void dlg_sync_drafts_from_ipc(mzt_dialog_state *d, const mzt_ipc_state *s
         cat_copy(d->ckpt_folder_filled, sizeof(d->ckpt_folder_filled), st->recovery_folder);
         if (untouched) (void)p6_text_input_set_text(&d->inputs[0], st->recovery_folder);
     }
+    if (d->active == MZT_DLG_CHECKPOINT_RESTORE && d->ckpt_saved_rev != st->recovery_saved_rev) {
+        /* The directory around the archive was saved. Shown as the archive, it is saved again as the same one. */
+        d->ckpt_saved_rev = st->recovery_saved_rev;
+        const char *typed = p6_text_input_text(&d->inputs[0]);
+        size_t length = strlen(typed);
+        while (length > 0U && typed[length - 1U] == '/') --length;
+        if (length > 0U && strncmp(typed, st->recovery_folder, length) == 0 &&
+            strcmp(st->recovery_folder + length, "/Muzaiten Recovery") == 0)
+            (void)p6_text_input_set_text(&d->inputs[0], st->recovery_folder);
+    }
 }
 
 static uint64_t request_annotation(mzt_ipc *ipc, const char *path, const char *connection) {

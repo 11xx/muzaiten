@@ -12018,6 +12018,7 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
     case REQ_CHECKPOINT_MUTATE:
         if (mzt_json_get(msg, "checkpoints") != NULL || mzt_json_get(msg, "recovery_folder") != NULL) {
             apply_checkpoints_reply(c, msg);
+            s->recovery_saved_rev++;
         } else {
             (void)mzt_ipc_checkpoints_list(c);
         }
