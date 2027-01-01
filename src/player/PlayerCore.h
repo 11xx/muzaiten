@@ -587,6 +587,8 @@ private:
     void scheduleStopAfterDeadlineWakeup();
     void handleStopAfterDeadlineWakeup();
     bool consumeNaturalCompletion();
+    // currentHeard tells whether shuffle played the row that is current now.
+    void continueAfterRemovedEnd(bool currentHeard);
     void disarmStopAfter(bool restoreGaplessPreparation);
     enum class StopAfterScope { Count, Album, QueueEnd };
     void armStopAfterScope(StopAfterScope scope, std::vector<std::string> album);
