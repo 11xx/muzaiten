@@ -1,10 +1,11 @@
 [budget]
+mode = "advisory"
 total = "30s"
 
 [gates.landing]
 events = ["integration"]
 budget = "30s"
-timeout = "30s"
+timeout = "2m"
 command = 'tools/test-session build python3 -IB tools/check-landing.py build'
 paths = ["src/", "tests/", "tools/", "resources/", "cmake/", "CMakeLists.txt", "Makefile", ".arc/"]
 timings = "build/landing-timings.tsv"

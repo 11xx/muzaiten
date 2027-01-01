@@ -20,6 +20,8 @@ Run `make test` from the source checkout. It builds the multicall launcher
 serially. The build embeds its Git version in one compiled object shared by the version-reporting binaries. Compilation is a preparation step. A failed build stops verification.
 Arc uses the checkout's incremental CMake build under a path-specific lease.
 The commands and budgets are in [the gate declaration](../../.arc/gates.toml).
+A passing run over the budget still lands, and Arc records the overrun. A
+failure or a run that reaches the timeout does not land.
 
 [The witness list](../../tests/landing.cmake) supplies both the build dependencies
 and the exact arguments. Each check uses generated media or a fixture. The
