@@ -399,6 +399,7 @@ public:
         NT_CASE(moreFilesNeedNoMoreStatements)
         NT_CASE(oneBuildServesEveryReader)
         NT_CASE(upgradeReadsOnlyMovedFiles)
+        NT_CASE(damageInAnExcludedFolderIsNotRead)
     NT_END_SUITE()
 
     void randomEditsMatchFullBuild();
@@ -409,6 +410,7 @@ public:
     void moreFilesNeedNoMoreStatements();
     void oneBuildServesEveryReader();
     void upgradeReadsOnlyMovedFiles();
+    void damageInAnExcludedFolderIsNotRead();
 };
 
 // MUZAITEN_REFRESH_SEED and MUZAITEN_REFRESH_EDITS choose another or a longer
@@ -697,6 +699,32 @@ void CatalogueRefreshTest::upgradeReadsOnlyMovedFiles()
     const auto few = cost();
     add(50);
     NT_COMPARE(cost(), few);
+}
+
+void CatalogueRefreshTest::damageInAnExcludedFolderIsNotRead()
+{
+    nt::TempDir temp;
+    NT_VERIFY(temp.isValid());
+    Library music(temp.path(), 19);
+    for (int i = 0; i < 30; ++i) {
+        music.add();
+        if (music.files.back().recording.empty()) music.capture(music.files.back());
+    }
+    std::optional<domain::CoreResult<std::size_t>> stored;
+    music.owner->backfillFileSummaries(music.owner->aliveToken(), 500, [&](auto value) { stored = std::move(value); });
+    NT_VERIFY(nt::waitFor([&] { return stored.has_value(); }, 10000) && stored->has_value());
+    NT_VERIFY(music.library.setSetting("scan.excludedDirectories", R"(["b c"])"));
+    const auto left = std::ranges::count_if(music.files, [](const auto &file) { return !file.relative.starts_with("b c/"); });
+    NT_VERIFY(left > 0 && left < 30);
+    {
+        const domain::detail::Database core(music.path->corePath().filePath(), true);
+        core.exec("UPDATE ops_binding_content SET file_device='1',file_inode='damaged' WHERE file_rid IN "
+                  "(SELECT file_rid FROM ops_file_placement WHERE relative_path GLOB 'b c/*')");
+        NT_VERIFY(sqlite3_changes(core.get()) > 0);
+    }
+    const auto built = compileCatalogueProjection(music.library, music.path->corePath());
+    NT_VERIFY(built.ok);
+    NT_COMPARE(built.snapshot->trackCount(), static_cast<std::size_t>(left));
 }
 
 NT_MAIN(CatalogueRefreshTest)

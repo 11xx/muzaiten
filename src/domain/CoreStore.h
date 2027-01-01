@@ -548,7 +548,8 @@ public:
     // capture, in the order of their rows and without the recording. It reads no
     // capture: whoever asks knows the files with a current one, for example
     // from a list built at the same catalogue revision.
-    CoreResult<void> visitStoredFileSummaries(const std::function<void(const LocalFileSummaryRow &)> &visit,
+    CoreResult<void> visitStoredFileSummaries(const std::function<bool(std::string_view)> &wanted,
+        const std::function<void(const LocalFileSummaryRow &)> &visit,
         const std::function<bool()> &cancelled = {}) const;
     CoreResult<void> visitCapturedLocalFile(std::string_view path, const std::optional<ScanReadWitness> &expected,
         const std::function<void(const LocalDirectoryFile &)> &visit,

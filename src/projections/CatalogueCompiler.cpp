@@ -439,7 +439,8 @@ void collectLocalRows(const CoreStore &core, const std::optional<std::vector<std
     // the files without a stored summary need theirs.
     std::vector<std::string> rest;
     if (!files) {
-        require(core.visitStoredFileSummaries(visitRow, cancelled));
+        require(core.visitStoredFileSummaries([&](std::string_view file) { return sourcesByFile.contains(std::string(file)); },
+            visitRow, cancelled));
         if (cancelled && cancelled()) return;
         for (const auto &[file, sources] : sourcesByFile)
             if (!seen.contains(file)) rest.push_back(file);
