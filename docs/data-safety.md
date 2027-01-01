@@ -222,8 +222,11 @@ For automatic copies of library records and history, open **Settings >
 Recovery & checkpoints...**. Enter an existing folder you own outside the
 profile, preferably on another drive. **Save folder** creates a private
 **Muzaiten Recovery** directory inside it. If that directory exists, it is used
-again, whether you enter it or the folder around it. **Current work protected**
-means the last verified point covers the current library and history.
+again, whether you enter it or the folder around it. If another drive with a
+directory of the same name took its place, the page keeps saying that it was
+replaced. To use that one from now on, enter the folder around it.
+**Current work protected** means the last verified point covers the current
+library and history.
 
 A copy that fails is tried again by itself: after 1, 5 and 30 minutes, then
 after 2 and 6 hours, then once a day. A failure that does not pass by itself,
@@ -263,6 +266,10 @@ verify it, but only the command line can restore it:
 3. Run `muzaiten checkpoint restore` with the same six values, a new directory
    name under a private parent, a name for this restore such as `restore-1`, and
    `--own-library --listener LISTENER_ID`.
+
+If the point leaves out later parts of the copies, `discover` lists them under
+`unrecovered_suffix`, and both `preview` and `restore` refuse. Add
+`--accept-prefix` to both commands to agree to lose the changes in those parts.
 
 The restored copy has no files until you add your music folders and scan
 them. Ratings, likes, plays and playlist entries return to a file at the

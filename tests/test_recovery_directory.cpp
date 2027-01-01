@@ -401,12 +401,24 @@ void RecoveryDirectoryTest::detectsReplacementAtSavedPath()
     std::filesystem::rename(saved, area / "retired", ec);
     NT_VERIFY(!ec);
     NT_COMPARE(::mkdir(saved.c_str(), 0700), 0);
-    NT_VERIFY(writeMarker(saved, nt::randomUuid()));
+    const auto identity = nt::randomUuid();
+    NT_VERIFY(writeMarker(saved, identity));
+    // Saving the path that is shown does not take over the other directory.
+    const auto choice = readFileBytesStr(m_choiceFile);
+    const auto refused = reopened.choose(saved);
+    NT_VERIFY2(refused.contains("was replaced") && refused.contains("the directory around it"), refused);
+    NT_VERIFY(muzaiten::native::getBool(reopened.status(), "unavailable"));
+    NT_COMPARE(readFileBytesStr(m_choiceFile), choice);
     reopened.retry();
     const auto status = reopened.status();
     NT_VERIFY(muzaiten::native::getBool(status, "unavailable"));
     NT_VERIFY(muzaiten::native::getString(status, "error").contains("was replaced"));
     NT_VERIFY(!muzaiten::native::getBool(status, "busy"));
+
+    // Entering the directory around it is a choice of its own.
+    NT_COMPARE(reopened.choose(original), std::string());
+    NT_VERIFY(!muzaiten::native::getBool(reopened.status(), "unavailable"));
+    NT_COMPARE(muzaiten::native::getString(*muzaiten::native::parseJsonObject(readFileBytesStr(m_choiceFile)), "identity"), identity);
 }
 
 // Mutating or replacing the newly linked segment during publication must refuse

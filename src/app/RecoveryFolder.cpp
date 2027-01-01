@@ -1081,10 +1081,16 @@ std::string RecoveryFolder::choose(const std::string &directory)
         return std::format("Cannot open {} as a directory. Reconnect its volume or choose another existing directory.", directory);
     try {
         const auto folder = archiveAt(location);
-        if (nativeName(folder) == pathOf(m_choice) && destination()) {
-            // The same archive goes on, with what is known about its last copy.
-            retry();
-            return {};
+        if (nativeName(folder) == pathOf(m_choice)) {
+            if (const auto selected = destination()) {
+                // The same archive goes on, with what is known about its last copy.
+                retry();
+                return {};
+            } else if (folder == location) {
+                // Another directory lies where the archive was. Its path alone does not choose it.
+                destinationChanged();
+                return selected.error().detail + " To use the directory that is there now, enter the directory around it.";
+            }
         }
         if (!outsideAppStorage(folder, m_profile))
             return "Choose a location outside application data, cache, state and configuration.";
@@ -1601,17 +1607,35 @@ void RecoveryFolder::retry()
     changed();
 }
 
-void RecoveryFolder::searched(const std::string &folder, const Json &last, const CheckpointRecoveryScan &found)
+void RecoveryFolder::searched(const std::string &folder, const Json &last, const CoreResult<CheckpointRecoveryScan> &found)
 {
+    if (m_stopped || folder != pathOf(m_choice)) return;
+    if (!found) {
+        // A limit or another writer says nothing about the copies.
+        if (found.error().code != CoreErrorCode::UnsafePath && found.error().code != CoreErrorCode::Storage) return;
+        destinationChanged(true);
+    }
     // Without a claim there is nothing to end, and the next attempt has its time.
-    if (m_stopped || !m_verified || folder != pathOf(m_choice) || last != m_lastPoint) return;
-    const auto identity = m_owner.identity();
-    const CheckpointLineage own{identity->installation, identity->coreOrigin, identity->historyOrigin};
-    const auto copies = std::ranges::find(found.lineages, own, &CheckpointRecoveryLineage::lineage);
-    if (copies != found.lineages.end() && copies->current == CheckpointRecoveryLineage::Current::Verified) return;
+    if (m_unavailable || !m_verified || last != m_lastPoint) return;
+    auto reason = found ? plainReason(CoreErrorCode::RecoveryRequired, {}) : found.error().detail;
+    if (found) {
+        const auto identity = m_owner.identity();
+        const CheckpointLineage own{identity->installation, identity->coreOrigin, identity->historyOrigin};
+        const auto copies = std::ranges::find(found->lineages, own, &CheckpointRecoveryLineage::lineage);
+        if (copies != found->lineages.end() && copies->current == CheckpointRecoveryLineage::Current::Verified) {
+            // Later copies can have joined the last point, but it has to be among them.
+            if (std::ranges::any_of(copies->points.front().manifest.segments, [&](const auto &part) {
+                    return part.generation == nj::getString(m_lastPoint, "generation")
+                        && muzaiten::native::toHex(std::span<const std::uint8_t>(part.digest.data(), part.digest.size()))
+                            == nj::getString(m_lastPoint, "sha256");
+                }))
+                return;
+            reason = "The recovery folder no longer holds the last copy.";
+        }
+    }
     m_verified.reset();
     m_readFilesAgain = true;
-    if (!m_unavailable) m_error = plainReason(CoreErrorCode::RecoveryRequired, {});
+    m_error = std::move(reason);
     markDirty(true);
     changed();
 }

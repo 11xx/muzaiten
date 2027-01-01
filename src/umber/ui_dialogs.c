@@ -1399,6 +1399,16 @@ static void dlg_sync_drafts_from_ipc(mzt_dialog_state *d, const mzt_ipc_state *s
         cat_copy(d->ckpt_folder_filled, sizeof(d->ckpt_folder_filled), st->recovery_folder);
         if (untouched) (void)p6_text_input_set_text(&d->inputs[0], st->recovery_folder);
     }
+    if (d->active == MZT_DLG_CHECKPOINT_RESTORE && d->ckpt_saved_rev != st->recovery_saved_rev) {
+        /* The directory around the archive was saved. Shown as the archive, it is saved again as the same one. */
+        d->ckpt_saved_rev = st->recovery_saved_rev;
+        const char *typed = p6_text_input_text(&d->inputs[0]);
+        size_t length = strlen(typed);
+        while (length > 0U && typed[length - 1U] == '/') --length;
+        if (length > 0U && strncmp(typed, st->recovery_folder, length) == 0 &&
+            strcmp(st->recovery_folder + length, "/Muzaiten Recovery") == 0)
+            (void)p6_text_input_set_text(&d->inputs[0], st->recovery_folder);
+    }
 }
 
 static uint64_t request_annotation(mzt_ipc *ipc, const char *path, const char *connection) {
@@ -12028,6 +12038,7 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         return true;
     case DACT_CKPT_PREFIX:
         d->ckpt_accept_prefix = !d->ckpt_accept_prefix;
+        cat_copy(d->ckpt_accepted_through, sizeof(d->ckpt_accepted_through), d->ckpt_drawn_through);
         return true;
     case DACT_CKPT_SAVE_FOLDER: {
         const char *p = p6_text_input_text(&d->inputs[0]);
@@ -12042,7 +12053,7 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
             const char *destination = h->action_id == DACT_CKPT_VERIFY ? "" : p6_text_input_text(&d->inputs[1]);
             if (destination[0] == '\0' || (!point->no_listener && (!point->partial || d->ckpt_accept_prefix))) {
                 (void)mzt_ipc_checkpoint_restore(ipc, point->id, point->path, destination,
-                                                 point->partial && d->ckpt_accept_prefix);
+                                                 point->partial && d->ckpt_accept_prefix, d->ckpt_accepted_through);
             }
         }
         return true;

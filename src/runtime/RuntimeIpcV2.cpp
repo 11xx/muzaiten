@@ -5288,6 +5288,11 @@ void RuntimeIpcV2::replyWithCheckpointsList(const std::string &folderOverride, I
     }
 
     if (folder.empty() || !pathIsDir(folder)) {
+        if (!folder.empty() && m_core.m_recoveryFolder != nullptr) {
+            m_core.m_recoveryFolder->searched(folder, nj::getObjectOrEmpty(recoveryStatus, "last"),
+                std::unexpected(muzaiten::domain::CoreError{muzaiten::domain::CoreErrorCode::UnsafePath, {}}));
+            recoveryStatus = m_core.m_recoveryFolder->status();
+        }
         Json out{
             {"recovery_folder", folder},
             {"checkpoints", Json::array()},
@@ -5348,6 +5353,7 @@ void RuntimeIpcV2::replyWithCheckpointsList(const std::string &folderOverride, I
                         {"digest", digestHex},
                         {"segment_count", static_cast<int>(point.manifest.segments.size())},
                         {"omitted_segments", static_cast<int>(point.unrecoveredSuffix.size())},
+                        {"omitted_through", point.unrecoveredSuffix.empty() ? std::string() : point.unrecoveredSuffix.back().generation},
                         {"listener_known", !point.manifest.localListener.empty()},
                         {"lineage", Json{
                             {"installation", installation},
@@ -5365,7 +5371,7 @@ void RuntimeIpcV2::replyWithCheckpointsList(const std::string &folderOverride, I
              scan = std::move(scan)]() mutable {
                 // The search of the folder takes long. The status may have changed since.
                 if (m_core.m_recoveryFolder != nullptr) {
-                    if (scan) m_core.m_recoveryFolder->searched(folder, nj::getObjectOrEmpty(recoveryStatus, "last"), *scan);
+                    m_core.m_recoveryFolder->searched(folder, nj::getObjectOrEmpty(recoveryStatus, "last"), scan);
                     recoveryStatus = m_core.m_recoveryFolder->status();
                 }
                 if (!*sharedReply) return;
@@ -5398,6 +5404,8 @@ Json RuntimeIpcV2::handleCheckpointRestore(const Json &args)
     std::string folder = muzaiten::native::trimUnicode(nj::getString(args, "path"));
     const std::string destination = muzaiten::native::trimUnicode(nj::getString(args, "destination"));
     const bool acceptPrefix = nj::getBool(args, "accept_prefix", false);
+    std::optional<std::string> omittedThrough;
+    if (nj::hasField(args, "omitted_through")) omittedThrough = nj::getString(args, "omitted_through");
 
     if (folder.empty() && m_core.m_recoveryFolder != nullptr) {
         folder = nj::getString(m_core.m_recoveryFolder->status(), "folder");
@@ -5432,7 +5440,7 @@ Json RuntimeIpcV2::handleCheckpointRestore(const Json &args)
     auto *ownerLoop = m_loop;
     const auto alive = m_alive.token();
     muzaiten::native::ThreadPool::global().submitDetached(
-        [ownerLoop, alive, id, folder, destination, acceptPrefix, sharedReply]() mutable {
+        [ownerLoop, alive, id, folder, destination, acceptPrefix, omittedThrough, sharedReply]() mutable {
         const std::filesystem::path sourceFs = toFsPath(folder);
         const auto scan = muzaiten::domain::discoverCheckpoints(
             sourceFs, {}, {}, muzaiten::domain::CheckpointDiscovery::IncludeEarlier);
@@ -5480,6 +5488,7 @@ Json RuntimeIpcV2::handleCheckpointRestore(const Json &args)
                     cmd.operation = muzaiten::musicdata::TypeId::mint("op").format();
                     cmd.listener = inspected->manifest.localListener;
                     cmd.acceptPrefix = acceptPrefix;
+                    cmd.omittedThrough = omittedThrough;
                     const auto restored = muzaiten::domain::restoreCheckpoint(cmd);
                     if (!restored) {
                         out = makeError(restored.error().detail);

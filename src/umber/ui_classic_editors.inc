@@ -790,10 +790,12 @@ static uint32_t dlg_emit_ckpt_points_card(mzt_ui *ui, const mzt_ipc_state *ipc, 
             d->ckpt_selected_idx = 0;
         }
         ce = &ipc->checkpoints[d->ckpt_selected_idx];
-        if (strcmp(d->ckpt_drawn_id, ce->id) != 0) {
+        /* The consent was for this point without these later parts. */
+        if (strcmp(d->ckpt_drawn_id, ce->id) != 0 || strcmp(d->ckpt_accepted_through, ce->omitted_through) != 0) {
             d->ckpt_accept_prefix = false;
         }
         cat_copy(d->ckpt_drawn_id, sizeof(d->ckpt_drawn_id), ce->id);
+        cat_copy(d->ckpt_drawn_through, sizeof(d->ckpt_drawn_through), ce->omitted_through);
         pt_lbl = ce->label[0] != '\0' ? ce->label
             : (ce->timestamp[0] != '\0' ? ce->timestamp : ce->id);
     }

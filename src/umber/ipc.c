@@ -8014,6 +8014,7 @@ static void apply_checkpoints_reply(mzt_ipc *c, const mzt_json *msg) {
             copy_str(ce->history_origin, sizeof(ce->history_origin), mzt_json_str(mzt_json_get(lineage, "history_origin"), ""));
             ce->segment_count = (int)mzt_json_i64(mzt_json_get(co, "segment_count"), 0);
             ce->omitted_segments = (int)mzt_json_i64(mzt_json_get(co, "omitted_segments"), 0);
+            copy_str(ce->omitted_through, sizeof(ce->omitted_through), mzt_json_str(mzt_json_get(co, "omitted_through"), ""));
             ce->no_listener = !mzt_json_bool(mzt_json_get(co, "listener_known"), true);
             ce->partial = ce->omitted_segments > 0 || strcmp(ce->kind, "prefix") == 0;
             ce->created_at = mzt_json_i64(mzt_json_get(co, "created_at"), 0);
@@ -12018,6 +12019,7 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
     case REQ_CHECKPOINT_MUTATE:
         if (mzt_json_get(msg, "checkpoints") != NULL || mzt_json_get(msg, "recovery_folder") != NULL) {
             apply_checkpoints_reply(c, msg);
+            s->recovery_saved_rev++;
         } else {
             (void)mzt_ipc_checkpoints_list(c);
         }
@@ -20089,7 +20091,7 @@ bool mzt_ipc_recovery_folder_set(mzt_ipc *c, const char *path) {
 }
 
 bool mzt_ipc_checkpoint_restore(mzt_ipc *c, const char *id, const char *path,
-                                const char *destination, bool accept_prefix) {
+                                const char *destination, bool accept_prefix, const char *omitted_through) {
     if (c == NULL) return false;
     if (c->st.conn == MZT_CONN_DEMO) {
         copy_str(c->st.dialog_notice, sizeof(c->st.dialog_notice), "Checkpoint restore requested.");
@@ -20106,8 +20108,10 @@ bool mzt_ipc_checkpoint_restore(mzt_ipc *c, const char *id, const char *path,
     jbuf_append_quoted(&jb, path != NULL ? path : "");
     jbuf_append_raw(&jb, ",\"destination\":");
     jbuf_append_quoted(&jb, destination != NULL ? destination : "");
-    if (accept_prefix && destination != NULL && destination[0] != '\0')
-        jbuf_append_raw(&jb, ",\"accept_prefix\":true");
+    if (accept_prefix && destination != NULL && destination[0] != '\0') {
+        jbuf_append_raw(&jb, ",\"accept_prefix\":true,\"omitted_through\":");
+        jbuf_append_quoted(&jb, omitted_through);
+    }
     jbuf_append_raw(&jb, "}}");
     bool ok = !jb.failed && send_json_line_full(c, jb.data, REQ_CHECKPOINT_MUTATE, 0, 0, 0, NULL,
                                                 destination != NULL && destination[0] != '\0'
