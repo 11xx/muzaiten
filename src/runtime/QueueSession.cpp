@@ -1403,8 +1403,8 @@ void appendFields(std::string &out, const T &value)
         appendFields(out, value.size());
         for (const auto &item : value) appendFields(out, item);
     } else {
-        const auto &[...fields] = value;
-        (appendFields(out, fields), ...);
+        // GCC 16 cannot write a structured binding pack to an LTO stream.
+        template for (const auto &field : value) appendFields(out, field);
     }
 }
 
