@@ -1271,6 +1271,7 @@ add_executable(muzaiten
     src/app/RuntimeMain.cpp
     src/cli/StorageCheck.cpp
     src/cli/DesktopControlCli.cpp
+    src/cli/WatchCli.cpp
     src/cli/ForceQuit.cpp
     src/cli/MuzaitenCtl.cpp
     src/cli/PortableCli.cpp

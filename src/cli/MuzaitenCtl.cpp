@@ -11,7 +11,7 @@
 // Talks newline-delimited JSON to the IpcServer inside a running muzaiten
 // instance (same state-root resolution rules, so MUZAITEN_* env vars select
 // which instance). Designed for scripting and compositor keybinds:
-//   muzaiten rate 4 && notify-send "rated $(muzaiten status --format artist-title)"
+//   muzaiten rate 4 && notify-send "rated $(muzaiten status | head -1)"
 
 #include "cli/SearchCli.h"
 #include "cli/StorageCheck.h"
@@ -41,6 +41,7 @@
 #include "features/QualityRank.h"
 #include "ipc/IpcSocket.h"
 #include "cli/DesktopControlCli.h"
+#include "cli/WatchCli.h"
 #include "reco/GenreCuration.h"
 #include "reco/RadioProfile.h"
 #include "reco/RadioProfileExchange.h"
@@ -388,6 +389,7 @@ void printUsage()
         "  gui [--ui umber]        open the Umber desktop\n"
         "  features                maintain and inspect audio features\n"
         "  status                  show the current track and player state\n"
+        "  watch [--retry]         print a line whenever the track or player state changes\n"
         "  play | pause | stop     transport control\n"
         "  play-pause | toggle     toggle playback\n"
         "  next | prev             queue navigation\n"
@@ -592,7 +594,6 @@ void printStatus(const Json &status)
     const Json library = nj::getObjectOrEmpty(status, "library");
     const std::string title = nj::getString(track, "title");
     const std::string artist = nj::getString(track, "artist");
-    const std::string album = nj::getString(track, "album");
 
     const std::string errorCode = nj::getString(playback, "error_code");
     const std::string errorText = nj::getString(playback, "error");
@@ -606,15 +607,11 @@ void printStatus(const Json &status)
     };
 
     if (title.empty() && artist.empty()) {
-        std::printf("%s\n", (nj::getString(playback, "state", "stopped")).c_str());
+        std::printf("%s\n", statusHeadline(status).c_str());
         printErrorLine();
         return;
     }
-    std::printf("%s: %s - %s%s\n",
-                (nj::getString(playback, "state")).c_str(),
-                (artist.empty() ? "?" : artist).c_str(),
-                (title).c_str(),
-                (album.empty() ? std::string() : std::format(" [{}]", album)).c_str());
+    std::printf("%s\n", statusHeadline(status).c_str());
     std::printf("%s/%s  vol %d%%  rating %s\n",
                 (formatSeconds(nj::getDouble(playback, "elapsed"))).c_str(),
                 (formatSeconds(nj::getDouble(playback, "duration"))).c_str(),
@@ -4091,6 +4088,7 @@ int runProgram(int argc, char **argv) try
         || command == "quit" || command == "playback-timing"
         || command == "navigate" || command == "ui-state")
         return runDesktopControlCli(command, arguments, json);
+    if (command == "watch") return runWatch(std::move(arguments), json);
     if (command == "import") return runPortableImport(arguments, json);
     if (command == "export") return runPortableExport(arguments, json);
     if (command == "matches") return runPortableMatches(arguments, json, false);

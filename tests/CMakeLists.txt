@@ -1664,6 +1664,9 @@ set_tests_properties(test_headless_runtime_sliced_ipc PROPERTIES
     TIMEOUT 120
     ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1"
 )
+add_test(NAME test_watch COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_watch.py" "${MUZAITEN_RUNTIME_SYMLINK}" "$<TARGET_FILE:muzaiten>")
+set_tests_properties(test_watch PROPERTIES TIMEOUT 60)
 
 add_test(NAME test_moved_songs COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/check_moved_songs.py" "${MUZAITEN_RUNTIME_SYMLINK}")
