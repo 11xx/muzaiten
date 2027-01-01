@@ -4461,7 +4461,17 @@ Json RuntimeIpcV2::handlePlaylistEdit(const std::string &command, const Json &ar
                 const auto &expected = undo ? entry.after : entry.before;
                 const auto &desired = undo ? entry.before : entry.after;
                 const bool coreStructural = core && order(entry.before) != order(entry.after);
-                if (coreStructural ? order(before) != order(expected) : !sameItems(before, expected)) {
+                // An entry that this step takes away must still have the note it had then.
+                const auto noted = [&] {
+                    std::unordered_map<std::string, std::string> notes;
+                    for (const auto &item : expected.items) notes.insert_or_assign(item.occurrenceId, item.comment);
+                    for (const auto &item : desired.items) notes.erase(item.occurrenceId);
+                    return std::ranges::any_of(before.items, [&](const auto &item) {
+                        const auto note = notes.find(item.occurrenceId);
+                        return note != notes.end() && note->second != item.comment;
+                    });
+                };
+                if (coreStructural ? order(before) != order(expected) || noted() : !sameItems(before, expected)) {
                     finish(makeError("Playlist changed since this edit", "stale-playlist"));
                     return;
                 }

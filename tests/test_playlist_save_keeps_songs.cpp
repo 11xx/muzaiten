@@ -15,6 +15,7 @@ public:
         NT_CASE(aMissingSongRemovedInThePlaylistGoes)
         NT_CASE(anOutdatedReviewIsRefused)
         NT_CASE(aSaveIsOneUndoStep)
+        NT_CASE(undoKeepsASongThatAnotherWindowNoted)
     NT_END_SUITE()
 
 private:
@@ -288,6 +289,34 @@ private:
                 session.edit("playlist-undo");
                 NT_COMPARE(session.songs(), "Prelude, Nocturne (from the radio), Finale, Solstice");
             }
+        }
+    }
+
+    void undoKeepsASongThatAnotherWindowNoted()
+    {
+        for (const bool core : {false, true}) {
+            Session session(core);
+            session.play();
+            session.ask("queue-append", {{"paths", Json::array({session.fx.track1Path})}});
+            NT_VERIFY(jBool(session.update(), "ok"));
+            JsonIpcClient other;
+            NT_VERIFY(other.connectTo(session.fx.socketPath));
+            NT_VERIFY(jBool(other.request("hello", {{"client_id", "other-window"}}), "ok"));
+            const auto note = [&](const std::string &command, Json args) {
+                args[session.editKey] = session.playlist;
+                return other.request(command, args);
+            };
+            const Json noted = note("playlist-edit-comment", {{"index", 4}, {"comment", "play this last"}});
+            NT_VERIFY2(jBool(noted, "ok"), jDump(noted).c_str());
+            const std::string songs = "Prelude, Nocturne (from the radio), Finale, Solstice, Prelude (play this last)";
+            NT_COMPARE(session.songs(), songs);
+            const Json undone = session.client.request("playlist-undo", {{session.editKey, session.playlist}});
+            NT_COMPARE(jStr(undone, "code"), "stale-playlist");
+            NT_COMPARE(session.songs(), songs);
+            // Without the note the save can be taken back.
+            NT_VERIFY(jBool(note("playlist-undo", Json::object()), "ok"));
+            session.edit("playlist-undo");
+            NT_COMPARE(session.songs(), "Prelude, Nocturne (from the radio), Finale, Solstice");
         }
     }
 };
