@@ -68,9 +68,9 @@ Track trackFromRecord(const SearchRecord &record);
 inline void foldRecordFields(SearchRecord &rec)
 {
     const auto foldField = [](std::string_view text, std::string_view reading) {
-        std::string f = Fold::foldSegments(text);
+        std::string f = Fold::foldName(text);
         if (!reading.empty()) {
-            const std::string fr = Fold::foldSegments(reading);
+            const std::string fr = Fold::foldName(reading);
             if (!fr.empty() && fr != f) {
                 f.push_back(Fold::kSegmentSeparator);
                 f += fr;

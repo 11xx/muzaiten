@@ -17,6 +17,9 @@ for 三線の花, `ak dan chil` for 악단광칠 or `yinyue` for 音乐.
 A reading saved in a sort tag can also help with a person's name.
 When a name has several readings, try the original spelling too.
 
+Signs inside a name can be left out. `dont stop` finds Don't Stop, `acdc`
+finds AC/DC and `simon and garfunkel` finds Simon & Garfunkel.
+
 ## Query syntax
 
 | Type | Find |

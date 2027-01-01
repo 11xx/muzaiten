@@ -102,9 +102,30 @@ public:
         NT_CASE(randomTextKeepsTheInvariants)
         NT_CASE(hanFoldsAreTerminal)
         NT_CASE(repeatMarksAreAlsoWrittenOut)
+        NT_CASE(namesAreAlsoWrittenWithoutSigns)
         NT_CASE(emptyAndInvalidInput)
         NT_CASE(longAmbiguousTextStaysBounded)
     NT_END_SUITE()
+
+    void namesAreAlsoWrittenWithoutSigns()
+    {
+        const auto plain = [](std::string_view name) { return Fold::foldWithoutSigns(name).text; };
+        NT_COMPARE(plain("Don't Stop"), std::string("dont stop"));
+        NT_COMPARE(plain("Don\u2019t Stop"), std::string("dont stop"));
+        NT_COMPARE(plain("Rock 'n' Roll"), std::string("rock n roll"));
+        NT_COMPARE(plain("AC/DC"), std::string("acdc"));
+        NT_COMPARE(plain("R.E.M."), std::string("rem"));
+        NT_COMPARE(plain("Jay-Z"), std::string("jayz"));
+        NT_COMPARE(plain("Velmor & Kadra"), std::string("velmor and kadra"));
+        // Signs between words stay, and so does a name of nothing else.
+        for (const char *same : {"River - Live", "Side A / Side B", "R&B", "...", "'", "&", "River", ""}) {
+            NT_VERIFY2(plain(same).empty(), same);
+        }
+        NT_COMPARE(Fold::foldName("Don't"), std::string("don't\x1F" "dont"));
+        NT_COMPARE(Fold::foldName("River"), Fold::foldSegments("River"));
+        // Every character still knows where it came from.
+        NT_COMPARE(Fold::foldWithoutSigns("O'B & C").srcIndex, (std::vector<int>{0, 2, 3, 4, 4, 4, 5, 6}));
+    }
 
     void goldenCorpus_data()
     {
