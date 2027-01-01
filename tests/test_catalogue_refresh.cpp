@@ -395,6 +395,7 @@ public:
         NT_CASE(movedFileLeavesNoFormerRow)
         NT_CASE(replacedSongDoesNotKeepTheRating)
         NT_CASE(unlistedChangeAsksForFullBuild)
+        NT_CASE(moreFilesNeedNoMoreStatements)
         NT_CASE(upgradeReadsOnlyMovedFiles)
     NT_END_SUITE()
 
@@ -403,6 +404,7 @@ public:
     void movedFileLeavesNoFormerRow();
     void replacedSongDoesNotKeepTheRating();
     void unlistedChangeAsksForFullBuild();
+    void moreFilesNeedNoMoreStatements();
     void upgradeReadsOnlyMovedFiles();
 };
 
@@ -591,6 +593,41 @@ void CatalogueRefreshTest::unlistedChangeAsksForFullBuild()
     NT_VERIFY(refresh() && refresh()->isPatched());
     music.run(domain::SetOriginTrust{mint("origin"), domain::UserTrust::Grant});
     NT_VERIFY(!refresh());
+}
+
+void CatalogueRefreshTest::moreFilesNeedNoMoreStatements()
+{
+    nt::TempDir temp;
+    NT_VERIFY(temp.isValid());
+    Library music(temp.path(), 11);
+    const auto addRead = [&](int count) {
+        for (int i = 0; i < count; ++i) {
+            music.add();
+            if (music.files.back().recording.empty()) music.capture(music.files.back());
+        }
+        // The owner stores the summaries after a scan.
+        std::optional<domain::CoreResult<std::size_t>> stored;
+        music.owner->backfillFileSummaries(music.owner->aliveToken(), 500, [&](auto value) { stored = std::move(value); });
+        NT_VERIFY(nt::waitFor([&] { return stored.has_value(); }, 10000) && stored->has_value());
+    };
+    NT_COMPARE(sqlite3_auto_extension(reinterpret_cast<void (*)()>(countStatements)), SQLITE_OK);
+    const auto cost = [&] {
+        CatalogueRegistry::invalidate(catalogueProjectionPath(music.path->corePath()));
+        statements = captureReads = 0;
+        const auto built = compileCatalogueProjection(music.library, music.path->corePath());
+        NT_VERIFY(built.ok);
+        // The list, and the slots that a scan gave its files. The rows of the
+        // files come from their stored summaries.
+        NT_COMPARE(captureReads.load(), 2);
+        NT_COMPARE(built.snapshot->trackCount(), music.files.size());
+        return statements.load();
+    };
+    addRead(20);
+    const auto few = cost();
+    addRead(60);
+    const auto many = cost();
+    sqlite3_cancel_auto_extension(reinterpret_cast<void (*)()>(countStatements));
+    NT_VERIFY2(many - few < 20, std::format("{} statements for 20 files, {} for 80", few, many));
 }
 
 void CatalogueRefreshTest::upgradeReadsOnlyMovedFiles()

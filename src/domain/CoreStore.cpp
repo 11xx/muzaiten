@@ -38,6 +38,7 @@
 #include "mpd/MpdCatalogueSql.h"
 #include "native/Crypto.h"
 #include "native/Fs.h"
+#include "native/Json.h"
 #include "scanner/DirectoryExclusion.h"
 #include "scanner/FileTagObservation.h"
 
@@ -48,6 +49,7 @@
 #include <fcntl.h>
 #include <limits>
 #include <map>
+#include <memory_resource>
 #include <mutex>
 #include <numeric>
 #include <set>
@@ -2082,6 +2084,79 @@ std::string fileRowList(const Database &db, const std::vector<std::string> &file
     }
     return list + ']';
 }
+
+// The columns of a complete summary, which start with column 13 of a row.
+constexpr auto summaryColumns = "s.file_rid,s.title,s.artist_name,s.album_artist_name,s.album_title,"
+    "s.title_sort,s.artist_sort,s.album_artist_sort,s.album_sort,"
+    "s.date,s.original_date,s.track_number,s.disc_number,s.duration_ms,"
+    "s.sample_rate_hz,s.bitrate_kbps,s.channels,s.bit_depth,s.codec,s.file_rating,"
+    "s.genres,s.media_tags,s.mb_recording_id,s.mb_release_group_id";
+
+void readSummary(const Query &rows, bool hasRadioSummary, CoreStore::LocalFileSummaryRow &out)
+{
+    out.hasSummary = true;
+    out.title = rows.text(14);
+    out.artistName = rows.text(15);
+    out.albumArtistName = rows.text(16);
+    out.albumTitle = rows.text(17);
+    out.titleSort = rows.text(18);
+    out.artistSort = rows.text(19);
+    out.albumArtistSort = rows.text(20);
+    out.albumSort = rows.text(21);
+    out.date = rows.text(22);
+    out.originalDate = rows.text(23);
+    out.trackNumber = static_cast<int>(rows.integer(24));
+    out.discNumber = static_cast<int>(rows.integer(25));
+    out.durationMs = rows.integer(26);
+    out.sampleRateHz = static_cast<int>(rows.integer(27));
+    out.bitrateKbps = static_cast<int>(rows.integer(28));
+    out.channels = static_cast<int>(rows.integer(29));
+    out.bitDepth = static_cast<int>(rows.integer(30));
+    out.codec = rows.text(31);
+    out.fileRating = static_cast<int>(rows.integer(32));
+    if (hasRadioSummary) {
+        out.hasRadioSummary = true;
+        out.genres = rows.text(33);
+        out.mediaTags = rows.text(34);
+        out.mbRecordingId = rows.text(35);
+        out.mbReleaseGroupId = rows.text(36);
+    }
+}
+}
+
+CoreResult<void> CoreStore::visitStoredFileSummaries(const std::function<void(const LocalFileSummaryRow &)> &visit,
+    const std::function<bool()> &cancelled) const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < fileSummaryPendingSchemaVersion) return;
+        DirectoryReadCancellation cancel(db->sql, cancelled);
+        cancel.check();
+        // A summary of another version than the capture is always pending.
+        Query rows(db->sql, std::string("SELECT i.public_id,p.version,p.byte_size,p.mtime_seconds,p.mtime_nanoseconds,"
+            "r.absolute_path,p.relative_path,s.file_rid,'',"
+            "w.file_device,w.file_inode,w.ctime_seconds,w.ctime_nanoseconds,") + summaryColumns
+            + " FROM ops_file_summary s CROSS JOIN ops_binding_content w ON w.file_rid=s.file_rid AND w.version=s.version"
+              " CROSS JOIN ops_file_placement p ON p.file_rid=s.file_rid CROSS JOIN ops_file_root r ON r.root=p.root"
+              " CROSS JOIN identity i ON i.rid=s.file_rid"
+              " WHERE w.file_device IS NOT NULL AND " + std::string(eligiblePlacement) + " AND " + std::string(availableRoot)
+            + " AND NOT EXISTS (SELECT 1 FROM ops_file_summary_pending q WHERE q.file_rid=s.file_rid) ORDER BY s.file_rid");
+        while (rows.next()) {
+            cancel.check();
+            LocalFileSummaryRow out;
+            out.signature = {rows.integer(2), rows.integer(3),
+                rows.null(4) ? std::nullopt : std::optional(static_cast<int>(rows.integer(4)))};
+            const auto observed = storedFileWitness(rows, 9, out.signature);
+            if (!observed) continue;
+            const std::string path = nativeFilePath(rows.text(5), rows.text(6));
+            out.fileId = rows.text(0);
+            out.placementVersion = rows.integer(1);
+            out.path = path;
+            out.observed = *observed;
+            readSummary(rows, true, out);
+            visit(out);
+        }
+    });
 }
 
 CoreResult<void> CoreStore::visitLocalFileSummaries(const std::optional<std::vector<std::string>> &enabledRoots,
@@ -2124,11 +2199,7 @@ CoreResult<void> CoreStore::visitLocalFileSummaries(const std::optional<std::vec
             ? " LEFT JOIN ops_binding_content w ON w.file_rid=c.file_rid AND w.version=c.version"
             : "";
         const std::string summaryCols = hasRadioSummary
-            ? "s.file_rid,s.title,s.artist_name,s.album_artist_name,s.album_title,"
-              "s.title_sort,s.artist_sort,s.album_artist_sort,s.album_sort,"
-              "s.date,s.original_date,s.track_number,s.disc_number,s.duration_ms,"
-              "s.sample_rate_hz,s.bitrate_kbps,s.channels,s.bit_depth,s.codec,s.file_rating,"
-              "s.genres,s.media_tags,s.mb_recording_id,s.mb_release_group_id"
+            ? summaryColumns
             : (hasSummaryTable
                 ? "s.file_rid,s.title,s.artist_name,s.album_artist_name,s.album_title,"
                   "s.title_sort,s.artist_sort,s.album_artist_sort,s.album_sort,"
@@ -2184,33 +2255,7 @@ CoreResult<void> CoreStore::visitLocalFileSummaries(const std::optional<std::vec
             out.recording = rows.text(8);
 
             if (hasSummaryTable && !rows.null(13)) {
-                out.hasSummary = true;
-                out.title = rows.text(14);
-                out.artistName = rows.text(15);
-                out.albumArtistName = rows.text(16);
-                out.albumTitle = rows.text(17);
-                out.titleSort = rows.text(18);
-                out.artistSort = rows.text(19);
-                out.albumArtistSort = rows.text(20);
-                out.albumSort = rows.text(21);
-                out.date = rows.text(22);
-                out.originalDate = rows.text(23);
-                out.trackNumber = static_cast<int>(rows.integer(24));
-                out.discNumber = static_cast<int>(rows.integer(25));
-                out.durationMs = rows.integer(26);
-                out.sampleRateHz = static_cast<int>(rows.integer(27));
-                out.bitrateKbps = static_cast<int>(rows.integer(28));
-                out.channels = static_cast<int>(rows.integer(29));
-                out.bitDepth = static_cast<int>(rows.integer(30));
-                out.codec = rows.text(31);
-                out.fileRating = static_cast<int>(rows.integer(32));
-                if (hasRadioSummary) {
-                    out.hasRadioSummary = true;
-                    out.genres = rows.text(33);
-                    out.mediaTags = rows.text(34);
-                    out.mbRecordingId = rows.text(35);
-                    out.mbReleaseGroupId = rows.text(36);
-                }
+                readSummary(rows, hasRadioSummary, out);
                 visit(out);
                 continue;
             }
@@ -2952,11 +2997,7 @@ CoreResult<void> CoreStore::resolvePlaylistRecordings(std::span<const PlaylistRe
             ? " LEFT JOIN ops_binding_content w ON w.file_rid=c.file_rid AND w.version=c.version"
             : "";
         const std::string summaryCols = hasRadioSummary
-            ? "s.file_rid,s.title,s.artist_name,s.album_artist_name,s.album_title,"
-              "s.title_sort,s.artist_sort,s.album_artist_sort,s.album_sort,"
-              "s.date,s.original_date,s.track_number,s.disc_number,s.duration_ms,"
-              "s.sample_rate_hz,s.bitrate_kbps,s.channels,s.bit_depth,s.codec,s.file_rating,"
-              "s.genres,s.media_tags,s.mb_recording_id,s.mb_release_group_id"
+            ? summaryColumns
             : (hasSummaryTable
                 ? "s.file_rid,s.title,s.artist_name,s.album_artist_name,s.album_title,"
                   "s.title_sort,s.artist_sort,s.album_artist_sort,s.album_sort,"
@@ -3450,6 +3491,24 @@ public:
         checkStorage();
     }
 
+    std::uint32_t size() const { return static_cast<std::uint32_t>(entries.size()); }
+
+    std::string_view playWitness(std::uint32_t entry) const
+    {
+        const auto list = view(entries[entry].plays);
+        return list.substr(0, list.find('\0'));
+    }
+
+    void setRecording(std::uint32_t index, std::string_view recording)
+    {
+        const auto canonical = entries[index].canonical, target = entries[index].target;
+        auto held = target;
+        if (recording == view(canonical)) held = canonical;
+        else if (recording != view(target)) held = retain(recording);
+        entries[index].recording = held;
+        checkStorage();
+    }
+
     void sort()
     {
         std::ranges::sort(entries, {}, [this](const Entry &entry) {
@@ -3545,6 +3604,34 @@ CoreResult<std::optional<std::vector<std::string>>> CoreStore::changedCatalogueF
 namespace {
 
 // What a scan would observe in a file, from the tags an older library recorded.
+// One statement for many IDs. `ids` is sorted by the caller: IDs grow with
+// time like the rows they name, so sorted lookups pass each page once. The
+// statement selects the position in the list first.
+constexpr std::size_t idLookupBatch = 256;
+
+void visitById(Query &rows, std::span<const std::string_view> ids, const std::function<void(std::size_t)> &visit)
+{
+    if (ids.empty()) return;
+    auto list = native::Json::array();
+    for (const auto id : ids) list.emplace_back(id);
+    const auto text = native::dumpJson(list);
+    rows.bindText(1, text);
+    while (rows.next()) visit(static_cast<std::size_t>(rows.integer(0)));
+    rows.reset();
+}
+
+// A file between the pass that reads it and the visit. The bytes belong to the
+// arena and the shared records of that pass.
+struct HeldCatalogueFile {
+    RowId file = 0, version = 0, modified = 0;
+    std::string_view root, relative, id, recording, track, release;
+    // Encoded fields. Files of one album often state the same ones.
+    const std::string *releaseFields = nullptr, *performerFields = nullptr, *workFields = nullptr;
+    musicdata::ByteView layout;
+    std::vector<std::string> composers;
+    bool captured = false, scannerEdition = false, carried = false;
+};
+
 void describeCarriedFile(LocalCatalogueFile &file, musicdata::ByteView archive, std::int64_t archiveSize)
 {
     using namespace musicdata;
@@ -3609,8 +3696,8 @@ CoreResult<void> CoreStore::visitLocalCatalogue(const std::optional<std::vector<
         };
         const auto selected = options.files ? std::optional(fileRowList(sql, *options.files)) : std::nullopt;
         LocalCatalogueMemberships memberships;
-        Query play(sql, R"(SELECT k.to_term FROM identity i JOIN link l ON l.rid=i.rid
-            JOIN link_key k ON k.k=l.k WHERE i.public_id=?1)");
+        // Entries whose recording is the one that their witness plays.
+        std::vector<std::uint32_t> witnessed;
         visitManagedLocalSourceGroups(sql, [&](IndexedRecordingSources group) {
             LocalCatalogueMemberships::Text canonical;
             for (const auto &source : group.sources) {
@@ -3624,14 +3711,8 @@ CoreResult<void> CoreStore::visitLocalCatalogue(const std::optional<std::vector<
                     if (binding.release) {
                         if (binding.playsRecording.empty())
                             fail(CoreErrorCode::Storage, "Accepted slot lacks its recording witness");
-                        if (group.members.size() == 1) {
-                            memberships.add(file, canonical, group.canonical, binding);
-                        } else {
-                            play.bindText(1, binding.playsRecording.front());
-                            if (!play.next()) fail(CoreErrorCode::Storage, "Accepted recording witness is missing");
-                            memberships.add(file, canonical, play.text(0), binding);
-                            play.reset();
-                        }
+                        if (group.members.size() != 1) witnessed.push_back(memberships.size());
+                        memberships.add(file, canonical, group.canonical, binding);
                     } else {
                         memberships.add(file, canonical, binding.target, binding);
                     }
@@ -3639,75 +3720,106 @@ CoreResult<void> CoreStore::visitLocalCatalogue(const std::optional<std::vector<
             }
         }, cancelled, selected ? &*selected : nullptr);
         cancel.check();
+        {
+            std::ranges::sort(witnessed, {}, [&](auto entry) { return memberships.playWitness(entry); });
+            Query play(sql, R"(SELECT w.key,k.to_term FROM json_each(?1) w CROSS JOIN identity i ON i.public_id=w.value
+                CROSS JOIN link l ON l.rid=i.rid CROSS JOIN link_key k ON k.k=l.k)");
+            for (std::size_t at = 0; at < witnessed.size(); at += idLookupBatch) {
+                cancel.check();
+                const auto batch = std::span(witnessed).subspan(at, std::min(idLookupBatch, witnessed.size() - at));
+                std::vector<std::string_view> ids;
+                for (const auto entry : batch) ids.push_back(memberships.playWitness(entry));
+                std::size_t found = 0;
+                std::vector<std::string> recordings(batch.size());
+                visitById(play, ids, [&](std::size_t index) {
+                    recordings[index] = play.text(1);
+                    ++found;
+                });
+                if (found != batch.size()) fail(CoreErrorCode::Storage, "Accepted recording witness is missing");
+                for (std::size_t i = 0; i < batch.size(); ++i) memberships.setRecording(batch[i], recordings[i]);
+            }
+            witnessed = {};
+        }
         memberships.sort();
         const std::string captureJoin = currentCaptureJoin(db->version);
-        const std::string select = std::string(R"(SELECT r.absolute_path,p.relative_path,i.public_id,p.version,p.mtime_seconds,
-            c.recording,c.evidence,c.subject_evidence,i.rid,c.track,c.observed_at=0,
-            CASE c.observed_at WHEN 0 THEN c.archive END,c.archive_size FROM )")
-            + (selected ? "json_each(?1) w CROSS JOIN ops_file_placement p ON p.file_rid=w.value "
-                          "CROSS JOIN ops_file_root r ON r.root=p.root"
-                        : "ops_file_root r CROSS JOIN ops_file_placement p ON p.root=r.root")
-            + " JOIN identity i ON i.rid=p.file_rid LEFT JOIN ops_file_capture c ON " + captureJoin
-            + " WHERE " + std::string(availableRoot) + " AND " + std::string(eligiblePlacement);
-        Query record(sql, R"(SELECT r.body FROM identity i JOIN record r ON r.rid=i.rid WHERE i.public_id=?1)");
-        const auto fields = [&](std::string_view evidence) {
-            record.bindText(1, evidence);
-            auto body = record.next() ? decodeRecord(record.bytes(0)) : Value{};
-            record.reset();
-            if (auto *value = editMember(body, "value"))
-                if (auto *result = editMember(*value, "fields")) return std::move(*result);
-            return Value{};
+        const std::string placed = std::string(" WHERE ") + std::string(availableRoot) + " AND " + std::string(eligiblePlacement);
+        // One pass in the order of the rows, which is the order in which a scan
+        // stored a file together with its evidence. The files are sorted by path
+        // afterwards: by path, almost every file would need other pages.
+        std::pmr::monotonic_buffer_resource arena;
+        const auto keep = [&](std::string_view value) -> std::string_view {
+            if (value.empty()) return {};
+            auto *data = static_cast<char *>(arena.allocate(value.size(), 1));
+            std::ranges::copy(value, data);
+            return {data, value.size()};
         };
-        // Preload all active provisional scanner slots in one set-based scan
-        // instead of executing a 6-table join per managed file.
-        struct ProvisionalSlot {
-            std::string track;
-            std::string release;
-            musicdata::Bytes releaseLayout;
+        std::vector<HeldCatalogueFile> entries;
+        std::set<std::string, std::less<>> rootPaths;
+        std::unordered_set<std::string> shared;
+        const auto share = [&](const Value &value) {
+            const auto bytes = encodeRecord(value);
+            return &*shared.emplace(reinterpret_cast<const char *>(bytes.data()), bytes.size()).first;
         };
-        std::unordered_map<RowId, ProvisionalSlot> provisionalSlots;
-        {
-            Query slotRows(sql, std::string(R"(SELECT scanned.file_rid,t.public_id,e.public_id,
-                CASE WHEN EXISTS(SELECT 1 FROM evidence ev WHERE ev.subject_rid=owner.release_rid AND ev.kind='catalogue-metadata/1')
-                     THEN NULL ELSE r.body END
-                FROM )") + (selected ? "json_each(?1) w CROSS JOIN ops_file_slot_assertion scanned ON scanned.file_rid=w.value"
-                                     : "ops_file_slot_assertion scanned") + R"(
-                JOIN ops_file_capture c ON c.file_rid=scanned.file_rid
-                JOIN identity t ON t.rid=scanned.track_rid AND c.track=t.public_id
-                JOIN track owner ON owner.track_rid=scanned.track_rid
-                JOIN identity e ON e.rid=owner.release_rid
-                LEFT JOIN record r ON r.rid=owner.release_rid AND r.kind='release'
-                JOIN link_head h ON h.rid=scanned.revision_rid
-                JOIN link_key k ON k.k=h.k AND k.state=3
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM track other WHERE other.release_rid=owner.release_rid AND other.track_rid<>scanned.track_rid
-                ) AND NOT EXISTS (
-                    SELECT 1 FROM link_key binding JOIN link_head head ON head.k=binding.k
-                    JOIN link accepted ON accepted.rid=head.rid AND accepted.state='accepted'
-                    WHERE binding.to_rid=scanned.track_rid AND binding.relation='file-of' AND binding.state=3
-                        AND head.rid<>scanned.revision_rid)"
-                // A link that a move made is no choice of an edition.
-                + std::string(db->version < bindingSchemaVersion ? "" : R"(
-                        AND NOT EXISTS (SELECT 1 FROM ops_binding_revision own
-                            WHERE own.revision=head.rid AND own.rule='org.muzaiten.local-move/1'))")
-                + ")");
-            if (selected) slotRows.bindText(1, *selected);
-            while (slotRows.next()) {
+        const auto opened = [](const std::string *bytes) {
+            return bytes ? decodeRecord(ByteView(reinterpret_cast<const std::uint8_t *>(bytes->data()), bytes->size())) : Value{};
+        };
+
+        struct Wanted {
+            std::string id;
+            std::size_t file;
+            bool work = false;
+        };
+        // Visits the values of the records named in one batch.
+        Query records(sql, R"(SELECT w.key,r.body FROM json_each(?1) w CROSS JOIN identity i ON i.public_id=w.value
+            CROSS JOIN record r ON r.rid=i.rid)");
+        const auto visitValues = [&](std::vector<Wanted> &wanted, const auto &visitValue) {
+            std::ranges::sort(wanted, {}, &Wanted::id);
+            for (std::size_t at = 0; at < wanted.size(); at += idLookupBatch) {
                 cancel.check();
-                ProvisionalSlot slot{std::string(slotRows.text(1)), std::string(slotRows.text(2)), {}};
-                if (!slotRows.null(3)) {
-                    const auto raw = slotRows.bytes(3);
-                    if (raw.size() <= CatalogueBatch::maxRecordBytes)
-                        slot.releaseLayout.assign(raw.begin(), raw.end());
-                }
-                provisionalSlots.emplace(slotRows.integer(0), std::move(slot));
+                const auto batch = std::span(wanted).subspan(at, std::min(idLookupBatch, wanted.size() - at));
+                std::vector<std::string_view> ids;
+                for (const auto &entry : batch) ids.push_back(entry.id);
+                visitById(records, ids, [&](std::size_t index) {
+                    auto body = decodeRecord(records.bytes(1));
+                    if (auto *value = editMember(body, "value")) visitValue(batch[index], *value);
+                });
             }
-        }
-        std::optional<Query> bare;
-        std::unordered_map<std::string, bool> bareCache;
-        // A moved file is listed under the recording and the track of the song it
-        // was before. Its own tags still describe that song, so a track that only
-        // scans know takes the title, credits, dates and position from them.
+        };
+        // A scanner-created slot has a private assertion on this exact file. Any
+        // independently accepted head or held copy makes the release a concrete
+        // choice, regardless of the writer origin. These rows come in the order
+        // of the files too.
+        Query slotRows(sql, std::string(R"(SELECT scanned.file_rid,e.public_id,
+            CASE WHEN EXISTS(SELECT 1 FROM evidence ev WHERE ev.subject_rid=owner.release_rid AND ev.kind='catalogue-metadata/1')
+                 THEN NULL ELSE r.body END
+            FROM )") + (selected ? "json_each(?1) w CROSS JOIN ops_file_slot_assertion scanned ON scanned.file_rid=w.value"
+                                 : "ops_file_slot_assertion scanned") + R"(
+            CROSS JOIN ops_file_capture c ON c.file_rid=scanned.file_rid
+            CROSS JOIN identity t ON t.rid=scanned.track_rid AND c.track=t.public_id
+            CROSS JOIN track owner ON owner.track_rid=scanned.track_rid
+            CROSS JOIN identity e ON e.rid=owner.release_rid
+            LEFT JOIN record r ON r.rid=owner.release_rid AND r.kind='release'
+            CROSS JOIN link_head h ON h.rid=scanned.revision_rid
+            CROSS JOIN link_key k ON k.k=h.k AND k.state=3
+            WHERE NOT EXISTS (
+                SELECT 1 FROM track other WHERE other.release_rid=owner.release_rid AND other.track_rid<>scanned.track_rid
+            ) AND NOT EXISTS (
+                SELECT 1 FROM link_key binding JOIN link_head head ON head.k=binding.k
+                JOIN link accepted ON accepted.rid=head.rid AND accepted.state='accepted'
+                WHERE binding.to_rid=scanned.track_rid AND binding.relation='file-of' AND binding.state=3
+                    AND head.rid<>scanned.revision_rid)"
+            // A link that a move made is no choice of an edition.
+            + std::string(db->version < bindingSchemaVersion ? "" : R"(
+                    AND NOT EXISTS (SELECT 1 FROM ops_binding_revision own
+                        WHERE own.revision=head.rid AND own.rule='org.muzaiten.local-move/1'))")
+            + ") ORDER BY scanned.file_rid");
+        if (selected) slotRows.bindText(1, *selected);
+        bool slotsLeft = slotRows.next();
+        // Without a witnessed position the scanner holds only a bare release and
+        // file-scoped evidence, with no layout.
+        Query bare(sql, R"(SELECT w.key,r.body FROM json_each(?1) w CROSS JOIN identity i ON i.public_id=w.value
+            CROSS JOIN record r ON r.rid=i.rid AND r.kind='release'
+            WHERE NOT EXISTS (SELECT 1 FROM track t WHERE t.release_rid=i.rid))");
         std::unordered_set<RowId> movedFiles;
         if (db->version >= bindingSchemaVersion) {
             Query rows(sql, std::string("SELECT s.file_rid FROM ")
@@ -3716,13 +3828,135 @@ CoreResult<void> CoreStore::visitLocalCatalogue(const std::optional<std::vector<
             if (selected) rows.bindText(2, *selected);
             while (rows.next()) movedFiles.insert(rows.integer(0));
         }
-        const auto describeMovedFile = [&](LocalCatalogueFile &file, RowId fileRid, std::string_view ownTrack) {
-            if (!movedFiles.contains(fileRid)) return;
+
+        // The first file of a batch and the evidence that describes its files.
+        std::size_t first = 0;
+        std::vector<std::string> evidence;
+        std::vector<Wanted> release;
+        const auto describeBatch = [&] {
+            std::vector<bool> credited(entries.size() - first);
+            visitValues(release, [&](const Wanted &entry, Value &value) {
+                auto *fields = editMember(value, "fields");
+                if (!fields) return;
+                auto &file = entries[entry.file];
+                if (entry.work) {
+                    file.workFields = share(*fields);
+                    return;
+                }
+                credited[entry.file - first] = !items(member(*fields, "credits")).empty();
+                file.releaseFields = share(*fields);
+            });
+            release.clear();
+            std::vector<Wanted> performers;
+            for (auto at = first; at < entries.size(); ++at)
+                if (!evidence[at - first].empty()
+                    && (options.includeRecordingFields || options.includeWorkFields || !credited[at - first]))
+                    performers.push_back({std::move(evidence[at - first]), at});
+            visitValues(performers, [&](const Wanted &entry, Value &value) {
+                auto &file = entries[entry.file];
+                if (options.includeWorkFields) {
+                    const auto *tags = member(member(member(value, "extensions"), "org.muzaiten.file-tags"), "tags");
+                    for (const auto &raw : items(member(tags, "COMPOSER")))
+                        if (const auto text = asText(raw); !text.empty()) file.composers.emplace_back(text);
+                }
+                if (const auto *fields = member(value, "fields")) file.performerFields = share(*fields);
+            });
+            evidence.clear();
+
+            std::vector<std::size_t> untracked;
+            for (auto at = first; at < entries.size(); ++at) {
+                auto &file = entries[at];
+                while (slotsLeft && slotRows.integer(0) < file.file) slotsLeft = slotRows.next();
+                if (file.track.empty()) {
+                    if (!file.release.empty()) untracked.push_back(at);
+                    continue;
+                }
+                for (; slotsLeft && slotRows.integer(0) == file.file; slotsLeft = slotRows.next()) {
+                    const bool own = slotRows.text(1) == file.release;
+                    file.scannerEdition |= own;
+                    if (slotRows.null(2) || (!own && !movedFiles.contains(file.file))) continue;
+                    const auto raw = slotRows.bytes(2);
+                    if (raw.size() > CatalogueBatch::maxRecordBytes) continue;
+                    const auto layout = keep({reinterpret_cast<const char *>(raw.data()), raw.size()});
+                    file.layout = {reinterpret_cast<const std::uint8_t *>(layout.data()), layout.size()};
+                }
+            }
+            std::ranges::sort(untracked, {}, [&](auto at) { return entries[at].release; });
+            for (std::size_t at = 0; at < untracked.size(); at += idLookupBatch) {
+                cancel.check();
+                const auto batch = std::span(untracked).subspan(at, std::min(idLookupBatch, untracked.size() - at));
+                std::vector<std::string_view> ids;
+                for (const auto file : batch) ids.push_back(entries[file].release);
+                visitById(bare, ids, [&](std::size_t index) {
+                    const auto body = decodeRecord(bare.bytes(1));
+                    const auto *attributes = get<Value::Map>(&body);
+                    entries[batch[index]].scannerEdition = attributes && attributes->size() == 1 && member(body, "id");
+                });
+            }
+            first = entries.size();
+        };
+        const std::string from = selected
+            ? "json_each(?1) w CROSS JOIN ops_file_placement p ON p.file_rid=w.value"
+            : "ops_file_placement p";
+        {
+            Query rows(sql, R"(SELECT r.absolute_path,p.relative_path,i.public_id,p.version,p.mtime_seconds,
+                c.recording,c.evidence,c.subject_evidence,p.file_rid,c.track,c.observed_at=0 FROM )" + from
+                + " CROSS JOIN ops_file_root r ON r.root=p.root CROSS JOIN identity i ON i.rid=p.file_rid"
+                  " LEFT JOIN ops_file_capture c ON " + captureJoin + placed + " ORDER BY p.file_rid");
+            if (selected) rows.bindText(1, *selected);
+            while (rows.next()) {
+                cancel.check();
+                const auto relative = rows.text(1);
+                const auto path = nativeFilePath(rows.text(0), relative);
+                if (!inScope(path) || excluded.isPlacementFileExcluded(path, relative)) continue;
+                HeldCatalogueFile file;
+                file.file = rows.integer(8);
+                file.version = rows.integer(3);
+                file.modified = rows.integer(4);
+                file.root = *rootPaths.emplace(rows.text(0)).first;
+                file.relative = keep(relative);
+                file.id = keep(rows.text(2));
+                file.recording = keep(rows.text(5));
+                std::string own;
+                if (!rows.null(7)) {
+                    file.captured = true;
+                    file.carried = rows.integer(10) != 0;
+                    file.track = keep(rows.text(9));
+                    const auto subjects = decodeRecord(rows.bytes(7));
+                    const auto *references = get<Value::Map>(&subjects);
+                    if (!references) fail(CoreErrorCode::Storage, "Invalid current file evidence references");
+                    bool work = false;
+                    for (const auto &[subject, reference] : *references) {
+                        const auto id = asText(subject);
+                        if (file.release.empty() && id.starts_with("release_")) {
+                            file.release = keep(id);
+                            release.push_back({std::string(asText(reference)), entries.size()});
+                        } else if (options.includeWorkFields && !work && id.starts_with("work_")) {
+                            work = true;
+                            release.push_back({std::string(asText(reference)), entries.size(), true});
+                        }
+                    }
+                    if (!file.carried) own = rows.text(6);
+                }
+                evidence.push_back(std::move(own));
+                entries.push_back(std::move(file));
+                if (entries.size() - first == idLookupBatch) describeBatch();
+            }
+            describeBatch();
+        }
+        slotRows.reset();
+        std::ranges::sort(entries, {}, [](const HeldCatalogueFile &file) { return std::pair(file.root, file.relative); });
+
+        // A moved file is listed under the recording and the track of the song it
+        // was before. Its own tags still describe that song, so a track that only
+        // scans know takes the title, credits, dates and position from them.
+        const auto describeMovedFile = [&](LocalCatalogueFile &file, const HeldCatalogueFile &origin) {
+            if (!movedFiles.contains(origin.file)) return;
             if (std::ranges::contains(file.memberships, file.observedRecording,
                     [](const auto &membership) -> const std::string & { return membership.source.target; })) return;
             Query move(sql, "SELECT 1 FROM ops_binding_source WHERE file_rid=?1 AND target=?2 AND rule=?3");
             const auto moved = [&](std::string_view target) {
-                move.bindInteger(1, fileRid);
+                move.bindInteger(1, origin.file);
                 move.bindText(2, target);
                 move.bindText(3, binding::localMoveRule);
                 const bool held = move.next();
@@ -3734,10 +3968,8 @@ CoreResult<void> CoreStore::visitLocalCatalogue(const std::optional<std::vector<
             });
             if (song == file.memberships.end()) return;
             file.observedRecording = song->source.target;
-            const auto scanned = provisionalSlots.find(fileRid);
-            auto layout = scanned != provisionalSlots.end() && scanned->second.track == ownTrack
-                    && !scanned->second.releaseLayout.empty()
-                ? std::optional(decodeRecord(scanned->second.releaseLayout, CatalogueBatch::maxRecordBytes)) : std::nullopt;
+            auto layout = origin.layout.empty() ? std::nullopt
+                : std::optional(decodeRecord(origin.layout, CatalogueBatch::maxRecordBytes));
             Value *slot = nullptr;
             if (layout) {
                 if (auto *media = editMember(*layout, "media"); media && get<Value::Array>(media)) {
@@ -3745,7 +3977,7 @@ CoreResult<void> CoreStore::visitLocalCatalogue(const std::optional<std::vector<
                         auto *tracks = editMember(medium, "tracks");
                         if (!tracks || !get<Value::Array>(tracks)) continue;
                         for (auto &track : std::get<Value::Array>(tracks->data)) {
-                            if (textMember(track, "id") != ownTrack) continue;
+                            if (textMember(track, "id") != origin.track) continue;
                             slot = &track;
                             const auto position = [](const Value &body) {
                                 const auto *value = get<std::uint64_t>(member(body, "position"));
@@ -3785,103 +4017,30 @@ CoreResult<void> CoreStore::visitLocalCatalogue(const std::optional<std::vector<
                 break;
             }
         };
-        std::vector<RowId> carried;
-        const auto visitRow = [&](const Query &rows) {
-            const auto relPath = rows.text(1);
-            auto path = nativeFilePath(rows.text(0), relPath);
-            if (!inScope(path) || excluded.isPlacementFileExcluded(path, relPath)) return;
-            LocalCatalogueFile file{std::move(path), std::string(rows.text(2)), std::string(rows.text(5)),
-                rows.integer(3), rows.integer(4), {}, {}, {}, {}, {}, false, {}};
-            if (!rows.null(7)) {
-                const auto evidence = decodeRecord(rows.bytes(7));
-                const auto *references = get<Value::Map>(&evidence);
-                if (!references) fail(CoreErrorCode::Storage, "Invalid current file evidence references");
-                for (const auto &[subject, reference] : *references) {
-                    const auto id = asText(subject);
-                    if (file.observedRelease.empty() && id.starts_with("release_")) {
-                        file.observedRelease = id;
-                        file.releaseFields = fields(asText(reference));
-                    } else if (options.includeWorkFields && std::holds_alternative<std::monostate>(file.workFields.data)
-                               && id.starts_with("work_")) {
-                        file.workFields = fields(asText(reference));
-                    }
-                }
-                if (rows.integer(10)) {
-                    describeCarriedFile(file, rows.bytes(11), rows.integer(12));
-                } else if (options.includeRecordingFields || options.includeWorkFields
-                    || items(member(file.releaseFields, "credits")).empty()) {
-                    record.bindText(1, rows.text(6));
-                    auto body = record.next() ? decodeRecord(record.bytes(0)) : Value{};
-                    record.reset();
-                    if (auto *value = editMember(body, "value")) {
-                        if (options.includeWorkFields) {
-                            const auto *tags = member(member(member(*value, "extensions"), "org.muzaiten.file-tags"), "tags");
-                            for (const auto &raw : items(member(tags, "COMPOSER"))) {
-                                if (const auto text = asText(raw); !text.empty())
-                                    file.tagComposers.emplace_back(text);
-                            }
-                        }
-                        if (auto *result = editMember(*value, "fields")) file.performerFields = std::move(*result);
-                    }
-                }
-                file.memberships = memberships.forFile(file.file);
-                // A scanner-created slot has a private assertion on this exact
-                // file. Any independently accepted head or held copy makes the
-                // release a concrete choice, regardless of the writer origin.
-                if (!rows.null(9)) {
-                    if (const auto slotIt = provisionalSlots.find(rows.integer(8));
-                        slotIt != provisionalSlots.end()
-                        && slotIt->second.track == rows.text(9)
-                        && slotIt->second.release == file.observedRelease) {
-                        file.scannerEdition = true;
-                        if (!slotIt->second.releaseLayout.empty()) {
-                            file.observedReleaseLayout = decodeRecord(
-                                slotIt->second.releaseLayout, CatalogueBatch::maxRecordBytes);
-                        }
-                    }
-                } else if (!file.observedRelease.empty()) {
-                    // Without a witnessed position the scanner holds only a
-                    // bare release and file-scoped evidence, with no layout.
-                    if (const auto cached = bareCache.find(file.observedRelease); cached != bareCache.end()) {
-                        file.scannerEdition = cached->second;
-                    } else {
-                        if (!bare) {
-                            bare.emplace(sql, R"(SELECT r.body FROM identity i JOIN record r ON r.rid=i.rid
-                                WHERE i.public_id=?1 AND r.kind='release'
-                                AND NOT EXISTS (SELECT 1 FROM track t WHERE t.release_rid=i.rid))");
-                        }
-                        bare->bindText(1, file.observedRelease);
-                        bool isBare = false;
-                        if (bare->next()) {
-                            const auto release = decodeRecord(bare->bytes(0));
-                            const auto *attributes = get<Value::Map>(&release);
-                            isBare = attributes && attributes->size() == 1 && member(release, "id");
-                        }
-                        bare->reset();
-                        bareCache.emplace(file.observedRelease, isBare);
-                        file.scannerEdition = isBare;
-                    }
-                }
-                if (!rows.integer(10)) describeMovedFile(file, rows.integer(8), rows.text(9));
+        std::optional<Query> archive;
+        const auto visitHeld = [&](const HeldCatalogueFile &origin) {
+            cancel.check();
+            LocalCatalogueFile file{nativeFilePath(origin.root, origin.relative), std::string(origin.id),
+                std::string(origin.recording), origin.version, origin.modified, std::string(origin.release),
+                opened(origin.releaseFields), opened(origin.performerFields), opened(origin.workFields), {}, false, {}};
+            if (origin.carried) {
+                if (!archive) archive.emplace(sql, "SELECT archive,archive_size FROM ops_file_capture WHERE file_rid=?1");
+                archive->bindInteger(1, origin.file);
+                if (!archive->next()) fail(CoreErrorCode::Storage, "Current file capture is missing");
+                describeCarriedFile(file, archive->bytes(0), archive->integer(1));
+                archive->reset();
             }
+            if (origin.captured) file.memberships = memberships.forFile(file.file);
+            file.scannerEdition = origin.scannerEdition;
+            if (origin.scannerEdition && !origin.layout.empty())
+                file.observedReleaseLayout = decodeRecord(origin.layout, CatalogueBatch::maxRecordBytes);
+            file.tagComposers = origin.composers;
+            if (origin.captured && !origin.carried) describeMovedFile(file, origin);
             visit(std::move(file));
         };
-        {
-            Query rows(sql, select + " ORDER BY r.absolute_path,p.relative_path");
-            if (selected) rows.bindText(1, *selected);
-            while (rows.next()) {
-                cancel.check();
-                if (rows.integer(10)) carried.push_back(rows.integer(8));
-                else visitRow(rows);
-            }
-        }
-        for (const auto file : carried) {
-            cancel.check();
-            Query row(sql, select + " AND p.file_rid=?2");
-            if (selected) row.bindText(1, *selected);
-            row.bindInteger(2, file);
-            if (row.next()) visitRow(row);
-        }
+        // Files that no scan has read yet follow the others.
+        for (const auto &origin : entries) if (!origin.carried) visitHeld(origin);
+        for (const auto &origin : entries) if (origin.carried) visitHeld(origin);
     });
 }
 
@@ -4018,11 +4177,10 @@ CoreResult<LocalArtistAliases> CoreStore::localArtistAliases(std::size_t maxByte
         if (db->version < assertionSchemaVersion) return result;
         DirectoryReadCancellation cancel(db->sql, cancelled);
         cancel.check();
-        Query rows(db->sql, R"(SELECT m.public_id,c.public_id FROM alias a
-            JOIN identity m ON m.rid=a.member_rid
-            JOIN identity c ON c.rid=a.canon_rid
-            WHERE a.relation='same-as' AND a.member_rid<>a.canon_rid
-              AND m.public_id>='artist_' AND m.public_id<'artist`')");
+        Query rows(db->sql, R"(SELECT m.public_id,c.public_id FROM identity m
+            CROSS JOIN alias a ON a.relation='same-as' AND a.member_rid=m.rid AND a.canon_rid<>m.rid
+            CROSS JOIN identity c ON c.rid=a.canon_rid
+            WHERE m.public_id>='artist_' AND m.public_id<'artist`')");
         std::size_t bytes = 0;
         while (rows.next()) {
             cancel.check();
@@ -6906,11 +7064,10 @@ CoreResult<std::map<std::string, std::string, std::less<>>> CoreStore::allRecord
         if (db->version < assertionSchemaVersion) return result;
         DirectoryReadCancellation cancel(db->sql, cancelled);
         cancel.check();
-        Query rows(db->sql, R"(SELECT m.public_id,c.public_id FROM alias a
-            JOIN identity m ON m.rid=a.member_rid
-            JOIN identity c ON c.rid=a.canon_rid
-            WHERE a.relation='same-as' AND a.member_rid<>a.canon_rid
-              AND m.public_id>='recording_' AND m.public_id<'recording`')");
+        Query rows(db->sql, R"(SELECT m.public_id,c.public_id FROM identity m
+            CROSS JOIN alias a ON a.relation='same-as' AND a.member_rid=m.rid AND a.canon_rid<>m.rid
+            CROSS JOIN identity c ON c.rid=a.canon_rid
+            WHERE m.public_id>='recording_' AND m.public_id<'recording`')");
         while (rows.next()) {
             cancel.check();
             result.emplace(std::string(rows.text(0)), std::string(rows.text(1)));

@@ -238,11 +238,13 @@ void collectLocalRows(const CoreStore &core, const std::optional<std::vector<std
     }
     const auto first = static_cast<std::ptrdiff_t>(tracks.size());
     TrackRows rows(tracks, maxRecords);
-    const auto visited = core.visitLocalFileSummaries(roots, [&](const CoreStore::LocalFileSummaryRow &row) {
+    std::unordered_set<std::string_view> seen;
+    const auto visitRow = [&](const CoreStore::LocalFileSummaryRow &row) {
         if (cancelled && cancelled()) return;
         const std::string fileIdStr(row.fileId);
         const auto matchIt = sourcesByFile.find(fileIdStr);
         if (matchIt == sourcesByFile.end()) return;
+        seen.insert(matchIt->first);
 
         const std::string displayPath = representablePath(row.path);
         if (displayPath.empty()) return;
@@ -426,8 +428,21 @@ void collectLocalRows(const CoreStore &core, const std::optional<std::vector<std
             record.localCatalogue = std::move(identity);
             rows.add(std::move(record), std::move(extra));
         }
-    }, cancelled, &excluded, files);
-    if (!visited) throw AsyncStoreRejection(Async::errorFromCore(visited.error(), "search_index"));
+    };
+    const auto require = [](const CoreResult<void> &visited) {
+        if (!visited) throw AsyncStoreRejection(Async::errorFromCore(visited.error(), "search_index"));
+    };
+    // The browse index holds exactly the files with a current capture, so only
+    // the files without a stored summary need theirs.
+    std::vector<std::string> rest;
+    if (!files) {
+        require(core.visitStoredFileSummaries(visitRow, cancelled));
+        if (cancelled && cancelled()) return;
+        for (const auto &[file, sources] : sourcesByFile)
+            if (!seen.contains(file)) rest.push_back(file);
+        files = &rest;
+    }
+    if (!files->empty()) require(core.visitLocalFileSummaries(roots, visitRow, cancelled, &excluded, files));
     if (cancelled && cancelled()) return;
     rows.flush();
     const auto added = std::ranges::subrange(tracks.begin() + first, tracks.end());

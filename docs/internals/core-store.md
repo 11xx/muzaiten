@@ -684,6 +684,13 @@ the default album-artist view without placeholders, the read worker drops its
 superseded heap browse projection and shrinks its SQLite reader caches so
 default browsing stays zero-copy without retaining duplicate heap memory.
 
+A full build visits the present files once, in the order of their rows, and
+looks up evidence, captures and links in batches, so more files add pages but
+no statements. The columns after a tag archive lie behind its overflow pages.
+A query that can decide without them leaves them unread. Track rows come from
+`ops_file_summary`, and only files without a stored summary are read from
+their capture.
+
 A projection of an earlier revision is brought up to date without reading the
 library again. The Core writer lists the local files that each commit can
 change in `CatalogueChangeLog`: files with a changed placement or capture, and

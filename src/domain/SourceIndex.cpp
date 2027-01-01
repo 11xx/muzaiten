@@ -815,8 +815,9 @@ void visitManagedLocalSourceGroups(const Database &db, const std::function<void(
     if (!Query(db, "SELECT 1 FROM ops_file_placement WHERE present=1 LIMIT 1").next())
         return;
     const bool hasSameAs = Query(db, "SELECT 1 FROM alias WHERE relation='same-as' LIMIT 1").next();
-    // Resolve canonical source groups reachable from present captured local
-    // placements so non-present bridged rows are never scanned or decoded.
+    // Resolve canonical source groups reachable from present local placements so
+    // non-present bridged rows are never scanned or decoded. A group states for
+    // each file whether its capture is current, so the captures stay unread.
     const std::string bound = std::string(R"(
         WITH bound_target(to_rid) AS (
             SELECT DISTINCT k.to_rid
@@ -825,12 +826,7 @@ void visitManagedLocalSourceGroups(const Database &db, const std::function<void(
             CROSS JOIN ops_file_root r ON r.root=p.root)" : R"(ops_file_root r
             CROSS JOIN ops_file_placement p ON p.root=r.root)") + R"(
             CROSS JOIN link_key k ON k.from_rid=p.file_rid AND k.relation='file-of'
-            CROSS JOIN ops_file_capture c ON c.file_rid=p.file_rid
-            WHERE p.present=1 AND (p.pending=0 OR c.observed_at=0)
-              AND k.state=3 AND k.to_rid IS NOT NULL
-              AND c.byte_size=p.byte_size
-              AND c.mtime_seconds=p.mtime_seconds
-              AND (c.observed_at=0 OR c.mtime_nanoseconds IS p.mtime_nanoseconds)
+            WHERE p.present=1 AND k.state=3 AND k.to_rid IS NOT NULL
               AND NOT EXISTS (SELECT 1 FROM ops_file_root_unavailable u WHERE u.root=r.root)
               AND NOT EXISTS (SELECT 1 FROM ops_file_failure f WHERE f.file_rid=p.file_rid AND f.version=p.version)
         ),)";

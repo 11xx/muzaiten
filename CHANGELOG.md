@@ -540,6 +540,9 @@
 
 ### Performance
 
+- The library opens sooner on the first start after an update and
+  whenever its list is built again. The list is read in one pass over the files, and
+  tags that an earlier scan stored are not unpacked again.
 - The log beside `features.sqlite` is folded back and shrunk at the next start
   when an analysis was stopped or the player was reading during its last step.
   It could stay at several hundred megabytes.
