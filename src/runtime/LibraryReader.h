@@ -113,6 +113,8 @@ public:
     void setServiceRouting(std::shared_ptr<const ServiceRoutingTable> routing);
     std::shared_ptr<const ServiceRoutingTable> serviceRouting() const;
     void setScanRunning(bool running);
+    // Called on the owner's loop when a complete list was built and stored.
+    void onCatalogueStored(std::function<void()> stored);
     // Brings the catalogue projection file up to date once changes pause.
     void noteCatalogueChange();
 

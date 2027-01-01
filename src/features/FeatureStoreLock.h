@@ -63,4 +63,15 @@ private:
     Error m_error = Error::None;
 };
 
+// Largest write-ahead log that stays beside an idle store. SQLite reads a whole
+// log when a store is first opened after a restart.
+constexpr std::int64_t idleLogBytes = 8 * 1024 * 1024;
+
+// Folds the log of a store back into it and empties the log when it is larger
+// than `keepBytes`. A writer cannot do that at its end while a player reads the
+// store, and the player opens it for reading only, so the log of a long analysis
+// would stay for good. Returns false, without waiting, when an analysis holds
+// the writer lock or a reader holds a snapshot.
+bool shrinkLog(const std::string &storePath, std::int64_t keepBytes = idleLogBytes);
+
 } // namespace FeatureStoreLock

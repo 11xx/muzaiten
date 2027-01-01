@@ -684,6 +684,25 @@ the default album-artist view without placeholders, the read worker drops its
 superseded heap browse projection and shrinks its SQLite reader caches so
 default browsing stays zero-copy without retaining duplicate heap memory.
 
+A full build visits the present files once, in the order of their rows, and
+looks up evidence, captures and links in batches, so more files add pages but
+no statements. The columns after a tag archive lie behind its overflow pages.
+A query that can decide without them leaves them unread. Track rows come from
+`ops_file_summary`, and only files without a stored summary are read from
+their capture.
+
+`CatalogueBuildTurn` lets one full build of a store run at a time. The library
+list holds the turn from the start of its build until the projection is
+published. Search and Radio wait for the turn and then map what was published.
+They build a projection only when none is current. A forced search rebuild
+always reads the library.
+
+The search worker opens the stored projection 1.5 seconds after the last
+library read, provided that no scan runs and a projection is published. This
+step builds and writes nothing. Until the first search the worker does not
+follow changes: a changed library or rating discards the prepared state, and
+the preparation runs again.
+
 A projection of an earlier revision is brought up to date without reading the
 library again. The Core writer lists the local files that each commit can
 change in `CatalogueChangeLog`: files with a changed placement or capture, and

@@ -15,7 +15,9 @@
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <linux/ioprio.h>
 #include <string>
+#include <sys/syscall.h>
 #include <system_error>
 #include <unistd.h>
 
@@ -158,12 +160,23 @@ void SearchWorker::buildIndex()
     startBuild(false, false);
 }
 
+bool SearchWorker::prepareIndex()
+{
+    // Whoever plays or browses reads first, as long as nobody searches.
+    const auto diskPriority = [](int priority) { (void)::syscall(SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, priority); };
+    diskPriority(IOPRIO_PRIO_VALUE(IOPRIO_CLASS_BE, 7));
+    const bool current = startBuild(false, false, /*storedOnly=*/true);
+    diskPriority(IOPRIO_PRIO_VALUE(IOPRIO_CLASS_NONE, 0));
+    releaseIdleMemory();
+    return current;
+}
+
 void SearchWorker::rebuildIndex()
 {
     startBuild(true, false);
 }
 
-void SearchWorker::startBuild(bool forceRefresh, bool preserveLiveIndex)
+bool SearchWorker::startBuild(bool forceRefresh, bool preserveLiveIndex, bool storedOnly)
 {
     // Open (or reuse) a DB connection on this worker thread.
     if (!m_db) {
@@ -173,15 +186,15 @@ void SearchWorker::startBuild(bool forceRefresh, bool preserveLiveIndex)
             const std::string err = m_db->lastError();
             delete m_db;
             m_db = nullptr;
-            emitBuildError(Async::classifyStorageMessage(err, "search_index"));
-            return;
+            if (!storedOnly) emitBuildError(Async::classifyStorageMessage(err, "search_index"));
+            return false;
         }
     }
 
     if (m_core) {
-        buildSelected(forceRefresh);
-        return;
+        return buildSelected(forceRefresh, storedOnly);
     }
+    if (storedOnly) return false;
 
     const bool hadInFlightStream = (m_cursor != nullptr) || m_snapshotOpen;
     if (hadInFlightStream) {
@@ -194,7 +207,7 @@ void SearchWorker::startBuild(bool forceRefresh, bool preserveLiveIndex)
             cancelCacheWrite();
         }
         emitBuildError(Async::classifyStorageMessage(m_db->lastError(), "search_index"));
-        return;
+        return false;
     }
     m_snapshotOpen = true;
     const CacheSignature current = IndexCache::currentSignature(*m_db);
@@ -206,7 +219,7 @@ void SearchWorker::startBuild(bool forceRefresh, bool preserveLiveIndex)
         }
         emitBuildError(Async::classifyStorageMessage(
             "Search content revision is unavailable", "search_index"));
-        return;
+        return false;
     }
     const auto sameDatabaseScope = [](const CacheSignature &a, const CacheSignature &b) {
         return a.valid() && b.valid() && a.databaseId == b.databaseId
@@ -232,7 +245,7 @@ void SearchWorker::startBuild(bool forceRefresh, bool preserveLiveIndex)
         if (IndexCache::currentSignature(*m_db) != current) {
             scheduleRefresh(m_buildGeneration);
         }
-        return;
+        return false;
     }
 
     ++m_buildGeneration;
@@ -275,7 +288,7 @@ void SearchWorker::startBuild(bool forceRefresh, bool preserveLiveIndex)
         if (IndexCache::currentSignature(*m_db) != current) {
             scheduleRefresh(m_buildGeneration);
         }
-        return;
+        return false;
     }
 
     // Keep an already-loaded live index intact while refreshing quietly in the
@@ -306,6 +319,7 @@ void SearchWorker::startBuild(bool forceRefresh, bool preserveLiveIndex)
     }
 
     post([this, generation]() { readChunk(generation); });
+    return false;
 }
 
 void SearchWorker::scheduleRefresh(std::uint64_t generation)
@@ -360,7 +374,7 @@ void SearchWorker::startSelectedBuild(std::uint64_t generation, const CacheSigna
         m_selectedBuildPending = true;
         return;
     }
-    m_selectedBuildPendingForce = false;
+    const bool fresh = std::exchange(m_selectedBuildPendingForce, false);
     const auto epoch = m_scopeEpoch.load();
     const auto cancelled = std::make_shared<std::atomic<bool>>(false);
     m_selectedBuildCancelled = cancelled;
@@ -369,7 +383,7 @@ void SearchWorker::startSelectedBuild(std::uint64_t generation, const CacheSigna
     auto outcome = std::make_shared<SelectedBuildOutcome>();
     m_selectedBuildThread = std::jthread(
         [dbPath = m_dbPath.path(), core = m_core, budgets = readBudgets(),
-         cancelled, outcome, this, generation, epoch]() mutable {
+         cancelled, outcome, fresh, this, generation, epoch]() mutable {
             const auto isCancelled = [cancelled, this, epoch] {
                 return cancelled->load() || m_scopeEpoch.load() != epoch;
             };
@@ -383,8 +397,11 @@ void SearchWorker::startSelectedBuild(std::uint64_t generation, const CacheSigna
                         outcome->error = Async::classifyStorageMessage(bgDb.lastError(), "search_index");
                     } else {
                         const auto rollback = muzaiten::native::makeScopeGuard([&bgDb] { bgDb.rollbackTransaction(); });
-                        auto compiled = muzaiten::projections::compileCatalogueProjection(
-                            bgDb, *core, budgets, isCancelled, /*writeProjectionFile=*/true);
+                        // A forced build reads the library again. Any other one can
+                        // take what the library list is about to publish.
+                        auto compiled = fresh
+                            ? muzaiten::projections::compileCatalogueProjection(bgDb, *core, budgets, isCancelled)
+                            : muzaiten::projections::sharedCatalogueProjection(bgDb, *core, budgets, isCancelled);
                         outcome->signature = compiled.signature;
                         if (!outcome->signature.valid()) {
                             outcome->error = Async::classifyStorageMessage(
@@ -466,13 +483,13 @@ void SearchWorker::startSelectedBuild(std::uint64_t generation, const CacheSigna
         });
 }
 
-void SearchWorker::buildSelected(bool forceRefresh)
+bool SearchWorker::buildSelected(bool forceRefresh, bool storedOnly)
 {
     const auto epoch = m_scopeEpoch.load();
     const auto cancelled = [this, epoch] {
         return m_scopeEpoch.load() != epoch || m_interrupted.load(std::memory_order_acquire);
     };
-    if (cancelled()) return;
+    if (cancelled()) return false;
 
     CacheSignature current;
     StoredRatings storedRatings;
@@ -480,9 +497,10 @@ void SearchWorker::buildSelected(bool forceRefresh)
     try {
         using namespace muzaiten::domain;
         if (!m_db->beginTransaction()) {
+            if (storedOnly) return false;
             m_lastBuildFailed = true;
             emitBuildError(Async::classifyStorageMessage(m_db->lastError(), "search_index"));
-            return;
+            return false;
         }
         const auto rollback = muzaiten::native::makeScopeGuard([this] { m_db->rollbackTransaction(); });
         if (!m_coreReader || !m_coreReader->matchesPath(*m_core)) {
@@ -514,36 +532,37 @@ void SearchWorker::buildSelected(bool forceRefresh)
             mapped = muzaiten::projections::currentCatalogue(*m_db, *m_core, *m_coreReader, cancelled,
                                                               nullptr, overlayBefore);
     } catch (const AsyncStoreRejection &error) {
-        if (!cancelled() && error.error().kind != Async::ErrorKind::Cancelled) {
+        if (!storedOnly && !cancelled() && error.error().kind != Async::ErrorKind::Cancelled) {
             m_lastBuildFailed = true;
             emitBuildError(error.error());
         }
-        return;
+        return false;
     } catch (const AsyncStoreFault &error) {
-        if (!cancelled() && error.error().kind != Async::ErrorKind::Cancelled) {
+        if (!storedOnly && !cancelled() && error.error().kind != Async::ErrorKind::Cancelled) {
             m_lastBuildFailed = true;
             emitBuildError(error.error());
         }
-        return;
+        return false;
     } catch (const std::exception &error) {
-        if (!cancelled()) {
+        if (!storedOnly && !cancelled()) {
             m_lastBuildFailed = true;
             emitBuildError(Async::classifyStorageMessage(error.what(), "search_index"));
         }
-        return;
+        return false;
     }
 
-    if (cancelled()) return;
+    if (cancelled()) return false;
+    if (storedOnly && (m_selectedBuildThread.joinable() || (!mapped && current != m_installedSignature))) return false;
 
     if (!forceRefresh && current == m_installedSignature && !m_selectedBuildThread.joinable() && !m_selectedBuildPending) {
         m_lastBuildFailed = false;
-        applyStoredRatings(storedRatings, true);
+        applyStoredRatings(storedRatings, !storedOnly);
         cacheDecision("hit", current.catalogueRevision);
         indexLoaded(m_index.size());
-        return;
+        return true;
     }
     if (!forceRefresh && m_selectedBuildThread.joinable() && m_selectedBuildSignature == current && !m_selectedBuildPendingForce) {
-        return;
+        return false;
     }
 
     const bool keepLiveIndex = sameCoreScope(m_installedSignature, current) && !m_index.isEmpty();
@@ -576,13 +595,14 @@ void SearchWorker::buildSelected(bool forceRefresh)
             m_installedSignature = current;
             m_cacheDirty = false;
             m_lastBuildFailed = false;
-            applyStoredRatings(storedRatings, true);
+            applyStoredRatings(storedRatings, !storedOnly);
             cacheDecision("hit", current.catalogueRevision);
             if (hadIndex) indexRefreshed(m_index.size());
             else indexLoaded(m_index.size());
-            return;
+            return true;
         }
     }
+    if (storedOnly) return false;
 
     // Try compatible stale catalogue.idx before falling back to zstd IndexCache.
     if (!forceRefresh && !keepLiveIndex && !legacyDisagrees) {
@@ -600,7 +620,7 @@ void SearchWorker::buildSelected(bool forceRefresh)
             indexRefreshing();
             m_selectedBuildPendingForce = m_selectedBuildPendingForce || forceRefresh;
             startSelectedBuild(generation, current);
-            return;
+            return false;
         }
     }
 
@@ -626,7 +646,7 @@ void SearchWorker::buildSelected(bool forceRefresh)
         haveDiskSignature = cached.ok;
         diskSignature = cached.signature;
     }
-    if (cancelled()) return;
+    if (cancelled()) return false;
 
     const std::string reason = forceRefresh ? std::string("forced-refresh")
         : haveDiskSignature ? IndexCache::mismatchReason(diskSignature, current)
@@ -643,7 +663,7 @@ void SearchWorker::buildSelected(bool forceRefresh)
         applyStoredRatings(storedRatings, true);
         if (hadIndex) indexRefreshed(m_index.size());
         else indexLoaded(m_index.size());
-        return;
+        return false;
     }
 
     if (keepLiveIndex) {
@@ -662,6 +682,7 @@ void SearchWorker::buildSelected(bool forceRefresh)
 
     m_selectedBuildPendingForce = m_selectedBuildPendingForce || forceRefresh;
     startSelectedBuild(generation, current);
+    return false;
 }
 
 void SearchWorker::readChunk(std::uint64_t generation)

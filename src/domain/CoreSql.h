@@ -69,9 +69,10 @@ inline constexpr RowId carriedCapture = 0;
 // Whether capture c describes placement p. A carried capture keeps describing
 // its file until a scan has read it, while size and modification time agree.
 inline constexpr std::string_view currentCapture = R"((c.byte_size=p.byte_size AND c.mtime_seconds=p.mtime_seconds
-    AND (c.observed_at=0 OR (p.pending=0 AND c.mtime_nanoseconds IS p.mtime_nanoseconds
+    AND ((p.pending=0 AND c.mtime_nanoseconds IS p.mtime_nanoseconds
         AND (c.version=p.version OR EXISTS (SELECT 1 FROM ops_binding_content prior
-            WHERE prior.file_rid=c.file_rid AND prior.version=c.version AND prior.file_device IS NOT NULL))))))";
+            WHERE prior.file_rid=c.file_rid AND prior.version=c.version AND prior.file_device IS NOT NULL)))
+        OR c.observed_at=0)))";
 
 // The same rule for a schema without native witnesses.
 inline constexpr std::string_view unwitnessedCurrentCapture = R"((c.byte_size=p.byte_size

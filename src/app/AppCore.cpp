@@ -1377,6 +1377,8 @@ void AppCore::startLegacyIdentityReconciliation(int retriesLeft)
                                            cancel, result, carried, retriesLeft, cleanStamp]() mutable {
         try {
             const std::function<bool()> stopped = [cancel] { return cancel->load(std::memory_order_acquire); };
+            // The listener waits for a list that builds now, and this check reads the same disk.
+            (void)muzaiten::projections::CatalogueBuildTurn::wait(muzaiten::projections::catalogueProjectionPath(corePath), stopped);
             if (const auto core = CoreStore::open(corePath))
                 if (auto rows = core->legacyFilesToCarry(roots, stopped)) *carried = std::move(*rows);
             // Reconciliation follows once every file has its placement.
@@ -2439,6 +2441,7 @@ void AppCore::scheduleFeaturesProjectionMaintenance()
                     }
                 }
             }
+            if (!cancel->load(std::memory_order_acquire)) (void)FeatureStoreLock::shrinkLog(featuresPath);
             if (!cancel->load(std::memory_order_acquire) && !idxPath.empty() && muzaiten::projections::isPathMmapSafe(idxPath)) {
                 if (!muzaiten::projections::FeaturesProjection::open(featuresPath, idxPath, /*qualifiedMode=*/true)) {
                     (void)muzaiten::projections::FeaturesProjection::build(featuresPath, idxPath, /*qualifiedMode=*/true);
