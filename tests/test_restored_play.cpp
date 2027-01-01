@@ -127,6 +127,7 @@ public:
         NT_CASE(quittingRightAfterTheThresholdCounts)
         NT_CASE(theNextSongTakesNoDueListen)
         NT_CASE(playAfterAnOutputChangeIsHeard)
+        NT_CASE(aSeekWhileAServiceSongIsFetchedKeepsTheListen)
     NT_END_SUITE()
 
     void init()
@@ -284,6 +285,30 @@ public:
         command(Kind::Play);
         NT_VERIFY(m_output->state() == PlaybackBackend::State::Playing);
         NT_VERIFY(!tracker().isListenReached());
+        NT_TRY_VERIFY_WITH_TIMEOUT(tracker().isListenReached(), 8000);
+    }
+
+    void aSeekWhileAServiceSongIsFetchedKeepsTheListen()
+    {
+        SlowResolver resolver;
+        start();
+        const auto detach = nt::makeScopeGuard([&] { core().player()->setMediaResolver(nullptr); });
+        core().player()->setMediaResolver(&resolver);
+        Track song;
+        song.path = MediaRef{"example.native", "one"}.toUri();
+        song.title = "one";
+        song.durationMs = 600'000;
+        NT_VERIFY(song.hasServiceSource());
+        core().player()->resetQueue({song});
+        resume(10'000, false, 1);
+        NT_COMPARE(resolver.waiting.size(), std::size_t{1});
+        command(Kind::Seek, 90'000);
+        command(Kind::SeekRelative, 5'000);
+        resolver.answer();
+        NT_TRY_COMPARE(m_output->position(), std::int64_t{95'000});
+        NT_COMPARE(savedState().second, std::int64_t{95'000});
+        command(Kind::Play);
+        NT_TRY_VERIFY(m_output->state() == PlaybackBackend::State::Playing);
         NT_TRY_VERIFY_WITH_TIMEOUT(tracker().isListenReached(), 8000);
     }
 

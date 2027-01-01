@@ -2581,6 +2581,7 @@ void PlayerCore::playCurrent(ServiceStart start, ResolvePurpose purpose)
                         ServiceStart effectiveStart = self->start;
                         if (playerGuard->m_pendingServiceStart) {
                             effectiveStart.startPaused = playerGuard->m_pendingServiceStart->startPaused;
+                            effectiveStart.restoredPositionMs = playerGuard->m_pendingServiceStart->restoredPositionMs;
                             if (!effectiveStart.startPaused && effectiveStart.stagedStart) {
                                 effectiveStart.stagedStart = false;
                                 effectiveStart.notifyScrobbler = true;
@@ -3656,8 +3657,15 @@ void PlayerCore::cancelStopAfter()
     prepareNext();
 }
 
+std::optional<std::int64_t> PlayerCore::pendingRestorePosition() const
+{
+    if (!m_pendingServiceStart || m_pendingServiceStart->restoredPositionMs < 0) return std::nullopt;
+    return m_pendingServiceStart->restoredPositionMs;
+}
+
 std::int64_t PlayerCore::seekPosition() const
 {
+    if (const auto pending = pendingRestorePosition()) return *pending;
     return m_withdrawnServicePosition.value_or(std::max<std::int64_t>(0, m_backend->resumePosition()));
 }
 
@@ -3673,6 +3681,13 @@ void PlayerCore::seekTo(std::int64_t positionMs)
     ++m_previousSearch;
     disarmServiceHandoff("seek");
     positionMs = std::max<std::int64_t>(0, positionMs);
+    if (pendingRestorePosition()) {
+        const std::int64_t length = m_queueIndex >= 0 && m_queueIndex < std::ssize(m_queue)
+            ? m_queue.at(m_queueIndex).durationMs : 0;
+        if (length > 0) positionMs = std::min(positionMs, std::max<std::int64_t>(0, length - 250));
+        m_pendingServiceStart->restoredPositionMs = positionMs;
+        return;
+    }
     const std::int64_t serviceDuration = m_currentTrack.hasServiceSource()
         ? std::max(m_currentTrack.durationMs, m_activeSource.metadata.durationMs)
         : 0;

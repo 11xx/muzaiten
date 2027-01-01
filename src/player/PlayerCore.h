@@ -225,6 +225,8 @@ public:
     // The last choice between play and pause for the song that was started.
     bool playRequested() const { return m_playRequested; }
     std::optional<DsdTakeoverRequest> pendingDsdTakeoverRequest() const;
+    // Where a restored song starts that is still being fetched. A seek moves it.
+    std::optional<std::int64_t> pendingRestorePosition() const;
     // Records the saved position for a deferred DSD takeover. When seekOnResolve
     // is false, an external resume coordinator (PlaybackStateKeeper) owns the
     // post-start seek and settlement rather than resolveDsdTakeover().

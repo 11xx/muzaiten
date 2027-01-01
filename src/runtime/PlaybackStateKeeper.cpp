@@ -267,6 +267,11 @@ void PlaybackStateKeeper::invalidateResume() { ++m_resumeGeneration; m_resume.re
 
 void PlaybackStateKeeper::seek(const std::function<void()> &perform)
 {
+    if (m_resume && m_resume->phase == ResumePhase::PendingStart && m_player.pendingRestorePosition()) {
+        perform();
+        if (m_resume) m_resume->positionMs = m_player.pendingRestorePosition().value_or(m_resume->positionMs);
+        return;
+    }
     const bool settling = m_resume && m_resume->phase == ResumePhase::Settling
         && m_resume->transportRequests.value_or(m_backend.transportRequests()) == m_backend.transportRequests();
     if (!settling) invalidateResume();
