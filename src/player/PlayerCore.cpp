@@ -3659,8 +3659,14 @@ void PlayerCore::cancelStopAfter()
 
 std::optional<std::int64_t> PlayerCore::pendingRestorePosition() const
 {
-    if (!m_pendingServiceStart || m_pendingServiceStart->restoredPositionMs < 0) return std::nullopt;
-    return m_pendingServiceStart->restoredPositionMs;
+    const auto *pending = pendingRestore();
+    return pending ? std::optional(pending->restoredPositionMs) : std::nullopt;
+}
+
+const PlayerCore::ServiceStart *PlayerCore::pendingRestore() const
+{
+    const ServiceStart *start = m_pendingServiceStart ? &*m_pendingServiceStart : m_routeWait ? &m_routeWait->start : nullptr;
+    return start && start->restoredPositionMs >= 0 ? start : nullptr;
 }
 
 std::int64_t PlayerCore::seekPosition() const
@@ -3681,11 +3687,12 @@ void PlayerCore::seekTo(std::int64_t positionMs)
     ++m_previousSearch;
     disarmServiceHandoff("seek");
     positionMs = std::max<std::int64_t>(0, positionMs);
-    if (pendingRestorePosition()) {
-        const std::int64_t length = m_queueIndex >= 0 && m_queueIndex < std::ssize(m_queue)
-            ? m_queue.at(m_queueIndex).durationMs : 0;
+    if (pendingRestore()) {
+        auto &pending = m_pendingServiceStart ? *m_pendingServiceStart : m_routeWait->start;
+        const int row = m_pendingServiceStart ? m_queueIndex : indexOfOccurrence(m_routeWait->occurrenceId);
+        const std::int64_t length = row >= 0 && row < std::ssize(m_queue) ? m_queue.at(row).durationMs : 0;
         if (length > 0) positionMs = std::min(positionMs, std::max<std::int64_t>(0, length - 250));
-        m_pendingServiceStart->restoredPositionMs = positionMs;
+        pending.restoredPositionMs = positionMs;
         return;
     }
     const std::int64_t serviceDuration = m_currentTrack.hasServiceSource()
@@ -5709,6 +5716,8 @@ void PlayerCore::serviceRoutingChanged(bool approvalsSettled)
         const auto route = m_mediaResolver->trackRoute(track);
         if (route && !m_mediaResolver->playbackWaitReason(track, *route).empty()) return;
         m_routeWait.reset();
+        m_leavingRouteWait = true;
+        const auto left = muzaiten::native::makeScopeGuard([this] { m_leavingRouteWait = false; });
         switch (pending.kind) {
         case RouteWait::Kind::StagedAutoNext:
             // Play during the wait asks for the song to be heard.

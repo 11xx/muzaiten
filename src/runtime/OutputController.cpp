@@ -844,7 +844,7 @@ bool OutputController::resumeOccurrenceStillActive() const
     if (row.path != m_resume->path || row.queueOccurrenceId != m_resume->occurrenceId)
         return false;
     if (m_resume->phase == ResumePhase::PendingStart)
-        return m_player->pendingDsdTakeoverRequest().has_value() || m_player->hasPendingServiceResolution();
+        return m_player->pendingDsdTakeoverRequest().has_value() || m_player->resumedStartIsPending();
     return m_player->currentTrack().path == m_resume->path
         && m_player->currentTrack().queueOccurrenceId == m_resume->occurrenceId;
 }

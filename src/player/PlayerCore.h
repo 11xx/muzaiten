@@ -232,6 +232,8 @@ public:
     // post-start seek and settlement rather than resolveDsdTakeover().
     bool setPendingDsdResumePosition(std::int64_t positionMs, bool seekOnResolve = true);
     bool hasPendingServiceResolution() const { return m_resolveRequest != 0 || m_pendingServiceStart.has_value() || m_routeWait.has_value(); }
+    // Also true while a start that waited for its accounts is being handed on.
+    bool resumedStartIsPending() const { return hasPendingServiceResolution() || m_leavingRouteWait; }
     struct ExtensionIdentityScope {
         bool publicScope = false;
         std::string connectionId; // Empty for public scope or connectionless @extension.
@@ -766,6 +768,9 @@ private:
     void followRouteWaitRow();
     std::optional<ServiceStart> m_pendingServiceStart;
     std::optional<RouteWait> m_routeWait;
+    bool m_leavingRouteWait = false;
+    // The start of a restored song that waits for its accounts or its source.
+    const ServiceStart *pendingRestore() const;
     std::string m_activeResolveExtensionId;
     std::string m_activeResolveConnectionId;
     std::string m_preparedResolveExtensionId;

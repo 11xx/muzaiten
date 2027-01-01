@@ -59,6 +59,7 @@
 #include "playback/GStreamerPlaybackBackend.h"
 #include "playback/PlaybackBackend.h"
 #include "playback/PlaybackProfileJson.h"
+#include "player/PlaybackSessionTracker.h"
 #include "player/PlayerCore.h"
 #include "projections/CatalogueCompiler.h"
 #include "projections/FeaturesProjection.h"

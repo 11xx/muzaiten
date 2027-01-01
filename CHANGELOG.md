@@ -306,8 +306,10 @@
   before the restart counted too early, and a jump back lost what was heard.
 - A song paused before the output was changed counts as a listen again when you
   press Play right after the change.
-- A jump in a song from an extension that is still being fetched after the start
-  is followed, and the song can count as a listen.
+- A song from an extension that waited for its account when the player started
+  counts as a listen again once enough of it was heard.
+- A jump in a song from an extension that still waits for its account or is being
+  fetched after the start is followed, and the song can count as a listen.
 - A pause right after the player started and went on with the last song is
   remembered when you quit at once. The song played again at the next start.
 - With **Repeat all**, a song added in the last seconds of the last song plays

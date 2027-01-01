@@ -742,8 +742,12 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
         m_playEventRecorder->setShuffleMode(shuffleModeToString(mode));
         syncRadioShuffleSession();
     }));
-    // Both signals come before another song replaces the outgoing one and its
-    // session, so a listen that is due is still counted under them.
+    // All three signals come before another song replaces the outgoing one, so a
+    // listen that is due is still counted. A song that an extension reports needs
+    // it before its session ends, because the listen names that session.
+    m_nativeConns.push_back(m_player->sessionTracker()->ending.connectScoped(alive, [this] {
+        m_listenTracker->checkListenProgress();
+    }));
     m_nativeConns.push_back(m_player->currentIndexChanged.connectScoped(alive, [this](int, bool userInitiated) {
         m_listenTracker->checkListenProgress();
         m_nextStartUserInitiated = userInitiated;

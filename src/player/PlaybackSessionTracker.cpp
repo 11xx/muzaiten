@@ -481,6 +481,7 @@ void PlaybackSessionTracker::seek(std::int64_t fromMs, std::int64_t toMs)
 void PlaybackSessionTracker::end(PlaybackSessionEvent::EndReason reason, const std::string &error)
 {
     std::optional<PlaybackSessionEvent> terminal;
+    if (m_started && !m_admitting) ending();
     if (m_started && !m_admitting) {
         m_event.endReason = reason;
         m_event.error = error;

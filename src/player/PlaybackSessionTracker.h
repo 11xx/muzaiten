@@ -56,6 +56,8 @@ public:
     void seek(std::int64_t fromMs, std::int64_t toMs);
     void end(PlaybackSessionEvent::EndReason reason, const std::string &error = {});
     muzaiten::native::Signal<const PlaybackSessionEvent &> eventReady;
+    // The started session is about to end. It can still be asked for its ID.
+    muzaiten::native::Signal<> ending;
 private:
     muzaiten::native::AliveGuard m_alive;
     void begin(const std::string &gaplessFrom = {});

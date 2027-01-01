@@ -88,9 +88,19 @@ private:
     std::int64_t startAt = 0;
 };
 
-// Answers when the test says so.
+// Answers when the test says so. While `loading`, the accounts are not known yet.
 class SlowResolver final : public MediaResolver {
 public:
+    std::optional<ServiceRouteResult> trackRoute(
+        const Track &track, ServiceRoutingTable::TrackUse) const override
+    {
+        if (!loading) return std::nullopt;
+        return ServiceRouteResult{ServiceRouteResult::Status::ConnectionsLoading, "example.native", {}, {}, track.path, {}, {}};
+    }
+    std::string playbackWaitReason(const Track &, const ServiceRouteResult &) const override
+    {
+        return "Waiting for accounts to load";
+    }
     Async::RequestId resolve(const Track &, ResolvePurpose, Done done) override
     {
         waiting.push_back(std::move(done));
@@ -105,6 +115,7 @@ public:
         std::exchange(waiting.front(), {})(std::move(result));
     }
     std::vector<Done> waiting;
+    bool loading = false;
 };
 
 std::int64_t nowMs()
@@ -128,6 +139,9 @@ public:
         NT_CASE(theNextSongTakesNoDueListen)
         NT_CASE(playAfterAnOutputChangeIsHeard)
         NT_CASE(aSeekWhileAServiceSongIsFetchedKeepsTheListen)
+        NT_CASE(aSeekWhileTheAccountsLoadKeepsTheListen)
+        NT_CASE(aWaitForTheAccountsKeepsTheListen)
+        NT_CASE(aDueListenKnowsItsServiceSession)
     NT_END_SUITE()
 
     void init()
@@ -288,31 +302,83 @@ public:
         NT_TRY_VERIFY_WITH_TIMEOUT(tracker().isListenReached(), 8000);
     }
 
-    void aSeekWhileAServiceSongIsFetchedKeepsTheListen()
+    void aSeekWhileAServiceSongIsFetchedKeepsTheListen() { restoreAServiceSong(false, true); }
+    void aSeekWhileTheAccountsLoadKeepsTheListen() { restoreAServiceSong(true, true); }
+    void aWaitForTheAccountsKeepsTheListen() { restoreAServiceSong(true, false); }
+
+    // The extension reports the play, so the listen has to name the session of it.
+    void aDueListenKnowsItsServiceSession()
+    {
+        for (const bool natural : {false, true}) {
+            SlowResolver resolver;
+            start();
+            const auto detach = nt::makeScopeGuard([&] { if (m_runtime) core().player()->setMediaResolver(nullptr); });
+            core().player()->setMediaResolver(&resolver);
+            core().player()->resetQueue({serviceSong("one"), serviceSong("two")});
+            NT_VERIFY(tracker().setThreshold(100, 1));
+            core().player()->playAt(0);
+            resolver.answer();
+            NT_TRY_VERIFY(m_output->state() == PlaybackBackend::State::Playing);
+            m_output->positionChanged(0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            m_output->positionChanged(40);
+            const std::string session = core().player()->currentPlaybackSessionId();
+            NT_VERIFY(!session.empty());
+            std::vector<std::string> sessions;
+            const auto listening = tracker().listenReached.connect([&](const Track &, std::int64_t) {
+                sessions.push_back(core().player()->currentPlaybackSessionId());
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+            if (natural) m_output->finished();
+            else core().player()->next();
+            tracker().listenReached.disconnect(listening);
+            NT_COMPARE(sessions, std::vector<std::string>{session});
+            core().player()->stop();
+            core().player()->setMediaResolver(nullptr);
+            stop();
+        }
+    }
+
+private:
+    static Track serviceSong(const std::string &name)
+    {
+        Track song;
+        song.path = MediaRef{"example.native", name}.toUri();
+        song.title = name;
+        song.durationMs = 600'000;
+        return song;
+    }
+
+    void restoreAServiceSong(bool loading, bool seek)
     {
         SlowResolver resolver;
+        resolver.loading = loading;
         start();
         const auto detach = nt::makeScopeGuard([&] { core().player()->setMediaResolver(nullptr); });
         core().player()->setMediaResolver(&resolver);
-        Track song;
-        song.path = MediaRef{"example.native", "one"}.toUri();
-        song.title = "one";
-        song.durationMs = 600'000;
+        const Track song = serviceSong("one");
         NT_VERIFY(song.hasServiceSource());
         core().player()->resetQueue({song});
         resume(10'000, false, 1);
-        NT_COMPARE(resolver.waiting.size(), std::size_t{1});
-        command(Kind::Seek, 90'000);
-        command(Kind::SeekRelative, 5'000);
+        NT_COMPARE(resolver.waiting.size(), std::size_t{loading ? 0u : 1u});
+        const std::int64_t place = seek ? 95'000 : 10'000;
+        if (seek) {
+            command(Kind::Seek, 90'000);
+            command(Kind::SeekRelative, 5'000);
+        }
+        if (loading) {
+            resolver.loading = false;
+            core().player()->serviceRoutingChanged(true);
+            NT_TRY_COMPARE(resolver.waiting.size(), std::size_t{1});
+        }
         resolver.answer();
-        NT_TRY_COMPARE(m_output->position(), std::int64_t{95'000});
-        NT_COMPARE(savedState().second, std::int64_t{95'000});
+        NT_TRY_COMPARE(m_output->position(), place);
+        NT_COMPARE(savedState().second, place);
         command(Kind::Play);
         NT_TRY_VERIFY(m_output->state() == PlaybackBackend::State::Playing);
         NT_TRY_VERIFY_WITH_TIMEOUT(tracker().isListenReached(), 8000);
     }
 
-private:
     void start(bool missing = false)
     {
         m_runtime = std::make_unique<nt::RuntimeFixture>(
