@@ -5,7 +5,6 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
-import select
 import subprocess
 import sys
 import tarfile
@@ -388,15 +387,15 @@ def witnesses(native, fixture, selected=None):
             tip_data = fixture.document("mlb", next_header, annotation(1, recording, value=51))
             pipe = native.directory / "tip-pipe"
             os.mkfifo(pipe)
+            readable = native.directory / "tip-readable"
+            readable.write_bytes(tip_data)
 
             def feed():
+                # Opening waits for the first reader, which then waits for the data.
+                # By then the name leads to the readable file.
                 with open(pipe, "wb", buffering=0) as end:
+                    os.replace(readable, pipe)
                     end.write(b"unreadable" * 8)
-                    ended = select.poll()
-                    ended.register(end, 0)
-                    ended.poll()  # The reader has closed the pipe.
-                with open(pipe, "wb") as end:
-                    end.write(tip_data)
 
             writer = threading.Thread(target=feed, daemon=True)
             writer.start()
