@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [2027.1.1]
+
 ### Added
 
 - After an upgrade of the library, **Settings > Recovery & checkpoints...**
@@ -564,29 +566,11 @@
 
 ### CLI
 
-- Added desktop frontend selection to `muzaiten gui` and bare graphical
-  `muzaiten` via `--ui qt|umber` (`--ui=qt`, `--ui=umber`), `MUZAITEN_UI`, and
-  `ui = qt|umber` in `<config_dir>/muzaiten.conf` (top-level or under
-  `[general]` / `[ui]`, honoring the resolved profile config directory),
-  defaulting to `qt` (`muzaiten-desktop`) for backward compatibility. Strips
-  `--ui` before launching the sibling or `PATH` binary (`muzaiten-desktop` or
-  `muzaiten-umber`), forwards profile and remaining GUI flags intact, exits
-  with code `2` on invalid frontend values or non-GUI `--ui` usage without
-  falling back, and refuses `--startup-probe` with `--ui umber`.
-  [Start the desktop](docs/cli.md#start-and-stop-the-player).
+- `muzaiten runtime start [--wait | --no-wait] [--timeout MS]` starts the player
+  without a window. `repeat` and `shuffle` are commands of their own.
 
-- Added `muzaiten-desktop` remote-attach mode against standalone headless
-  `muzaiten-runtime` (auto-attach when a matching headless runtime owns the
-  profile, plus explicit `--attach-runtime`, `--runtime-socket PATH`, and
-  `--start-runtime`), backed strictly by `RuntimeIpcClient` with separate
-  `desktop.lock` ownership, `remote_runtime`/`runtime_socket` reporting in
-  `instance`, honest headless `raise` refusal (`headless-runtime`), and
-  detach-without-stop shutdown semantics. Added symmetric `muzaiten runtime
-  start [--wait | --no-wait] [--timeout MS]` and semantic-write `repeat` /
-  `shuffle` runtime IPC and CLI commands.
-
-- Added the standalone headless `muzaiten-runtime` executable with zero `Qt6Gui`
-  or `Qt6Widgets` linkage, profile-lock exclusivity, clean signal and IPC drain,
+- Added the standalone headless `muzaiten-runtime` executable with
+  profile-lock exclusivity, clean signal and IPC drain,
   and `--startup-probe` JSON reporting. Extended the runtime IPC `queue` and
   `sync` verbs (plus `queue-slice`) with optional viewport slicing (`offset`,
   `limit`, `around_current`) while preserving unsliced compatibility, added
@@ -834,8 +818,7 @@
   History Statistics, Review Diff, Customize Tabs, Add to Playlist, text
   prompts, and About.
 
-- Added the coexisting, Qt-free C11 `muzaiten-umber` desktop client target
-  (`MUZAITEN_BUILD_UMBER=ON` by default, enforced Qt-free at configure time),
+- Added the `muzaiten-umber` desktop, written in C11 without Qt,
   combining Umber GPU rendering (fast CPU startup with async Vulkan handoff and
   CJK fallback typography), Gishur layout, SDL3, an optional `sd-bus`
   StatusNotifierItem/DBusMenu system tray (close-to-tray when a tray host is
@@ -1265,8 +1248,6 @@
   gapless ordering. Library and history work uses owned worker connections,
   and settings use a shared cache with coalesced writes and explicit failure
   reporting. Window release does not own runtime service shutdown.
-- The core excludes Qt Gui, Widgets and Multimedia from its link dependencies;
-  artwork belongs to the front end and Qt playback to a separate test target.
 
 - Search folds each batch of tracks on up to 12 threads, so building the
   index takes about half the time: a cold start on a 100,000-track
@@ -1464,9 +1445,6 @@
   the queue using its occurrence IDs. Reject incomplete derived replacements
   before changing the queue.
 - Preserve the selected skin when reopening and saving a workspace.
-- `muzaiten gui --help` distinguishes shared options from Qt-only and
-  Umber-only options and explains when each desktop starts a runtime.
-
 - Quitting during startup preserves saved playback, queue and pending
   extension reports. Source index reuse checks the committed catalogue
   revision, including changes to local file availability.

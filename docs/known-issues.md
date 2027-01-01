@@ -7,14 +7,17 @@ is not listed, [open an issue](https://github.com/11xx/muzaiten/issues).
 ## Ratings and tags
 
 - A song whose file is renumbered, replaced by another version or retitled at
-  the same path can lose its rating. Its old rating stays in the library.
+  the same path can lose its rating. The same goes for two songs that swapped
+  file names. The old rating is not deleted. It stays with the former entry.
   ([#621](https://github.com/11xx/muzaiten/issues/621),
   [#622](https://github.com/11xx/muzaiten/issues/622))
 - On the new storage, a renamed song that an earlier release listed twice can
   keep a second row under "Unknown release", if that row was played or rated.
+  Commands that rate by path are refused for such a song. Rate it in the window.
 - When one of two identical copies of a song is renamed, the renamed copy starts
   without the plays and playlist places of its old name.
 - A file replaced by another song shows the play count of the song before.
+- A queued song can show its former rating after a restart.
 - Ratings cannot be saved into M4A files on the new storage. They stay in the
   library. ([#24](https://github.com/11xx/muzaiten/issues/24))
 - Songs without tags are listed under an unknown artist, even when their folders
@@ -35,21 +38,21 @@ is not listed, [open an issue](https://github.com/11xx/muzaiten/issues).
 - The player can, rarely, stop answering while a song starts or closes. Use
   `muzaiten quit --force` and start it again.
   ([#77](https://github.com/11xx/muzaiten/issues/77))
-- A level set in the system's mixer is replaced at the next song.
+- With some outputs, a level set in the system's mixer is replaced at the next
+  song.
   ([#855](https://github.com/11xx/muzaiten/issues/855))
-- With ReplayGain on, songs without loudness tags sound louder than tagged ones.
+- With ReplayGain on, songs without loudness tags play at a different level than
+  tagged ones, often louder.
   ([#759](https://github.com/11xx/muzaiten/issues/759))
-- Crossfade, gapless, buffer length and resample rate can be stored but change
-  nothing. ([#11](https://github.com/11xx/muzaiten/issues/11))
+- Scripts can store crossfade, gapless, buffer length and an exact resample rate,
+  but these settings change nothing. ([#11](https://github.com/11xx/muzaiten/issues/11))
 - DFF files are listed but do not play. Convert them to DSF.
   ([#18](https://github.com/11xx/muzaiten/issues/18))
-- A song from an extension that has just started may fail once. Play it again.
-  ([#84](https://github.com/11xx/muzaiten/issues/84))
 
 ## Library, search and storage
 
-- A library on the new storage takes about ten times the disk space of the older
-  one. ([#742](https://github.com/11xx/muzaiten/issues/742))
+- A library on the new storage takes far more disk space than the older one, about
+  ten times as much in one measured library. ([#742](https://github.com/11xx/muzaiten/issues/742))
 - On the older storage, pages of a very large library open slowly. The new
   storage avoids this. ([#583](https://github.com/11xx/muzaiten/issues/583))
 - On the older storage, **Recovery & checkpoints...** makes no copies. Back up
@@ -58,9 +61,19 @@ is not listed, [open an issue](https://github.com/11xx/muzaiten/issues).
 - After `muzaiten legacy-bridge upgrade`, songs in the queue that were opened
   from **Files** and never scanned are passed over. They stay in the queue. Add
   their folder to the library and scan it.
-- Saving the queue takes longer the more it was changed.
+- When automatic copies stop, **Recovery & checkpoints...** can fail to say so.
+  Look at the date of the last copy there now and then.
+- An album can be split when its discs are in separate folders or its songs carry
+  different release details.
+  ([#769](https://github.com/11xx/muzaiten/issues/769))
+- On the new storage, MusicBrainz details of a large tagged collection can stay
+  incomplete after a scan.
+  ([#125](https://github.com/11xx/muzaiten/issues/125))
+- Search results stay as they were after **Rebuild search index** until the
+  search text changes.
+- On the new storage, saving the queue takes longer the more it was changed.
   ([#113](https://github.com/11xx/muzaiten/issues/113))
-- Search needs apostrophes, slashes and `&` exactly as they are in the name.
+- Search can miss a name when apostrophes, slashes or `&` are typed differently.
   ([#771](https://github.com/11xx/muzaiten/issues/771))
 - The filter in the Library lists needs accents and other scripts as written.
   Search finds them either way.
@@ -75,9 +88,16 @@ is not listed, [open an issue](https://github.com/11xx/muzaiten/issues).
 
 ## Playlists
 
+- On the new storage, a playlist edit can be refused with "Core frontier does not
+  match the command" when something else is saved at that moment. Repeat the
+  edit. ([#867](https://github.com/11xx/muzaiten/issues/867))
+- A script that updates a playlist with `queue-playlist-sync` removes songs whose
+  file is missing. Save the queue in the window to keep them.
+- A playlist export that reports a failure can leave an incomplete file. Delete
+  it and export again.
 - A CSV playlist loses its comments, match status and order numbers on import. A
-  comment with a line break becomes an extra song, and songs shorter than 30
-  seconds get a wrong length.
+  comment with a line break becomes an extra song, and songs of 30
+  seconds or less get a wrong length.
   ([#44](https://github.com/11xx/muzaiten/issues/44),
   [#40](https://github.com/11xx/muzaiten/issues/40),
   [#39](https://github.com/11xx/muzaiten/issues/39))
@@ -117,7 +137,8 @@ is not listed, [open an issue](https://github.com/11xx/muzaiten/issues).
   [#661](https://github.com/11xx/muzaiten/issues/661))
 - Some small grey texts are hard to read.
   ([#774](https://github.com/11xx/muzaiten/issues/774))
-- In a window narrower than 700 pixels, **Settings** and **Help** are cut off.
+- In a narrow window, below about 700 pixels, **Settings** and **Help** are cut
+  off.
   Start with `muzaiten gui --preset compact`.
   ([#835](https://github.com/11xx/muzaiten/issues/835))
 - Numbers in Hebrew and Arabic titles are drawn backwards.
