@@ -742,7 +742,10 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
         m_playEventRecorder->setShuffleMode(shuffleModeToString(mode));
         syncRadioShuffleSession();
     }));
+    // Both signals come before another song replaces the outgoing one and its
+    // session, so a listen that is due is still counted under them.
     m_nativeConns.push_back(m_player->currentIndexChanged.connectScoped(alive, [this](int, bool userInitiated) {
+        m_listenTracker->checkListenProgress();
         m_nextStartUserInitiated = userInitiated;
         // currentTrackChanged follows this signal synchronously and advances
         // the radio session's rolling context. Queue the refill check so its
@@ -768,6 +771,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
         m_injectedOccurrence = track.queueOccurrenceId;
     }));
     m_nativeConns.push_back(m_player->trackFinished.connectScoped(alive, [this](const Track &track) {
+        m_listenTracker->checkListenProgress();
         if (m_playEventRecorder) m_playEventRecorder->trackFinishedNaturally(track);
     }));
     m_nativeConns.push_back(m_player->playbackCleared.connectScoped(alive, [this]() {
@@ -1105,7 +1109,10 @@ void AppCore::beginShutdown(std::function<void(bool)> done, std::chrono::millise
     discardPendingRadioStart(/*emitEvent=*/false, /*closeStashedCatalogue=*/false, /*pushBacklog=*/true);
     if (m_radioStartTimer) m_radioStartTimer->stop();
     cancelRadioStartPreparation();
+    // The time heard ends here, so that what is counted and what is saved agree.
+    m_listenTracker->playbackStateChanged(false);
     m_playbackStateKeeper->shutdown();
+    saveWaitingListens();
     m_queueSession->saveQueueState();
     saveRadioSessionState();
     saveExtensionMetadataCache(true);
@@ -1837,7 +1844,9 @@ void AppCore::removeScrobbleDestination(const std::string &id)
             });
         };
         if (m_delivery) {
-            remove(m_delivery->forgetDestination(idStd) >= 0);
+            const bool forgotten = m_delivery->forgetDestination(idStd) >= 0;
+            if (forgotten) releaseWaitingListens({idStd});
+            remove(forgotten);
         } else {
             // Legacy barriers order removal behind already accepted listens.
             m_historyWriter->forgetDestination(idStd,
@@ -2539,11 +2548,13 @@ void AppCore::setupMprisWiring()
         externalTransport(); m_player->stop();
     }));
     m_mprisConns.push_back(m_mpris->playRequested.connectScoped(alive, [this] { m_player->play(); }));
-    m_mprisConns.push_back(m_mpris->seekRequested.connectScoped(alive, [this, externalTransport](std::int64_t position) {
-        externalTransport(); m_player->seekTo(position);
+    m_mprisConns.push_back(m_mpris->seekRequested.connectScoped(alive, [this](std::int64_t position) {
+        m_output->invalidatePendingTransport();
+        m_playbackStateKeeper->seek([&] { m_player->seekTo(position); });
     }));
-    m_mprisConns.push_back(m_mpris->relativeSeekRequested.connectScoped(alive, [this, externalTransport](std::int64_t offset) {
-        externalTransport(); m_player->seekRelative(offset);
+    m_mprisConns.push_back(m_mpris->relativeSeekRequested.connectScoped(alive, [this](std::int64_t offset) {
+        m_output->invalidatePendingTransport();
+        m_playbackStateKeeper->seek([&] { m_player->seekRelative(offset); });
     }));
     m_mprisConns.push_back(m_mpris->volumeRequested.connectScoped(
         alive, [this](double vol) { m_player->setVolume(vol); }));
@@ -3375,7 +3386,7 @@ void AppCore::notifyScrobblersTrackStarted(const Track &track)
 {
     m_playingListenId.clear();
     m_acceptedPlayingListenId.clear();
-    m_listenTracker->trackStarted(track);
+    m_listenTracker->trackStarted(track, m_playback->state() == PlaybackBackend::State::Playing);
     m_listenBrainzHub->trackStarted(track);
     if (m_lastFmScrobbler) {
         m_lastFmScrobbler->post([w = m_lastFmScrobbler, track]() { w->trackStarted(track); });
@@ -3386,14 +3397,16 @@ void AppCore::resumeScrobblers(const Track &track, std::int64_t elapsedMs, bool 
 {
     m_playingListenId.clear();
     m_acceptedPlayingListenId.clear();
+    std::int64_t heardMs = elapsedMs;
     if (const auto restored = m_playbackStateKeeper
             ? m_playbackStateKeeper->takeRestoredListenState(track)
             : std::nullopt) {
+        heardMs = restored->heardMs.value_or(elapsedMs);
         m_listenTracker->resumeTrack(track, elapsedMs, playing, *restored);
     } else {
         m_listenTracker->resumeTrack(track, elapsedMs, playing);
     }
-    m_playEventRecorder->resumeTrack(track, elapsedMs, playing, "resume");
+    m_playEventRecorder->resumeTrack(track, heardMs, playing, "resume");
     m_listenBrainzHub->resumeTrack(track, elapsedMs, playing);
     if (m_lastFmScrobbler) {
         m_lastFmScrobbler->post([w = m_lastFmScrobbler, track, elapsedMs, playing]() {

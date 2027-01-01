@@ -317,6 +317,7 @@ public:
         NT_CASE(missingPatchUpdatesRowsWithoutQueueReset)
         NT_CASE(repeatAllWrapsAtEndOfQueue)
         NT_CASE(repeatAllGaplesslyPreparesFirstTrack)
+        NT_CASE(aSongAddedAtTheWrapWithdrawsTheFirstOne)
         NT_CASE(removingLoadingSongKeepsTransportIntent)
         NT_CASE(repeatOneReplaysCurrentTrack)
         NT_CASE(shuffleVisitsEveryTrackOnceThenStops)
@@ -470,6 +471,7 @@ public:
     void missingPatchUpdatesRowsWithoutQueueReset();
     void repeatAllWrapsAtEndOfQueue();
     void repeatAllGaplesslyPreparesFirstTrack();
+    void aSongAddedAtTheWrapWithdrawsTheFirstOne();
     void removingLoadingSongKeepsTransportIntent();
     void repeatOneReplaysCurrentTrack();
     void shuffleVisitsEveryTrackOnceThenStops();
@@ -1408,6 +1410,36 @@ void PlayerCoreTest::repeatAllGaplesslyPreparesFirstTrack()
     m_backend->preparedTrackStarted();
     NT_COMPARE(m_core->queueIndex(), 0);
     NT_COMPARE(m_core->currentTrack().path, std::string("/a"));
+}
+
+void PlayerCoreTest::aSongAddedAtTheWrapWithdrawsTheFirstOne()
+{
+    for (const bool injected : {false, true}) {
+        m_core->resetQueue(makeTracks({"/a", "/b"}));
+        m_core->setRepeatMode(RepeatMode::All);
+        const auto add = [&](const char *path) {
+            const int before = m_backend->stabilizeCalls;
+            if (injected) m_core->injectTracks(makeTracks({path}));
+            else m_core->appendTracks(makeTracks({path}));
+            return m_backend->stabilizeCalls - before;
+        };
+        m_core->playAt(0);
+        // The second row stays next, and what plays is left alone.
+        NT_COMPARE(add("/c"), 0);
+        NT_COMPARE(m_backend->preparedUrls.back(), fileUrl("/b"));
+
+        m_core->playAt(2);
+        NT_COMPARE(m_backend->preparedUrls.back(), fileUrl("/a"));
+        NT_COMPARE(add("/d"), 1);
+        NT_COMPARE(m_backend->preparedUrls.back(), fileUrl("/d"));
+
+        // The first row may have begun to sound just before.
+        m_core->playAt(3);
+        m_backend->commitOnStabilize = true;
+        NT_COMPARE(add("/e"), 1);
+        NT_COMPARE(m_core->currentTrack().path, std::string("/a"));
+        NT_COMPARE(m_backend->preparedUrls.back(), fileUrl("/b"));
+    }
 }
 
 void PlayerCoreTest::repeatOneReplaysCurrentTrack()

@@ -2755,12 +2755,11 @@ Json AppCore::dispatchIpcCommand(const std::string &command, const Json &args,
                 ? nj::getDouble(args, "offset_ms")
                 : nj::getDouble(args, "offsetMs");
             m_output->invalidatePendingTransport();
-            m_playbackStateKeeper->invalidateResume();
-            m_player->seekRelative(static_cast<std::int64_t>(offset));
+            m_playbackStateKeeper->seek([&] { m_player->seekRelative(static_cast<std::int64_t>(offset)); });
         } else if (nj::hasField(args, "ms")) {
             m_output->invalidatePendingTransport();
-            m_playbackStateKeeper->invalidateResume();
-            m_player->seekTo(std::max<std::int64_t>(0, static_cast<std::int64_t>(nj::getDouble(args, "ms"))));
+            const auto target = std::max<std::int64_t>(0, static_cast<std::int64_t>(nj::getDouble(args, "ms")));
+            m_playbackStateKeeper->seek([&] { m_player->seekTo(target); });
         } else {
             return error("seek needs \"ms\" or \"offset_ms\"");
         }

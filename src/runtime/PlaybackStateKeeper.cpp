@@ -83,11 +83,11 @@ PlaybackStateKeeper::PlaybackStateKeeper(PlayerCore &player, PlaybackBackend &ba
             && m_resume->occurrenceId == track.queueOccurrenceId) return;
         invalidateResume();
     }));
-    m_nativeConns.push_back(m_player.currentTrackChanged.connectScoped(alive, [this, alive](const Track &track, bool) {
+    m_nativeConns.push_back(m_player.currentTrackChanged.connectScoped(alive, [this, alive](const Track &track, bool newPlay) {
         schedule();
         if (!m_resume) return;
         if (m_resume->phase != ResumePhase::PendingStart) {
-            if (!resumeOccurrenceStillActive()) invalidateResume();
+            if (newPlay || !resumeOccurrenceStillActive()) invalidateResume();
             return;
         }
         if (m_resume->generation != m_resumeGeneration || m_resume->path != track.path
@@ -163,7 +163,7 @@ void PlaybackStateKeeper::save(bool force)
     if (!m_restored || m_stopping || (!m_savePosition && !m_restoreState)) return;
     const std::int64_t sourcePosition = m_resume ? m_resume->positionMs : m_backend.resumePosition();
     const std::int64_t position = m_savePosition ? std::max<std::int64_t>(0, sourcePosition) : 0;
-    const std::string name = m_resume ? (m_resume->playing ? std::string("playing") : std::string("paused"))
+    const std::string name = m_resume ? (resumePlaying() ? std::string("playing") : std::string("paused"))
                                       : stateName(m_backend.state());
     const std::string track = m_resume ? m_resume->path : m_player.currentTrack().path;
     std::optional<ListenTracker::ResumeState> listenState;
@@ -174,13 +174,15 @@ void PlaybackStateKeeper::save(bool force)
             listenState = ListenTracker::ResumeState{
                 m_listenTracker->isListenReached(),
                 m_listenTracker->activePolicy(),
+                m_listenTracker->heardMs(),
             };
         }
     }
     const bool listenReached = listenState ? listenState->alreadyReached : false;
     const std::optional<ListenTracker::Policy> listenPolicy = listenState ? listenState->policy : std::nullopt;
-    if (!force && std::llabs(position - m_lastPosition) < 5000 && name == m_lastState && track == m_lastTrack
-        && listenReached == m_lastListenReached && listenPolicy == m_lastListenPolicy) {
+    const std::int64_t listenHeard = listenState ? listenState->heardMs.value_or(-1) : -1;
+    if (!force && std::llabs(position - m_lastPosition) < 5000 && std::llabs(listenHeard - m_lastListenHeard) < 5000
+        && name == m_lastState && track == m_lastTrack && listenReached == m_lastListenReached && listenPolicy == m_lastListenPolicy) {
         return;
     }
     muzaiten::native::Json root = {
@@ -195,6 +197,7 @@ void PlaybackStateKeeper::save(bool force)
             root["listenPolicyPercent"] = listenState->policy->percent;
             root["listenPolicyMinSecs"] = listenState->policy->minSecs;
         }
+        if (listenState->heardMs) root["listenHeardMs"] = *listenState->heardMs;
     }
     m_queue.scheduleQueueStateSave(true);
     auto parsedSaved = muzaiten::native::parseJson(m_state.setting("playback.state"));
@@ -213,6 +216,7 @@ void PlaybackStateKeeper::save(bool force)
     m_lastTrack = track;
     m_lastListenReached = listenReached;
     m_lastListenPolicy = listenPolicy;
+    m_lastListenHeard = listenHeard;
 }
 
 std::optional<ListenTracker::ResumeState> PlaybackStateKeeper::savedListenState(const muzaiten::native::Json &root)
@@ -232,6 +236,9 @@ std::optional<ListenTracker::ResumeState> PlaybackStateKeeper::savedListenState(
         parsed.alreadyReached = reachedVal && reachedVal->is_boolean() && reachedVal->get<bool>();
         if (hasPolicy) {
             parsed.policy = ListenTracker::Policy{savedPct, savedSecs};
+        }
+        if (const auto *heard = muzaiten::native::findField(root, "listenHeardMs"); heard && heard->is_number()) {
+            if (const auto ms = muzaiten::native::getInt64(*heard); ms && *ms >= 0) parsed.heardMs = *ms;
         }
         listenState = parsed;
     }
@@ -258,6 +265,23 @@ void PlaybackStateKeeper::restore()
 
 void PlaybackStateKeeper::invalidateResume() { ++m_resumeGeneration; m_resume.reset(); }
 
+void PlaybackStateKeeper::seek(const std::function<void()> &perform)
+{
+    if (m_resume && m_resume->phase == ResumePhase::PendingStart && m_player.pendingRestorePosition()) {
+        perform();
+        if (m_resume) m_resume->positionMs = m_player.pendingRestorePosition().value_or(m_resume->positionMs);
+        return;
+    }
+    const bool settling = m_resume && m_resume->phase == ResumePhase::Settling
+        && m_resume->transportRequests.value_or(m_backend.transportRequests()) == m_backend.transportRequests();
+    if (!settling) invalidateResume();
+    perform();
+    if (!settling || !m_resume) return;
+    m_resume->positionMs = std::max<std::int64_t>(0, m_backend.resumePosition());
+    m_resume->positioned = true;
+    m_resume->transportRequests = m_backend.transportRequests();
+}
+
 bool PlaybackStateKeeper::resumeOccurrenceStillActive() const
 {
     if (!m_resume) return false;
@@ -270,6 +294,11 @@ bool PlaybackStateKeeper::resumeOccurrenceStillActive() const
         return m_player.pendingDsdTakeoverRequest().has_value() || m_player.hasPendingServiceResolution();
     return m_player.currentTrack().path == m_resume->path
         && m_player.currentTrack().queueOccurrenceId == m_resume->occurrenceId;
+}
+
+bool PlaybackStateKeeper::resumePlaying() const
+{
+    return m_resume->phase == ResumePhase::Settling ? m_player.playRequested() : m_resume->playing;
 }
 
 void PlaybackStateKeeper::resumeAt(int queueIndex, std::int64_t positionMs, bool playing, int settleDelayMs,
@@ -299,19 +328,20 @@ void PlaybackStateKeeper::resumeAtWithListenState(int queueIndex, std::int64_t p
     m_issuingResume = false;
 }
 
-void PlaybackStateKeeper::settleResume(const ResumeIntent &intent)
+void PlaybackStateKeeper::settleResume(ResumeIntent &intent)
 {
-    const std::uint64_t requests = m_backend.transportRequests();
+    intent.transportRequests = m_backend.transportRequests();
     const std::uint64_t generation = intent.generation;
     const auto alive = m_alive.token();
-    m_loop->scheduleAfter(std::chrono::milliseconds(std::max(0, intent.settleDelayMs)), [this, alive, generation, requests] {
+    m_loop->scheduleAfter(std::chrono::milliseconds(std::max(0, intent.settleDelayMs)), [this, alive, generation] {
         if (!alive.alive()) return;
         if (!m_resume || m_resume->generation != generation || generation != m_resumeGeneration) return;
-        if (requests != m_backend.transportRequests() || !resumeOccurrenceStillActive()) {
+        if (m_resume->transportRequests != m_backend.transportRequests() || !resumeOccurrenceStillActive()) {
             m_resume.reset();
             return;
         }
-        const auto settled = *m_resume;
+        auto settled = *m_resume;
+        settled.playing = resumePlaying();
         m_resume.reset();
         if (settled.positionMs > 0) {
             if (!settled.positioned && (!m_player.currentTrack().hasServiceSource() || settled.playing))

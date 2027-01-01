@@ -281,11 +281,30 @@
 - The list of recovery points offers up to 64 points. It stopped at 32.
 - Recovery copies go on after a recovery folder did not answer for a moment, and
   no sleep or change of the clock makes the wait for the next copy longer.
-- On the older storage, a finished listen that cannot be saved at once, because
-  the disk is full or another program holds the history, is kept and tried again
-  while the player runs and once more when it closes. It was missing from the
-  history and never scrobbled. **Clear backlog** and removing a scrobbler also
+- A finished listen that cannot be saved at once, because the disk is full or
+  another program holds the history, is kept and tried again while the player
+  runs and once more when it closes. It was missing from the history and never
+  scrobbled. **Clear backlog** and removing a scrobbler also
   apply to a listen that still waits.
+- A song left, paused or stopped right after enough of it was heard counts as a
+  listen. The check ran once a second, and a song that ended between two checks
+  was missing from the history and not scrobbled.
+- Jumping to another place right after the player started and went on with the
+  last song leaves the song able to count as a listen.
+- A song that waits for a missing output is not counted as a listen until it
+  sounds. Its listen then carries the time at which it began to sound.
+- A song that goes on after a restart needs as much more listening as it still
+  lacked. Its place in the song was taken for the time heard, so a jump ahead
+  before the restart counted too early, and a jump back lost what was heard.
+- A song paused before the output was changed counts as a listen again when you
+  press Play right after the change.
+- A jump in a song from an extension that is still being fetched after the start
+  is followed, and the song can count as a listen.
+- A pause right after the player started and went on with the last song is
+  remembered when you quit at once. The song played again at the next start.
+- With **Repeat all**, a song added in the last seconds of the last song plays
+  next. The first song played again while the player showed the added one and
+  counted its listen.
 - Radio goes on in a library with few artists or albums. It stopped after a
   handful of songs although others had not been played. When no song is left
   under its rules, it first takes more than two songs from an album and then

@@ -874,7 +874,8 @@ void OutputController::settleResume(const ResumeIntent &intent)
                 m_backend->seek(settled.positionMs);
         }
         const Track current = m_player->currentTrack();
-        const bool actuallyPlaying = settled.playing && m_backend->state() == PlaybackBackend::State::Playing;
+        // Play or pause may have been chosen anew since the output changed.
+        const bool actuallyPlaying = m_backend->state() == PlaybackBackend::State::Playing;
         playbackResumed(current, std::max<std::int64_t>(0, settled.positionMs), actuallyPlaying);
         if (m_profileResumePending && current.path == m_profileTrackPath
             && (actuallyPlaying || (!settled.playing && m_backend->state() == PlaybackBackend::State::Paused))) {

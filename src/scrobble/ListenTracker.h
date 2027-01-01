@@ -41,7 +41,9 @@ public:
 
     struct ResumeState {
         bool alreadyReached = false;
-        std::optional<Policy> policy;
+        std::optional<Policy> policy = std::nullopt;
+        // Missing in the records of versions that saved the position alone.
+        std::optional<std::int64_t> heardMs = std::nullopt;
     };
 
     explicit ListenTracker(muzaiten::native::EventLoop *loop = nullptr);
@@ -62,16 +64,20 @@ public:
     bool isProgressTimerActive() const noexcept { return m_progressTimer.isActive(); }
     bool isTrackingTrack(const Track &track) const;
     std::int64_t currentRequiredListenMs() const noexcept { return m_requiredMs; }
+    // How long the current play has sounded, wherever in the song.
+    std::int64_t heardMs() const;
 
-    void trackStarted(const Track &track);
+    // playing says whether the song sounds already. One that waits for its
+    // output is heard from the change to playing on.
+    void trackStarted(const Track &track, bool playing = true);
     // Resume an already-in-progress listen (e.g. playback restored with a
-    // non-zero position or continued across an output switch). elapsedMs is how
-    // much of this track has already been played; playing is the current
-    // play/pause state. Resuming the currently tracked play keeps its frozen
-    // policy, reached state, start time and the time heard so far. For another
-    // play, a position past the threshold is assumed recorded by the prior
-    // session, unless the given state says that it was not; such a play counts
-    // from zero.
+    // non-zero position or continued across an output switch). elapsedMs is the
+    // position in the track; playing is the current play/pause state. Resuming
+    // the currently tracked play keeps its frozen policy, reached state, start
+    // time and the time heard so far. Another play goes on from the time heard
+    // in the given state. Without one the position stands in for it: past the
+    // threshold it is assumed recorded by the prior session, unless the state
+    // says that it was not; such a play counts from zero.
     void resumeTrack(const Track &track, std::int64_t elapsedMs, bool playing);
     void resumeTrack(const Track &track, std::int64_t elapsedMs, bool playing, const ResumeState &state);
     void playbackStateChanged(bool playing);
@@ -84,8 +90,10 @@ public:
 private:
     void resumePlay(const Track &track, std::int64_t elapsedMs, bool playing, const ResumeState &state,
                     bool stateKnown);
+    // Checks again at the moment the listen is due, so that a song left right
+    // after it still counts.
+    void scheduleCheck();
     std::int64_t requiredListenMs(const Track &track, Policy policy) const;
-    std::int64_t playedMs() const;
 
     muzaiten::native::NativeTimer m_progressTimer;
     Policy m_policy;

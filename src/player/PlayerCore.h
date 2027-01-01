@@ -222,7 +222,11 @@ public:
     // Completes the one outstanding native-DSD takeover request. Stale UI timer
     // callbacks are harmless: they become no-ops after a different track starts.
     void resolveDsdTakeover(bool accepted);
+    // The last choice between play and pause for the song that was started.
+    bool playRequested() const { return m_playRequested; }
     std::optional<DsdTakeoverRequest> pendingDsdTakeoverRequest() const;
+    // Where a restored song starts that is still being fetched. A seek moves it.
+    std::optional<std::int64_t> pendingRestorePosition() const;
     // Records the saved position for a deferred DSD takeover. When seekOnResolve
     // is false, an external resume coordinator (PlaybackStateKeeper) owns the
     // post-start seek and settlement rather than resolveDsdTakeover().
@@ -414,6 +418,8 @@ private:
         bool operator==(const DecisionContext &) const = default;
     };
     DecisionContext decisionContext() const;
+    // Whether songs added at the end of the queue replace the prepared one.
+    bool appendChangesSuccessor() const;
     std::string effectiveNextOccurrenceId() const;
     // Whether an advance rolls the Library or Radio shuffle pull chance, keeps
     // to the queue because the roll came up empty, or keeps a positive roll

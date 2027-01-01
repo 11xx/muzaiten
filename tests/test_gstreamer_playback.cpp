@@ -355,6 +355,7 @@ public:
         NT_CASE(shortSuccessorCannotCancelPendingHandoff)
         NT_CASE(brokenPreparedServiceSongLetsTheCurrentOneFinish)
         NT_CASE(lateStopSuppressionCancelsConsumedSuccessor)
+        NT_CASE(aSongAddedBeforeTheWrapIsTheOneThatPlays)
         NT_CASE(gaplessHandoffsCommitEverySuccessorAtZero)
         NT_CASE(startingASongOverDropsItsFingerprint)
         NT_CASE(shortGaplessSongsReportTheirOwnLength)
@@ -2371,6 +2372,45 @@ public:
         NT_COMPARE(finishedTracks, std::vector<std::string>{firstPath});
         NT_COMPARE(player.currentTrack().path, firstPath);
         NT_COMPARE(backend->state(), PlaybackBackend::State::Stopped);
+        NT_COMPARE(errors.count(), std::size_t{0});
+    }
+
+    // Repeat All has queued the first song for the end of the last one. A song
+    // added then comes next, and the player names what is heard.
+    void aSongAddedBeforeTheWrapIsTheOneThatPlays()
+    {
+        nt::TempDir dir;
+        NT_VERIFY(dir.isValid());
+        std::vector<Track> tracks;
+        for (const auto &[name, frequency] : {std::pair{"wrap-a.wav", 440.0}, {"wrap-b.wav", 660.0}, {"wrap-c.wav", 880.0}}) {
+            Track track;
+            track.path = dir.filePathString(name);
+            NT_VERIFY(writeToneWav(track.path, frequency, 2500));
+            tracks.push_back(track);
+        }
+
+        auto *backend = new GStreamerPlaybackBackend;
+        PlayerCore player(backend);
+        player.resetQueue({tracks[0], tracks[1]});
+        player.setRepeatMode(RepeatMode::All);
+        nt::SignalSpy errors(backend->errorOccurred);
+        const auto claimed = [&] {
+            std::scoped_lock lock(backend->m_mutex);
+            return backend->m_gaplessAdvancePending && backend->m_currentUri == fileUrlStd(tracks[0].path);
+        };
+        std::vector<std::pair<std::string, std::string>> started;
+        player.currentTrackChanged.connect([&](const Track &track, bool) {
+            std::scoped_lock lock(backend->m_mutex);
+            started.emplace_back(fileUrlStd(track.path), backend->m_playingUri);
+        });
+
+        player.playAt(1);
+        started.clear();
+        NT_TRY_VERIFY_WITH_TIMEOUT(claimed(), 8000);
+        player.appendTracks({tracks[2]});
+        NT_TRY_VERIFY_WITH_TIMEOUT(!started.empty(), 8000);
+        NT_COMPARE(started.front().first, fileUrlStd(tracks[2].path));
+        NT_COMPARE(started.front().second, fileUrlStd(tracks[2].path));
         NT_COMPARE(errors.count(), std::size_t{0});
     }
 

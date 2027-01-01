@@ -733,6 +733,20 @@ private:
     unsigned m_pendingSelectedListens = 0;
     std::optional<std::uint64_t> m_startupListenFrontier;
     std::function<void()> m_selectedListensDrained;
+    struct WaitingListen {
+        muzaiten::domain::ListenCommand command;
+        Track track;
+        std::int64_t startedAt = 0;
+        std::vector<std::string> owed;
+        std::function<void()> accepted;
+        bool staged = false; // the scrobble queue holds what is owed
+    };
+    std::deque<WaitingListen> m_waitingListens;
+    std::size_t m_waitingListenBytes = 0;
+    bool m_listenInFlight = false;
+    bool m_listenTriedAtClose = false;
+    muzaiten::native::NativeTimer m_listenRetry;
+    int m_listenRetryMs = 0; // the pause before the current attempt
 
     struct QueuedFlagBatch {
         std::string flag;
@@ -805,6 +819,12 @@ private:
     void publishBackfillPage(std::string account, ScrobbleBackfill::Observations rows, ScrobbleBackfill::PageReply reply);
     void recordSelectedListen(const Track &track, std::int64_t startedAt, const std::vector<std::string> &owed,
         std::function<void()> accepted);
+    // Submits the oldest waiting listen. One that the History cannot take now is
+    // tried again under its own ID, which the store accepts once.
+    void saveWaitingListens();
+    void waitingListenAttempted(muzaiten::domain::CoreResult<muzaiten::domain::NativeListenOutcome> result);
+    // Listens that still wait owe nothing to these scrobblers.
+    void releaseWaitingListens(const std::vector<std::string> &destinations);
     void historyFailed(const std::string &error);
     bool recordSelectedHistoryEvent(std::string kind, const muzaiten::native::Json &body);
     std::string resolveExtensionFlagRecording(const muzaiten::domain::CoreStore &core,

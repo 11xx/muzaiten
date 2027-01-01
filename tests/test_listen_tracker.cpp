@@ -2,9 +2,11 @@
 #include "NativeTestSupport.h"
 #include "scrobble/ListenTracker.h"
 
+#include <chrono>
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -35,6 +37,8 @@ public:
         NT_CASE(restoredPositionPastTheThresholdStillRecords)
         NT_CASE(samePlayResumeKeepsTheTimeHeard)
         NT_CASE(pausedPlaybackStopsProgressTimer)
+        NT_CASE(aSongLeftRightAfterTheThresholdCounts)
+        NT_CASE(aPauseRightAfterTheThresholdCounts)
     NT_END_SUITE()
 
     void defaultRuleAndBoundaryMath()
@@ -246,6 +250,18 @@ public:
             NT_TRY_COMPARE_WITH_TIMEOUT(reached.count(), std::size_t{1}, 3000);
         }
         {
+            // A saved time heard counts, wherever in the song it was heard.
+            ListenTracker tracker;
+            nt::SignalSpy reached(tracker.listenReached);
+            tracker.resumeTrack(track, 600'000, false,
+                ListenTracker::ResumeState{false, ListenTracker::Policy{50, 60}, 5'000});
+            NT_COMPARE(tracker.heardMs(), std::int64_t{5'000});
+            // A song that was heard long enough and not recorded still is.
+            tracker.resumeTrack(makeTrack("/music/due.flac", 1'200'000, "occ-due"), 0, true,
+                ListenTracker::ResumeState{false, ListenTracker::Policy{50, 60}, 60'000});
+            NT_TRY_COMPARE(reached.count(), std::size_t{1});
+        }
+        {
             // Without a saved state the position still counts as recorded.
             ListenTracker tracker;
             NT_VERIFY(tracker.setThreshold(50, 1));
@@ -289,6 +305,36 @@ public:
 
         tracker.playbackStateChanged(false);
         NT_VERIFY(!tracker.isProgressTimerActive());
+    }
+
+    void aSongLeftRightAfterTheThresholdCounts()
+    {
+        ListenTracker tracker;
+        nt::SignalSpy reached(tracker.listenReached);
+        NT_VERIFY(tracker.setThreshold(50, 3600));
+        tracker.trackStarted(makeTrack("/music/left.flac", 2'200, "occ-l1"));
+        NT_COMPARE(tracker.currentRequiredListenMs(), std::int64_t{1'100});
+        NT_WAIT(1'500);
+        tracker.trackStarted(makeTrack("/music/after.flac", 600'000, "occ-l2"));
+        NT_COMPARE(reached.count(), std::size_t{1});
+        NT_COMPARE(reached.arg<0>(0).path, std::string("/music/left.flac"));
+    }
+
+    // The loop is busy until the pause, so that no timer has run.
+    void aPauseRightAfterTheThresholdCounts()
+    {
+        ListenTracker tracker;
+        nt::SignalSpy reached(tracker.listenReached);
+        NT_VERIFY(tracker.setThreshold(50, 3600));
+        tracker.trackStarted(makeTrack("/music/paused.flac", 200, "occ-p1"));
+        std::this_thread::sleep_for(std::chrono::milliseconds(130));
+        tracker.playbackStateChanged(false);
+        NT_COMPARE(reached.count(), std::size_t{1});
+        NT_VERIFY(tracker.isListenReached());
+
+        tracker.playbackStateChanged(true);
+        NT_WAIT(200);
+        NT_COMPARE(reached.count(), std::size_t{1});
     }
 };
 
