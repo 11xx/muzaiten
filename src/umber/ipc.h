@@ -657,6 +657,7 @@ typedef struct mzt_checkpoint_entry {
     char history_origin[128];
     int segment_count;
     int omitted_segments; /* Later parts of the copies that this point leaves out. */
+    char omitted_through[64]; /* The last of them. */
     bool partial;         /* A restore needs the consent of the listener. */
     bool no_listener;     /* It does not say whose library it is, so only the command can restore it. */
     int64_t created_at;
@@ -2251,7 +2252,7 @@ bool mzt_ipc_older_library_status(mzt_ipc *c);
 bool mzt_ipc_older_library_remove(mzt_ipc *c);
 bool mzt_ipc_recovery_folder_set(mzt_ipc *c, const char *path);
 bool mzt_ipc_checkpoint_restore(mzt_ipc *c, const char *id, const char *path,
-                                const char *destination, bool accept_prefix);
+                                const char *destination, bool accept_prefix, const char *omitted_through);
 bool mzt_ipc_legacy_adoption_status(mzt_ipc *c);
 bool mzt_ipc_legacy_adoption_run(mzt_ipc *c, bool adopt_ratings, bool adopt_playlists);
 bool mzt_ipc_library_link_roots_list(mzt_ipc *c);

@@ -120,6 +120,22 @@ class RecoveryPage(unittest.TestCase):
             self.assertEqual(found["checkpoints"], [])
             self.assertFalse(found["recovery_status"]["current"], found)
 
+    def test_consent_holds_for_the_parts_that_were_shown(self):
+        saved = self.copies(3)
+        tips = [copy["segments"][-1]["generation"] for copy in saved]
+        with self.runtime() as page:
+            points = {row["generation"]: row for row in page.ask("checkpoints-list", path=str(self.archive))["checkpoints"]}
+            first = points[tips[0]]
+            self.assertEqual((first["omitted_segments"], first.get("omitted_through")), (2, tips[2]))
+            self.assertEqual(points[tips[2]]["omitted_through"], "")
+            choice = dict(id=first["id"], path=first["path"], destination=str(self.vault / "copy"), accept_prefix=True)
+            # The consent is from before the third copy.
+            refused = page.ask("checkpoint-restore", ok=False, omitted_through=tips[1], **choice)
+            self.assertFalse(refused["ok"], refused)
+            self.assertIn("leaves out other parts", refused["error"])
+            self.assertFalse((self.vault / "copy").exists())
+            self.assertTrue(page.ask("checkpoint-restore", omitted_through=tips[2], **choice)["restored"])
+
     def test_a_warning_that_no_window_had_room_for_comes_later(self):
         with self.runtime() as page:
             page.ask("recovery-folder-set", path=str(self.archive))

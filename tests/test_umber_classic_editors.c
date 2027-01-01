@@ -599,7 +599,7 @@ static void test_checkpoint_restore_without_later_parts(void) {
     reply_id(drain_command("checkpoints-list", NULL, 0U),
              "\"recovery_folder\":\"/tests/recovery\",\"checkpoints\":["
              "{\"id\":\"pt-1\",\"label\":\"Kept point\",\"path\":\"/tests/recovery\",\"kind\":\"retained\","
-             "\"segment_count\":2,\"omitted_segments\":1},"
+             "\"segment_count\":2,\"omitted_segments\":1,\"omitted_through\":\"third\"},"
              "{\"id\":\"pt-2\",\"label\":\"Older point\",\"path\":\"/tests/recovery\",\"kind\":\"current\","
              "\"segment_count\":1,\"omitted_segments\":0,\"listener_known\":false}]");
     CHECK(p6_text_input_set_text(&ui->dlg.inputs[1], "/tests/out"));
@@ -609,9 +609,23 @@ static void test_checkpoint_restore_without_later_parts(void) {
     click_hit(MZT_DHIT_TOGGLE, "Restore without the last part of the copies");
     build_and_check(1280, 800, &frame, true);
     CHECK(button_enabled("Restore selected"));
+
+    /* Another copy ends. The point leaves out more than the listener agreed to. */
+    CHECK(mzt_ipc_checkpoints_list(ipc));
+    reply_id(drain_command("checkpoints-list", NULL, 0U),
+             "\"recovery_folder\":\"/tests/recovery\",\"checkpoints\":["
+             "{\"id\":\"pt-1\",\"label\":\"Kept point\",\"path\":\"/tests/recovery\",\"kind\":\"retained\","
+             "\"segment_count\":2,\"omitted_segments\":2,\"omitted_through\":\"fourth\"},"
+             "{\"id\":\"pt-2\",\"label\":\"Older point\",\"path\":\"/tests/recovery\",\"kind\":\"current\","
+             "\"segment_count\":1,\"omitted_segments\":0,\"listener_known\":false}]");
+    build_and_check(1280, 800, &frame, true);
+    CHECK(frame_has_text(&frame, "Restore without the last 2 parts of the copies"));
+    CHECK(!button_enabled("Restore selected"));
+    click_hit(MZT_DHIT_TOGGLE, "Restore without the last 2 parts of the copies");
+    build_and_check(1280, 800, &frame, true);
     click_hit(MZT_DHIT_BTN, "Restore selected");
     CHECK(drain_command("checkpoint-restore", wire, sizeof(wire)) != 0U);
-    CHECK(strstr(wire, "\"accept_prefix\":true") != NULL);
+    CHECK(strstr(wire, "\"accept_prefix\":true,\"omitted_through\":\"fourth\"") != NULL);
 
     /* The page can verify a point that does not name its listener, and names
      * the command that restores it. */

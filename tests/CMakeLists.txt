@@ -1541,6 +1541,7 @@ add_library(test_no_watches MODULE no_watches.c)
 foreach(part a_search_that_finds_damage_withdraws_the_claim
         a_folder_in_an_earlier_state_ends_the_claim
         a_folder_that_cannot_be_searched_ends_the_claim
+        consent_holds_for_the_parts_that_were_shown
         a_warning_that_no_window_had_room_for_comes_later
         an_earlier_point_is_restored_without_a_damaged_later_part
         a_point_without_a_listener_names_the_command_that_restores_it)

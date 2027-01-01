@@ -1486,6 +1486,9 @@ CheckpointRestoreOutcome restore(const RestoreCheckpoint &command, CheckpointLim
     const auto selection = checkedResult(inspectCheckpoint(command.source, command.lineage, command.point, limits, stop));
     if ((selection.kind == CheckpointPointKind::Prefix || !selection.unrecoveredSuffix.empty()) && !command.acceptPrefix)
         fail(CoreErrorCode::Rejected, "Restore choice omits a checkpoint suffix. Acknowledge the prefix explicitly");
+    const auto &suffix = selection.unrecoveredSuffix;
+    if (command.omittedThrough && *command.omittedThrough != (suffix.empty() ? std::string() : suffix.back().generation))
+        fail(CoreErrorCode::Rejected, "This point now leaves out other parts of the copies than before. Look at it again");
     auto listener = selection.manifest.localListener;
     if (listener.empty()) listener = command.listener;
     else if (!command.listener.empty() && command.listener != listener)

@@ -282,6 +282,8 @@
 - **Save folder** does not take over another drive that has a **Muzaiten Recovery**
   at the same place while the page says that the folder was replaced. Enter the
   folder around it to use that one.
+- The consent to restore without later parts of the copies holds for the parts
+  that were shown. A copy that ends in the meantime asks for it again.
 - Recovery copies go on after a recovery folder did not answer for a moment, and
   no sleep or change of the clock makes the wait for the next copy longer.
 - On the older storage, a finished listen that cannot be saved at once, because

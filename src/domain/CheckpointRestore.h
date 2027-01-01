@@ -18,6 +18,8 @@ struct RestoreCheckpoint {
     musicdata::BundleRecoveryPoint point;
     std::string operation, listener;
     bool acceptPrefix = false;
+    // The last generation that the accepted prefix leaves out, when the caller named it.
+    std::optional<std::string> omittedThrough = std::nullopt;
 };
 
 struct CheckpointRestoreOutcome {

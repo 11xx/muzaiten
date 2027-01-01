@@ -12038,6 +12038,7 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         return true;
     case DACT_CKPT_PREFIX:
         d->ckpt_accept_prefix = !d->ckpt_accept_prefix;
+        cat_copy(d->ckpt_accepted_through, sizeof(d->ckpt_accepted_through), d->ckpt_drawn_through);
         return true;
     case DACT_CKPT_SAVE_FOLDER: {
         const char *p = p6_text_input_text(&d->inputs[0]);
@@ -12052,7 +12053,7 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
             const char *destination = h->action_id == DACT_CKPT_VERIFY ? "" : p6_text_input_text(&d->inputs[1]);
             if (destination[0] == '\0' || (!point->no_listener && (!point->partial || d->ckpt_accept_prefix))) {
                 (void)mzt_ipc_checkpoint_restore(ipc, point->id, point->path, destination,
-                                                 point->partial && d->ckpt_accept_prefix);
+                                                 point->partial && d->ckpt_accept_prefix, d->ckpt_accepted_through);
             }
         }
         return true;
