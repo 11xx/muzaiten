@@ -16,6 +16,7 @@
 #include "native_test/NativeRuntimeFixture.h"
 #include "native_test/NativeTest.h"
 #include "native_test/NativeTestSupport.h"
+#include "projections/CatalogueCompiler.h"
 #include "reco/SelectedRadioLibrary.h"
 #include "runtime/ScanService.h"
 
@@ -31,6 +32,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 
 namespace {
 
@@ -87,6 +89,8 @@ class PortableTrackDiskTest final {
 public:
     NT_SUITE(PortableTrackDiskTest)
         NT_CASE(onlyTheNamedSongIsLookedUp)
+        NT_CASE(songIsFoundWhileTheLibraryListBuilds)
+        NT_CASE(quittingStopsRadioThatWaitsForTheList)
     NT_END_SUITE()
 
     void init()
@@ -148,7 +152,67 @@ public:
         }
     }
 
+    // The list hands its turn on through the runtime loop, so a lookup on that
+    // loop must not wait for it.
+    void songIsFoundWhileTheLibraryListBuilds()
+    {
+        AppCore &core = m_runtime->core();
+        const Track track = core.radioSources().trackForPath(song("0"));
+        NT_VERIFY(track.localFile.has_value());
+        dropList(core);
+        HeldTurn turn(listPath(core));
+        const auto tracks = core.portableTracks("file", track.localFile->id);
+        NT_VERIFY2(!turn.released(), "The lookup waited for the list");
+        NT_COMPARE(tracks.size(), std::size_t{1});
+        NT_COMPARE(tracks.front().path, track.path);
+    }
+
+    void quittingStopsRadioThatWaitsForTheList()
+    {
+        AppCore &core = m_runtime->core();
+        const auto list = listPath(core);
+        dropList(core);
+        HeldTurn turn(list);
+        (void)core.startRadio(song("0"));
+        NT_VERIFY(!core.m_radioWorkers.empty());
+        nt::wait(300);
+        NT_VERIFY(m_runtime->shutdown());
+        NT_VERIFY2(!turn.released(), "Quitting waited for the list");
+        NT_VERIFY2(!std::filesystem::exists(list), "Radio built the library while quitting");
+    }
+
 private:
+    // A library list that builds for some seconds.
+    class HeldTurn {
+    public:
+        explicit HeldTurn(const std::string &list)
+            : m_turn(muzaiten::projections::CatalogueBuildTurn::take(list))
+            , m_release([this](std::stop_token stop) {
+                for (int i = 0; i < 400 && !stop.stop_requested(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                if (!stop.stop_requested()) m_released = true;
+                m_turn.reset();
+            })
+        {
+        }
+        bool released() const { return m_released; }
+
+    private:
+        std::atomic<bool> m_released = false;
+        std::unique_ptr<muzaiten::projections::CatalogueBuildTurn> m_turn;
+        std::jthread m_release;
+    };
+
+    static std::string listPath(const AppCore &core)
+    {
+        return muzaiten::projections::catalogueProjectionPath(*core.selectedCorePath());
+    }
+
+    static void dropList(const AppCore &core)
+    {
+        muzaiten::projections::CatalogueRegistry::invalidate(listPath(core));
+        std::filesystem::remove(listPath(core));
+    }
+
     std::string song(const std::string &name) const { return m_root->filePathString("music/" + name + ".wav"); }
 
     void startRuntime()

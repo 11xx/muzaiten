@@ -782,6 +782,8 @@ private:
     int m_libraryRootsUpdateDepth = 0;
     std::atomic<bool> m_libraryRootsUpdating{false};
     std::shared_ptr<std::atomic_bool> m_legacyIdentityCancel;
+    // Set once at the end of the player. Radio preparations stop reading.
+    std::shared_ptr<std::atomic_bool> m_radioWorkStop = std::make_shared<std::atomic_bool>(false);
     std::optional<muzaiten::domain::DomainRequest> m_legacyIdentityRequest;
     std::jthread m_legacyIdentityWorker;
     std::function<void()> m_legacyIdentityDrained;

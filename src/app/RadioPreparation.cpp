@@ -228,17 +228,19 @@ RadioSources::RadioSources(const Database *library, const FeatureStore *features
 
 struct RadioSources::Selected {
     explicit Selected(std::shared_ptr<const muzaiten::domain::HistoryPath> selected,
-                      std::shared_ptr<const GroupPeersMap> peers = {})
+                      std::shared_ptr<const GroupPeersMap> peers, std::function<bool()> stop)
         : path(std::move(selected))
         , ratingsReadAt(muzaiten::projections::CatalogueRegistry::deltaFor(
               muzaiten::projections::catalogueProjectionPath(path->corePath()))->version())
         , core(muzaiten::domain::CoreStore::open(path->corePath()))
-        , groupPeers(std::move(peers)) {}
+        , groupPeers(std::move(peers))
+        , cancelled(std::move(stop)) {}
 
     std::shared_ptr<const muzaiten::domain::HistoryPath> path;
     std::uint64_t ratingsReadAt; // before core opens its read transaction
     muzaiten::domain::CoreResult<muzaiten::domain::CoreStore> core;
     std::shared_ptr<const GroupPeersMap> groupPeers;
+    std::function<bool()> cancelled;
     bool snapshotAttempted = false;
     bool snapshotCompiled = false;
     bool hasBridged = false;
@@ -252,10 +254,10 @@ struct RadioSources::Selected {
 
 RadioSources::RadioSources(const Database *library, const FeatureStore *features,
     std::shared_ptr<const muzaiten::domain::HistoryPath> selected,
-    std::shared_ptr<const GroupPeersMap> groupPeers)
+    std::shared_ptr<const GroupPeersMap> groupPeers, std::function<bool()> cancelled)
     : RadioSources(library, features, static_cast<const ListenHistoryStore *>(nullptr))
 {
-    m_selected = std::make_shared<Selected>(std::move(selected), std::move(groupPeers));
+    m_selected = std::make_shared<Selected>(std::move(selected), std::move(groupPeers), std::move(cancelled));
 }
 
 bool RadioSources::isOpen() const
@@ -311,7 +313,8 @@ bool RadioSources::ensureCatalogueSnapshot(bool allowCompile) const
     m_selected->snapshotAttempted = true;
     if (allowCompile) m_selected->snapshotCompiled = true;
     auto handle = SelectedRadioLibrary::openSnapshot(
-        *m_selected->core, *m_library, m_selected->path->corePath(), allowCompile, m_selected->ratingsReadAt);
+        *m_selected->core, *m_library, m_selected->path->corePath(), allowCompile, m_selected->ratingsReadAt,
+        m_selected->cancelled);
     if (!handle) {
         m_selected->readError = handle.error().detail;
         return false;
@@ -328,7 +331,7 @@ const SelectedRadioLibrary::Files &RadioSources::localFiles() const
         m_selected->files.emplace();
         if (m_selected->core && m_library) {
             const auto corePath = m_selected->path->corePath();
-            const auto files = SelectedRadioLibrary::read(*m_selected->core, *m_library, &corePath);
+            const auto files = SelectedRadioLibrary::read(*m_selected->core, *m_library, &corePath, m_selected->cancelled);
             if (files) *m_selected->files = std::move(*files);
             else m_selected->readError = files.error().detail;
         }
@@ -1626,7 +1629,7 @@ RadioWorkerStores::RadioWorkerStores(const RadioStorePaths &paths)
         m_features = std::make_unique<FeatureStore>(paths.features);
     }
     if (paths.selected) {
-        m_selected.emplace(m_library.get(), m_features.get(), paths.selected);
+        m_selected.emplace(m_library.get(), m_features.get(), paths.selected, nullptr, paths.cancelled);
         m_libraryRevision = m_selected->revision();
         m_error = m_selected->error();
         return;

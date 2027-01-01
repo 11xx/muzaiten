@@ -651,7 +651,7 @@ void CatalogueRefreshTest::oneBuildServesEveryReader()
     std::jthread search([&] {
         Database settings{"catalogue-share"};
         if (settings.open((temp.path() / "library.sqlite").string()))
-            shared = sharedCatalogueProjection(settings, music.path->corePath());
+            shared = sharedCatalogueProjection(settings, music.path->corePath(), {}, [] { return false; });
         done = true;
     });
     const auto built = compileCatalogueProjection(music.library, music.path->corePath());
@@ -666,7 +666,7 @@ void CatalogueRefreshTest::oneBuildServesEveryReader()
     // Without a published list it builds one, and leaves the turn free.
     CatalogueRegistry::invalidate(cachePath);
     std::filesystem::remove(cachePath);
-    const auto own = sharedCatalogueProjection(music.library, music.path->corePath());
+    const auto own = sharedCatalogueProjection(music.library, music.path->corePath(), {}, [] { return false; });
     sqlite3_cancel_auto_extension(reinterpret_cast<void (*)()>(countStatements));
     NT_VERIFY(own.ok && captureReads > 0 && contents(*own.snapshot) == contents(*built.snapshot));
     NT_VERIFY(CatalogueBuildTurn::take(cachePath) != nullptr);

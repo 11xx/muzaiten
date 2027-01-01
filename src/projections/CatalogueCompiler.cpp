@@ -704,7 +704,7 @@ std::unique_ptr<CatalogueBuildTurn> CatalogueBuildTurn::wait(const std::string &
     auto state = stateFor(cachePath);
     std::unique_lock lock(state->mutex);
     while (state->taken) {
-        if (cancelled && cancelled()) return nullptr;
+        if (cancelled()) return nullptr;
         state->freed.wait_for(lock, std::chrono::milliseconds(50));
     }
     state->taken = true;

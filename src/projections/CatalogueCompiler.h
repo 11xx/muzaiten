@@ -85,8 +85,9 @@ PersistedCatalogue persistCatalogue(const std::string &cachePath);
 // reading the whole library a second time.
 class CatalogueBuildTurn final {
 public:
-    // Waits while another build runs. Returns nothing when cancelled.
-    static std::unique_ptr<CatalogueBuildTurn> wait(const std::string &cachePath, const std::function<bool()> &cancelled = {});
+    // Waits while another build runs. Returns nothing when cancelled. Never for
+    // the runtime loop: a library list hands its turn on through that loop.
+    static std::unique_ptr<CatalogueBuildTurn> wait(const std::string &cachePath, const std::function<bool()> &cancelled);
     // Returns nothing when another build runs.
     static std::unique_ptr<CatalogueBuildTurn> take(const std::string &cachePath);
 
@@ -135,8 +136,8 @@ CatalogueCompileResult compileCatalogueProjection(
 CatalogueCompileResult sharedCatalogueProjection(
     const Database &profile,
     const domain::CorePath &path,
-    const Search::SelectedSearchSource::Budgets &budgets = {},
-    const std::function<bool()> &cancelled = {});
+    const Search::SelectedSearchSource::Budgets &budgets,
+    const std::function<bool()> &cancelled);
 
 // Materializes a single BrowseAlbum (with its BrowseFile entries) directly from
 // a mapped CatalogueSnapshot without building a full BrowseIndex map.

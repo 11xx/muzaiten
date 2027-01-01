@@ -1018,6 +1018,7 @@ AppCore::~AppCore()
     if (m_legacyIdentityWorker.joinable()) m_legacyIdentityWorker.join();
     if (m_featuresMaintenanceCancel) m_featuresMaintenanceCancel->store(true, std::memory_order_release);
     if (m_featuresMaintenanceWorker.joinable()) m_featuresMaintenanceWorker.join();
+    m_radioWorkStop->store(true, std::memory_order_release);
     m_radioWorkers.clear();
     m_recoveryFolder.reset();
     delete m_runtimeIpcV2;
@@ -1100,6 +1101,7 @@ void AppCore::beginShutdown(std::function<void(bool)> done, std::chrono::millise
     if (m_legacyIdentityRequest) m_legacyIdentityRequest->cancel();
     if (m_featuresMaintenanceCancel) m_featuresMaintenanceCancel->store(true, std::memory_order_release);
     if (m_adHocAdmissionCancel) m_adHocAdmissionCancel->store(true, std::memory_order_release);
+    m_radioWorkStop->store(true, std::memory_order_release);
     ++m_radioRequestId;
     ++m_radioShuffleSyncId;
     discardPendingRadioStart(/*emitEvent=*/false, /*closeStashedCatalogue=*/false, /*pushBacklog=*/true);

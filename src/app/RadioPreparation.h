@@ -43,7 +43,7 @@ public:
     RadioSources(const Database *library, const FeatureStore *features, const ListenHistoryStore *history);
     RadioSources(const Database *library, const FeatureStore *features,
         std::shared_ptr<const muzaiten::domain::HistoryPath> selected,
-        std::shared_ptr<const GroupPeersMap> groupPeers = {});
+        std::shared_ptr<const GroupPeersMap> groupPeers = {}, std::function<bool()> cancelled = {});
 
     const Database *library() const { return m_library; }
     const FeatureStore *features() const;
@@ -142,6 +142,8 @@ struct RadioStorePaths {
     StoreFile history;
     bool featuresOpen = false;
     std::shared_ptr<const muzaiten::domain::HistoryPath> selected = {};
+    // Ends the wait for a running library build, and a build of its own.
+    std::function<bool()> cancelled = {};
 };
 
 // Read-only connections that one start preparation opens and closes on its

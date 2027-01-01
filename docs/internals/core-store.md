@@ -693,9 +693,12 @@ their capture.
 
 `CatalogueBuildTurn` lets one full build of a store run at a time. The library
 list holds the turn from the start of its build until the projection is
-published. Search and Radio wait for the turn and then map what was published.
-They build a projection only when none is current. A forced search rebuild
-always reads the library.
+published. Search and Radio workers wait for the turn and then map what was
+published, Search with the stored ratings on top. They build a projection only
+when none is current. A forced search rebuild always reads the library. Every
+wait can be cancelled, and the end of the player does so. The list hands its
+turn on through the runtime loop, so nothing on that loop may wait for it: a
+lookup there maps a current projection or builds one.
 
 The search worker opens the stored projection 1.5 seconds after the last
 library read, provided that no scan runs and a projection is published. This

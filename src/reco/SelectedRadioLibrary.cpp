@@ -393,23 +393,27 @@ CoreResult<void> appendBridgedFiles(const CoreStore &core,
 
 CoreResult<SnapshotHandle> openSnapshot(CoreStore &core, const Database &config,
                                         const CorePath &corePath, bool allowCompile,
-                                        std::optional<std::uint64_t> ratingsReadAt)
+                                        std::optional<std::uint64_t> ratingsReadAt,
+                                        const std::function<bool()> &cancelled)
 try {
     SnapshotHandle handle;
     const std::string cachePath = catalogueProjectionPath(corePath);
     handle.snapshot = currentCatalogue(config, corePath, core);
     std::unique_ptr<CatalogueBuildTurn> turn;
-    if (!handle.snapshot && allowCompile) {
-        turn = CatalogueBuildTurn::wait(cachePath);
+    if (!handle.snapshot && allowCompile && cancelled) {
+        turn = CatalogueBuildTurn::wait(cachePath, cancelled);
+        if (!turn) return std::unexpected(CoreError{CoreErrorCode::Cancelled, "Reading the library was cancelled"});
         handle.snapshot = currentCatalogue(config, corePath, core);
     }
     const bool opened = handle.snapshot != nullptr;
     if (!handle.snapshot && allowCompile) {
-        auto compiled = compileCatalogueProjection(config, corePath, core, {}, {}, /*writeProjectionFile=*/true,
+        auto compiled = compileCatalogueProjection(config, corePath, core, {}, cancelled, /*writeProjectionFile=*/true,
             nullptr, std::nullopt, ratingsReadAt.value_or(0));
         if (compiled.ok && compiled.snapshot) {
             handle.snapshot = std::move(compiled.snapshot);
         }
+        if (!handle.snapshot && cancelled && cancelled())
+            return std::unexpected(CoreError{CoreErrorCode::Cancelled, "Reading the library was cancelled"});
     }
     turn.reset();
     if (handle.snapshot) {
@@ -437,14 +441,16 @@ try {
     return std::unexpected(rejectionError(failure));
 }
 
-CoreResult<Files> read(const CoreStore &core, const Database &config, const CorePath *corePath)
+CoreResult<Files> read(const CoreStore &core, const Database &config, const CorePath *corePath,
+                       const std::function<bool()> &cancelled)
 try {
     Files files;
     const auto roots = LocalCatalogue::configuredLocalRoots(config, {});
 
     // Fast path 1: hydrate directly from shared mmap CatalogueSnapshot when CorePath is supplied.
     if (corePath != nullptr) {
-        auto handle = openSnapshot(const_cast<CoreStore &>(core), config, *corePath, /*allowCompile=*/true);
+        auto handle = openSnapshot(const_cast<CoreStore &>(core), config, *corePath, /*allowCompile=*/true,
+            std::nullopt, cancelled);
         if (!handle) return std::unexpected(handle.error());
         if (handle->snapshot) {
             const auto &snap = *handle->snapshot;
