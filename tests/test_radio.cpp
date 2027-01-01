@@ -261,6 +261,7 @@ public:
         NT_CASE(weightLearnerIgnoresPlaysCutShort)
         NT_CASE(weightLearnerClampsExtremeSuggestions)
         NT_CASE(weightLearnerRefusesSparseData)
+        NT_CASE(weightLearnerRefusesSkipsWithoutAPattern)
         NT_CASE(weightLearnerScalesSamplesByWeight)
         NT_CASE(eraDecaysWithYearGap)
         NT_CASE(tempoAndEnergyUseSonicProximity)
@@ -422,6 +423,7 @@ public:
     void weightLearnerIgnoresPlaysCutShort();
     void weightLearnerClampsExtremeSuggestions();
     void weightLearnerRefusesSparseData();
+    void weightLearnerRefusesSkipsWithoutAPattern();
     void weightLearnerScalesSamplesByWeight();
     void eraDecaysWithYearGap();
     void tempoAndEnergyUseSonicProximity();
@@ -1447,6 +1449,36 @@ void RadioTest::weightLearnerRefusesSparseData()
     NT_VERIFY(noSkips.error.find("have 0, need 20") != std::string::npos);
 }
 
+void RadioTest::weightLearnerRefusesSkipsWithoutAPattern()
+{
+    std::mt19937 rng(7);
+    const auto unit = [&] { return static_cast<double>(rng()) / 4294967296.0; };
+    std::vector<WeightLearner::Sample> chance;
+    std::vector<WeightLearner::Sample> taste;
+    for (int i = 0; i < 500; ++i) {
+        const double genre = 3.0 * unit();
+        const std::unordered_map<std::string, double> features{
+            {"genre", genre}, {"rating", 1.5 * unit()}, {"history", unit()}, {"recency", -2.0 * unit()}};
+        const double roll = unit();
+        chance.push_back({features, roll < 0.3});
+        taste.push_back({features, roll < 0.6 - 0.2 * genre});
+    }
+
+    const WeightLearner::Result refused = WeightLearner::learn(chance);
+    NT_VERIFY(!refused.ok);
+    NT_VERIFY2(refused.error.contains("do not follow a pattern"), refused.error);
+
+    // The same picks without the check, which is what the check is for.
+    WeightLearner::Options unchecked;
+    unchecked.requireEvidence = false;
+    NT_VERIFY(WeightLearner::learn(chance, unchecked).ok);
+
+    const WeightLearner::Result learned = WeightLearner::learn(taste);
+    NT_VERIFY2(learned.ok, learned.error);
+    NT_VERIFY(learned.heldOutGain > learned.heldOutError);
+    NT_VERIFY(learnedMultiplier(learned, std::string("genre")) > 1.0);
+}
+
 void RadioTest::weightLearnerScalesSamplesByWeight()
 {
     // Baseline: skips carried a genre signal, listens did not.
@@ -1482,7 +1514,10 @@ void RadioTest::weightLearnerScalesSamplesByWeight()
     NT_COMPARE(ignored.suggestedWeightsJson, alone.suggestedWeightsJson);
 
     // Full-weight mirrors cancel the signal; half-weight mirrors only dilute it.
-    const WeightLearner::Result cancelled = WeightLearner::learn(mirrored(1.0));
+    // Cancelled skips have no pattern, so only an unchecked fit suggests anything.
+    WeightLearner::Options unchecked;
+    unchecked.requireEvidence = false;
+    const WeightLearner::Result cancelled = WeightLearner::learn(mirrored(1.0), unchecked);
     const WeightLearner::Result diluted = WeightLearner::learn(mirrored(0.5));
     NT_VERIFY2(cancelled.ok, cancelled.error.c_str());
     NT_VERIFY2(diluted.ok, diluted.error.c_str());

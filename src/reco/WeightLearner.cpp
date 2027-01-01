@@ -5,6 +5,7 @@
 #include <limits>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -76,6 +77,107 @@ void setComponentWeight(TrackScorer::Weights &weights, std::string_view componen
     } else if (componentName == "same-artist") {
         weights.sameArtistPenalty = value;
     }
+}
+
+constexpr std::size_t kHeldOutGroups = 5;
+
+struct Row {
+    std::vector<double> features;
+    double weight = 0.0;
+    double label = 0.0;
+};
+
+struct Fit {
+    double intercept = 0.0;
+    std::vector<double> coefficients;
+    double base = 0.0; // log odds of a skip without looking at the features
+};
+
+double logOdds(const Fit &fit, const Row &row)
+{
+    double z = fit.intercept;
+    for (std::size_t i = 0; i < row.features.size(); ++i) {
+        z += fit.coefficients[i] * row.features[i];
+    }
+    return z;
+}
+
+// Weighted logistic regression: every per-sample term (the error, the class
+// balance behind the intercept, and the normalizer) is scaled by the sample's
+// weight, so a sample at weight w counts exactly like w copies of a full
+// sample. Rows of the group `leftOut` do not take part.
+bool fitRows(const std::vector<Row> &rows, const WeightLearner::Options &options, std::size_t leftOut, Fit &fit)
+{
+    std::vector<const Row *> used;
+    double positive = 0.0;
+    double negative = 0.0;
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        if (i % kHeldOutGroups != leftOut) {
+            used.push_back(&rows[i]);
+            (rows[i].label > 0.0 ? positive : negative) += rows[i].weight;
+        }
+    }
+    const double n = positive + negative;
+    if (n <= 0.0) {
+        return false;
+    }
+    fit.intercept = std::log(std::max(1e-6, positive) / std::max(1.0, negative));
+    fit.base = fit.intercept;
+    fit.coefficients.assign(rows.front().features.size(), 0.0);
+
+    std::vector<double> gradients(fit.coefficients.size(), 0.0);
+    for (int iteration = 0; iteration < options.iterations; ++iteration) {
+        std::fill(gradients.begin(), gradients.end(), 0.0);
+        double interceptGradient = 0.0;
+        for (const Row *row : used) {
+            const double error = row->weight * (sigmoid(logOdds(fit, *row)) - row->label);
+            interceptGradient += error;
+            for (std::size_t i = 0; i < gradients.size(); ++i) {
+                gradients[i] += error * row->features[i];
+            }
+        }
+        fit.intercept -= options.learningRate * interceptGradient / n;
+        for (std::size_t i = 0; i < gradients.size(); ++i) {
+            const double regularized = gradients[i] / n + (options.l2Lambda * fit.coefficients[i]) / n;
+            fit.coefficients[i] -= options.learningRate * regularized;
+        }
+    }
+    return true;
+}
+
+double logLoss(double z, double label)
+{
+    return -std::log(std::clamp(label > 0.0 ? sigmoid(z) : sigmoid(-z), 1e-12, 1.0));
+}
+
+// Every pick is predicted once by a fit that has not seen it.
+void measureHeldOut(const std::vector<Row> &rows, const WeightLearner::Options &options, WeightLearner::Result &result)
+{
+    std::vector<std::pair<double, double>> gains; // gain and weight
+    double total = 0.0;
+    double weights = 0.0;
+    for (std::size_t group = 0; group < kHeldOutGroups; ++group) {
+        Fit fit;
+        if (!fitRows(rows, options, group, fit)) {
+            return;
+        }
+        for (std::size_t i = group; i < rows.size(); i += kHeldOutGroups) {
+            const double gain = logLoss(fit.base, rows[i].label) - logLoss(logOdds(fit, rows[i]), rows[i].label);
+            gains.emplace_back(gain, rows[i].weight);
+            total += gain * rows[i].weight;
+            weights += rows[i].weight;
+        }
+    }
+    if (weights <= 0.0) {
+        return;
+    }
+    result.heldOutGain = total / weights;
+    double squares = 0.0;
+    for (const auto &[gain, weight] : gains) {
+        const double delta = weight * (gain - result.heldOutGain);
+        squares += delta * delta;
+    }
+    result.heldOutError = std::sqrt(squares) / weights;
 }
 
 } // namespace
@@ -162,49 +264,30 @@ Result learn(const std::vector<Sample> &samples, Options options)
     }
 
     const std::vector<ComponentSpec> specs = componentSpecs();
-    std::vector<double> coefficients(specs.size(), 0.0);
     std::vector<int> nonZeroSamples(specs.size(), 0);
-
-    // Weighted logistic regression: every per-sample term (the error, the
-    // class balance behind the intercept, and the normalizer) is scaled by
-    // the sample's weight, so a sample at weight w counts exactly like w
-    // copies of a full sample.
-    double positive = 0.0;
-    double negative = 0.0;
+    std::vector<Row> rows;
+    rows.reserve(samples.size());
     for (const Sample &sample : samples) {
-        const double weight = sampleWeight(sample);
-        (sample.earlySkip ? positive : negative) += weight;
+        Row row{{}, sampleWeight(sample), sample.earlySkip ? 1.0 : 0.0};
+        row.features.reserve(specs.size());
+        for (const ComponentSpec &spec : specs) {
+            row.features.push_back(finiteFeature(sample, spec.componentName));
+        }
+        rows.push_back(std::move(row));
     }
-    const double n = positive + negative;
-    if (n <= 0.0) {
+
+    Fit fit;
+    if (!fitRows(rows, options, kHeldOutGroups, fit)) {
         result.error = "listening data carries no weight";
         return result;
     }
-    double intercept = std::log(std::max(1e-6, positive) / std::max(1.0, negative));
-
-    std::vector<double> gradients(specs.size(), 0.0);
-    for (int iteration = 0; iteration < options.iterations; ++iteration) {
-        std::fill(gradients.begin(), gradients.end(), 0.0);
-        double interceptGradient = 0.0;
-
-        for (const Sample &sample : samples) {
-            double z = intercept;
-            for (std::size_t i = 0; i < specs.size(); ++i) {
-                z += coefficients[i] * finiteFeature(sample, specs[i].componentName);
-            }
-
-            const double prediction = sigmoid(z);
-            const double error = sampleWeight(sample) * (prediction - (sample.earlySkip ? 1.0 : 0.0));
-            interceptGradient += error;
-            for (std::size_t i = 0; i < specs.size(); ++i) {
-                gradients[i] += error * finiteFeature(sample, specs[i].componentName);
-            }
-        }
-
-        intercept -= options.learningRate * interceptGradient / n;
-        for (std::size_t i = 0; i < specs.size(); ++i) {
-            const double regularized = gradients[i] / n + (options.l2Lambda * coefficients[i]) / n;
-            coefficients[i] -= options.learningRate * regularized;
+    const std::vector<double> &coefficients = fit.coefficients;
+    if (options.requireEvidence) {
+        measureHeldOut(rows, options, result);
+        if (result.heldOutGain <= result.heldOutError) {
+            result.error = "your skips do not follow a pattern that Radio's weights can use yet (have "
+                + std::to_string(result.sampleCount) + " picks, more may show one)";
+            return result;
         }
     }
 

@@ -198,7 +198,8 @@ Evening`. Use `muzaiten start-taste-radio Evening` with a running player.
 
 Use `radio-weights save NAME` and `radio-weights apply NAME` to keep
 and select settings. `radio-learn --dry-run` previews a suggestion from
-local listening data. `genre-report` lists genre spellings. `genre-alias
+local listening data. It needs 200 picks and declines when your skips do
+not follow a pattern. `genre-report` lists genre spellings. `genre-alias
 set ALIAS NAME` combines spellings and `radio-genre ignore GENRE` excludes
 a tag from Radio.
 
