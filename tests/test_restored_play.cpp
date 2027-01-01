@@ -1,11 +1,13 @@
 // A play that goes on after a restart keeps what the listener did and heard
 // before it, and only time that sounded counts towards a listen.
 #include "app/AppCore.h"
+#include "core/MediaRef.h"
 #include "db/SettingsStore.h"
 #include "native/Json.h"
 #include "native_test/NativeRuntimeFixture.h"
 #include "native_test/NativeTest.h"
 #include "native_test/NativeTestSupport.h"
+#include "player/MediaResolver.h"
 #include "player/PlayerCore.h"
 #include "runtime/PlaybackStateKeeper.h"
 #include "scrobble/ListenTracker.h"
@@ -28,7 +30,10 @@ class Output final : public PlaybackBackend {
 public:
     explicit Output(bool isMissing) : missing(isMissing) {}
 
-    void setProfile(const PlaybackProfile &) override {}
+    void setProfile(const PlaybackProfile &) override
+    {
+        if (reopens) noteTransportRequest();
+    }
     void setStartPosition(std::int64_t value) override { startAt = value; }
     void play(const std::string &url) override { load(url); resume(); }
     void loadPaused(const std::string &url) override { load(url); pause(); }
@@ -60,6 +65,7 @@ public:
     }
 
     bool missing;
+    bool reopens = false;
     std::size_t seeks = 0;
 
 private:
@@ -82,6 +88,25 @@ private:
     std::int64_t startAt = 0;
 };
 
+// Answers when the test says so.
+class SlowResolver final : public MediaResolver {
+public:
+    Async::RequestId resolve(const Track &, ResolvePurpose, Done done) override
+    {
+        waiting.push_back(std::move(done));
+        return waiting.size();
+    }
+    void cancel(Async::RequestId) override {}
+    void answer()
+    {
+        Async::Result<PlayableSource> result;
+        result.status = Async::Status::Ok;
+        result.value = PlayableSource{"https://example.invalid/stream", 0, {}, false};
+        std::exchange(waiting.front(), {})(std::move(result));
+    }
+    std::vector<Done> waiting;
+};
+
 std::int64_t nowMs()
 {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -100,6 +125,7 @@ public:
         NT_CASE(aPauseDuringTheRestoreIsKept)
         NT_CASE(playDuringARestoreThatIsPausedIsHeard)
         NT_CASE(quittingRightAfterTheThresholdCounts)
+        NT_CASE(theNextSongTakesNoDueListen)
     NT_END_SUITE()
 
     void init()
@@ -220,6 +246,27 @@ public:
         NT_COMPARE(again.count(), std::size_t{0});
     }
 
+    // The loop is busy past the threshold, and the next song comes before any timer.
+    void theNextSongTakesNoDueListen()
+    {
+        for (const bool gapless : {false, true}) {
+            start();
+            queueSongs();
+            NT_VERIFY(tracker().setThreshold(100, 1));
+            nt::SignalSpy reached(tracker().listenReached);
+            core().player()->playAt(0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+            if (gapless) m_output->preparedTrackStarted();
+            else core().player()->next();
+            NT_COMPARE(core().player()->currentTrack().path, songPath("two"));
+            NT_COMPARE(reached.count(), std::size_t{1});
+            NT_COMPARE(reached.arg<0>(0).path, songPath("one"));
+            NT_VERIFY(!tracker().isListenReached());
+            stop();
+        }
+    }
+
+    // The output opens the paused song again, and play is pressed before it settles.
 private:
     void start(bool missing = false)
     {

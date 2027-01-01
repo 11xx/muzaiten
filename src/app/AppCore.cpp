@@ -742,7 +742,10 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
         m_playEventRecorder->setShuffleMode(shuffleModeToString(mode));
         syncRadioShuffleSession();
     }));
+    // Both signals come before another song replaces the outgoing one and its
+    // session, so a listen that is due is still counted under them.
     m_nativeConns.push_back(m_player->currentIndexChanged.connectScoped(alive, [this](int, bool userInitiated) {
+        m_listenTracker->checkListenProgress();
         m_nextStartUserInitiated = userInitiated;
         // currentTrackChanged follows this signal synchronously and advances
         // the radio session's rolling context. Queue the refill check so its
@@ -768,6 +771,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
         m_injectedOccurrence = track.queueOccurrenceId;
     }));
     m_nativeConns.push_back(m_player->trackFinished.connectScoped(alive, [this](const Track &track) {
+        m_listenTracker->checkListenProgress();
         if (m_playEventRecorder) m_playEventRecorder->trackFinishedNaturally(track);
     }));
     m_nativeConns.push_back(m_player->playbackCleared.connectScoped(alive, [this]() {
