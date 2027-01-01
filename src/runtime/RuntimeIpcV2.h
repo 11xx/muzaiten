@@ -868,10 +868,10 @@ private:
     };
     std::shared_ptr<SearchRunner> m_searchRunner;
     Search::SearchWorker *m_searchWorker = nullptr;
-    // Until somebody searches, the worker only holds the stored index open and
-    // does not follow changes. m_searchState is Ready while that one is current.
+    // Until somebody searches, the worker only holds a warmed index. The first
+    // use checks it like any other start, and only that answer makes it Ready.
     bool m_searchUsed = false;
-    std::uint64_t m_searchPreparation = 0;
+    bool m_searchPrepared = false;
     muzaiten::native::NativeTimer m_searchPrepareTimer;
     SearchIndexState m_searchState = SearchIndexState::Cold;
     int m_indexedTracks = 0;

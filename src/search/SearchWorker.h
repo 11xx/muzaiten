@@ -89,10 +89,10 @@ public:
     // can run against a partial index as records arrive.
     void buildIndex();
     void rebuildIndex();
-    // Attaches the stored catalogue before anybody searches, so that the first
-    // query finds it open. Reads no library, builds and writes nothing, and
-    // reports no failure. Returns whether the index is current.
-    bool prepareIndex();
+    // Warms the stored catalogue before anybody searches. Builds and writes
+    // nothing and reports nothing: only the next buildIndex() says whether the
+    // index is current, and drops it when it is not.
+    void prepareIndex();
 
     // Internal: pull one batch from the streaming cursor and feed it to the
     // build in progress, then re-post itself until the cursor is drained.
@@ -145,10 +145,9 @@ private:
     };
     void finishDetailedQueries();
     void finishBuild(std::uint64_t generation);
-    bool startBuild(bool forceRefresh, bool preserveLiveIndex = false, bool storedOnly = false);
+    void startBuild(bool forceRefresh, bool preserveLiveIndex = false, bool storedOnly = false);
     void closeSnapshot();
-    // Returns whether the live index is current on return.
-    bool buildSelected(bool forceRefresh, bool storedOnly = false);
+    void buildSelected(bool forceRefresh, bool storedOnly = false);
     void cancelSelectedBuild();
     void startSelectedBuild(std::uint64_t generation, const CacheSignature &target);
     CacheSignature currentLiveSignature();
@@ -174,6 +173,8 @@ private:
     std::unique_ptr<muzaiten::domain::CoreStore> m_coreReader;
     std::atomic<std::uint64_t> m_scopeEpoch{0};
     CacheSignature m_installedSignature;
+    bool m_prepared = false; // m_index is a warmed one that no build has checked
+    std::string m_preparedStamp; // the last Core write that the warmed ratings hold
     SearchIndex m_index;       // live, queryable index
     SearchIndex m_staging;     // background-refresh build target, swapped into m_index when done
     ExclusionSet m_excludes;

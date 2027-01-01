@@ -702,9 +702,9 @@ lookup there maps a current projection or builds one.
 
 The search worker opens the stored projection 1.5 seconds after the last
 library read, provided that no scan runs and a projection is published. This
-step builds and writes nothing. Until the first search the worker does not
-follow changes: a changed library or rating discards the prepared state, and
-the preparation runs again.
+step builds, writes and reports nothing. It only warms the index. The first
+search runs the same check as on a start without it and is answered after that
+check. A warmed index that is not current is dropped then.
 
 A projection of an earlier revision is brought up to date without reading the
 library again. The Core writer lists the local files that each commit can
