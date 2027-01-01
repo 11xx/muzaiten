@@ -238,22 +238,31 @@ static void test_status_names_its_folder(fixture *fx) {
     mzt_dialogs_close(fx->ui, NULL);
 }
 
-/* After a save the field shows the archive, so that saving it again means the same one. */
+/* Types a folder and saves it from the page. */
+static void save(fixture *fx, const char *typed) {
+    const gishur_box field = fx->ui->dlg.input_boxes[0];
+    CHECK(mzt_dialogs_handle_pointer_down(fx->ui, field.x + 40.0f, field.y + field.height * 0.5f, fx->ipc, NULL));
+    CHECK(p6_text_input_set_text(&fx->ui->dlg.inputs[0], typed));
+    CHECK(mzt_dialogs_handle_key(fx->ui, SDLK_RETURN, SDL_KMOD_NONE, fx->ipc, NULL));
+    draw(fx);
+    CHECK(strcmp(folder(fx), typed) == 0);
+}
+
+/* After a save the field shows the archive, so that saving it again means the same one,
+ * however the folder around it was written. */
 static void test_saved_folder_is_shown(fixture *fx) {
     mzt_dialogs_open(fx->ui, MZT_DLG_CHECKPOINT_RESTORE, fx->ipc, NULL);
     reply(fx, last_request(fx, "checkpoints-list"), "\"recovery_folder\":\"/drive/Muzaiten Recovery\",\"checkpoints\":[]");
     draw(fx);
-    CHECK(p6_text_input_set_text(&fx->ui->dlg.inputs[0], "/drive/"));
-    draw(fx);
-    CHECK(strcmp(folder(fx), "/drive/") == 0);
-    CHECK(mzt_ipc_recovery_folder_set(fx->ipc, "/drive/"));
-    draw(fx);
-    CHECK(strcmp(folder(fx), "/drive/") == 0);
-    reply(fx, last_request(fx, "recovery-folder-set"), "\"recovery_folder\":\"/drive/Muzaiten Recovery\",\"checkpoints\":[]");
-    draw(fx);
-    CHECK(strcmp(folder(fx), "/drive/Muzaiten Recovery") == 0);
+    static const char *const spellings[] = {"/drive/", "/drive/.", "/alias"};
+    for (size_t i = 0U; i < sizeof(spellings) / sizeof(spellings[0]); ++i) {
+        save(fx, spellings[i]);
+        reply(fx, last_request(fx, "recovery-folder-set"), "\"recovery_folder\":\"/drive/Muzaiten Recovery\",\"checkpoints\":[]");
+        draw(fx);
+        CHECK(strcmp(folder(fx), "/drive/Muzaiten Recovery") == 0);
+    }
 
-    CHECK(mzt_ipc_recovery_folder_set(fx->ipc, "/drive/"));
+    save(fx, "/drive/");
     CHECK(p6_text_input_set_text(&fx->ui->dlg.inputs[0], "/draft"));
     reply(fx, last_request(fx, "recovery-folder-set"), "\"recovery_folder\":\"/drive/Muzaiten Recovery\",\"checkpoints\":[]");
     draw(fx);

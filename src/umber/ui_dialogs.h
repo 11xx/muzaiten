@@ -402,6 +402,7 @@ typedef struct mzt_dialog_state {
     char ckpt_accepted_through[64]; /* mzt_checkpoint_entry.omitted_through at the consent. */
     uint64_t ckpt_seen_rev;
     uint64_t ckpt_saved_rev;
+    char ckpt_submitted[PATH_MAX]; /* What the page last sent to be saved. */
     bool link_add_open;
     int link_selected_idx;
     bool pl_exact_only;

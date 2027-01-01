@@ -1289,6 +1289,12 @@ static bool dlg_apply_playback_resume(mzt_ui *ui, mzt_ipc *ipc, bool save_pos, b
     return true;
 }
 
+static void dlg_save_recovery_folder(mzt_dialog_state *d, mzt_ipc *ipc, const char *path) {
+    if (path[0] == '\0' || ipc == NULL) return;
+    cat_copy(d->ckpt_submitted, sizeof(d->ckpt_submitted), path);
+    (void)mzt_ipc_recovery_folder_set(ipc, path);
+}
+
 static void dlg_sync_drafts_from_ipc(mzt_dialog_state *d, const mzt_ipc_state *st) {
     if (d == NULL || st == NULL) return;
     if (d->active == MZT_DLG_PLAYBACK_PROFILE && st->audio_profile.loaded) {
@@ -1400,13 +1406,10 @@ static void dlg_sync_drafts_from_ipc(mzt_dialog_state *d, const mzt_ipc_state *s
         if (untouched) (void)p6_text_input_set_text(&d->inputs[0], st->recovery_folder);
     }
     if (d->active == MZT_DLG_CHECKPOINT_RESTORE && d->ckpt_saved_rev != st->recovery_saved_rev) {
-        /* The directory around the archive was saved. Shown as the archive, it is saved again as the same one. */
+        /* The directory around the archive was saved, in any spelling. Shown as the archive, it is
+         * saved again as the same one. */
         d->ckpt_saved_rev = st->recovery_saved_rev;
-        const char *typed = p6_text_input_text(&d->inputs[0]);
-        size_t length = strlen(typed);
-        while (length > 0U && typed[length - 1U] == '/') --length;
-        if (length > 0U && strncmp(typed, st->recovery_folder, length) == 0 &&
-            strcmp(st->recovery_folder + length, "/Muzaiten Recovery") == 0)
+        if (d->ckpt_submitted[0] != '\0' && strcmp(p6_text_input_text(&d->inputs[0]), d->ckpt_submitted) == 0)
             (void)p6_text_input_set_text(&d->inputs[0], st->recovery_folder);
     }
 }
@@ -12042,7 +12045,7 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         return true;
     case DACT_CKPT_SAVE_FOLDER: {
         const char *p = p6_text_input_text(&d->inputs[0]);
-        if (p[0] != '\0' && ipc != NULL) (void)mzt_ipc_recovery_folder_set(ipc, p);
+        dlg_save_recovery_folder(d, ipc, p);
         return true;
     }
     case DACT_CKPT_VERIFY:
@@ -13531,7 +13534,7 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
                 dlg_submit_scrobble_creds(ui, false, ipc, win);
             } else if (d->active == MZT_DLG_CHECKPOINT_RESTORE && d->inputs[0].focused) {
                 const char *p = p6_text_input_text(&d->inputs[0]);
-                if (p[0] != '\0' && ipc != NULL) (void)mzt_ipc_recovery_folder_set(ipc, p);
+                dlg_save_recovery_folder(d, ipc, p);
             } else if (d->active == MZT_DLG_RANKING && i == 0) {
                 if (d->inputs[0].preedit_len == 0U) {
                     dlg_ranking_commit_dir_edit(ui, ipc, win, true);

@@ -267,9 +267,10 @@ verify it, but only the command line can restore it:
    name under a private parent, a name for this restore such as `restore-1`, and
    `--own-library --listener LISTENER_ID`.
 
-If the point leaves out later parts of the copies, `discover` lists them under
-`unrecovered_suffix`, and both `preview` and `restore` refuse. Add
-`--accept-prefix` to both commands to agree to lose the changes in those parts.
+If the point leaves out later parts of the copies, both `preview` and `restore`
+refuse. `muzaiten checkpoint inspect` with the same six values lists those parts
+under `unrecovered_suffix`. Add `--accept-prefix` to both commands to agree to
+lose the changes in them.
 
 The restored copy has no files until you add your music folders and scan
 them. Ratings, likes, plays and playlist entries return to a file at the
