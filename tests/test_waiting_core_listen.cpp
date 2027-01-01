@@ -11,6 +11,9 @@
 
 #include "native/SqliteDb.h"
 
+#include <chrono>
+#include <thread>
+
 using namespace ipc_v2_test;
 
 namespace {
@@ -25,6 +28,7 @@ public:
         NT_CASE(aRefusedListenIsSavedLater)
         NT_CASE(anUnclearWriteAddsNoSecondListen)
         NT_CASE(aWaitingListenIsSavedAtTheClose)
+        NT_CASE(aCloseDuringAnAttemptSavesEveryListen)
         NT_CASE(aListenLostAtTheCloseIsReported)
         NT_CASE(aClearedBacklogStaysCleared)
         NT_CASE(waitingListensAreBounded)
@@ -101,6 +105,24 @@ public:
         close(true);
         NT_COMPARE(count(m_history, listens), 1);
         NT_COMPARE(ready(kept), 1);
+    }
+
+    // The first answer is a refusal that the close finds on its way.
+    void aCloseDuringAnAttemptSavesEveryListen()
+    {
+        record("One", 1000, {kept});
+        record("Two", 2000, {kept});
+        NT_TRY_VERIFY(core().m_listenRetry.isActive());
+        core().saveWaitingListens();
+        NT_VERIFY(core().m_listenInFlight);
+        // The close is queued first. The writer refuses while this thread is
+        // away from its loop, so its answer comes behind.
+        m_runtime->host().shutdown();
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        sql("DROP TRIGGER full");
+        close(true);
+        NT_COMPARE(count(m_history, listens), 2);
+        NT_COMPARE(ready(kept), 2);
     }
 
     void aListenLostAtTheCloseIsReported()

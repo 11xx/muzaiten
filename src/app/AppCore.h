@@ -744,6 +744,7 @@ private:
     std::deque<WaitingListen> m_waitingListens;
     std::size_t m_waitingListenBytes = 0;
     bool m_listenInFlight = false;
+    bool m_listenTriedAtClose = false;
     muzaiten::native::NativeTimer m_listenRetry;
     int m_listenRetryMs = 0; // the pause before the current attempt
 

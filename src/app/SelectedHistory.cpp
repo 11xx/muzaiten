@@ -256,6 +256,7 @@ void AppCore::saveWaitingListens()
     if (!listen.staged)
         listen.staged = m_delivery->owe({listen.command.id, listen.startedAt, listen.track}, listen.owed, false) >= 0;
     m_listenInFlight = true;
+    m_listenTriedAtClose = m_shutdownStarted;
     const auto sent = m_catalogueOwner->submit(m_alive.token(), listen.command,
         [this](CoreResult<NativeListenOutcome> result) { waitingListenAttempted(std::move(result)); });
     if (!sent) waitingListenAttempted(std::unexpected(sent.error()));
@@ -277,6 +278,8 @@ void AppCore::waitingListenAttempted(muzaiten::domain::CoreResult<muzaiten::doma
             m_listenRetry.start(m_listenRetryMs);
             return;
         }
+        // An attempt from before the close is not the last one.
+        if (!m_listenTriedAtClose) return saveWaitingListens();
         historyFailed(result.error().detail);
         for (auto lost = std::exchange(m_waitingListens, {}).size(); lost > 0; --lost) finishSelectedListen();
         return;
