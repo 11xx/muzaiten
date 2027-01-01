@@ -360,8 +360,7 @@ The launcher, runtime and desktop are Qt-free. GStreamer loads plugins
 at runtime. Check the [build library list](../distribution.md) against
 the packaged binaries in a clean chroot. Verify FFmpeg, libcurl, utf8proc
 and systemd even where a recipe relies on transitive dependencies. The
-VCS and local development recipes declare qt6-base. The binary recipe
-for 2026.10.11 declares qt6-base and qt6-multimedia for that release.
+VCS, binary and local development recipes declare the same libraries.
 The installed launcher has a single desktop target, `muzaiten-umber`.
 
 ## Publishing to the AUR
