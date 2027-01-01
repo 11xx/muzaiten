@@ -12,6 +12,33 @@ struct OutputEndpoint {
 // Where output is going, for display. `currentEndpoint` is where the stream
 // is linked right now, when the transport can tell; it may differ from the
 // preference while a fallback is active.
+// The format of the sound at one point between the decoder and the output.
+struct SampleFormat {
+    int rate = 0;
+    int bits = 0;
+    int channels = 0;
+    bool floating = false;
+
+    bool operator==(const SampleFormat &) const = default;
+};
+
+// What a song is decoded to and what the player hands to its output. A sound
+// server behind a shared output can still convert it.
+struct SignalPath {
+    SampleFormat decoded;
+    SampleFormat output;
+    bool levelChanged = false;  // by the player's own volume or ReplayGain
+
+    bool known() const { return decoded.rate > 0 && output.rate > 0; }
+    // Every decoded sample arrives with its value intact. Wider words only pad it.
+    bool intact() const
+    {
+        return known() && !levelChanged && decoded.rate == output.rate
+            && decoded.channels == output.channels && decoded.floating == output.floating
+            && decoded.bits <= output.bits;
+    }
+};
+
 struct OutputStatus {
     enum class Route {
         System,      // the session manager chooses

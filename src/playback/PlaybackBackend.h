@@ -180,6 +180,7 @@ public:
     // instead of silently ignoring it.
     virtual bool supportsSharedEndpoint() const { return false; }
     virtual OutputStatus outputStatus() const { return {}; }
+    virtual SignalPath signalPath() const { return {}; }
     // Counts requests that set what plays and from where: starts, seeks, stops
     // and output changes. A step delayed on behalf of one of them compares it
     // to learn whether something newer was asked for since. Pausing and

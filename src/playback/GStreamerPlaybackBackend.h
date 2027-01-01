@@ -95,6 +95,7 @@ public:
     // Before the first song the output is not chosen yet and may be PipeWire's.
     bool followsFormatChanges() const override { return !m_sinkFactory.empty() && m_sinkFactory != "pipewiresink"; }
     OutputStatus outputStatus() const override;
+    SignalPath signalPath() const override;
     std::vector<OutputEndpoint> sharedEndpoints(const std::string &sinkChoice) const override;
     void setDirectDeviceCheck(DirectDeviceCheck check) override { assertRuntimeEntry(); m_directCheck = std::move(check); }
     void retryDirectDevice() override;
