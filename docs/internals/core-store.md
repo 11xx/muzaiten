@@ -691,6 +691,12 @@ A query that can decide without them leaves them unread. Track rows come from
 `ops_file_summary`, and only files without a stored summary are read from
 their capture.
 
+`CatalogueBuildTurn` lets one full build of a store run at a time. The library
+list holds the turn from the start of its build until the projection is
+published. Search and Radio wait for the turn and then map what was published.
+They build a projection only when none is current. A forced search rebuild
+always reads the library.
+
 A projection of an earlier revision is brought up to date without reading the
 library again. The Core writer lists the local files that each commit can
 change in `CatalogueChangeLog`: files with a changed placement or capture, and

@@ -17,6 +17,8 @@
 #include "search/SearchRecord.h"
 
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <filesystem>
 #include <limits>
 #include <map>
@@ -28,6 +30,7 @@
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace muzaiten::projections {
@@ -669,6 +672,53 @@ std::shared_ptr<CatalogueDelta> CatalogueRegistry::deltaFor(const std::string &c
     return entry.delta;
 }
 
+struct CatalogueBuildTurn::State {
+    std::mutex mutex;
+    std::condition_variable freed;
+    bool taken = false;
+};
+
+std::shared_ptr<CatalogueBuildTurn::State> CatalogueBuildTurn::stateFor(const std::string &cachePath)
+{
+    static std::mutex mutex;
+    static std::unordered_map<std::string, std::shared_ptr<State>> states;
+    std::scoped_lock lock(mutex);
+    auto &state = states[cachePath];
+    if (!state) state = std::make_shared<State>();
+    return state;
+}
+
+CatalogueBuildTurn::CatalogueBuildTurn(std::shared_ptr<State> state) : m_state(std::move(state)) {}
+
+CatalogueBuildTurn::~CatalogueBuildTurn()
+{
+    {
+        std::scoped_lock lock(m_state->mutex);
+        m_state->taken = false;
+    }
+    m_state->freed.notify_one();
+}
+
+std::unique_ptr<CatalogueBuildTurn> CatalogueBuildTurn::wait(const std::string &cachePath, const std::function<bool()> &cancelled)
+{
+    auto state = stateFor(cachePath);
+    std::unique_lock lock(state->mutex);
+    while (state->taken) {
+        if (cancelled && cancelled()) return nullptr;
+        state->freed.wait_for(lock, std::chrono::milliseconds(50));
+    }
+    state->taken = true;
+    return std::unique_ptr<CatalogueBuildTurn>(new CatalogueBuildTurn(state));
+}
+
+std::unique_ptr<CatalogueBuildTurn> CatalogueBuildTurn::take(const std::string &cachePath)
+{
+    auto state = stateFor(cachePath);
+    std::scoped_lock lock(state->mutex);
+    if (std::exchange(state->taken, true)) return nullptr;
+    return std::unique_ptr<CatalogueBuildTurn>(new CatalogueBuildTurn(state));
+}
+
 namespace {
 
 // Text left behind by patches before a full build is worth its cost.
@@ -1115,6 +1165,24 @@ CatalogueCompileResult compileCatalogueProjection(
     out.ok = true;
     AllocatorTuning::reclaimUnusedMemory();
     return out;
+}
+
+CatalogueCompileResult sharedCatalogueProjection(const Database &profile, const CorePath &path,
+    const Search::SelectedSearchSource::Budgets &budgets, const std::function<bool()> &cancelled)
+{
+    const auto cachePath = catalogueProjectionPath(path);
+    const auto turn = CatalogueBuildTurn::wait(cachePath, cancelled);
+    if (!turn) return {};
+    // Opened after the wait, so it reads the revision that was just published.
+    auto core = CoreStore::open(path);
+    if (!core) throw AsyncStoreRejection(Async::errorFromCore(core.error(), "search_index"));
+    CatalogueCompileResult out;
+    out.stamp = buildCatalogueStamp(profile, path, *core, &out.signature);
+    if (!out.stamp.empty() && (out.snapshot = CatalogueRegistry::openCached(cachePath, out.stamp))) {
+        out.ok = true;
+        return out;
+    }
+    return compileCatalogueProjection(profile, path, *core, budgets, cancelled);
 }
 
 BrowseAlbum browseAlbumFromSnapshot(const CatalogueSnapshot &snapshot, std::uint32_t albumIndex)

@@ -29,6 +29,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include <fcntl.h>
@@ -396,6 +397,7 @@ public:
         NT_CASE(replacedSongDoesNotKeepTheRating)
         NT_CASE(unlistedChangeAsksForFullBuild)
         NT_CASE(moreFilesNeedNoMoreStatements)
+        NT_CASE(oneBuildServesEveryReader)
         NT_CASE(upgradeReadsOnlyMovedFiles)
     NT_END_SUITE()
 
@@ -405,6 +407,7 @@ public:
     void replacedSongDoesNotKeepTheRating();
     void unlistedChangeAsksForFullBuild();
     void moreFilesNeedNoMoreStatements();
+    void oneBuildServesEveryReader();
     void upgradeReadsOnlyMovedFiles();
 };
 
@@ -628,6 +631,45 @@ void CatalogueRefreshTest::moreFilesNeedNoMoreStatements()
     const auto many = cost();
     sqlite3_cancel_auto_extension(reinterpret_cast<void (*)()>(countStatements));
     NT_VERIFY2(many - few < 20, std::format("{} statements for 20 files, {} for 80", few, many));
+}
+
+void CatalogueRefreshTest::oneBuildServesEveryReader()
+{
+    nt::TempDir temp;
+    NT_VERIFY(temp.isValid());
+    Library music(temp.path(), 13);
+    for (int i = 0; i < 12; ++i) music.add();
+    const auto cachePath = catalogueProjectionPath(music.path->corePath());
+
+    // Another reader asks while the library list builds, and gives up or waits.
+    auto turn = CatalogueBuildTurn::take(cachePath);
+    NT_VERIFY(turn != nullptr);
+    NT_VERIFY(!CatalogueBuildTurn::take(cachePath));
+    NT_VERIFY(!CatalogueBuildTurn::wait(cachePath, [] { return true; }));
+    CatalogueCompileResult shared;
+    std::atomic<bool> done = false;
+    std::jthread search([&] {
+        Database settings{"catalogue-share"};
+        if (settings.open((temp.path() / "library.sqlite").string()))
+            shared = sharedCatalogueProjection(settings, music.path->corePath());
+        done = true;
+    });
+    const auto built = compileCatalogueProjection(music.library, music.path->corePath());
+    NT_VERIFY(built.ok && !done);
+    NT_COMPARE(sqlite3_auto_extension(reinterpret_cast<void (*)()>(countStatements)), SQLITE_OK);
+    captureReads = 0;
+    turn.reset();
+    search.join();
+    NT_VERIFY(shared.ok && shared.snapshot == built.snapshot);
+    NT_COMPARE(captureReads.load(), 0);
+
+    // Without a published list it builds one, and leaves the turn free.
+    CatalogueRegistry::invalidate(cachePath);
+    std::filesystem::remove(cachePath);
+    const auto own = sharedCatalogueProjection(music.library, music.path->corePath());
+    sqlite3_cancel_auto_extension(reinterpret_cast<void (*)()>(countStatements));
+    NT_VERIFY(own.ok && captureReads > 0 && contents(*own.snapshot) == contents(*built.snapshot));
+    NT_VERIFY(CatalogueBuildTurn::take(cachePath) != nullptr);
 }
 
 void CatalogueRefreshTest::upgradeReadsOnlyMovedFiles()

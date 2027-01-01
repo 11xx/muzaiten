@@ -80,6 +80,28 @@ enum class PersistedCatalogue { Current, Written, NeedsBuild, Failed };
 // place, which frees the rows held in memory.
 PersistedCatalogue persistCatalogue(const std::string &cachePath);
 
+// The turn to build the catalogue of one path from nothing. Whoever holds it is
+// expected to publish the result, so the others wait for that instead of
+// reading the whole library a second time.
+class CatalogueBuildTurn final {
+public:
+    // Waits while another build runs. Returns nothing when cancelled.
+    static std::unique_ptr<CatalogueBuildTurn> wait(const std::string &cachePath, const std::function<bool()> &cancelled = {});
+    // Returns nothing when another build runs.
+    static std::unique_ptr<CatalogueBuildTurn> take(const std::string &cachePath);
+
+    ~CatalogueBuildTurn();
+    CatalogueBuildTurn(const CatalogueBuildTurn &) = delete;
+    CatalogueBuildTurn &operator=(const CatalogueBuildTurn &) = delete;
+
+private:
+    struct State;
+    explicit CatalogueBuildTurn(std::shared_ptr<State> state);
+    static std::shared_ptr<State> stateFor(const std::string &cachePath);
+
+    std::shared_ptr<State> m_state;
+};
+
 struct CatalogueCompileResult {
     bool ok = false;
     Search::CacheSignature signature;
@@ -107,6 +129,14 @@ CatalogueCompileResult compileCatalogueProjection(
     std::optional<std::string_view> preparedExcludedKey = std::nullopt,
     // The overlay version before `core` was opened. Edits made since stay.
     std::optional<std::uint64_t> ratingsReadAt = std::nullopt);
+
+// The catalogue that a running build publishes, or one built here when there is
+// none for the present revision.
+CatalogueCompileResult sharedCatalogueProjection(
+    const Database &profile,
+    const domain::CorePath &path,
+    const Search::SelectedSearchSource::Budgets &budgets = {},
+    const std::function<bool()> &cancelled = {});
 
 // Materializes a single BrowseAlbum (with its BrowseFile entries) directly from
 // a mapped CatalogueSnapshot without building a full BrowseIndex map.

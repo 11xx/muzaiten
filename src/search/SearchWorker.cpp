@@ -360,7 +360,7 @@ void SearchWorker::startSelectedBuild(std::uint64_t generation, const CacheSigna
         m_selectedBuildPending = true;
         return;
     }
-    m_selectedBuildPendingForce = false;
+    const bool fresh = std::exchange(m_selectedBuildPendingForce, false);
     const auto epoch = m_scopeEpoch.load();
     const auto cancelled = std::make_shared<std::atomic<bool>>(false);
     m_selectedBuildCancelled = cancelled;
@@ -369,7 +369,7 @@ void SearchWorker::startSelectedBuild(std::uint64_t generation, const CacheSigna
     auto outcome = std::make_shared<SelectedBuildOutcome>();
     m_selectedBuildThread = std::jthread(
         [dbPath = m_dbPath.path(), core = m_core, budgets = readBudgets(),
-         cancelled, outcome, this, generation, epoch]() mutable {
+         cancelled, outcome, fresh, this, generation, epoch]() mutable {
             const auto isCancelled = [cancelled, this, epoch] {
                 return cancelled->load() || m_scopeEpoch.load() != epoch;
             };
@@ -383,8 +383,11 @@ void SearchWorker::startSelectedBuild(std::uint64_t generation, const CacheSigna
                         outcome->error = Async::classifyStorageMessage(bgDb.lastError(), "search_index");
                     } else {
                         const auto rollback = muzaiten::native::makeScopeGuard([&bgDb] { bgDb.rollbackTransaction(); });
-                        auto compiled = muzaiten::projections::compileCatalogueProjection(
-                            bgDb, *core, budgets, isCancelled, /*writeProjectionFile=*/true);
+                        // A forced build reads the library again. Any other one can
+                        // take what the library list is about to publish.
+                        auto compiled = fresh
+                            ? muzaiten::projections::compileCatalogueProjection(bgDb, *core, budgets, isCancelled)
+                            : muzaiten::projections::sharedCatalogueProjection(bgDb, *core, budgets, isCancelled);
                         outcome->signature = compiled.signature;
                         if (!outcome->signature.valid()) {
                             outcome->error = Async::classifyStorageMessage(

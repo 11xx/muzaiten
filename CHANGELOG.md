@@ -543,6 +543,8 @@
 - The library opens sooner on the first start after an update and
   whenever its list is built again. The list is read in one pass over the files, and
   tags that an earlier scan stored are not unpacked again.
+- The library, search and Radio share one list when all of them need a new one
+  at the same time. Each used to build its own.
 - The log beside `features.sqlite` is folded back and shrunk at the next start
   when an analysis was stopped or the player was reading during its last step.
   It could stay at several hundred megabytes.

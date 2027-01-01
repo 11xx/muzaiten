@@ -398,6 +398,11 @@ try {
     SnapshotHandle handle;
     const std::string cachePath = catalogueProjectionPath(corePath);
     handle.snapshot = currentCatalogue(config, corePath, core);
+    std::unique_ptr<CatalogueBuildTurn> turn;
+    if (!handle.snapshot && allowCompile) {
+        turn = CatalogueBuildTurn::wait(cachePath);
+        handle.snapshot = currentCatalogue(config, corePath, core);
+    }
     const bool opened = handle.snapshot != nullptr;
     if (!handle.snapshot && allowCompile) {
         auto compiled = compileCatalogueProjection(config, corePath, core, {}, {}, /*writeProjectionFile=*/true,
@@ -406,6 +411,7 @@ try {
             handle.snapshot = std::move(compiled.snapshot);
         }
     }
+    turn.reset();
     if (handle.snapshot) {
         handle.delta = CatalogueRegistry::deltaFor(cachePath);
         if (allowCompile) {

@@ -305,6 +305,8 @@ struct ScanActivityState {
 struct PublishBrowsePayload {
     LocalCatalogue::BrowseIndex browse;
     std::string excludedKey;
+    // Held from the start of the browse index until its projection is stored.
+    std::shared_ptr<muzaiten::projections::CatalogueBuildTurn> turn;
 };
 }
 
@@ -382,6 +384,8 @@ public:
         auto publishedMapped = std::make_shared<bool>(false);
         workers.submitCancellable(projectionContext.token(), ++buildRevision,
             [path, payload = std::move(payload), activity = scanActivity, publishedMapped](ReadStores &owned, const auto &cancelled) mutable {
+                const auto dest = muzaiten::projections::catalogueProjectionPath(*path);
+                auto turn = std::exchange(payload.turn, nullptr);
                 const auto cleanupWorker = muzaiten::native::makeScopeGuard([&] {
                     payload = {};
                     owned.core.shrinkMemory();
@@ -389,9 +393,10 @@ public:
                     muzaiten::AllocatorTuning::reclaimUnusedMemory();
                 });
                 if (cancelled() || activity->running.load(std::memory_order_acquire)) return;
+                if (!turn) turn = muzaiten::projections::CatalogueBuildTurn::wait(dest, cancelled);
+                if (!turn) return;
                 auto [core, snapshot] = owned.core.acquire(*path);
                 if (cancelled() || activity->running.load(std::memory_order_acquire)) return;
-                const auto dest = muzaiten::projections::catalogueProjectionPath(*path);
                 const auto stamp = muzaiten::projections::buildCatalogueStamp(owned.library, *path, core);
                 if (stamp.empty() || cancelled() || activity->running.load(std::memory_order_acquire)) return;
                 using muzaiten::projections::OpenFailure;
@@ -1550,6 +1555,14 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
         owned.browseExcludedKey.clear();
         owned.browseBuiltAt = {};
         owned.browseBuildDuration = std::chrono::milliseconds{0};
+        // A request for artists can populate the lane before the first sliced page.
+        // Skip background projection compilation while a scan is active to avoid
+        // write/read contention with the scanner.
+        const bool publishes = !isScanActive && !reindexRequested && !query.showPlaceholders
+            && query.groupMode == BrowseGroupMode::AlbumArtist
+            && budgets.browseMemoryBytes == LibraryReader::ReadBudgets{}.browseMemoryBytes;
+        std::shared_ptr<muzaiten::projections::CatalogueBuildTurn> turn;
+        if (publishes) turn = muzaiten::projections::CatalogueBuildTurn::take(candidatePath);
         CoreStore::ExcludedDirectoriesScope excludedScope(core, &excluded);
         auto refreshed = makeBrowseIndex(core, std::move(revision), roots, query.showPlaceholders, cancelled,
             budgets.browseMemoryBytes, query.groupMode);
@@ -1560,13 +1573,8 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
         owned.browseBuiltAt = buildEnd;
         owned.browseBuildDuration = std::chrono::duration_cast<std::chrono::milliseconds>(buildEnd - buildStart);
         owned.browseScanEpoch = currentScanEpoch;
-        // A request for artists can populate the lane before the first sliced page.
-        // Skip background projection compilation while a scan is active to avoid
-        // write/read contention with the scanner.
-        if (!isScanActive && !reindexRequested && !query.showPlaceholders && query.groupMode == BrowseGroupMode::AlbumArtist
-            && budgets.browseMemoryBytes == LibraryReader::ReadBudgets{}.browseMemoryBytes
-            && !owned.browse.albums.empty())
-            toPublish.emplace(PublishBrowsePayload{owned.browse, excludedKey});
+        if (publishes && !owned.browse.albums.empty())
+            toPublish.emplace(PublishBrowsePayload{owned.browse, excludedKey, std::move(turn)});
         muzaiten::AllocatorTuning::reclaimUnusedMemory();
     }
 

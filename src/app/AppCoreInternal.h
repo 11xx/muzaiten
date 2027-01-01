@@ -60,6 +60,7 @@
 #include "playback/PlaybackBackend.h"
 #include "playback/PlaybackProfileJson.h"
 #include "player/PlayerCore.h"
+#include "projections/CatalogueCompiler.h"
 #include "projections/FeaturesProjection.h"
 #include "projections/HistoryAffinityProjection.h"
 #include "reco/AffinityPool.h"
