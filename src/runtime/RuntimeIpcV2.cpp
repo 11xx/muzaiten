@@ -473,6 +473,7 @@ RuntimeIpcV2::RuntimeIpcV2(AppCore &core)
     , m_corePlaylistsWarmTimer(*m_loop)
     , m_libraryChangedTimer(*m_loop)
     , m_idleMemoryTrimTimer(*m_loop)
+    , m_searchPrepareTimer(*m_loop)
     , m_artworkSyncDwellTimer(*m_loop)
     , m_artworkReadyCoalesceTimer(*m_loop)
     , m_artworkObservationFlushTimer(*m_loop)
@@ -487,6 +488,10 @@ RuntimeIpcV2::RuntimeIpcV2(AppCore &core)
     m_libraryChangedTimer.setInterval(10000);
     m_libraryChangedTimer.onTimeout([this, alive]() {
         if (alive.alive()) flushLibraryChanged();
+    });
+    m_searchPrepareTimer.setSingleShot(true);
+    m_searchPrepareTimer.onTimeout([this, alive]() {
+        if (alive.alive()) prepareSearch();
     });
     m_idleMemoryTrimTimer.setSingleShot(true);
     m_idleMemoryTrimTimer.onTimeout([this, alive]() {
@@ -520,6 +525,7 @@ RuntimeIpcV2::~RuntimeIpcV2()
     invalidateCorePlaylistCaches();
     m_libraryChangedTimer.stop();
     m_idleMemoryTrimTimer.stop();
+    m_searchPrepareTimer.stop();
     m_libraryChangedPending = false;
     m_deferredSearchRebuildAfterScan = false;
     m_artworkSyncDwellTimer.stop();
@@ -975,9 +981,7 @@ void RuntimeIpcV2::wireSignals()
                     flushLibraryChanged();
                 } else if (m_deferredSearchRebuildAfterScan) {
                     m_deferredSearchRebuildAfterScan = false;
-                    if (m_searchWorker != nullptr && !m_shuttingDown) {
-                        m_searchWorker->post([w = m_searchWorker]() { w->buildIndex(); });
-                    }
+                    refreshSearchIndex();
                 }
                 maybeFlushSignedArtworkObservations();
                 scheduleIdleMemoryTrim();
@@ -1034,9 +1038,7 @@ void RuntimeIpcV2::wireSignals()
                     flushLibraryChanged();
                 } else if (m_deferredSearchRebuildAfterScan) {
                     m_deferredSearchRebuildAfterScan = false;
-                    if (m_searchWorker != nullptr && !m_shuttingDown) {
-                        m_searchWorker->post([w = m_searchWorker]() { w->buildIndex(); });
-                    }
+                    refreshSearchIndex();
                 }
                 scheduleIdleMemoryTrim();
             }
@@ -1467,9 +1469,7 @@ void RuntimeIpcV2::notifyCoreRatingsChanged()
 {
     ++m_libraryRevision;
     invalidateCorePlaylistTracksCache();
-    if (m_searchWorker != nullptr && !m_shuttingDown) {
-        m_searchWorker->post([w = m_searchWorker]() { w->buildIndex(); });
-    }
+    refreshSearchIndex();
     publishDomainEvent("library", {"ratings"});
 }
 
@@ -1488,6 +1488,7 @@ void RuntimeIpcV2::beginShutdown(std::function<void()> done)
     invalidateCorePlaylistCaches();
     m_libraryChangedTimer.stop();
     m_idleMemoryTrimTimer.stop();
+    m_searchPrepareTimer.stop();
     m_libraryChangedPending = false;
     m_deferredSearchRebuildAfterScan = false;
     cancelAllSignIns();
@@ -1602,6 +1603,7 @@ void RuntimeIpcV2::performIdleMemoryTrim()
 LibraryReader *RuntimeIpcV2::ensureLibraryReader()
 {
     scheduleIdleMemoryTrim();
+    scheduleSearchPreparation();
     if (m_libraryReader != nullptr) return m_libraryReader.get();
     LibraryReader::Paths paths;
     paths.library = m_core.m_stores.library(false);
@@ -1615,6 +1617,7 @@ LibraryReader *RuntimeIpcV2::ensureLibraryReader()
         : std::shared_ptr<const muzaiten::domain::CorePath>{};
     m_libraryReader = std::make_unique<LibraryReader>(std::move(paths), std::move(catalogue));
     m_libraryReader->setServiceRouting(m_core.serviceRouting());
+    m_libraryReader->onCatalogueStored([this] { scheduleSearchPreparation(); });
     if (m_core.m_scanService != nullptr && m_core.m_scanService->running()) {
         m_libraryReader->setScanRunning(true);
     }
@@ -1624,7 +1627,56 @@ LibraryReader *RuntimeIpcV2::ensureLibraryReader()
 Search::SearchWorker *RuntimeIpcV2::ensureSearchWorker()
 {
     scheduleIdleMemoryTrim();
-    if (m_searchWorker != nullptr) return m_searchWorker;
+    if (m_searchWorker == nullptr) startSearchWorker();
+    if (!std::exchange(m_searchUsed, true) && m_searchState != SearchIndexState::Ready) {
+        m_searchPrepareTimer.stop();
+        m_searchState = SearchIndexState::Loading;
+        m_searchWorker->post([w = m_searchWorker]() { w->buildIndex(); });
+    }
+    return m_searchWorker;
+}
+
+void RuntimeIpcV2::scheduleSearchPreparation()
+{
+    if (m_shuttingDown || m_searchUsed || !m_core.m_selectedHistory) return;
+    int delayMs = 1500;
+    if (const char *env = std::getenv("MZT_SEARCH_PREPARE_MS"); env != nullptr) delayMs = std::clamp(std::atoi(env), 0, 600000);
+    m_searchPrepareTimer.start(delayMs);
+}
+
+void RuntimeIpcV2::prepareSearch()
+{
+    // The end of a scan and the end of the first list build both come back here.
+    if (m_shuttingDown || m_searchUsed || !m_core.m_selectedHistory || isLibraryScanActive()
+        || m_searchState == SearchIndexState::Ready) return;
+    using namespace muzaiten::projections;
+    if (!CatalogueRegistry::latest(catalogueProjectionPath(m_core.m_selectedHistory->corePath()))) return;
+    if (m_searchWorker == nullptr) startSearchWorker();
+    const auto preparation = ++m_searchPreparation;
+    auto *ownerLoop = &muzaiten::native::EventLoop::requireCurrent();
+    m_searchWorker->post([this, w = m_searchWorker, preparation, ownerLoop, alive = m_alive.token()]() {
+        const bool current = w->prepareIndex();
+        muzaiten::native::postGuarded(*ownerLoop, alive, [this, preparation, current]() {
+            if (!m_searchUsed && current && preparation == m_searchPreparation) m_searchState = SearchIndexState::Ready;
+        });
+    });
+}
+
+void RuntimeIpcV2::refreshSearchIndex()
+{
+    if (m_searchWorker == nullptr || m_shuttingDown) return;
+    if (m_searchUsed) {
+        m_searchWorker->post([w = m_searchWorker]() { w->buildIndex(); });
+        return;
+    }
+    // Discards the answer of a preparation that may have read the former state.
+    ++m_searchPreparation;
+    m_searchState = SearchIndexState::Cold;
+    scheduleSearchPreparation();
+}
+
+void RuntimeIpcV2::startSearchWorker()
+{
     auto corePath = m_core.m_selectedHistory
         ? std::make_shared<muzaiten::domain::CorePath>(m_core.m_selectedHistory->corePath())
         : std::shared_ptr<const muzaiten::domain::CorePath>{};
@@ -1646,6 +1698,7 @@ Search::SearchWorker *RuntimeIpcV2::ensureSearchWorker()
     m_searchWorker->indexLoaded.connect(alive, [this, ownerLoop, alive](int count) {
         muzaiten::native::postGuarded(*ownerLoop, alive, [this, count]() {
             m_indexedTracks = count;
+            if (!m_searchUsed) return;
             m_searchState = SearchIndexState::Ready;
             m_searchLastError.clear();
             flushPendingSearchRequests();
@@ -1663,6 +1716,7 @@ Search::SearchWorker *RuntimeIpcV2::ensureSearchWorker()
     m_searchWorker->indexRefreshed.connect(alive, [this, ownerLoop, alive](int count) {
         muzaiten::native::postGuarded(*ownerLoop, alive, [this, count]() {
             m_indexedTracks = count;
+            if (!m_searchUsed) return;
             m_searchState = SearchIndexState::Ready;
             m_searchLastError.clear();
             flushPendingSearchRequests();
@@ -1693,7 +1747,7 @@ Search::SearchWorker *RuntimeIpcV2::ensureSearchWorker()
         });
     });
 
-    m_searchState = SearchIndexState::Loading;
+    m_searchState = SearchIndexState::Cold;
     runner->thread = std::jthread([runner]() {
         runner->loop.run();
         runner->worker.reset();
@@ -1701,8 +1755,6 @@ Search::SearchWorker *RuntimeIpcV2::ensureSearchWorker()
         if (exitCb) exitCb();
     });
     refreshSearchRanking();
-    m_searchWorker->post([w = m_searchWorker]() { w->buildIndex(); });
-    return m_searchWorker;
 }
 
 void RuntimeIpcV2::refreshSearchRanking()
@@ -1810,9 +1862,7 @@ void RuntimeIpcV2::flushLibraryChanged()
         m_deferredSearchRebuildAfterScan = true;
     } else {
         m_deferredSearchRebuildAfterScan = false;
-        if (m_searchWorker != nullptr && !m_shuttingDown) {
-            m_searchWorker->post([w = m_searchWorker]() { w->buildIndex(); });
-        }
+        refreshSearchIndex();
     }
     publishDomainEvent("library", {"library"}, Json{
         {"library_revision", static_cast<std::int64_t>(m_libraryRevision)},
@@ -1912,7 +1962,9 @@ void RuntimeIpcV2::notifyRatingChanged(const std::string &path, int effectiveRat
     invalidateCorePlaylistTracksCache();
     const std::string pathStd = path;
     const std::string recordingStd = recordingSubject;
-    if (m_searchWorker != nullptr && !m_shuttingDown) {
+    if (!m_searchUsed) {
+        refreshSearchIndex();
+    } else if (m_searchWorker != nullptr && !m_shuttingDown) {
         m_searchWorker->post([w = m_searchWorker, pathStd, effectiveRating, recordingStd]() {
             w->updateTrackRating(pathStd, effectiveRating, recordingStd, /*persistCache=*/true);
         });

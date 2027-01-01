@@ -89,6 +89,10 @@ public:
     // can run against a partial index as records arrive.
     void buildIndex();
     void rebuildIndex();
+    // Attaches the stored catalogue before anybody searches, so that the first
+    // query finds it open. Reads no library, builds and writes nothing, and
+    // reports no failure. Returns whether the index is current.
+    bool prepareIndex();
 
     // Internal: pull one batch from the streaming cursor and feed it to the
     // build in progress, then re-post itself until the cursor is drained.
@@ -141,9 +145,10 @@ private:
     };
     void finishDetailedQueries();
     void finishBuild(std::uint64_t generation);
-    void startBuild(bool forceRefresh, bool preserveLiveIndex = false);
+    bool startBuild(bool forceRefresh, bool preserveLiveIndex = false, bool storedOnly = false);
     void closeSnapshot();
-    void buildSelected(bool forceRefresh);
+    // Returns whether the live index is current on return.
+    bool buildSelected(bool forceRefresh, bool storedOnly = false);
     void cancelSelectedBuild();
     void startSelectedBuild(std::uint64_t generation, const CacheSignature &target);
     CacheSignature currentLiveSignature();

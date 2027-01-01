@@ -328,6 +328,7 @@ public:
     std::shared_ptr<RoutingState> routing;
     std::shared_ptr<ScanActivityState> scanActivity;
     std::shared_ptr<HistoryFilterCache> historyFilter;
+    std::function<void()> catalogueStored;
     muzaiten::native::AliveGuard projectionContext;
     Async::Revision buildRevision = 0;
     muzaiten::native::AliveGuard persistContext;
@@ -418,6 +419,7 @@ public:
             [this, publishedMapped, publishedRevision, publishedRoots, publishedExcludedKey](
                 Async::RequestId, Async::Revision, Async::Status status, Async::Error) {
                 if (status != Async::Status::Ok || !*publishedMapped || !catalogue) return;
+                if (catalogueStored) catalogueStored();
                 // The shared zero-copy mmap snapshot now covers this default browse scope;
                 // drop the superseded heap BrowseIndex on the catalogue lane immediately.
                 catalogue->forEachLane([publishedRevision, publishedRoots, publishedExcludedKey](ReadStores &owned) {
@@ -470,6 +472,11 @@ void LibraryReader::setServiceRouting(std::shared_ptr<const ServiceRoutingTable>
 std::shared_ptr<const ServiceRoutingTable> LibraryReader::serviceRouting() const
 {
     return m_impl->routing->snapshot();
+}
+
+void LibraryReader::onCatalogueStored(std::function<void()> stored)
+{
+    m_impl->catalogueStored = std::move(stored);
 }
 
 void LibraryReader::setScanRunning(bool running)

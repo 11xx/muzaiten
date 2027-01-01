@@ -64,6 +64,7 @@
 #include "playlist/PlaylistMatchIndex.h"
 #include "playlist/PlaylistMatcher.h"
 #include "playlist/import/YouTubeImport.h"
+#include "projections/CatalogueCompiler.h"
 #include "reco/GenreCuration.h"
 #include "reco/RadioProfile.h"
 #include "reco/RadioProfileExchange.h"

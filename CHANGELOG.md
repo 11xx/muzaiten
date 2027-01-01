@@ -545,6 +545,8 @@
   tags that an earlier scan stored are not unpacked again.
 - The library, search and Radio share one list when all of them need a new one
   at the same time. Each used to build its own.
+- Search is ready when you open it. The player opens the stored index shortly
+  after the library was shown, unless a scan is running.
 - The log beside `features.sqlite` is folded back and shrunk at the next start
   when an analysis was stopped or the player was reading during its last step.
   It could stay at several hundred megabytes.

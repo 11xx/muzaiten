@@ -388,6 +388,12 @@ private:
 
     LibraryReader *ensureLibraryReader();
     Search::SearchWorker *ensureSearchWorker();
+    void startSearchWorker();
+    // Opens the stored index for the first search once library reads pause.
+    void scheduleSearchPreparation();
+    void prepareSearch();
+    // Follows a change of the library or its ratings.
+    void refreshSearchIndex();
     void refreshSearchRanking();
     muzaiten::artwork::ArtworkStore *ensureArtworkStore();
 
@@ -862,6 +868,11 @@ private:
     };
     std::shared_ptr<SearchRunner> m_searchRunner;
     Search::SearchWorker *m_searchWorker = nullptr;
+    // Until somebody searches, the worker only holds the stored index open and
+    // does not follow changes. m_searchState is Ready while that one is current.
+    bool m_searchUsed = false;
+    std::uint64_t m_searchPreparation = 0;
+    muzaiten::native::NativeTimer m_searchPrepareTimer;
     SearchIndexState m_searchState = SearchIndexState::Cold;
     int m_indexedTracks = 0;
     std::string m_searchLastError;
