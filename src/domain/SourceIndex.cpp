@@ -746,7 +746,7 @@ void SourceIndexWriter::rebuildMoved(const Database &db, const std::function<boo
 {
     AffectedRecordings affected(db, cancelled);
     Query rows(db, R"(SELECT DISTINCT k.to_term FROM ops_binding_source s
-        JOIN link_key k ON k.from_rid=s.file_rid AND k.relation='file-of' AND k.state=?1
+        CROSS JOIN link_key k ON k.from_rid=s.file_rid AND k.relation='file-of' AND k.state=?1
         WHERE s.rule=?2)", static_cast<RowId>(LinkState::Accepted), binding::localMoveRule);
     bool moved = false;
     while (rows.next()) {

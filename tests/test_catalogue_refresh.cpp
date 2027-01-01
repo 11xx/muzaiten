@@ -6,10 +6,12 @@
 #include "core/ScanReadWitness.h"
 #include "core/Track.h"
 #include "db/Database.h"
+#include "domain/CoreSql.h"
 #include "domain/CoreStore.h"
 #include "domain/DomainCommands.h"
 #include "domain/DomainCoordinator.h"
 #include "domain/HistoryStore.h"
+#include "domain/SourceIndexWriter.h"
 #include "domain/binding/FileContentProof.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
@@ -17,6 +19,7 @@
 #include "scanner/FileTagCapture.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <filesystem>
 #include <format>
@@ -25,6 +28,7 @@
 #include <random>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <fcntl.h>
@@ -363,6 +367,24 @@ public:
     int serial = 0;
 };
 
+// Statements that finished since the last reset, and those among them that read
+// the captures of the files.
+std::atomic<int> statements, captureReads;
+// Work of the search for moved files that runs when a store is upgraded.
+std::atomic<int> movedSearchSteps;
+
+int countStatements(sqlite3 *db, char **, const void *)
+{
+    return sqlite3_trace_v2(db, SQLITE_TRACE_PROFILE, [](unsigned, void *, void *statement, void *) {
+        const char *sql = sqlite3_sql(static_cast<sqlite3_stmt *>(statement));
+        ++statements;
+        captureReads += sql && std::string_view(sql).contains("JOIN ops_file_capture c");
+        if (sql && std::string_view(sql).starts_with("SELECT DISTINCT k.to_term FROM ops_binding_source"))
+            movedSearchSteps = sqlite3_stmt_status(static_cast<sqlite3_stmt *>(statement), SQLITE_STMTSTATUS_VM_STEP, 1);
+        return 0;
+    }, nullptr);
+}
+
 } // namespace
 
 class CatalogueRefreshTest final {
@@ -373,6 +395,7 @@ public:
         NT_CASE(movedFileLeavesNoFormerRow)
         NT_CASE(replacedSongDoesNotKeepTheRating)
         NT_CASE(unlistedChangeAsksForFullBuild)
+        NT_CASE(upgradeReadsOnlyMovedFiles)
     NT_END_SUITE()
 
     void randomEditsMatchFullBuild();
@@ -380,6 +403,7 @@ public:
     void movedFileLeavesNoFormerRow();
     void replacedSongDoesNotKeepTheRating();
     void unlistedChangeAsksForFullBuild();
+    void upgradeReadsOnlyMovedFiles();
 };
 
 // MUZAITEN_REFRESH_SEED and MUZAITEN_REFRESH_EDITS choose another or a longer
@@ -567,6 +591,33 @@ void CatalogueRefreshTest::unlistedChangeAsksForFullBuild()
     NT_VERIFY(refresh() && refresh()->isPatched());
     music.run(domain::SetOriginTrust{mint("origin"), domain::UserTrust::Grant});
     NT_VERIFY(!refresh());
+}
+
+void CatalogueRefreshTest::upgradeReadsOnlyMovedFiles()
+{
+    nt::TempDir temp;
+    NT_VERIFY(temp.isValid());
+    Library music(temp.path(), 17);
+    const auto cost = [&] {
+        NT_COMPARE(sqlite3_auto_extension(reinterpret_cast<void (*)()>(countStatements)), SQLITE_OK);
+        const domain::detail::Database core(music.path->corePath().filePath(), true);
+        sqlite3_cancel_auto_extension(reinterpret_cast<void (*)()>(countStatements));
+        movedSearchSteps = 0;
+        domain::detail::Transaction tx(core);
+        domain::detail::SourceIndexWriter::rebuildMoved(core, {});
+        NT_VERIFY(movedSearchSteps > 0);
+        return movedSearchSteps.load();
+    };
+    const auto add = [&](int count) {
+        for (int i = 0; i < count; ++i) {
+            music.add();
+            if (music.files.back().recording.empty()) music.capture(music.files.back());
+        }
+    };
+    add(10);
+    const auto few = cost();
+    add(50);
+    NT_COMPARE(cost(), few);
 }
 
 NT_MAIN(CatalogueRefreshTest)
