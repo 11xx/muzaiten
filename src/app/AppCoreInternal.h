@@ -32,6 +32,7 @@
 #include "extensions/ExtensionHost.h"
 #include "features/AudioFingerprint.h"
 #include "features/FeatureStore.h"
+#include "features/FeatureStoreLock.h"
 #include "features/FeatureStoreProvenance.h"
 #include "features/QualityRank.h"
 #include "features/SongIdentity.h"

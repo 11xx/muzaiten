@@ -3,6 +3,12 @@
 The `muzaiten features` command writes `features.sqlite`. Playback and
 library queries read this database through the runtime.
 
+The analysis folds the write-ahead log back when it ends, also after a
+cancelled run. A reader with an open snapshot can prevent that. The player
+opens the database read-only and cannot fold the log through that connection,
+so its maintenance step after the start does it with a separate connection when
+the log exceeds 8 MiB and no analysis holds the writer lock.
+
 Schema version 5. The SQL sketch shows columns and selected constraints.
 See [FeaturesMain.cpp](../../src/indexer/FeaturesMain.cpp) for generation
 uniqueness and the embedding and neighbor foreign keys.

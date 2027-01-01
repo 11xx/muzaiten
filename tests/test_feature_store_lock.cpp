@@ -1,6 +1,7 @@
 #include "NativeTest.h"
 #include "NativeTestSupport.h"
 #include "features/FeatureStoreLock.h"
+#include "native/SqliteDb.h"
 
 #include <filesystem>
 #include <string>
@@ -64,6 +65,7 @@ public:
         NT_CASE(dotDotInSymlinkTargetFollowsKernelAfterAliasExpansion)
         NT_CASE(unresolvableSymlinkCycleYieldsNoCoordinate)
         NT_CASE(liveOwnerExcludesEverySpellingOfTheStore)
+        NT_CASE(idlePlayerDoesNotKeepALargeLog)
     NT_END_SUITE()
 
     void directoryAndFileAliasesShareOneIdentity();
@@ -76,6 +78,7 @@ public:
     void dotDotInSymlinkTargetFollowsKernelAfterAliasExpansion();
     void unresolvableSymlinkCycleYieldsNoCoordinate();
     void liveOwnerExcludesEverySpellingOfTheStore();
+    void idlePlayerDoesNotKeepALargeLog();
 };
 
 void FeatureStoreLockTest::directoryAndFileAliasesShareOneIdentity()
@@ -296,6 +299,61 @@ void FeatureStoreLockTest::liveOwnerExcludesEverySpellingOfTheStore()
     owner.unlock();
     FeatureStoreLock::FileLock released(FeatureStoreLock::lockPath(base + "/other/features.sqlite"));
     NT_VERIFY(released.tryLock(0));
+}
+
+void FeatureStoreLockTest::idlePlayerDoesNotKeepALargeLog()
+{
+    using muzaiten::native::SqliteDb;
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    const std::string store = canonicalRoot(dir) + "/features.sqlite";
+    const auto logBytes = [&] { return nt::fileSize(store + "-wal").value_or(0); };
+    const auto rows = [](const SqliteDb &db) -> std::int64_t {
+        auto count = db.prepare("SELECT count(*) FROM embeddings;");
+        if (!count) return -1;
+        const auto row = count->step();
+        return row && *row ? count->columnInt64(0) : -1;
+    };
+    const auto analyse = [&](int from) {
+        auto writer = SqliteDb::open(store);
+        NT_VERIFY(writer.has_value());
+        NT_VERIFY(writer->exec("CREATE TABLE IF NOT EXISTS embeddings(id INTEGER PRIMARY KEY, vector BLOB)").has_value());
+        NT_VERIFY(writer->exec("BEGIN").has_value());
+        for (int i = 0; i < 200; ++i)
+            NT_VERIFY(writer->exec("INSERT INTO embeddings VALUES(" + std::to_string(from + i) + ", zeroblob(4000))").has_value());
+        NT_VERIFY(writer->exec("COMMIT").has_value());
+    };
+    analyse(0);
+    muzaiten::native::SqliteOpenOptions reading;
+    reading.readOnly = true;
+    reading.createIfMissing = false;
+    reading.walMode = false;
+    reading.foreignKeys = false;
+    reading.synchronousNormal = false;
+    auto player = SqliteDb::open(store, reading);
+    NT_VERIFY(player.has_value());
+    NT_COMPARE(rows(*player), std::int64_t{200});
+    analyse(1000);
+    const auto left = logBytes();
+    NT_VERIFY(left > 200 * 4000);
+
+    // A log of the usual size stays, and so does one that somebody still uses.
+    NT_VERIFY(FeatureStoreLock::shrinkLog(store));
+    NT_COMPARE(logBytes(), left);
+    {
+        FeatureStoreLock::FileLock analysis(FeatureStoreLock::lockPath(store));
+        NT_VERIFY(analysis.tryLock(0));
+        NT_VERIFY(!FeatureStoreLock::shrinkLog(store, 0));
+        NT_COMPARE(logBytes(), left);
+    }
+    NT_VERIFY(player->exec("BEGIN").has_value());
+    NT_COMPARE(rows(*player), std::int64_t{400});
+    NT_VERIFY(!FeatureStoreLock::shrinkLog(store, 0));
+    NT_VERIFY(player->exec("COMMIT").has_value());
+
+    NT_VERIFY(FeatureStoreLock::shrinkLog(store, 0));
+    NT_COMPARE(logBytes(), 0);
+    NT_COMPARE(rows(*player), std::int64_t{400});
 }
 
 NT_MAIN(FeatureStoreLockTest)

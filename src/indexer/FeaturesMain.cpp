@@ -3535,6 +3535,8 @@ void checkpointFeaturesWal(SqliteDb &database, bool nonBlocking = false)
     // Never stall behind a pinned reader during exit or cancellation: try a
     // nonblocking TRUNCATE first so an idle store shrinks its WAL to zero, and
     // immediately fall back to PASSIVE when another connection holds a snapshot.
+    // A canceled run copies first, which leaves the truncation nothing to do but
+    // empty the log.
     (void)database.exec("PRAGMA busy_timeout = 0;");
     const auto restoreTimeout = muzaiten::native::makeScopeGuard([&database] {
         (void)database.exec("PRAGMA busy_timeout = 5000;");
@@ -3546,7 +3548,13 @@ void checkpointFeaturesWal(SqliteDb &database, bool nonBlocking = false)
             }
         }
     }
-    (void)database.exec("PRAGMA wal_checkpoint(PASSIVE);");
+    if (auto checkpoint = database.prepare("PRAGMA wal_checkpoint(PASSIVE);")) {
+        const auto row = checkpoint->step();
+        const bool complete = row && *row && checkpoint->columnInt(0) == 0
+            && checkpoint->columnInt(1) == checkpoint->columnInt(2);
+        checkpoint->reset();
+        if (nonBlocking && complete) (void)database.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
 }
 
 void checkpointFeaturesWalFile(const std::string &featuresPath, bool nonBlocking = false)

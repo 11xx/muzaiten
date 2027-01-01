@@ -1,6 +1,7 @@
 #include "features/FeatureStoreLock.h"
 
 #include "native/Fs.h"
+#include "native/SqliteDb.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -420,6 +421,32 @@ std::string FileLock::errorString() const
         return "unknown lock error";
     }
     return "unknown lock error";
+}
+
+bool shrinkLog(const std::string &storePath, std::int64_t keepBytes)
+{
+    const std::string store = identity(storePath);
+    if (store.empty()) return false;
+    const auto logBytes = [&]() -> std::int64_t {
+        std::error_code ec;
+        const auto size = std::filesystem::file_size(store + "-wal", ec);
+        return ec ? 0 : static_cast<std::int64_t>(size);
+    };
+    if (logBytes() <= keepBytes) return true;
+    FileLock lock(lockPath(store));
+    if (!lock.tryLock(0)) return false;
+    muzaiten::native::SqliteOpenOptions options;
+    options.createIfMissing = false;
+    options.walMode = false;
+    options.foreignKeys = false;
+    options.synchronousNormal = false;
+    options.busyTimeoutMs = 0;
+    auto db = muzaiten::native::SqliteDb::open(std::filesystem::path(store), options);
+    if (!db) return false;
+    auto checkpoint = db->prepare("PRAGMA wal_checkpoint(TRUNCATE);");
+    if (!checkpoint) return false;
+    const auto row = checkpoint->step();
+    return row && *row && checkpoint->columnInt(0) == 0;
 }
 
 } // namespace FeatureStoreLock

@@ -540,6 +540,9 @@
 
 ### Performance
 
+- The log beside `features.sqlite` is folded back and shrunk at the next start
+  when an analysis was stopped or the player was reading during its last step.
+  It could stay at several hundred megabytes.
 - A changed, added or removed song updates the library list, search and Radio
   without reading the whole library again. Only its album and artists are read,
   and the saved list is written once the changes pause.
