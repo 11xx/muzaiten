@@ -99,6 +99,21 @@ endif()
 
 option(BUILD_TESTING "Build the verification suite" OFF)
 include(CTest)
+
+# A compiler warning stops a test build, where the toolchain is known. On other
+# computers a newer compiler, other flags or other headers can warn about code
+# that is right, and must not keep anyone from building the desktop.
+set(MUZAITEN_WARNINGS_AS_ERRORS "" CACHE STRING
+    "Stop the desktop build on a warning: ON, OFF, or empty for test builds with optimization")
+set(MUZAITEN_DESKTOP_WERROR "${MUZAITEN_WARNINGS_AS_ERRORS}")
+if(MUZAITEN_DESKTOP_WERROR STREQUAL "")
+    if(BUILD_TESTING AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
+        set(MUZAITEN_DESKTOP_WERROR ON)
+    else()
+        set(MUZAITEN_DESKTOP_WERROR OFF)
+    endif()
+endif()
+
 find_package(PNG REQUIRED)
 find_package(JPEG REQUIRED)
 find_package(ZLIB REQUIRED)
@@ -1344,6 +1359,7 @@ add_library(muzaiten_p6 STATIC
     src/umber/p6/p6_text_input.c
 )
 set_target_properties(muzaiten_p6 PROPERTIES
+    COMPILE_WARNING_AS_ERROR "${MUZAITEN_DESKTOP_WERROR}"
     AUTOMOC OFF
     AUTOUIC OFF
     AUTORCC OFF
@@ -1354,7 +1370,7 @@ set_target_properties(muzaiten_p6 PROPERTIES
 target_include_directories(muzaiten_p6 PUBLIC src/umber/p6)
 target_compile_definitions(muzaiten_p6 PRIVATE _XOPEN_SOURCE=700)
 target_compile_options(muzaiten_p6 PRIVATE
-    $<$<C_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion>
+    $<$<C_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion>
     $<$<AND:$<BOOL:${MUZAITEN_SANITIZERS}>,$<C_COMPILER_ID:GNU>>:-Wno-maybe-uninitialized>
 )
 target_link_libraries(muzaiten_p6 PUBLIC
@@ -1404,6 +1420,7 @@ if(MUZAITEN_UMBER_DEV_TOOLS)
     target_sources(muzaiten-umber PRIVATE src/umber/studio_bridge.c)
 endif()
 set_target_properties(muzaiten-umber PROPERTIES
+    COMPILE_WARNING_AS_ERROR "${MUZAITEN_DESKTOP_WERROR}"
     AUTOMOC OFF
     AUTOUIC OFF
     AUTORCC OFF
@@ -1426,7 +1443,7 @@ target_compile_definitions(muzaiten-umber PRIVATE
     MUZAITEN_INSTALL_LIBEXEC_REL="${CMAKE_INSTALL_LIBEXECDIR}/muzaiten"
 )
 target_compile_options(muzaiten-umber PRIVATE
-    $<$<C_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion>
+    $<$<C_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion>
     $<$<AND:$<BOOL:${MUZAITEN_SANITIZERS}>,$<C_COMPILER_ID:GNU>>:-Wno-maybe-uninitialized>
 )
 target_link_libraries(muzaiten-umber PRIVATE
