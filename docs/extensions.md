@@ -100,5 +100,6 @@ declined stays off and does not hold an update.
 
 If the helper won't start, check its status and required player version.
 For diagnostics see the [command line](cli.md#extensions).
-The [extension protocol](internals/extension-protocol.md) covers writing
-and publishing a helper.
+To write one, start with [a first extension](internals/first-extension.md).
+The [extension protocol](internals/extension-protocol.md) is the full
+reference and covers publishing.

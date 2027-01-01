@@ -1,5 +1,7 @@
 # Extensions protocol v1
 
+To begin with a working example, [write a first extension](first-extension.md).
+
 An extension is an independently distributed executable described by a
 `*.extension.json` manifest. The host starts at most one active session per enabled extension
 and communicates through UTF-8 JSONL on standard input and output. Extensions
@@ -924,8 +926,9 @@ describe the delivered audio.
 {"connection":"00112233445566778899aabbccddeeff","generation":1,"occurrence":"occurrence_...","lease":"lease-1","handle":{"url":"https://example.invalid/ephemeral-stream","expires_at_ms":2000000000000,"delivery_kind":"direct","report_context":{"stream_id":"opaque-correlation"},"format":{"codec":"flac","sample_rate_hz":44100,"bit_depth":16,"channels":2}},"rendition":{"requested":{},"actual":{"codec":"flac","sample_rate_hz":44100,"bit_depth":16,"channels":2}},"artwork":{"ref":"cover-1","sha256":"...","width":600,"height":600},"source_attribution":"Example Label"}
 ```
 
-Handles are ephemeral. Allowed URLs are HTTPS, local file URLs and HTTP to
-literal loopback addresses or `localhost`. The `loopback-gateway` delivery kind
+Handles are ephemeral. Allowed URLs are HTTPS, HTTP to literal loopback
+addresses or `localhost`, and file URLs of regular files inside the
+extension's own data, state or cache directory. The `loopback-gateway` delivery kind
 uses HTTP to a literal loopback endpoint. The host maps `localhost` to
 `127.0.0.1`. The playback source opens that endpoint even if a proxy is
 configured. Gateways must accept HTTP/1.1 absolute-form request targets.
@@ -933,8 +936,8 @@ Network media handles are progressive streams. The playback source refuses
 redirects and adaptive manifests. Expiry is required and
 must be a future Unix time in milliseconds; the host refuses a handle that
 expires within 30 seconds of resolution. URL text is limited to 16 KiB.
-`report_context` is a non-secret object of at most 4 KiB; URLs and credential
-fields are rejected. The host rejects a handle if a report-context field name
+`report_context` is a required non-secret object of at most 4 KiB, which can be
+empty; URLs and credential fields are rejected. The host rejects a handle if a report-context field name
 or string value contains its wire lease token, regardless of token length.
 `handle.stream_mode` is `ranged` or `sequential`; omission means `sequential`.
 Sequential handles carry no ranged identity fields and make no byte offset

@@ -1,0 +1,359 @@
+#!/usr/bin/env python3
+"""Start, check and try a muzaiten extension without installing it.
+
+  extension-dev new example.radio radio/   write a working extension to edit
+  extension-dev check radio/               explain what is wrong with the manifest
+  extension-dev run radio/                 start it as muzaiten would, call every
+                                           action, resolve what they return, and
+                                           show its standard error
+
+`run` covers actions, playback handles and reports of protocol 1. It says so
+when an extension asks for more, such as accounts or a catalogue.
+"""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import queue
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from urllib.parse import unquote, urlsplit
+
+HERE = Path(__file__).resolve().parent
+ID = re.compile(r"[a-z0-9][a-z0-9.-]{0,63}")
+REQUIRED = ("actions", "media.resolve", "playback.report", "connections", "work.status", "auth.interaction",
+            "catalogue", "resource.fetch", "lease", "library.read", "library.command", "playlists.write", "radio")
+OPTIONAL_ONLY = ("secrets", "library.files")
+TRIED = {"actions", "media.resolve", "playback.report"}
+LINE_LIMIT = 1 << 20
+
+HELPER = '''#!/usr/bin/env python3
+from muzaiten_extension import Extension, item, stream
+
+ext = Extension()
+
+STATIONS = {
+    "groove": ("Groove Salad", "https://radio.example/groove.mp3"),
+    "drone": ("Drone Zone", "https://radio.example/drone.mp3"),
+}
+
+
+@ext.action("stations")
+def stations(input):
+    return [item(key, title=title, artist="Radio") for key, (title, _) in STATIONS.items()]
+
+
+@ext.resolve
+def resolve(key, purpose):
+    return stream(STATIONS[key][1], codec="mp3")
+
+
+ext.run()
+'''
+
+
+def manifest_in(source):
+    source = Path(source)
+    if source.is_file():
+        return source
+    found = sorted(source.glob("*.extension.json"))
+    if len(found) != 1:
+        raise SystemExit(f"{source}: expected one *.extension.json, found {len(found)}")
+    return found[0]
+
+
+def problems(path):
+    """Everything wrong with a manifest at once, each naming its field."""
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError) as error:
+        return {}, [f"{path.name}: {error}"]
+    if not isinstance(manifest, dict):
+        return {}, [f"{path.name}: the manifest must be a JSON object"]
+    out = []
+
+    def need(good, field, why):
+        if not good:
+            out.append(f"{field}: {why}")
+
+    def text(field, limit, required=True):
+        value = manifest.get(field, "")
+        need(isinstance(value, str) and (value or not required) and len(value) <= limit, field,
+             f"needs {'' if required else 'at most '}{'1 to ' if required else ''}{limit} characters of text")
+
+    ident = manifest.get("id")
+    need(isinstance(ident, str) and ID.fullmatch(ident), "id",
+         "needs lower-case letters, digits, dots and hyphens, starting with a letter or digit")
+    need(manifest.get("manifest_version") == 1, "manifest_version", "must be 1")
+    versions = manifest.get("protocol_versions")
+    need(isinstance(versions, list) and 1 in versions, "protocol_versions",
+         "must be a list that includes 1, the version this player speaks")
+    text("name", 80)
+    text("version", 80)
+    text("publisher", 256, required=False)
+
+    executable = manifest.get("executable")
+    need(isinstance(executable, str) and executable, "executable", "must name the program to start")
+    if isinstance(executable, str) and executable:
+        program = path.parent / executable
+        need(program.is_file(), "executable", f"{program} is not a file")
+        if program.is_file():
+            need(os.access(program, os.X_OK), "executable", f"run: chmod +x {program}")
+            need(not program.stat().st_mode & stat.S_IWOTH, "executable", f"run: chmod o-w {program}")
+
+    declared = []
+    for field in ("capabilities", "optional_capabilities"):
+        values = manifest.get(field, [])
+        if not isinstance(values, list) or not all(isinstance(value, str) for value in values):
+            need(False, field, "must be a list of names")
+            continue
+        for value in values:
+            need(value not in declared, field, f'"{value}" is listed twice')
+            declared.append(value)
+            if field == "capabilities" and value in OPTIONAL_ONLY:
+                need(False, field, f'"{value}" belongs in optional_capabilities')
+            elif field == "capabilities":
+                need(value in REQUIRED, field, f'this player has no "{value}"; it has {", ".join(REQUIRED)}')
+    if "secrets" in declared:
+        need("connections" in declared and manifest.get("secret_slots"), "secret_slots",
+             "secrets need the connections capability and one to sixteen named slots")
+
+    actions = manifest.get("actions", [])
+    need(isinstance(actions, list) and all(isinstance(row, dict) for row in actions), "actions",
+         "must be a list of objects")
+    seen = set()
+    for number, row in enumerate(actions if isinstance(actions, list) else []):
+        if not isinstance(row, dict):
+            continue
+        where = f"actions[{number}]"
+        need("actions" in declared, where, 'add "actions" to capabilities')
+        name = row.get("id")
+        need(isinstance(name, str) and ID.fullmatch(name) and name not in seen, f"{where}.id",
+             "needs a name of its own, like an extension id")
+        seen.add(name)
+        label = row.get("label")
+        need(isinstance(label, str) and 0 < len(label) <= 80 and "\n" not in label, f"{where}.label",
+             "needs one line of 1 to 80 characters")
+        need(row.get("placement") in ("extensions-menu", "catalogue"), f"{where}.placement",
+             'must be "extensions-menu" or "catalogue"')
+        need(row.get("input") in ("none", "text"), f"{where}.input", 'must be "none" or "text"')
+    return manifest, out
+
+
+class Helper:
+    """Hold the host's end of the pipe, and say in words which rule a helper broke."""
+
+    def __init__(self, path, manifest, root):
+        env = {key: value for key, value in os.environ.items()
+               if key in ("HOME", "PATH", "LANG") or key.startswith(("LC_", "XDG_"))}
+        for kind in ("data", "state", "cache"):
+            (root / kind).mkdir(parents=True, exist_ok=True)
+            env[f"MUZAITEN_EXTENSION_{kind.upper()}_DIR"] = str(root / kind)
+        self.manifest, self.lines, self.next_id = manifest, queue.Queue(), 0
+        self.process = subprocess.Popen([str((path.parent / manifest["executable"]).resolve()),
+                                         *manifest.get("args", [])], cwd=root / "data", env=env,
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self):
+        for line in iter(lambda: self.process.stdout.readline(LINE_LIMIT + 1), b""):
+            self.lines.put(line)
+        self.lines.put(None)
+
+    def send(self, message):
+        try:
+            self.process.stdin.write(json.dumps({"v": 1, **message}).encode() + b"\n")
+            self.process.stdin.flush()
+        except BrokenPipeError:
+            raise SystemExit(f"the helper stopped with status {self.process.wait()}")
+
+    def receive(self, timeout, waiting_for):
+        try:
+            line = self.lines.get(timeout=max(0, timeout))
+        except queue.Empty:
+            raise SystemExit(f"no {waiting_for} in time")
+        if line is None:
+            raise SystemExit(f"the helper stopped with status {self.process.wait()} before its {waiting_for}")
+        if len(line) > LINE_LIMIT:
+            raise SystemExit("a line passed 1 MiB")
+        try:
+            message = json.loads(line)
+        except ValueError:
+            raise SystemExit(f"standard output carries only protocol messages, but the helper wrote {line[:120]!r}")
+        if not isinstance(message, dict) or message.get("v") != 1:
+            raise SystemExit(f'every message is an object with "v": 1, but the helper wrote {line[:120]!r}')
+        return message
+
+    def until(self, wanted, timeout, name):
+        deadline = time.monotonic() + timeout
+        while True:
+            message = self.receive(deadline - time.monotonic(), name)
+            if wanted(message):
+                return message
+            if message.get("type") == "request":
+                self.send({"type": "reply", "id": message.get("id"),
+                           "error": {"code": "unavailable", "message": "Not covered by extension-dev"}})
+            elif message.get("type") not in ("notify", "log"):
+                raise SystemExit(f"unexpected {message.get('type')!r} while waiting for the {name}")
+
+    def hello(self):
+        granted = [*self.manifest.get("capabilities", []), *self.manifest.get("optional_capabilities", [])]
+        settings = {row["key"]: row["default"] for row in self.manifest.get("settings", [])}
+        self.send({"type": "hello", "protocol_versions": [1], "features": [], "host_features": [],
+                   "host": {"name": "muzaiten", "version": "extension-dev"}, "granted": granted,
+                   **({"settings": settings} if settings else {})})
+        reply = self.receive(5, "hello")
+        identity = {"id": self.manifest["id"], "version": self.manifest["version"]}
+        for good, why in ((reply.get("type") == "hello", 'the first message must be "hello"'),
+                          (reply.get("protocol_version") == 1, "protocol_version must be 1"),
+                          (reply.get("extension") == identity, f"extension must be {json.dumps(identity)}"),
+                          (sorted(reply.get("capabilities") or []) == sorted(granted),
+                           f"capabilities must repeat what was granted: {granted}")):
+            if not good:
+                raise SystemExit(f"hello: {why}")
+
+    def request(self, method, params, timeout=8):
+        self.next_id += 1
+        ident = self.next_id
+        self.send({"type": "request", "id": ident, "method": method, "params": params,
+                   "deadline_ms": timeout * 1000})
+        reply = self.until(lambda m: m.get("type") == "reply" and m.get("id") == ident, timeout, f"{method} reply")
+        if ("result" in reply) == ("error" in reply):
+            raise SystemExit(f"{method}: a reply has a result or an error")
+        return reply.get("result"), reply.get("error")
+
+    def close(self):
+        self.process.stdin.close()
+        try:
+            self.process.wait(3)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            print("note: the helper kept running after its input closed")
+
+
+def handle_problem(result, root):
+    handle = result.get("handle")
+    if not isinstance(handle, dict):
+        return "the result needs a handle object"
+    url = urlsplit(str(handle.get("url", "")))
+    local = url.hostname in ("localhost", "127.0.0.1", "::1")
+    if not (url.scheme in ("https", "file") or (url.scheme == "http" and local)):
+        return "handle.url must be https, file, or http on this computer"
+    if url.scheme == "file":
+        file = Path(unquote(url.path)).resolve()
+        if not file.is_relative_to(root.resolve()):
+            return f"{file} must be inside the data, state or cache directory of the extension"
+        if not file.is_file():
+            return f"{file} is not a file"
+    expiry = handle.get("expires_at_ms")
+    if not isinstance(expiry, int) or expiry < (time.time() + 30) * 1000:
+        return "handle.expires_at_ms must be a time in milliseconds at least 30 seconds from now"
+    if not isinstance(handle.get("report_context"), dict):
+        return "handle.report_context must be an object, which can be empty"
+    return None
+
+
+def command_new(args):
+    if not ID.fullmatch(args.id):
+        raise SystemExit("an id needs lower-case letters, digits, dots and hyphens")
+    target = Path(args.directory)
+    if target.exists() and any(target.iterdir()):
+        raise SystemExit(f"{target} is not empty")
+    target.mkdir(parents=True, exist_ok=True)
+    manifest = {"manifest_version": 1, "id": args.id, "name": args.id.rsplit(".", 1)[-1].capitalize(),
+                "version": "0.1", "publisher": "", "executable": "./helper.py", "protocol_versions": [1],
+                "capabilities": ["actions", "media.resolve"],
+                "actions": [{"id": "stations", "label": "Stations", "placement": "extensions-menu", "input": "none"}]}
+    (target / f"{args.id}.extension.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    (target / "helper.py").write_text(HELPER)
+    (target / "helper.py").chmod(0o755)
+    shutil.copyfile(HERE / "muzaiten_extension.py", target / "muzaiten_extension.py")
+    print(f"{target}: edit helper.py, then: extension-dev run {target}")
+    return 0
+
+
+def command_check(args):
+    path = manifest_in(args.directory)
+    _, found = problems(path)
+    for line in found:
+        print(f"{path.name}: {line}")
+    if not found:
+        print(f"{path.name}: no problems found")
+    return bool(found)
+
+
+def command_run(args):
+    path = manifest_in(args.directory)
+    manifest, found = problems(path)
+    if found:
+        return command_check(args)
+    declared = {*manifest.get("capabilities", []), *manifest.get("optional_capabilities", [])}
+    failed = False
+    with tempfile.TemporaryDirectory(prefix="extension-dev-") as scratch:
+        helper = Helper(path, manifest, Path(scratch))
+        helper.hello()
+        print("ok   hello")
+        items = []
+        for row in manifest.get("actions", []):
+            if row["placement"] != "extensions-menu":
+                print(f"skip action {row['id']}: it needs a catalogue page")
+                continue
+            sent = {"text": args.text} if row["input"] == "text" else {}
+            result, error = helper.request("actions.invoke", {"action": row["id"], "input": sent})
+            kind = (result or {}).get("kind")
+            rows = (result or {}).get("items", [])
+            good = kind == "message" and isinstance(result.get("text"), str) or (
+                kind in ("enqueue", "play-next", "play-now") and len(rows) <= 5000
+                and all(isinstance(one, dict) and one.get("item") and one.get("title") for one in rows))
+            failed |= not good
+            shown = error or (f"{len(rows)} songs" if kind != "message" else result["text"])
+            print(f"{'ok  ' if good else 'FAIL'} action {row['id']}: {shown if good or error else result}")
+            items += [one["item"] for one in rows] if good else []
+        if "media.resolve" in declared:
+            for key in items[:args.resolve]:
+                result, error = helper.request("media.resolve", {"item": key, "purpose": "play"})
+                wrong = error or handle_problem(result, Path(scratch))
+                failed |= bool(wrong)
+                print(f"{'FAIL' if wrong else 'ok  '} resolve {key}: {wrong or result['handle']['url']}")
+        if "playback.report" in declared and items:
+            for sequence, kind in enumerate(("started", "ended"), 1):
+                helper.send({"type": "event", "seq": sequence, "name": "playback.session", "data": {
+                    "session": "extension-dev", "event_seq": sequence, "kind": kind, "item": items[0],
+                    "at_ms": int(time.time() * 1000), "position_ms": 0, "audible_ms": 0, "recovered": False,
+                    "accounting_method": "estimated-rendered-progress"}})
+                helper.until(lambda m: m.get("type") == "ack" and m.get("seq") == sequence, 5, f"ack of {kind}")
+                print(f"ok   report {kind}")
+        helper.close()
+    for capability in sorted(declared - TRIED):
+        print(f"skip {capability}: not covered here, try it in the player")
+    return failed
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(required=True)
+    new = commands.add_parser("new", help="write a working extension to edit")
+    new.add_argument("id")
+    new.add_argument("directory")
+    new.set_defaults(call=command_new)
+    check = commands.add_parser("check", help="explain what is wrong with a manifest")
+    check.add_argument("directory")
+    check.set_defaults(call=command_check)
+    run = commands.add_parser("run", help="start the helper and call what it declares")
+    run.add_argument("directory")
+    run.add_argument("--text", default="test", help="input for actions that take text")
+    run.add_argument("--resolve", type=int, default=3, help="how many songs to resolve")
+    run.set_defaults(call=command_run)
+    args = parser.parse_args()
+    return int(args.call(args) or 0)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
