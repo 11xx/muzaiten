@@ -611,19 +611,20 @@
 
 ### Performance
 
-- The library opens sooner on the first start after an update and
-  whenever its list is built again. The list is read in one pass over the files, and
-  tags that an earlier scan stored are not unpacked again.
-- The library, search and Radio share one list when all of them need a new one
-  at the same time. Each used to build its own.
-- Search is ready when you open it. The player opens the stored index shortly
-  after the library was shown, unless a scan is running.
+- On the new storage, the library opens sooner on the first start after an
+  update and whenever its list is built again. The list is read in one pass over
+  the files, and tags that an earlier scan stored are not unpacked again.
+- On the new storage, the library, search and Radio share one list when all of
+  them need a new one at the same time. Each used to build its own.
+- On the new storage, the first search after a start answers sooner. The player
+  opens the stored index shortly after the library was shown, unless a scan is
+  running.
 - The log beside `features.sqlite` is folded back and shrunk at the next start
   when an analysis was stopped or the player was reading during its last step.
   It could stay at several hundred megabytes.
-- A changed, added or removed song updates the library list, search and Radio
-  without reading the whole library again. Only its album and artists are read,
-  and the saved list is written once the changes pause.
+- On the new storage, a changed, added or removed song updates the library list,
+  search and Radio without reading the whole library again. Only its album and
+  artists are read, and the saved list is written once the changes pause.
 - The automatic copy to the recovery folder reads and writes far less. It
   writes nothing when nothing changed, a third of the temporary data after a
   small change, and it leaves the processor and the disk to the player and all
