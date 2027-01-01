@@ -267,6 +267,10 @@ verify it, but only the command line can restore it:
    name under a private parent, a name for this restore such as `restore-1`, and
    `--own-library --listener LISTENER_ID`.
 
+If the point leaves out later parts of the copies, `discover` lists them under
+`unrecovered_suffix`, and both `preview` and `restore` refuse. Add
+`--accept-prefix` to both commands to agree to lose the changes in those parts.
+
 The restored copy has no files until you add your music folders and scan
 them. Ratings, likes, plays and playlist entries return to a file at the
 same path if its length and its title, or its MusicBrainz recording, are
