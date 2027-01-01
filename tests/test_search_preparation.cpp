@@ -45,24 +45,88 @@ class TestSearchPreparation final {
 public:
     NT_SUITE(TestSearchPreparation)
         NT_CASE(firstSearchFindsTheIndexOpen)
+        NT_CASE(firstSearchLeavesOutADisabledFolder)
+        NT_CASE(firstSearchFindsAnMpdImport)
     NT_END_SUITE()
 
     // The first search after the library was shown, with and without the
-    // preparation. Neither builds a second list.
+    // preparation. Neither builds a second list. After a rating the search
+    // writes it into the stored list, as it does without the preparation.
     void firstSearchFindsTheIndexOpen()
     {
         const auto plain = firstSearch("600000", false);
         const auto prepared = firstSearch("0", false);
-        const auto changed = firstSearch("0", true);
+        (void)firstSearch("0", true);
         NT_VERIFY(!plain.built);
         NT_VERIFY(!prepared.built);
-        NT_VERIFY(!changed.built);
         NT_VERIFY2(plain.search > prepared.search,
             std::to_string(plain.search) + " reads unprepared, " + std::to_string(prepared.search) + " prepared");
         NT_VERIFY(prepared.prepared > plain.prepared);
     }
 
+    // Each change comes after the preparation and right before the first search.
+    void firstSearchLeavesOutADisabledFolder()
+    {
+        RuntimeFixture fx;
+        JsonIpcClient client;
+        browse(fx, client);
+        const auto roots = jArr(client.request("library-roots-list"), "roots");
+        NT_COMPARE(roots.size(), std::size_t{1});
+        NT_VERIFY(jBool(client.request("library-roots-add",
+            {{"id", jInt(asObj(roots.at(0)), "id")}, {"path", fx.mediaDir}, {"library_enabled", false}}), "ok"));
+        NT_COMPARE(found(client, "Aurora"), 0);
+    }
+
+    void firstSearchFindsAnMpdImport()
+    {
+        OwnedTcpServer mpd;
+        NT_VERIFY(mpd.listen());
+        mpd.onNewConnection([&] {
+            auto *socket = mpd.nextPendingConnection();
+            socket->write("OK MPD 0.24.0\n");
+            socket->onReadyRead([socket] {
+                while (socket->canReadLine()) {
+                    (void)socket->readLine();
+                    socket->write("file: Elsewhere/01-zephyr.wav\nTitle: Zephyrine\nArtist: Far Away\nOK\n");
+                }
+            });
+        });
+        RuntimeFixture fx;
+        JsonIpcClient client;
+        browse(fx, client);
+        NT_VERIFY(jBool(client.request("library-mpd", {{"action", "settings"}, {"host", "127.0.0.1"},
+            {"port", mpd.serverPort()}, {"music_directory", fx.mediaDir}}), "ok"));
+        NT_VERIFY(jBool(client.request("library-mpd", {{"action", "import"}}), "ok"));
+        NT_VERIFY(nt::waitFor([&] { return jStr(client.request("library-mpd"), "message").contains("Imported 1"); }, 8000));
+        NT_COMPARE(found(client, "Zephyrine"), 1);
+    }
+
 private:
+    static int found(JsonIpcClient &client, const char *query)
+    {
+        const auto reply = client.request("search-query", {{"query", query}, {"limit", 10}}, 15000);
+        NT_VERIFY2(jBool(reply, "ok"), jDump(reply));
+        return jInt(reply, "total_matches");
+    }
+
+    // Scans, shows the library and waits until the index is warm.
+    static void browse(RuntimeFixture &fx, JsonIpcClient &client)
+    {
+        ::setenv("MZT_SEARCH_PREPARE_MS", "0", 1);
+        NT_VERIFY(fx.seedCore(true));
+        NT_VERIFY(fx.start(true));
+        ::unsetenv("MZT_SEARCH_PREPARE_MS");
+        NT_VERIFY(client.connectTo(fx.socketPath));
+        NT_VERIFY(jBool(client.request("library-scan-start"), "ok"));
+        NT_VERIFY(nt::waitFor([&] {
+            const auto status = client.request("library-scan-status");
+            return !jBool(status, "running") && jVal(status, "last_outcome").is_object();
+        }, 15000));
+        (void)settled(fx);
+        NT_VERIFY(jBool(client.request("library-artists", {{"limit", 10}}), "ok"));
+        (void)settled(fx);
+    }
+
     // When the list of the library was last written.
     static std::filesystem::file_time_type storedList(RuntimeFixture &fx)
     {

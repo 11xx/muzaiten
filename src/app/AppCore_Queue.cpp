@@ -861,7 +861,9 @@ template <typename Result, typename Prepare, typename Finish>
 void AppCore::prepareRadioOnWorker(Prepare prepare, Finish finish)
 {
     auto prepared = std::make_shared<RadioPrepared<Result>>();
-    startRadioWork([paths = radioStorePaths(), prepared, prepare, workerHook = m_radioPreparationWorkerHook] {
+    auto paths = radioStorePaths();
+    paths.cancelled = [stop = m_radioWorkStop] { return stop->load(std::memory_order_acquire); };
+    startRadioWork([paths = std::move(paths), prepared, prepare, workerHook = m_radioPreparationWorkerHook] {
         const RadioWorkerStores stores(paths);
         if (!stores.isOpen()) {
             prepared->error = stores.error();

@@ -60,6 +60,7 @@ struct SelectedBuildOutcome {
     CacheSignature signature;
     std::shared_ptr<const muzaiten::projections::CatalogueSnapshot> mapped;
     std::vector<SearchRecord> records;
+    StoredRatings ratings; // of a list that somebody else built
     std::optional<Async::Error> error;
 };
 
@@ -160,15 +161,14 @@ void SearchWorker::buildIndex()
     startBuild(false, false);
 }
 
-bool SearchWorker::prepareIndex()
+void SearchWorker::prepareIndex()
 {
     // Whoever plays or browses reads first, as long as nobody searches.
     const auto diskPriority = [](int priority) { (void)::syscall(SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, priority); };
     diskPriority(IOPRIO_PRIO_VALUE(IOPRIO_CLASS_BE, 7));
-    const bool current = startBuild(false, false, /*storedOnly=*/true);
+    startBuild(false, false, /*storedOnly=*/true);
     diskPriority(IOPRIO_PRIO_VALUE(IOPRIO_CLASS_NONE, 0));
     releaseIdleMemory();
-    return current;
 }
 
 void SearchWorker::rebuildIndex()
@@ -176,7 +176,7 @@ void SearchWorker::rebuildIndex()
     startBuild(true, false);
 }
 
-bool SearchWorker::startBuild(bool forceRefresh, bool preserveLiveIndex, bool storedOnly)
+void SearchWorker::startBuild(bool forceRefresh, bool preserveLiveIndex, bool storedOnly)
 {
     // Open (or reuse) a DB connection on this worker thread.
     if (!m_db) {
@@ -187,14 +187,15 @@ bool SearchWorker::startBuild(bool forceRefresh, bool preserveLiveIndex, bool st
             delete m_db;
             m_db = nullptr;
             if (!storedOnly) emitBuildError(Async::classifyStorageMessage(err, "search_index"));
-            return false;
+            return;
         }
     }
 
     if (m_core) {
-        return buildSelected(forceRefresh, storedOnly);
+        buildSelected(forceRefresh, storedOnly);
+        return;
     }
-    if (storedOnly) return false;
+    if (storedOnly) return;
 
     const bool hadInFlightStream = (m_cursor != nullptr) || m_snapshotOpen;
     if (hadInFlightStream) {
@@ -207,7 +208,7 @@ bool SearchWorker::startBuild(bool forceRefresh, bool preserveLiveIndex, bool st
             cancelCacheWrite();
         }
         emitBuildError(Async::classifyStorageMessage(m_db->lastError(), "search_index"));
-        return false;
+        return;
     }
     m_snapshotOpen = true;
     const CacheSignature current = IndexCache::currentSignature(*m_db);
@@ -219,7 +220,7 @@ bool SearchWorker::startBuild(bool forceRefresh, bool preserveLiveIndex, bool st
         }
         emitBuildError(Async::classifyStorageMessage(
             "Search content revision is unavailable", "search_index"));
-        return false;
+        return;
     }
     const auto sameDatabaseScope = [](const CacheSignature &a, const CacheSignature &b) {
         return a.valid() && b.valid() && a.databaseId == b.databaseId
@@ -245,7 +246,7 @@ bool SearchWorker::startBuild(bool forceRefresh, bool preserveLiveIndex, bool st
         if (IndexCache::currentSignature(*m_db) != current) {
             scheduleRefresh(m_buildGeneration);
         }
-        return false;
+        return;
     }
 
     ++m_buildGeneration;
@@ -288,7 +289,7 @@ bool SearchWorker::startBuild(bool forceRefresh, bool preserveLiveIndex, bool st
         if (IndexCache::currentSignature(*m_db) != current) {
             scheduleRefresh(m_buildGeneration);
         }
-        return false;
+        return;
     }
 
     // Keep an already-loaded live index intact while refreshing quietly in the
@@ -319,7 +320,6 @@ bool SearchWorker::startBuild(bool forceRefresh, bool preserveLiveIndex, bool st
     }
 
     post([this, generation]() { readChunk(generation); });
-    return false;
 }
 
 void SearchWorker::scheduleRefresh(std::uint64_t generation)
@@ -403,6 +403,11 @@ void SearchWorker::startSelectedBuild(std::uint64_t generation, const CacheSigna
                             ? muzaiten::projections::compileCatalogueProjection(bgDb, *core, budgets, isCancelled)
                             : muzaiten::projections::sharedCatalogueProjection(bgDb, *core, budgets, isCancelled);
                         outcome->signature = compiled.signature;
+                        if (compiled.shared) {
+                            const auto store = muzaiten::domain::CoreStore::open(*core);
+                            if (!store) throw AsyncStoreRejection(Async::errorFromCore(store.error(), "search_index"));
+                            outcome->ratings = readStoredRatings(*store, isCancelled);
+                        }
                         if (!outcome->signature.valid()) {
                             outcome->error = Async::classifyStorageMessage(
                                 "Selected search content revision is unavailable", "search_index");
@@ -447,6 +452,7 @@ void SearchWorker::startSelectedBuild(std::uint64_t generation, const CacheSigna
                         m_installedSignature = outcome->signature;
                         m_cacheDirty = false;
                         m_lastBuildFailed = false;
+                        applyStoredRatings(outcome->ratings, false);
                         for (const auto &patch : m_pendingBuildRatings) {
                             if (m_index.updateTrackRating(patch.path, patch.rating0To100, patch.recordingSubject))
                                 m_cacheDirty = true;
@@ -483,24 +489,35 @@ void SearchWorker::startSelectedBuild(std::uint64_t generation, const CacheSigna
         });
 }
 
-bool SearchWorker::buildSelected(bool forceRefresh, bool storedOnly)
+void SearchWorker::buildSelected(bool forceRefresh, bool storedOnly)
 {
     const auto epoch = m_scopeEpoch.load();
     const auto cancelled = [this, epoch] {
         return m_scopeEpoch.load() != epoch || m_interrupted.load(std::memory_order_acquire);
     };
-    if (cancelled()) return false;
+    // A warmed index serves nobody before this check finds it current. Without
+    // it the worker goes on like one that was never prepared.
+    const bool prepared = !storedOnly && std::exchange(m_prepared, false);
+    const auto drop = [this, prepared] {
+        if (!prepared) return;
+        m_index.clear();
+        m_installedSignature = {};
+        m_cacheDirty = false;
+    };
+    auto dropUnchecked = muzaiten::native::makeScopeGuard(drop);
+    if (cancelled()) return;
 
     CacheSignature current;
     StoredRatings storedRatings;
+    std::string stamp;
     std::shared_ptr<const muzaiten::projections::CatalogueSnapshot> mapped;
     try {
         using namespace muzaiten::domain;
         if (!m_db->beginTransaction()) {
-            if (storedOnly) return false;
+            if (storedOnly) return;
             m_lastBuildFailed = true;
             emitBuildError(Async::classifyStorageMessage(m_db->lastError(), "search_index"));
-            return false;
+            return;
         }
         const auto rollback = muzaiten::native::makeScopeGuard([this] { m_db->rollbackTransaction(); });
         if (!m_coreReader || !m_coreReader->matchesPath(*m_core)) {
@@ -525,8 +542,12 @@ bool SearchWorker::buildSelected(bool forceRefresh, bool storedOnly)
             throw AsyncStoreRejection(Async::classifyStorageMessage(
                 "Selected search content revision is unavailable", "search_index"));
         }
-        // A forced build reads the ratings itself.
-        if (!forceRefresh) storedRatings = readStoredRatings(*m_coreReader, cancelled);
+        // A forced build reads the ratings itself, and a warmed index holds them
+        // all when Core was not written since.
+        const auto written = m_coreReader->committedWriteStamp();
+        const bool ratingsHeld = prepared && current == m_installedSignature && written && *written == m_preparedStamp;
+        if (!forceRefresh && !ratingsHeld) storedRatings = readStoredRatings(*m_coreReader, cancelled);
+        if (written) stamp = *written;
         // Read while the snapshot of that revision is open.
         if (!forceRefresh && current != m_installedSignature)
             mapped = muzaiten::projections::currentCatalogue(*m_db, *m_core, *m_coreReader, cancelled,
@@ -536,33 +557,46 @@ bool SearchWorker::buildSelected(bool forceRefresh, bool storedOnly)
             m_lastBuildFailed = true;
             emitBuildError(error.error());
         }
-        return false;
+        return;
     } catch (const AsyncStoreFault &error) {
         if (!storedOnly && !cancelled() && error.error().kind != Async::ErrorKind::Cancelled) {
             m_lastBuildFailed = true;
             emitBuildError(error.error());
         }
-        return false;
+        return;
     } catch (const std::exception &error) {
         if (!storedOnly && !cancelled()) {
             m_lastBuildFailed = true;
             emitBuildError(Async::classifyStorageMessage(error.what(), "search_index"));
         }
-        return false;
+        return;
     }
 
-    if (cancelled()) return false;
-    if (storedOnly && (m_selectedBuildThread.joinable() || (!mapped && current != m_installedSignature))) return false;
+    if (cancelled()) return;
+    if (storedOnly && m_prepared && current == m_installedSignature) {
+        applyStoredRatings(storedRatings, false);
+        m_preparedStamp = std::move(stamp);
+        return;
+    }
+    if (storedOnly && (!mapped || mapped->stamp() != muzaiten::projections::catalogueStampFromSignature(current))) return;
+    dropUnchecked.dismiss();
+    if (prepared && !forceRefresh && current == m_installedSignature) {
+        // The mapped file holds everything the older format did.
+        if (!m_hasCustomCacheWriter) removeFileQuietly(scopedCachePath(m_core.get()));
+        persistRatings();
+    } else {
+        drop();
+    }
 
     if (!forceRefresh && current == m_installedSignature && !m_selectedBuildThread.joinable() && !m_selectedBuildPending) {
         m_lastBuildFailed = false;
-        applyStoredRatings(storedRatings, !storedOnly);
+        applyStoredRatings(storedRatings, true);
         cacheDecision("hit", current.catalogueRevision);
         indexLoaded(m_index.size());
-        return true;
+        return;
     }
     if (!forceRefresh && m_selectedBuildThread.joinable() && m_selectedBuildSignature == current && !m_selectedBuildPendingForce) {
-        return false;
+        return;
     }
 
     const bool keepLiveIndex = sameCoreScope(m_installedSignature, current) && !m_index.isEmpty();
@@ -589,20 +623,23 @@ bool SearchWorker::buildSelected(bool forceRefresh, bool storedOnly)
         if (mapped && mapped->stamp() == expectedStamp) {
             cancelSelectedBuild();
             // The mapped file holds everything the older format did.
-            if (!m_hasCustomCacheWriter) removeFileQuietly(path);
+            if (!storedOnly && !m_hasCustomCacheWriter) removeFileQuietly(path);
             const bool hadIndex = !m_index.isEmpty() && m_installedSignature.valid();
             m_index.attachMapped(std::move(mapped));
             m_installedSignature = current;
             m_cacheDirty = false;
             m_lastBuildFailed = false;
+            m_prepared = storedOnly;
+            if (storedOnly) m_preparedStamp = std::move(stamp);
             applyStoredRatings(storedRatings, !storedOnly);
+            if (storedOnly) return;
             cacheDecision("hit", current.catalogueRevision);
             if (hadIndex) indexRefreshed(m_index.size());
             else indexLoaded(m_index.size());
-            return true;
+            return;
         }
     }
-    if (storedOnly) return false;
+    if (storedOnly) return;
 
     // Try compatible stale catalogue.idx before falling back to zstd IndexCache.
     if (!forceRefresh && !keepLiveIndex && !legacyDisagrees) {
@@ -620,7 +657,7 @@ bool SearchWorker::buildSelected(bool forceRefresh, bool storedOnly)
             indexRefreshing();
             m_selectedBuildPendingForce = m_selectedBuildPendingForce || forceRefresh;
             startSelectedBuild(generation, current);
-            return false;
+            return;
         }
     }
 
@@ -646,7 +683,7 @@ bool SearchWorker::buildSelected(bool forceRefresh, bool storedOnly)
         haveDiskSignature = cached.ok;
         diskSignature = cached.signature;
     }
-    if (cancelled()) return false;
+    if (cancelled()) return;
 
     const std::string reason = forceRefresh ? std::string("forced-refresh")
         : haveDiskSignature ? IndexCache::mismatchReason(diskSignature, current)
@@ -663,7 +700,7 @@ bool SearchWorker::buildSelected(bool forceRefresh, bool storedOnly)
         applyStoredRatings(storedRatings, true);
         if (hadIndex) indexRefreshed(m_index.size());
         else indexLoaded(m_index.size());
-        return false;
+        return;
     }
 
     if (keepLiveIndex) {
@@ -682,7 +719,6 @@ bool SearchWorker::buildSelected(bool forceRefresh, bool storedOnly)
 
     m_selectedBuildPendingForce = m_selectedBuildPendingForce || forceRefresh;
     startSelectedBuild(generation, current);
-    return false;
 }
 
 void SearchWorker::readChunk(std::uint64_t generation)
@@ -951,7 +987,7 @@ void SearchWorker::applyStoredRatings(const StoredRatings &ratings, bool persist
     }
     if (!m_index.applyStoredRatings(ratings)) return;
     m_cacheDirty = true;
-    ratingsUpdated();
+    if (!m_prepared) ratingsUpdated();
     if (persist) persistRatings();
 }
 

@@ -1599,7 +1599,10 @@ LibraryReader *RuntimeIpcV2::ensureLibraryReader()
         : std::shared_ptr<const muzaiten::domain::CorePath>{};
     m_libraryReader = std::make_unique<LibraryReader>(std::move(paths), std::move(catalogue));
     m_libraryReader->setServiceRouting(m_core.serviceRouting());
-    m_libraryReader->onCatalogueStored([this] { scheduleSearchPreparation(); });
+    m_libraryReader->onCatalogueStored([this] {
+        m_searchPrepared = false;
+        scheduleSearchPreparation();
+    });
     if (m_core.m_scanService != nullptr && m_core.m_scanService->running()) {
         m_libraryReader->setScanRunning(true);
     }
@@ -1610,7 +1613,7 @@ Search::SearchWorker *RuntimeIpcV2::ensureSearchWorker()
 {
     scheduleIdleMemoryTrim();
     if (m_searchWorker == nullptr) startSearchWorker();
-    if (!std::exchange(m_searchUsed, true) && m_searchState != SearchIndexState::Ready) {
+    if (!std::exchange(m_searchUsed, true)) {
         m_searchPrepareTimer.stop();
         m_searchState = SearchIndexState::Loading;
         m_searchWorker->post([w = m_searchWorker]() { w->buildIndex(); });
@@ -1629,19 +1632,12 @@ void RuntimeIpcV2::scheduleSearchPreparation()
 void RuntimeIpcV2::prepareSearch()
 {
     // The end of a scan and the end of the first list build both come back here.
-    if (m_shuttingDown || m_searchUsed || !m_core.m_selectedHistory || isLibraryScanActive()
-        || m_searchState == SearchIndexState::Ready) return;
+    if (m_shuttingDown || m_searchUsed || m_searchPrepared || !m_core.m_selectedHistory || isLibraryScanActive()) return;
     using namespace muzaiten::projections;
     if (!CatalogueRegistry::latest(catalogueProjectionPath(m_core.m_selectedHistory->corePath()))) return;
     if (m_searchWorker == nullptr) startSearchWorker();
-    const auto preparation = ++m_searchPreparation;
-    auto *ownerLoop = &muzaiten::native::EventLoop::requireCurrent();
-    m_searchWorker->post([this, w = m_searchWorker, preparation, ownerLoop, alive = m_alive.token()]() {
-        const bool current = w->prepareIndex();
-        muzaiten::native::postGuarded(*ownerLoop, alive, [this, preparation, current]() {
-            if (!m_searchUsed && current && preparation == m_searchPreparation) m_searchState = SearchIndexState::Ready;
-        });
-    });
+    m_searchPrepared = true;
+    m_searchWorker->post([w = m_searchWorker]() { w->prepareIndex(); });
 }
 
 void RuntimeIpcV2::refreshSearchIndex()
@@ -1651,9 +1647,7 @@ void RuntimeIpcV2::refreshSearchIndex()
         m_searchWorker->post([w = m_searchWorker]() { w->buildIndex(); });
         return;
     }
-    // Discards the answer of a preparation that may have read the former state.
-    ++m_searchPreparation;
-    m_searchState = SearchIndexState::Cold;
+    m_searchPrepared = false;
     scheduleSearchPreparation();
 }
 
@@ -1680,7 +1674,6 @@ void RuntimeIpcV2::startSearchWorker()
     m_searchWorker->indexLoaded.connect(alive, [this, ownerLoop, alive](int count) {
         muzaiten::native::postGuarded(*ownerLoop, alive, [this, count]() {
             m_indexedTracks = count;
-            if (!m_searchUsed) return;
             m_searchState = SearchIndexState::Ready;
             m_searchLastError.clear();
             flushPendingSearchRequests();
@@ -1698,7 +1691,6 @@ void RuntimeIpcV2::startSearchWorker()
     m_searchWorker->indexRefreshed.connect(alive, [this, ownerLoop, alive](int count) {
         muzaiten::native::postGuarded(*ownerLoop, alive, [this, count]() {
             m_indexedTracks = count;
-            if (!m_searchUsed) return;
             m_searchState = SearchIndexState::Ready;
             m_searchLastError.clear();
             flushPendingSearchRequests();

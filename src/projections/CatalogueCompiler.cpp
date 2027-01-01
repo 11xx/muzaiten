@@ -439,7 +439,8 @@ void collectLocalRows(const CoreStore &core, const std::optional<std::vector<std
     // the files without a stored summary need theirs.
     std::vector<std::string> rest;
     if (!files) {
-        require(core.visitStoredFileSummaries(visitRow, cancelled));
+        require(core.visitStoredFileSummaries([&](std::string_view file) { return sourcesByFile.contains(std::string(file)); },
+            visitRow, cancelled));
         if (cancelled && cancelled()) return;
         for (const auto &[file, sources] : sourcesByFile)
             if (!seen.contains(file)) rest.push_back(file);
@@ -704,7 +705,7 @@ std::unique_ptr<CatalogueBuildTurn> CatalogueBuildTurn::wait(const std::string &
     auto state = stateFor(cachePath);
     std::unique_lock lock(state->mutex);
     while (state->taken) {
-        if (cancelled && cancelled()) return nullptr;
+        if (cancelled()) return nullptr;
         state->freed.wait_for(lock, std::chrono::milliseconds(50));
     }
     state->taken = true;
@@ -1180,6 +1181,7 @@ CatalogueCompileResult sharedCatalogueProjection(const Database &profile, const 
     out.stamp = buildCatalogueStamp(profile, path, *core, &out.signature);
     if (!out.stamp.empty() && (out.snapshot = CatalogueRegistry::openCached(cachePath, out.stamp))) {
         out.ok = true;
+        out.shared = true;
         return out;
     }
     return compileCatalogueProjection(profile, path, *core, budgets, cancelled);

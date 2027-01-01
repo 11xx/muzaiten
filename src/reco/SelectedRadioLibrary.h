@@ -5,6 +5,7 @@
 #include "features/FeatureStore.h"
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -47,12 +48,14 @@ struct SnapshotHandle {
 // ratingsReadAt is the version of the shared rating overlay before `core` was
 // opened. Without it, or once the overlay has changed since, the ratings of
 // `core` can be older than the shared ones and stay with the returned handle.
+// A caller with `cancelled` waits for a build that runs already. Without it, as
+// on the runtime loop, the call never waits for another one.
 muzaiten::domain::CoreResult<SnapshotHandle> openSnapshot(
     CoreStore &core, const Database &config, const CorePath &corePath, bool allowCompile = true,
-    std::optional<std::uint64_t> ratingsReadAt = std::nullopt);
+    std::optional<std::uint64_t> ratingsReadAt = std::nullopt, const std::function<bool()> &cancelled = {});
 
 muzaiten::domain::CoreResult<Files> read(const CoreStore &core, const Database &config,
-    const CorePath *corePath = nullptr);
+    const CorePath *corePath = nullptr, const std::function<bool()> &cancelled = {});
 muzaiten::domain::CoreResult<std::optional<File>> readFile(const CoreStore &core, const Database &config,
     const std::string &path);
 std::unique_ptr<FeatureStore> analysis(const FeatureStore &store, const Files &files);

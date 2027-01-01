@@ -2124,7 +2124,8 @@ void readSummary(const Query &rows, bool hasRadioSummary, CoreStore::LocalFileSu
 }
 }
 
-CoreResult<void> CoreStore::visitStoredFileSummaries(const std::function<void(const LocalFileSummaryRow &)> &visit,
+CoreResult<void> CoreStore::visitStoredFileSummaries(const std::function<bool(std::string_view)> &wanted,
+    const std::function<void(const LocalFileSummaryRow &)> &visit,
     const std::function<bool()> &cancelled) const
 {
     return storeResult([&] {
@@ -2143,6 +2144,7 @@ CoreResult<void> CoreStore::visitStoredFileSummaries(const std::function<void(co
             + " AND NOT EXISTS (SELECT 1 FROM ops_file_summary_pending q WHERE q.file_rid=s.file_rid) ORDER BY s.file_rid");
         while (rows.next()) {
             cancel.check();
+            if (!wanted(rows.text(0))) continue;
             LocalFileSummaryRow out;
             out.signature = {rows.integer(2), rows.integer(3),
                 rows.null(4) ? std::nullopt : std::optional(static_cast<int>(rows.integer(4)))};
