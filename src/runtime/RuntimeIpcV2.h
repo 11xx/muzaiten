@@ -623,11 +623,9 @@ private:
     std::unordered_set<std::string> m_playlistEditsPending;
     void recordPlaylistStep(const std::string &key, const std::string &actor, PlaylistUndoState oldState,
                             PlaylistUndoState newState, bool undo, bool redo);
-    // One step that brings back the entries a saved queue replaced.
-    void recordQueueSave(const std::string &key, const std::string &actor, PlaylistUndoState before, PlaylistUndoState after);
-    void recordQueueSave(const std::string &coreId, const std::string &actor, const std::vector<std::string> &before,
-                         const std::vector<std::string> &after);
-    PlaylistUndoState olderPlaylist(std::int64_t id) const;
+    // One step that brings back the entries a saved queue replaced. Core storage names the saved order.
+    void recordQueueSave(const std::string &actor, PlaylistUndoState before);
+    void recordQueueSave(const std::string &actor, PlaylistUndoState before, const std::vector<std::string> &entries);
     void commitPlaylistImport(PlaylistImportPreview preview, const muzaiten::native::Json &overrides, IpcServer::Reply reply);
     muzaiten::native::Json handleQueueSnapshotsList();
     muzaiten::native::Json handleQueueSnapshotTracks(const muzaiten::native::Json &args);
