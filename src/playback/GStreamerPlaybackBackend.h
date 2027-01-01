@@ -272,6 +272,10 @@ private:
     // app: the following streams ask for that sink at once, and the move
     // becomes the preference once confirmExternalMove() finds it deliberate.
     void noteObservedRoute(const std::string &current);
+    // Whether |name| has left the sound server together with its device. False
+    // when the server does not say.
+    bool endpointLost(const std::string &name) const;
+    void reportSystemOutputLost();
     // Read the route of a stream about to close, so a move made just before
     // carries into the stream that replaces it.
     void observeRouteBeforeClose();
@@ -413,6 +417,7 @@ private:
     // The node name is this backend's, kept across reconnects.
     std::unique_ptr<PipeWireStreamWatch> m_streamWatch;
     muzaiten::native::ScopedConnection m_streamWatchConn;
+    muzaiten::native::ScopedConnection m_sinkRemovedConn;
     std::string m_nativeNodeName;
     // Playback is held until the preferred endpoint returns, resuming then
     // only when the last transport intent was to play.
@@ -427,6 +432,7 @@ private:
     std::string m_currentEndpoint;
     unsigned long m_currentDeviceHandler = 0;
     muzaiten::native::NativeTimer m_routeCheckTimer;
+    muzaiten::native::NativeTimer m_outputLossTimer;
     // The sink a mixer moved a pinned stream to, requested by every stream
     // until it is adopted as the preference or found to be a fallback; and
     // the sink the stream left. A move is deliberate only if that sink is

@@ -39,7 +39,15 @@ public:
     // sink is not known.
     bool moveTo(std::string_view sinkName);
 
+    // Whether the sink that carried the stream is gone for good: its device
+    // has left too, or it never had one, and other sinks remain for the stream.
+    // A sink that only made way for another one of its device is not lost.
+    bool linkedSinkLost() const;
+
     muzaiten::native::Signal<const std::string &> linkedSinkChanged;
+    // The sink that carried the stream left the graph. Its device leaves in the
+    // same moment but in no fixed order, so ask linkedSinkLost() a little later.
+    muzaiten::native::Signal<> linkedSinkRemoved;
 
 private:
     struct Impl;

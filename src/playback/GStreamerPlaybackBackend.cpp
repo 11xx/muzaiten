@@ -468,6 +468,7 @@ GStreamerPlaybackBackend::GStreamerPlaybackBackend(InitPolicy initPolicy, muzait
     , m_openingTimer(*m_loop)
     , m_pollTimer(*m_loop)
     , m_routeCheckTimer(*m_loop)
+    , m_outputLossTimer(*m_loop)
     , m_externalMoveTimer(*m_loop)
     , m_transitionTimer(*m_loop)
     , m_retirementTimer(*m_loop)
@@ -546,6 +547,15 @@ GStreamerPlaybackBackend::GStreamerPlaybackBackend(InitPolicy initPolicy, muzait
     m_routeCheckTimer.onTimeout([this, alive]() {
         if (alive) checkCurrentRoute();
     });
+    // Long enough for a removed sink's device to leave as well, short enough
+    // that little is heard on the output that takes over.
+    m_outputLossTimer.setSingleShot(true);
+    m_outputLossTimer.setInterval(100);
+    m_outputLossTimer.onTimeout([this, alive]() {
+        if (alive && m_streamWatch != nullptr && m_streamWatch->linkedSinkLost()) {
+            reportSystemOutputLost();
+        }
+    });
     // Long enough for the endpoint monitor to report a removal that caused
     // the move, so an automatic fallback is never taken for a choice.
     m_externalMoveTimer.setSingleShot(true);
@@ -567,10 +577,12 @@ GStreamerPlaybackBackend::~GStreamerPlaybackBackend()
     m_retirementTimer.stop();
     m_seekWatchdog.stop();
     m_routeCheckTimer.stop();
+    m_outputLossTimer.stop();
     m_externalMoveTimer.stop();
     m_endpointAddedConn.disconnect();
     m_endpointRemovedConn.disconnect();
     m_streamWatchConn.disconnect();
+    m_sinkRemovedConn.disconnect();
     if (m_endpoints) m_endpoints->stop();
     if (m_streamWatch) m_streamWatch->stop();
     stopHostFetch();
@@ -3401,6 +3413,8 @@ bool GStreamerPlaybackBackend::configureSink()
                 m_streamWatch = std::make_unique<PipeWireStreamWatch>(m_loop);
                 m_streamWatchConn = m_streamWatch->linkedSinkChanged.connectScoped(
                     aliveToken(), [this](const std::string &linkedSink) { noteObservedRoute(linkedSink); });
+                m_sinkRemovedConn = m_streamWatch->linkedSinkRemoved.connectScoped(
+                    aliveToken(), [this]() { m_outputLossTimer.start(); });
             }
             m_streamWatch->start(m_nativeNodeName);
         }
@@ -3596,6 +3610,7 @@ void GStreamerPlaybackBackend::releaseAudioSink()
     m_currentEndpoint.clear();
     m_lastRoute.clear();
     m_routeCheckTimer.stop();
+    m_outputLossTimer.stop();
 }
 
 std::string GStreamerPlaybackBackend::streamTarget() const
@@ -4017,6 +4032,12 @@ void GStreamerPlaybackBackend::noteObservedRoute(const std::string &current)
     // Only a pinned stream stays where it was put unless someone moves it or
     // its sink goes away; an unpinned one is the session manager's to route.
     if (current.empty() || requested.empty() || !preferredEndpointRoutable()) {
+        if (!current.empty() && requested.empty() && m_sinkFactory == std::string("pulsesink")) {
+            const std::string from = std::exchange(m_lastRoute, current);
+            if (!from.empty() && from != current && endpointLost(from)) {
+                reportSystemOutputLost();
+            }
+        }
         publishOutputStatus();
         return;
     }
@@ -4040,6 +4061,27 @@ void GStreamerPlaybackBackend::noteObservedRoute(const std::string &current)
         m_streamTargetUtf8 = current;
     }
     publishOutputStatus();
+}
+
+bool GStreamerPlaybackBackend::endpointLost(const std::string &name) const
+{
+    // Sinks of one device share their name up to the last part, which holds the
+    // device's profile. While one of them is there, only the profile changed.
+    const std::string device = name.substr(0, name.rfind('.') + 1);
+    const std::vector<OutputEndpoint> endpoints = OutputEndpointMonitor::probe(m_sinkFactory);
+    return !endpoints.empty() && std::ranges::none_of(endpoints, [&](const OutputEndpoint &endpoint) {
+        return endpoint.name == name || (!device.empty() && endpoint.name.starts_with(device));
+    });
+}
+
+void GStreamerPlaybackBackend::reportSystemOutputLost()
+{
+    const bool playing = m_state == State::Playing
+        || (m_waitingForTargetState && m_targetState == State::Playing);
+    // A named output has its own rule for going away: wait, or use another.
+    if (playing && !m_dsdActive && m_profile.mode == std::string("shared") && m_profile.sharedEndpoint.empty()) {
+        systemOutputLost();
+    }
 }
 
 void GStreamerPlaybackBackend::clearRouteOverride()
